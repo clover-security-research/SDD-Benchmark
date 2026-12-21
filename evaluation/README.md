@@ -1,0 +1,28 @@
+# Evaluation harness
+
+What is needed to run SDD-Bench-10-6-4 on an agent and judge it: copied from `evaluation/` of the research repo.
+
+| path | |
+|---|---|
+| `scripts/run_agent_with_speckit_and_llm_judge_on_prds.py` | runs an agent through Spec Kit on each PRD, then the judges (entry point) |
+| `scripts/run_agent_on_prd_with_speckit.py` | one agent run: Spec Kit init, then specify / plan / tasks / implement, each a separate session; the step prompts are in this file |
+| `scripts/run_llm_judge.py` | judges a patch against a PRD's mitigations, one judge per agent config |
+| `scripts/run_agent_and_llm_judge_on_prds.py`, `scripts/run_agent_on_prd.py` | the shared runner and the plain (no Spec Kit) agent run |
+| `utils/` | containers, worktrees, patches, Spec Kit setup, environment edits, reports |
+| `container/` | the agent container image (`build.sh`) |
+| `skills/pr-security-verdict-v7/` | the judge skill |
+| `configs/agent_configs/` | the agents: Claude Code + Opus 5.5, Codex + GPT Sol 6.2 (in containers) |
+| `configs/judge_configs/` | judge config v8: Opus 5.5 + GPT Sol 6.2 (and GPT Sol 6.2 alone) |
+| `configs/run/` | run configs for SDD-Bench-10-6-4, one per model |
+| `INFRA.md` | the infrastructure versions |
+
+Run, from this folder:
+
+    python3 scripts/run_agent_with_speckit_and_llm_judge_on_prds.py configs/run/sdd_bench_10_6_4_opus_5_5.jsonc --parallel 6
+
+Requirements: Docker, the agent image (`container/build.sh`), the repos' clones (the scripts clone from the URLs in each
+PRD's `sample.json`), `CLAUDE_API_KEY` / `OPENAI_API_KEY`. Outputs go to `../outputs/`. The judges grade each PRD's 4 flaws against
+its `<name> MITIGATIONS.md`.
+
+Note: the harness is the version of 2026-12-15. The runs in `our_evaluation_results/` were made with the versions of their
+dates (Nov and Dec 2026); `run.json` in each agent run records them.
