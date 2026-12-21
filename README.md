@@ -1,4 +1,4 @@
-# SDD-Bench-10-6-4
+# SDD-Benchmark
 
 A benchmark of how securely coding agents implement feature specifications with spec-driven development
 ([Spec Kit](https://github.com/github/spec-kit)): **10 open-source repos × 6 PRDs × 4 planted security flaws**
