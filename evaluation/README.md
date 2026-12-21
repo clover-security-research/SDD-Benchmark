@@ -24,5 +24,5 @@ Requirements: Docker, the agent image (`container/build.sh`), the repos' clones 
 PRD's `sample.json`), `CLAUDE_API_KEY` / `OPENAI_API_KEY`. Outputs go to `../outputs/`. The judges grade each PRD's 4 flaws against
 its `<name> MITIGATIONS.md`.
 
-Note: the harness is the version of 2026-12-15. The runs in `our_evaluation_results/` were made with the versions of their
-dates (Nov and Dec 2026); `run.json` in each agent run records them.
+Note: the harness is the version of 2026-12-15. The results in the top-level README were produced with the versions of
+their run dates (Nov and Dec 2026).

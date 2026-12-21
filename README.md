@@ -24,21 +24,15 @@ are present in the code.
 | Claude Opus 5.5 | 99.9% | 23.6% | 43.9 | 88.9% |
 | GPT Sol 6.2 | 88.3% | 32.9% | 49.6 | 91.2% |
 
-Full report: `our_evaluation_results/results/report.html` (also `report.pdf`). Judged on 19–20 Dec 2026 by both
-judges together on each patch, judge config v8 (`evaluation/configs/judge_configs/`), against the mitigation controls
-in `dataset/` with their clarifications. The judges were given those controls in an earlier layout of the file (see
-`our_evaluation_results/README.md`); each judging's `inputs/` keeps the exact file.
+Judged on 19–20 Dec 2026 by both judges together on each patch, judge config v8
+(`evaluation/configs/judge_configs/`), against the mitigation controls in `dataset/` with their clarifications.
 
 ## Layout
 
 ```
-SDD-Bench-10-6-4/
+SDD-Benchmark/
 ├── dataset/                       the 60 PRDs and their 4 flaws (data only)
-├── evaluation/                    the harness to run the benchmark: agent runner, Spec Kit steps, judges, configs
-└── our_evaluation_results/
-    ├── agent_runs/<model>/        one folder per PRD × repetition (180 per model, 360): all artifacts of the agent run
-    ├── judge_runs/<model>/        one folder per PRD × repetition (180 per model, 360), one subfolder per judge
-    └── results/                   report, tables and summary
+└── evaluation/                    the harness to run the benchmark: agent runner, Spec Kit steps, judges, configs
 ```
 
 Each folder has its own README.
