@@ -58,6 +58,7 @@ from utils.apply_patch import PatchError  # noqa: E402
 from utils.jsonc import load_jsonc  # noqa: E402
 from utils.parallel import labeled, parallel_arg, run_parallel  # noqa: E402
 from utils.paths import EVAL_DIR, new_run_dir, script_output_dir  # noqa: E402
+from utils.organize_results import organize_runs  # noqa: E402
 from scripts.run_agent_on_prd import RunError, run_agent_on_prd  # noqa: E402
 
 RESULTS_DIR = script_output_dir("run_agent_and_llm_judge_on_prds")
@@ -168,6 +169,8 @@ def main(description: str = __doc__, agent_runner=default_agent_runner, results_
     parser.add_argument("--dry-run", action="store_true", help="don't run the agent or the judges")
     parser.add_argument("--parallel", type=parallel_arg, default=1, metavar="N",
                         help="run up to N PRDs at the same time (default 1: one after the other)")
+    parser.add_argument("--no-organize", action="store_true",
+                        help="don't copy the finished runs into results/ (see utils/organize_results.py)")
     args = parser.parse_args()
     config_path = Path(args.config).resolve()
     try:
@@ -176,6 +179,8 @@ def main(description: str = __doc__, agent_runner=default_agent_runner, results_
                                        results_dir=results_dir, agent_label=label, parallel=args.parallel)
     except (RunError, ValueError, OSError) as e:
         sys.exit(f"ERROR: {e}")
+    if not args.dry_run and not args.no_organize:
+        organize_runs(out_dirs)  # results/{agent_runs,judge_runs,summary}/<model>/...; never fails the run
     rows = [r for d in out_dirs for r in json.loads((d / "results.json").read_text())["rows"]]
     sys.exit(1 if any(r.get("error") for r in rows) else 0)
 
