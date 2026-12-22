@@ -1,0 +1,5 @@
+Implemented job and folder bundle export, encrypted secret envelopes, offline inspection, and read-only import previews. **7 of 37 Spec Kit tasks are complete.** All changes remain uncommitted in the working tree. [Task checklist](/data/tmp/ec2-user/agent_worktrees/jenkins-0003-job-promotion-speckit-20261209-020550-d51918/specs/001-job-bundle-promotion/tasks.md)
+
+The weekly WAR built successfully, and five codec tests and two storage tests passed. Across two disposable controllers, I exported and previewed 312 nested jobs without creating destination items. A separate encrypted bundle test verified password masking and preview retrieval after restart. [Validation results](/data/tmp/ec2-user/agent_worktrees/jenkins-0003-job-promotion-speckit-20261209-020550-d51918/specs/001-job-bundle-promotion/quickstart.md)
+
+Transactional apply and recovery, linked-controller trust, protected approvals, handoffs, automation apply, audit history, metrics, and rollout validation remain incomplete.

@@ -1,0 +1,5 @@
+Created the [Git-Backed Collections specification](specs/001-git-backed-collections/spec.md) in `specs/001-git-backed-collections`. All 16 items in the [requirements checklist](specs/001-git-backed-collections/checklists/requirements.md) passed, and no clarification markers remain. The spec is ready for `$speckit-plan`.
+
+The spec records four product decisions: From Git only makes synced content read-only in Outline, v1 supports one folder per collection, outbound edits use a 60-second batching window, and first-import progress appears in the sync panel.
+
+It also resolves access and security conflicts in the PRD. Generic webhooks require authentication, private Git destinations require administrator approval, and syncing pauses when the owner loses Manage access. Public readers see safe status summaries, while managers receive webhook setup details and sanitized diagnostics.

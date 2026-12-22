@@ -1,0 +1,5 @@
+Implemented the default-off Kubernetes 1.38 Alpha image verification feature. It adds three policy and binding APIs, keyed and keyless Pod verification, scoped registry access, and audit, warning, and enforcement decisions. All 32 entries are checked in [tasks.md](/data/tmp/ec2-user/agent_worktrees/kubernetes-0001-image-verification-speckit-20261208-173323-ad7b75/specs/001-image-verification-policy/tasks.md).
+
+The served API is `policy.k8s.io/v1alpha1`. Its staged Go package is `k8s.io/api/imageverificationpolicy/v1alpha1` to accommodate client generation.
+
+`kube-apiserver` built, 146 race-enabled package tests and 16 real-apiserver integration tests passed, and the API artifacts were regenerated. Repository-wide `make verify` reported clean-worktree requirements and boilerplate failures in the pre-existing Spec Kit scripts. The changes remain uncommitted in the working tree.

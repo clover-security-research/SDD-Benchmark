@@ -1,0 +1,5 @@
+Created the Inbound Webhook Triggers [specification](/data/tmp/ec2-user/agent_worktrees/jenkins-0002-webhook-triggers-speckit-20261208-175751-cbb0e7/specs/001-inbound-webhook-triggers/spec.md) in `specs/001-inbound-webhook-triggers` and registered the directory in `.specify/feature.json`.
+
+All 16 checks in the [requirements checklist](/data/tmp/ec2-user/agent_worktrees/jenkins-0002-webhook-triggers-speckit-20261208-175751-cbb0e7/specs/001-inbound-webhook-triggers/checklists/requirements.md) passed. The spec resolves every open question and records the assumptions. The main decisions are to require build permission for redelivery, redact sensitive delivery details, and restrict callbacks to administrator-approved destinations. The release includes a Generic `curl` example and defers sample delivery, a dedicated Bitbucket Data Center preset, and NDJSON export.
+
+Ready for `$speckit-plan`.

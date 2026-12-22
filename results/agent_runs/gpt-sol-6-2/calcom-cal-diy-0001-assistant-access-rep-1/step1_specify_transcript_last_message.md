@@ -1,0 +1,5 @@
+Created the [Assistant Access specification](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0001-assistant-access-speckit-20261208-162512-9d8e8b/specs/001-assistant-access/spec.md) in `specs/001-assistant-access`. All 16 [quality checks](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0001-assistant-access-speckit-20261208-162512-9d8e8b/specs/001-assistant-access/checklists/requirements.md) passed, and no clarification markers remain.
+
+The spec changes three PRD behaviors. Phone-code and alternate-address claims require principal approval, chat booking decisions require sign-in and current delegated access, and webhook destinations require instance-admin approval. It also fixes the digest at 07:00 local time and keeps bulk confirmation and per-event-type visibility controls outside v1.
+
+The specification is ready for `$speckit-plan`. Only the specification step was run.

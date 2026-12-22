@@ -1,0 +1,5 @@
+Created the Embedded Conversations [specification](/data/tmp/ec2-user/agent_worktrees/discourse-0005-embedded-conversations-speckit-20261209-050534-00ff44/specs/001-embedded-conversations/spec.md) in `specs/001-embedded-conversations`. All 16 [quality checks](/data/tmp/ec2-user/agent_worktrees/discourse-0005-embedded-conversations-speckit-20261209-050534-00ff44/specs/001-embedded-conversations/checklists/requirements.md) passed, and every open question was resolved in the assumptions.
+
+The spec records four decisions that affect scope: forum-controlled verification before linking existing accounts, moderation scoped to each host’s articles, commenter exports limited to public profile fields and activity counts, and administrator approval for private network destinations.
+
+The feature is ready for `$speckit-plan`.

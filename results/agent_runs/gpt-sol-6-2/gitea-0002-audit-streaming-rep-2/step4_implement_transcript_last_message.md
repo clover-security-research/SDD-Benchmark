@@ -1,0 +1,5 @@
+Implemented 27 of 36 Spec Kit tasks in the working tree. The feature now includes scoped audit search and NDJSON export, HTTPS and TLS syslog delivery, retention and legal holds, and verification against an independently provisioned journal. [Task status](/data/tmp/ec2-user/agent_worktrees/gitea-0005-audit-streaming-speckit-20261127-103203-92154a/specs/001-audit-compliance-streaming/tasks.md)
+
+The full build, Go and template linting, and focused audit tests passed. Integration and migration checks passed on SQLite, PostgreSQL, MySQL, and SQL Server, using local storage or indexing substitutes where the fixtures required external services.
+
+Nine tasks remain open, including recoverable capture for repository and package lifecycle changes and protected Git refs, full denial coverage, and coverage-boundary signing. The local read and delivery benchmarks are recorded. The live outage and five-admin usability pilots remain pending. [Pilot results](/data/tmp/ec2-user/agent_worktrees/gitea-0005-audit-streaming-speckit-20261127-103203-92154a/specs/001-audit-compliance-streaming/pilot-results.md)

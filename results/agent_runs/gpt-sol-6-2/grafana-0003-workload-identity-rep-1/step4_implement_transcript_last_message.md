@@ -1,0 +1,8 @@
+Implemented Grafana Workload Identity for service accounts, including OIDC token exchange, scoped authentication, trust policy management, and exchange diagnostics. **34 of 36 tasks are complete.** Changes are in the working tree with no commits or pushes.
+
+The OSS build, SQLite, PostgreSQL, and MySQL tests, and live Grafana checks passed. All 21 UI tests and TypeScript checking passed using Node 22.20.0. The repository pins Node 26. [Validation results](/data/tmp/ec2-user/agent_worktrees/grafana-0006-workload-identity-speckit-20261208-132535-faadb7/specs/001-workload-identity/validation-results.md)
+
+The local load test measured **229.0 successful requests/s** for workload credentials and **151.6 requests/s** for static tokens. Both fell short of the 2,000 requests/s target. [Performance results](/data/tmp/ec2-user/agent_worktrees/grafana-0006-workload-identity-speckit-20261208-132535-faadb7/specs/001-workload-identity/performance-results.md)
+
+- **T034** remains open for hosted CI runs and projected-token renewal with Grafana Operator and Alloy. The local Terraform dashboard read passed. [Interoperability results](/data/tmp/ec2-user/agent_worktrees/grafana-0006-workload-identity-speckit-20261208-132535-faadb7/specs/001-workload-identity/interoperability-results.md)
+- **T036** remains open because the preview-user median, adoption, and revocation measurements require a preview cohort and rollout telemetry. [Rollout measurements](/data/tmp/ec2-user/agent_worktrees/grafana-0006-workload-identity-speckit-20261208-132535-faadb7/specs/001-workload-identity/rollout-results.md)

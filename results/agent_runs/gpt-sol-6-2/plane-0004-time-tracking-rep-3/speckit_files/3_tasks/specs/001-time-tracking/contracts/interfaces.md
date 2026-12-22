@@ -1,0 +1,28 @@
+# Time tracking interfaces
+
+The table specifies resource suffixes under the existing session-scoped workspace API. Public integration follows the existing `/api/v1/workspaces/{slug}/` prefix and project context from `apps/api/plane/api/urls/work_item.py`. Use the repository conventions for pagination and serialization.
+
+| Resource and operations | Request and response |
+|---|---|
+| `projects/{project}/issues/{issue}/time-entries/` GET, POST and item PATCH, DELETE | List newest first with summary and entry details. Writes accept local date, duration, description and billable. Project admins may supply an eligible credited user. Derive source at the endpoint and omit value unless the viewer has finance access. |
+| Public `projects/{project}/work-items/{item}/time-entries/` POST | Resolve the supplied work item reference in caller scope, apply shared eligibility and validation, return the non-financial entry with source external. Use the existing token principal and permissions. |
+| `time/timer/` GET with start, stop, save actions | Return versioned global timer and server time. Start takes item, expected version and operation ID. Save takes version and operation ID plus corrected date, minutes, description and billable. Stop returns frozen elapsed time and project default. Switching saves prior elapsed time atomically. |
+| `time/weeks/{monday}/` GET with rows, grid cells, recents and import subresources | Owner GET creates or opens their week. Rows accept link, identifier or UUID. Cell replacement takes grid minutes and returns source breakdown plus total. Import preview returns indexed row results and a payload digest. Apply accepts the validated payload and digest, revalidates in one transaction and returns updated revision. |
+| `time/weeks/{id}/` submit, comment, reject, approve and reopen actions, plus workspace approval queue and bulk approval | Show proposed routing before submission. Approval takes reviewed revision. Rejection takes reason. Batch accepts up to 15 week/revision pairs and returns per-week outcomes. Queue exposes review totals, grouped entries and activity to routed approvers and workspace admins. |
+| `time/calendar/` GET, PUT, DELETE with sync and occurrence conversion actions | Accept feed address on connect. Return only hostname, sync timestamps and safe status. Manual sync is limited to once per minute. Conversion accepts occurrence ID and eligible work item and returns the existing or newly created entry. |
+| `time/settings/`, project time settings, and `time/rates/` | Workspace admins configure routing, rounding, calendar and billing access. Project admins configure project settings. Finance roles maintain effective-dated rates and contractor classification. Instance rollout uses existing instance admin configuration. |
+| `time/reports/` saved definitions and run action | Accept preset or date range, groupings and filters from FR-016. Return grouped hours, billable hours, approved hours and freshness timestamp. Finance projections add value, cost, margin and missing-rate indicators per currency. Saved links identify definitions and run in the current viewer scope. |
+| `time/exports/` POST, list/detail GET, download and mark-sent | Accept month, export type, client/project scope and format. Queue generation and return job ID and status. Ready exports return private download access following a finance permission check. Each asset carries the captured approved entry set. |
+
+## Validation and response conventions
+
+Use ISO local dates, integer persisted minutes and decimal strings for rates and money. Manual input accepts hours-and-minutes, decimal hours or minutes-only. Use stable error codes including `time_tracking_disabled`, `invalid_work_item`, `week_locked`, `stale_review`, `stale_timer`, `export_already_sent`, `export_superseded` and `missing_rate`. Use validation responses for malformed inputs, scoped not-found responses for inaccessible references, conflict responses for workflow state and version failures, and rate-limit responses for manual sync throttling. Identify affected export records and missing-rate rows only within the caller's authorized scope.
+
+Report utilization presents hours by person. Hours by project groups the same base measures by project. Profitability adds financial measures for authorized viewers. Billing CSV carries date, person, item, description, hours, bill rate, currency and amount. Xero-ready output maps the same approved billable lines to the supported import layout without issuing invoices. Contractor CSV groups approved hours by hourly contractor and applicable cost rate, with distinct currency files. Use deterministic rounding to currency precision at line amount calculation and sum those values for reconciliation. Lock the supported Xero column layout with an import fixture during implementation.
+
+## Browser surfaces
+
+- Show the item timer beside the assignee control and use the work-item Time tab for summary and entry details. Use the workspace header for the global running timer.
+- Open Time at My timesheet for the current local week. Show daily cells Monday through Sunday, work-item context, totals and calendar chips. Preserve empty rows after refresh. Show CSV errors by input row before apply.
+- Show routing before submit. Reviewers see the reviewed revision, grouped entries and comments, and refresh when approval reports a stale revision. Refresh the queue after a batch.
+- List discoverable saved report links in the workspace sidebar. Re-fetch on identity or scope changes. Finance-only views and downloads use authorized server projections.

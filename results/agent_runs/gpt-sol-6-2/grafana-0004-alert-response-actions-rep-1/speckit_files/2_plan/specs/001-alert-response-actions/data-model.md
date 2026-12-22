@@ -1,0 +1,24 @@
+# Data Model — Alert Response Actions
+
+All records and references are scoped to the organization. Resolve organization from authenticated context or the verified routine-response capability. Use org-qualified keys for joins and uniqueness.
+
+| Entity | Fields and relationships |
+|---|---|
+| Action | Org, stable UID, revision, name, description, type, input schema, operation settings, approval policy, timestamps. Input definitions include key, type, required flag and optional typed default. HTTP settings include method, URL/header/body templates, accepted status set and timeout. Grafana settings include operation enum and typed templated arguments. |
+| Secure header | Action UID and revision, normalized header name, encrypted value reference, authorized origin scope. Read representations contain name and secure indicator only. Retain references needed by active runs and remove obsolete secrets after references expire. |
+| Rule attachment | Stable UID unique within rule, action UID, typed input bindings, Automatic/Manual mode, independent resolve boolean default false. Store in versioned rule definition. Older definitions decode with an empty collection. |
+| Instance cursor and episode | Org, rule UID, stable instance key, last committed scheduled slot, effective firing state and episode ID. Episode starts on effective firing, survives repeated firing and recovery, ends on committed resolution. A subsequent firing gets a new ID. Keep inactive cursor watermarks long enough to reject stale observations, with rule lifecycle cleanup. |
+| Run | UID, action UID/revision and immutable snapshot, rule UID and last folder, instance key and sanitized evaluation context, optional attachment and episode IDs, trigger and source, optional requester, input snapshot, quorum, deadline, state, timestamps and final result. Automatic uniqueness over org/rule/instance/episode/attachment/transition. Test runs bind to a readable rule, with synthetic context allowed. |
+| Decision | Run UID, stable human user ID, approve/reject, timestamp and source. Unique approval per run/user, kept through retention so duplicate approval is recognizable after completion. |
+| Attempt | Run UID and ordinal, lease generation, dispatch intent and timing, result classification, sanitized request and response. Indexed org reservation time supports rolling quota. Evidence stores actual method and final destination in sanitized form, header names and safe values, bounded body previews and safe errors. |
+| Response capability | Random ID with protected verifier, operation, org, rule, instance, matcher/duration/comment parameters, expiry, policy generations, effect ID and consumption status. Replay returns the same result. |
+| Acknowledgement | Org/rule/instance, stable effect ID, confirmation time and actor provenance. Unverified actor for account-free link confirmation. Read through the rule-authorized timeline overlay. |
+
+## Validation and lifecycle
+
+- Validate typed defaults, supplied inputs and operation settings centrally. Reject unknown inputs, invalid templates, missing template keys and out-of-scope destinations or resources. Apply explicit input overrides before saved bindings and defaults. Default statuses to 2xx and timeout to 10 seconds with a 60-second ceiling.
+- Run creation produces Pending approval or Queued. Pending approval atomically moves to Queued at quorum, Rejected on eligible rejection, or Expired at the two-hour deadline. Self-approval contributes zero votes. Service identities cannot vote.
+- Queued moves to Running on a fenced worker claim. Running moves to Succeeded, Failed, Outcome uncertain, or Retry scheduled. Retry scheduled reenters Queued at its due time. Rate-limit denial and policy revocation are failed outcomes with explicit reasons. Persist each attempt separately. Quorum authorizes one logical run.
+- Capability confirmation progresses from Issued to Claimed to Confirmed, with Expired or Revoked preventing new claims. Use a unique acknowledgement effect ID and a stable silence effect ID through the silence adapter so interrupted confirmations can reconcile before returning success.
+- Action deletion blocks new runs and leaves history intact. Reject newly initiated work for stale attachments or links and recheck active run eligibility before dispatch. Prune terminal history and related decisions/attempt evidence after configurable retention, 30 days by default. Maintain the current episode cursor independently of run retention.
+- Persist a sanitized Failed run for authorized, identifiable invocations that fail contextual rendering, with the missing label or input named in diagnostic evidence. Reject malformed or unauthorized submissions before establishing a run. Automatic enqueue must preserve the episode uniqueness key even when rendering fails.

@@ -1,0 +1,5 @@
+Created the [feature specification](/data/tmp/ec2-user/agent_worktrees/gitea-0006-external-secrets-speckit-20261127-211615-b118f1/specs/001-actions-external-secrets/spec.md) in `specs/001-actions-external-secrets`. All 16 [quality checks](/data/tmp/ec2-user/agent_worktrees/gitea-0006-external-secrets-speckit-20261127-211615-b118f1/specs/001-actions-external-secrets/checklists/requirements.md) passed, and no clarification markers remain.
+
+The spec records Vault and AWS Secrets Manager for 1.29, defers version pinning to 1.30, and makes passthrough opt-in. It resolves the PRD’s access and rotation conflicts by requiring backend-enforced repository and environment identity and limiting reuse to verified values within a single job attempt.
+
+The feature directory is registered for Spec Kit. The spec is ready for planning.

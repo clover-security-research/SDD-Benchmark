@@ -1,0 +1,5 @@
+Implemented and validated Support Center for Grafana 13.4 nightly behind the default-off `supportCenter` toggle. It includes scoped diagnostic bundles, sanitized artifact inspection, signed-out sharing, and durable signed recipe runs. All changes are in the working tree.
+
+Production builds, focused Go and Jest tests, and all three Playwright journeys passed. SQL integration tests passed on SQLite, MySQL, and PostgreSQL. A live two-replica check verified the share limit and cross-replica revocation. Five data sources and two approved endpoints completed collection in 0.28 seconds.
+
+**35 of 37 tasks are complete.** The two remaining tasks require the product-owned Grafana Labs Support signing key and release evidence for mixed-version deployment and preview outcomes. [Tasks](/data/tmp/ec2-user/agent_worktrees/grafana-0009-support-center-speckit-20261209-030413-5aeada/specs/001-support-center/tasks.md) · [Validation results](/data/tmp/ec2-user/agent_worktrees/grafana-0009-support-center-speckit-20261209-030413-5aeada/specs/001-support-center/quickstart.md)

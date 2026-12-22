@@ -1,0 +1,3 @@
+Created the [Gitea Service Desk specification](./specs/001-service-desk/spec.md) in `specs/001-service-desk`. All 16 items in the [quality checklist](./specs/001-service-desk/checklists/requirements.md) passed, and no clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The specification keeps the **Desk** tab and desk-name sender display, limits title editing to agents, and leaves waiting requests open without a timer. It also resolves the PRD’s privacy conflict by applying desk access rules across issue views, search, attachments, notifications, and integrations, including in public repositories. Forwarded replies require verifiable thread context before a new participant gains access.

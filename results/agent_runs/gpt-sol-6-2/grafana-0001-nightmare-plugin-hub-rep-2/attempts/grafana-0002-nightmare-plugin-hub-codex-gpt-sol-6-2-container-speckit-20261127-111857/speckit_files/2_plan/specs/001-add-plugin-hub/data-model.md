@@ -1,0 +1,15 @@
+# Plugin Hub data model
+
+| Entity | Identity and fields | Rules and relationships |
+| --- | --- | --- |
+| Account policy | Account ID, enabled, air-gap mode, concurrency limit, policy revision, active signing key ID | Default limit five. Valid positive limit within deployment capacity. Revision advances on trust and policy changes. |
+| Stack policy | Account, stack, organization, initial opt-in, eligible plugin selections, canonical installation origin | Stack and organization are resolved through the authoritative registry. Opt-in governs first installation for configured selections. |
+| Signing key | Account and key ID, public key, fingerprint, state, activation and retirement times | Stage a replacement, make it active for signing, retain former key as verify-only during overlap, then retire it. Scope key lookups to the account. |
+| Source registration | Account and source ID, allowed URL scope and deployment locality | Normalize before storing. Require allowed transport and destination at acquisition. Air-gap policy admits local sources only. |
+| First-party designation | Account and plugin ID | Apply private signed-only rules to designated builds. |
+| Private version | Account, plugin ID, semantic version, manifest and digest, package digest and source locator, key ID, signed scope, signature classification, status, author, approver and timestamps, optional template reference | Unique immutable build identity. Identical retries return the same receipt. Different content at the same identity conflicts. Submitted → approved → revoked. Revocation is terminal. |
+| Public listing | Public origin, plugin ID and version, catalog metadata and artifact reference | Federated projection. Public and private keys remain distinct in catalog responses. |
+| Configuration template | Private version reference, non-secret connection fields, credential field names mapped to opaque account secret references | Data-source plugin only. Attach on submission. Validate field types and store values through Grafana Secrets Manager. Preview projects settings and configured field names. |
+| Installation | Account, stack, organization and plugin ID, origin, active version and digest, optional pin, generation, managed data-source UID, latest outcome | One runtime origin per plugin per stack runtime. Pins target eligible versions of the same origin. Failed changes preserve the previous active generation. Revocation records an operator action. |
+| Deployment | Installation identity, intent, candidate digest and version, expected generation, deduplication key, state, attempts, lease, next attempt, failure category, activation journal | Queued → running → succeeded, retry scheduled, or terminal failure. Retry with the same identity. Fence writes by lease and generation. |
+| Audit event | Event ID, timestamp, actor or automation identity, action, account, origin, plugin, version, optional stack and organization, outcome | Append through existing audit integration with durable delivery tracking. Exclude credential fields containing values, secret references and raw upstream errors. |

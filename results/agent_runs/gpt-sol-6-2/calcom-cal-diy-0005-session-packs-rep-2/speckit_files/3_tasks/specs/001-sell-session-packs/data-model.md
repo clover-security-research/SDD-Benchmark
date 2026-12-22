@@ -1,0 +1,25 @@
+# Session Packs data model
+
+Use additive Prisma models and PostgreSQL constraints. Existing bookings have no pack association. Store timestamps in UTC and money as integer minor units.
+
+| Entity | Fields and relationships | Constraints |
+|---|---|---|
+| SessionPack | ID, owner user, slug, title, description, session count, price, currency, nullable validity days, installed payment connection, nullable per-email limit, publication state, timestamps | Unique owner and slug. Trim/validate text and slug. Sessions 1–100, price positive, validity null or 30–730, optional limit positive. Publishing requires a valid installed checkout adapter and coverage. |
+| PackCoverage | Pack and event type IDs | Unique pair. Event selection uses profile visibility. Current rows govern new spending; edits have no effect on accepted allocations. |
+| PackBuyerGuard | Pack ID and normalized buyer email | Unique pair. Lock for purchase-limit checks, with pack locked first for checkout admission. |
+| PackPurchase | Pack ID, buyer name and normalized email, source (provider or manual), session and validity snapshots, price and currency snapshot, status, activated/expiry/closed timestamps, adjustment total | Pending or active creation. Activation sets expiry from activation time. Expiry is derived at reads and writes. Closed and expired purchases retain history and accept eligible returns. |
+| PackCheckoutAttempt | Purchase ID, provider, seller connection/account ID, provider object ID, local idempotency key, terminal outcome and timestamps | Unique attempt key and unique provider/account/object reference. Terminal unpaid attempts release limit capacity and keep history. They grant zero sessions and still count as purchases for definition deletion. |
+| PackMember | Purchase ID, member name, normalized email, active/revoked timestamps | Enforce five distinct active members under purchase lock. Buyer email is excluded. Re-adding creates a fresh access binding so revoked links stay revoked. |
+| PackAccess | Challenge and proof records linked to normalized email, or manage-token digest linked to purchase and buyer/member binding, with scope, expiry, consumption/revocation | Single-use challenges, opaque proofs and role-scoped credentials. Keep raw secrets out of logs and webhook payloads. |
+| PackBookingAttempt | Purchase, stable request ID, principal, canonical input fingerprint, quantity, processing lease and outcome | Unique request ID within principal scope. Same request replays stored results. A different payload cannot reuse a key. Lease takeover fences stale writers. |
+| PackAllocation | Attempt ID, unit ordinal, current booking ID and optional BookingSeat ID, acceptance/return timestamps and finalization state | Unique attempt and ordinal. Enforce one current allocation per booking or seat with appropriate partial unique indexes. Current binding can move on direct reschedule. |
+| PackAuditEntry | Purchase, actor type and ID, action, optional old/new booking and seat, used counts before/after, mandatory adjustment note where applicable, transition key, timestamp | Append-only; unique transition key. Record checkout/manual purchase, activation, redemption, return, carry, adjustment and closure. |
+| PackWork | Work kind, semantic dedupe key, domain references, due time, claim lease, attempts and delivery outcome | Unique kind and key. Transactionally created with accepted transitions, retryable and independently scannable. |
+
+## Transitions and invariants
+
+- Definitions move from draft to published to archived. Duplication creates a draft with its own slug and copied terms and coverage. Deletion requires zero purchases under the pack lock. Archive and checkout admission serialize on the same row so a checkout already admitted can still activate.
+- Provider purchases move from pending to active once after validated settlement. Unpaid terminal outcomes are recorded on the attempt and excluded from outstanding capacity. Manual purchases start active. Active purchases may close. Both elapsed expiry and closure block new spending.
+- Available units equal purchased units plus signed adjustments minus accepted outstanding units minus live holds. Used units count accepted outstanding units including those pending finalization. Show remaining capacity net of holds and reject adjustments below zero availability. Keep these predicates and calculations under the purchase lock.
+- Allocation moves from held to accepted when its booking or seat commits, or from held to released if creation fails. Accepted allocations can finalize bookkeeping, transfer their current binding, or return once. The transaction records immutable transition facts and historical used counts so deferred audit projection cannot reorder or recalculate them. Lock booking/seat and purchase rows in a consistent order across all mixed mutations.
+- Audit and reporting retain historical IDs through carry and return. Index catalog lookups by owner and state, coverage by event, buyer and active members by normalized email, allocation by current booking/seat and purchase/state, and due work by status and due time.

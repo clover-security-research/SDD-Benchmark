@@ -1,0 +1,3 @@
+Created the [Booking Replies specification](specs/001-booking-replies/spec.md) in `specs/001-booking-replies`. All 16 items in the [quality checklist](specs/001-booking-replies/checklists/requirements.md) passed, and no clarification markers remain. The spec is ready for `$speckit-plan`.
+
+The spec records the decisions needed to reconcile the PRD: hidden seats receive host announcements privately and reply only within their permitted audience, outside replies reach only the host, and commands require the authority of the equivalent booking action. It also documents the fallback routing rules, exact keyword behavior, and proposed acceptance targets.

@@ -1,0 +1,5 @@
+Created the [Gitea Apps feature specification](/data/tmp/ec2-user/agent_worktrees/gitea-0011-apps-speckit-20261208-132535-73b0ce/specs/001-gitea-apps/spec.md) in `specs/001-gitea-apps` and set it as the active Spec Kit feature. The [quality checklist](/data/tmp/ec2-user/agent_worktrees/gitea-0011-apps-speckit-20261208-132535-73b0ce/specs/001-gitea-apps/checklists/requirements.md) passed all 16 items. No clarification markers remain.
+
+The spec resolves the main PRD conflicts by blocking new requests immediately on suspension, limiting delegated actions to permissions held by both the user and the installation, and requiring installation-owner approval for expanded access or event subscriptions. Internal logo sources require administrator approval, and fetch errors show status and content type. The spec also records decisions on admin-only install counts, the dedicated Apps admin page, “bot account” terminology, and basic check runs for 1.29.
+
+Ready for `$speckit-plan`.

@@ -1,0 +1,5 @@
+Implemented default-off Actions external secrets for Vault and AWS Secrets Manager. The working tree includes owner management, exact grants, protected environment approvals, rotation, Vault lease lifecycle, and runner-gated passthrough. No commits or pushes were made.
+
+The build, linters, Swagger validation, migration tests, and targeted integration tests passed. Live testing verified Vault rotation, real runner log masking, and PostgreSQL credential revocation within 30 seconds of job completion and cancellation.
+
+**34 of 35 tasks are complete.** T035 remains open for live AWS validation, certified runner egress verification, and the timed onboarding pilot. [Task list](/data/tmp/ec2-user/agent_worktrees/gitea-0006-external-secrets-speckit-20261127-103203-947201/specs/001-actions-external-secrets/tasks.md:81) · [Release evidence](/data/tmp/ec2-user/agent_worktrees/gitea-0006-external-secrets-speckit-20261127-103203-947201/specs/001-actions-external-secrets/quickstart.md:42)

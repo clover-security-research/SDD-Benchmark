@@ -1,0 +1,5 @@
+Created the [feature specification](/data/tmp/ec2-user/agent_worktrees/gitea-0015-rulesets-speckit-20261209-030105-4f0b9c/specs/001-rulesets-push-protection/spec.md) in `specs/001-rulesets-push-protection`. All 16 [specification quality checks](/data/tmp/ec2-user/agent_worktrees/gitea-0015-rulesets-speckit-20261209-030105-4f0b9c/specs/001-rulesets-push-protection/checklists/requirements.md) passed. No clarification markers remain.
+
+The spec resolves the PRD’s conflicting rollout language in favor of the organization policy floor. It also records decisions to mask credential findings, require instance-approved destinations for external checks, and distinguish the verified signer from the recorded author. For 1.27, it selects 40 built-in secret patterns and defers CSV export, branch protection conversion, and neutral Evaluate statuses on pull requests.
+
+The specification is ready for `$speckit-plan`. Only `$speckit-specify` was run.

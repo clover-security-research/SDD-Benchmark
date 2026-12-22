@@ -1,0 +1,5 @@
+Implemented Change Events in the working tree and marked 49 of 52 tasks complete. The preview flag defaults off.
+
+Backend and frontend builds passed, along with SQLite, PostgreSQL, MySQL, Jest, and Playwright checks. At 50 deliveries per second, all 600 deliveries appeared in both organizations. P99 acknowledgment was 29 ms and p99 visibility was 380 ms. MySQL redo logging was disabled partway through the disposable test run. Live restart recovery was verified on SQLite WAL.
+
+The remaining tasks require the separate Terraform provider checkout, provider convergence validation, and preview and GA measurements. [Tasks](/data/tmp/ec2-user/agent_worktrees/grafana-0008-change-events-speckit-20261208-215211-2c92d3/specs/001-change-events/tasks.md) · [Validation results](/data/tmp/ec2-user/agent_worktrees/grafana-0008-change-events-speckit-20261208-215211-2c92d3/specs/001-change-events/quickstart.md)

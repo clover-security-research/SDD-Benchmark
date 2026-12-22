@@ -1,0 +1,5 @@
+Implemented Gitea Apps in the working tree and completed **46 of 49 tasks**. The implementation includes app registration and installation, scoped credentials, delegated OAuth attribution, signed webhooks, app-specific branch checks, and manifest onboarding. No commits or pushes were made.
+
+The build, lint, Swagger validation, and focused Apps tests passed. Migration checks passed on SQLite, PostgreSQL, MySQL, and MSSQL. All 42 browser tests that failed on the first run passed on retry.
+
+Three tasks remain open. Registry support covers Generic packages and existing linked OCI images. Full acceptance remains incomplete, including a native Git proxy test that also timed out with the pre-feature egress code restored. Partner validation requires design-partner sessions and a June 2027 follow-up. [tasks.md](/data/tmp/ec2-user/agent_worktrees/gitea-0011-apps-speckit-20261208-132535-e476d9/specs/001-add-gitea-apps/tasks.md)

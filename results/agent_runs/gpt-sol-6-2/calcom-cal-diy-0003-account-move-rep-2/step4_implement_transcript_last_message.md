@@ -1,0 +1,5 @@
+Implemented Account Move across Settings, signup, admin batch onboarding, and Cal.com import. All 42 [Spec Kit tasks](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0003-account-move-speckit-20261209-004558-52fb7c/specs/001-account-move/tasks.md) are marked complete. Changes are in the working tree.
+
+The repository type check, Biome, 29 focused and regression tests, and the Chromium booking continuity test passed. With a 15-second worker pickup delay, the 100-booking fixture exported in 15.3–15.5 seconds and imported in 17.6 seconds.
+
+The production build compiled, passed TypeScript, and generated all 94 static pages. Next.js then exited on its installed-version security advisory on both attempts. The [quickstart](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0003-account-move-speckit-20261209-004558-52fb7c/specs/001-account-move/quickstart.md) records the verification results and opt-in beta configuration.

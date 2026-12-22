@@ -1,0 +1,5 @@
+Implemented Meeting Polls in the working tree, including verified voting, organizer management, booking-backed sign-ups and finalization, calendar suggestions, and admin controls. No changes were committed or pushed.
+
+The forced CI type check, 83 targeted tests, and 3 Playwright journeys passed. Mailpit and CalDAV fixtures verified private delivery and cancellation. The 400-request claim test measured **92.8 ms p95**, with 240 bookings, 160 full-slot rejections, and zero overbooking.
+
+**40 of 41 tasks are complete.** T040 remains open for representative-user usability trials, the beta duplicate-rate sample, and the full manual privacy matrix. The standard rescheduler rejects poll bookings to preserve their fixed slots. Validation results are recorded in the [quickstart](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0002-meeting-polls-speckit-20261208-165137-3b88ed/specs/001-meeting-polls/quickstart.md).

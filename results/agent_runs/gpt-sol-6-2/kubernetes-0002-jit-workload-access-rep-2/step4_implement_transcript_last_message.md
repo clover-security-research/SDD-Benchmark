@@ -1,0 +1,3 @@
+Implemented T001 and marked it complete in [tasks.md](specs/001-jit-workload-access/tasks.md). `WorkloadAccessRequests` is registered as a default-off Kubernetes v1.39 alpha feature gate. `go test ./pkg/features` and `git diff --check` passed.
+
+The feature remains incomplete. T002–T038 are still open, including API registration, streaming enforcement, and integration and end-to-end validation. All changes are in the working tree.

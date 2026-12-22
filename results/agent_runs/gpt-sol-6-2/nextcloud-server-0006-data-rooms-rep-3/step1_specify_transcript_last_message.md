@@ -1,0 +1,5 @@
+Created the [Data Rooms specification](/data/tmp/ec2-user/agent_worktrees/nextcloud-server-0006-data-rooms-speckit-20261209-060037-3b9b02/specs/001-add-data-rooms/spec.md) in `specs/001-add-data-rooms` and registered the directory in `.specify/feature.json`.
+
+All 16 items in the [specification quality checklist](/data/tmp/ec2-user/agent_worktrees/nextcloud-server-0006-data-rooms-speckit-20261209-060037-3b9b02/specs/001-add-data-rooms/checklists/requirements.md) passed. The specification has no unresolved clarification markers and is ready for `$speckit-plan`.
+
+The assumptions record the PRD decisions: deadlines use the creator’s time zone, index exports omit page counts, the first release omits deadline reminders, and activity exports use CSV. The spec also requires instance-level approval for webhook destinations, including private CRM endpoints.

@@ -1,0 +1,5 @@
+Implemented job bundle export and import, linked promotion, protected approvals, handoffs, and per-item history. Completed T001–T030 and left the changes in the working tree.
+
+The WAR built successfully, and all eight promotion tests passed on Java 21 and 25. Paired-controller validation migrated 312 jobs and preserved nested folder settings, embedded secrets, and existing build history. Promotion uses a controller-wide mutation fence, and all portable bundles require a passphrase. [Validation record](/data/tmp/ec2-user/agent_worktrees/jenkins-0003-job-promotion-speckit-20261209-014714-e668c4/specs/001-job-bundle-promotion/quickstart.md)
+
+T031 remains open for the five-person usability study. The specification records the support-ticket measurement for the two quarters after the LTS release.

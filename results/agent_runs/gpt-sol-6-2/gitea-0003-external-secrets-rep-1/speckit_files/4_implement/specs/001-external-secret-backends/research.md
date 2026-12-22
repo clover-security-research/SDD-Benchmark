@@ -1,0 +1,25 @@
+# Research: External Secret Backends & Rotation for Actions
+
+## Authorization and workflow syntax
+
+- **Decision:** Declare job-level references with explicit aliases, evaluate only path expressions from `github`, `inputs` and `matrix`, and authorize the canonical resource using the calling job's repository and approved environment. Add an attempt-specific approval gate for external-secret jobs that declare an environment.
+- **Rationale:** GitHub demonstrates identity-bound Vault roles and protected environments. GitLab demonstrates declarative aliases and project-bound Vault claims. This checkout can reuse the calling context and resolved inputs from `services/actions/reusable_workflow.go`. Run approval in `services/actions/approve.go` concerns trigger trust. It cannot prove deployment approval, and existing OIDC claims omit environment. [GitHub Vault guidance](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-hashicorp-vault) · [GitLab Vault guidance](https://docs.gitlab.com/ci/secrets/hashicorp_vault/)
+- **Alternatives considered:** Steps that fetch values miss the pre-step gate. Caller-supplied claims or a shared provider identity cannot establish repository and environment authorization.
+
+## Provider identity and transport
+
+- **Decision:** Use Vault JWT login with the existing Actions signing infrastructure and a dedicated broker audience and subject. Select operator-configured roles by verified repository ID and approved environment, require matching bound claims, and attribute leases and reads to the job. For AWS use regional STS AssumeRole with an encrypted bootstrap credential, server-derived repository and environment session tags, the task ID in the session name, and a session policy limited to the exact Secrets Manager ARN. Require operator-configured IAM policy that authorizes the session tags against the resource.
+- **Rationale:** Vault binds JWT claims to role policy. AWS session tags support resource authorization and give the provider repository and environment context. Both can apply policy independently of Gitea. AWS returns `AWSCURRENT` through GetSecretValue. [Vault JWT](https://developer.hashicorp.com/vault/docs/auth/jwt) · [AWS session tags](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_session-tags.html) · [AWS GetSecretValue](https://docs.aws.amazon.com/secretsmanager/latest/apireference/API_GetSecretValue.html)
+- **Alternatives considered:** Shared Vault tokens and untagged AWS sessions cannot enforce context. AWS STS passthrough is excluded because the launch design has no independently revocable credential per job.
+- **Decision:** Reuse the instance egress policy with a policy-controlled direct transport. Reject redirects for launch and disable implicit SDK credential discovery and endpoint redirects. Check both provider and STS destinations, including resolved addresses at dial time.
+- **Rationale:** Direct transport keeps destination address enforcement in Gitea. The existing optional proxy can resolve targets itself, which prevents Gitea from verifying the actual destination address.
+- **Alternatives considered:** A save-time-only check misses DNS changes. Provider-specific unrestricted HTTP clients bypass instance policy.
+
+## Freshness, leases and rollout
+
+- **Decision:** Fresh provider authorization and retrieval for every launch delivery. Use separate Vault service tokens and leases per task. Enable passthrough only for operator-provisioned, independently constrained JWT roles with auditable job attribution, explicitly bounded token TTL, and working revocation before issuing the token. Limit the launch profile to role policies that cover only the requested canonical resource and necessary token lifecycle operations. Reject any scope that cannot be established, including inherited permissions beyond that profile.
+- **Rationale:** Current-version reads satisfy immediate rotation and revocation without needing a provider invalidation signal. Vault service-token revocation can terminate the token and its dependent leases. Explicit maximum TTL bounds exposure if the process dies or revocation is unavailable. [Vault lease concepts](https://developer.hashicorp.com/vault/docs/concepts/lease) · [Vault token API](https://developer.hashicorp.com/vault/api-docs/auth/token)
+- **Alternatives considered:** A 60-second TTL cache cannot establish current authorization or version. Vault batch tokens cannot provide the required per-job revocation.
+- **Decision:** Keep lease handles and mask values in the process that owns delivery. Use durable nonsecret task and policy metadata to reconcile across processes. Fail affected tasks when their lease manager is lost and rely on provider-enforced expiry after an abrupt crash.
+- **Rationale:** Durable credential or lease handle storage would violate the feature's data boundary. Existing task ownership and status provide a coordination point.
+- **Alternatives considered:** A shared persistent lease cache would retain sensitive material. Treating failed startup authorization as a retryable runner claim error would keep requeuing a job that must fail.

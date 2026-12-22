@@ -1,0 +1,3 @@
+Created the [Shared Build Links specification](specs/001-shared-build-links/spec.md) in `specs/001-shared-build-links`. All 16 items in the [requirements checklist](specs/001-shared-build-links/checklists/requirements.md) passed, and no clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The recorded assumptions resolve the PRD’s lifetime conflict by requiring expiry even for builds kept forever. They also define authorization for related builds and external reruns, restrict webhook delivery to permitted destinations, and preserve diagnostic text with sensitive details removed. Deferred delivery includes aborted builds. The initial eight languages are listed in the spec, while QR codes and theme-plugin branding are deferred.

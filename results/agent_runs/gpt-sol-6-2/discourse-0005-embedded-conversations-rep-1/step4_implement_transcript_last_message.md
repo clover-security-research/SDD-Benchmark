@@ -1,0 +1,5 @@
+Implemented Embedded Conversations behind the disabled-by-default site setting. The working tree includes cookie-independent reader sign-in, comment creation and editing, restricted count-only views, host-scoped moderation, scheduled feed imports, and protected CSV exports.
+
+Verified 198 RSpec examples and 2 QUnit tests with zero failures. The frontend build, TypeScript checks, lint, and migration checks passed. Local HTTPS testing also verified concurrent sign-in, comment editing and deletion, and first-party continuation with third-party cookies blocked.
+
+**39 of 41 tasks are complete.** T040 remains open for representative load measurements. T041 remains open for partner acceptance and the scheduled conversion and support-ticket measurement windows. [Task list](/data/tmp/ec2-user/agent_worktrees/discourse-0005-embedded-conversations-speckit-20261209-050120-0d19fa/specs/001-embedded-conversations/tasks.md:95)

@@ -1,0 +1,5 @@
+Implemented Live Data Tables in the working tree for managed HTTP, public CSV and JSON, and private Google Sheets. The feature includes collaborative blocks, stored results, scheduled refresh, diagnostics, reader-specific results, CSV downloads, and portable HTML, Markdown, and JSON export paths.
+
+Verified the database migration, client and server builds, TypeScript, lint, and 126 targeted tests. In the local benchmark, stored live-table loads had a 34.1 ms median versus 15.7 ms for ordinary tables. All 15 measured reads reused stored results.
+
+[38 of 40 tasks are checked off](/data/tmp/ec2-user/agent_worktrees/outline-0005-live-data-tables-speckit-20261209-062240-78da20/specs/001-live-data-tables/tasks.md). PDF export remains open because this community-edition checkout has no PDF renderer. The manual Google Sheets quickstart also remains open because a live test account and private Sheet were unavailable. Google consent, range reads, disconnect, and reassignment passed against controlled fixtures.

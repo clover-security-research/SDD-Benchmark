@@ -1,0 +1,5 @@
+Created the [Workload Identity feature specification](/data/tmp/ec2-user/agent_worktrees/grafana-0006-workload-identity-speckit-20261208-132535-faadb7/specs/001-workload-identity/spec.md) in `specs/001-workload-identity` and registered it with Spec Kit.
+
+All 16 [requirements checklist items](/data/tmp/ec2-user/agent_worktrees/grafana-0006-workload-identity-speckit-20261208-132535-faadb7/specs/001-workload-identity/checklists/requirements.md) passed. The specification has no unresolved clarification markers and is ready for `$speckit-plan`.
+
+The assumptions resolve all four PRD open questions: GitHub.com-only Action support at preview, omission of the last-used timestamp, glob matching for Kubernetes namespaces, and workload-only exchange history. The spec also narrows several PRD behaviors: public errors omit tenant-specific policy details, history omits raw OIDC tokens, issuer checks use sanitized diagnostics and operator-approved destinations, and role mappings are capped at the service account’s granted authority.

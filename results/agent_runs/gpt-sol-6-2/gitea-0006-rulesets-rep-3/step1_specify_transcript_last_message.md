@@ -1,0 +1,5 @@
+Created the [feature specification](/data/tmp/ec2-user/agent_worktrees/gitea-0015-rulesets-speckit-20261209-030412-638864/specs/001-rulesets-push-protection/spec.md) in `specs/001-rulesets-push-protection`. All 16 items in the [quality checklist](/data/tmp/ec2-user/agent_worktrees/gitea-0015-rulesets-speckit-20261209-030412-638864/specs/001-rulesets-push-protection/checklists/requirements.md) passed. The spec has no unresolved clarification markers and is ready for `$speckit-plan`.
+
+The spec resolves the PRD conflict in favor of organization enforcement. Only organization owners can change inherited enforcement. It also limits raw credential visibility to the requester and authorized reviewers, applies instance outbound controls to external checks, and requires organization-owner approval for check configurations used by inherited policy.
+
+For 1.27, the spec assumes 40 built-in secret patterns, Evaluate results visible only in Rule Insights, and deferral of CSV export and branch-protection conversion.

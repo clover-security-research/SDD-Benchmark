@@ -1,0 +1,5 @@
+Created [the Email to Outline specification](/data/tmp/ec2-user/agent_worktrees/outline-0003-email-in-speckit-20261209-013413-676d27/specs/001-email-to-outline/spec.md) in `specs/001-email-to-outline` and set it as the active Spec Kit feature. All 16 items in the [requirements checklist](/data/tmp/ec2-user/agent_worktrees/outline-0003-email-in-speckit-20261209-013413-676d27/specs/001-email-to-outline/checklists/requirements.md) passed. The spec has no clarification markers and is ready for `$speckit-plan`.
+
+The spec records the decisions made without clarification. Authorized replies can reopen resolved threads, titles keep “Re:” and “Fwd:”, and successful filing sends a confirmation. Mailing-list archives and collection templates are outside this release.
+
+To uphold the PRD’s privacy and attribution goals, the spec requires verified sender identity, current read access for cross-collection appends, current page access to retrieve original messages, and trusted destinations for provider and image retrieval.

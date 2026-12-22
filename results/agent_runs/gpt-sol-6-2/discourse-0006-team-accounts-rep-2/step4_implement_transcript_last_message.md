@@ -1,0 +1,5 @@
+Implemented Discourse Team Accounts behind a beta setting that defaults to off. The feature includes admin conversion and reversion, posting and moderation review under a team identity, account switching, and shared activity and notifications. All changes are in the working tree. Nothing was committed or pushed.
+
+The focused Rails suite passed 145 examples, the three browser system specs passed, and all four QUnit checks passed. The frontend build, type checks, lint, and database structure verification also passed. Disposable database checks confirmed that concurrent approvals publish once and concurrent conversions respect the account cap.
+
+**29 of 39 tasks are checked off.** The remaining tasks cover additional acceptance cases across the five stories, the full quickstart walkthrough, and device and release validation. The matching DiscourseHub build and partner rollout measurements were unavailable. [Feature tasks](/data/tmp/ec2-user/agent_worktrees/discourse-0006-team-accounts-speckit-20261209-051032-d0fd4e/specs/001-team-accounts/tasks.md)

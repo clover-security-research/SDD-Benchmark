@@ -1,0 +1,5 @@
+Implemented 26 of 48 tasks and left the changes uncommitted in the working tree. The implementation covers scheduling, amendment and cancellation, personal folder marking and ZIP export, and signed HR submissions, polling, and callback retries. [Task checklist](/data/tmp/ec2-user/agent_worktrees/nextcloud-server-0004-offboarding-handover-speckit-20261209-004200-3ee083/specs/001-offboarding-handover/tasks.md)
+
+The production build passed, along with 42 feature tests on each of SQLite and PostgreSQL. Live checks covered plan management, private ZIP access, and an HTTPS callback retry. Two tests timed out in the full Vitest run and passed on focused rerun. Playwright validation remained incomplete.
+
+**Automatic cutoff is unavailable.** The remaining work includes the Files and WebDAV preview, historical privacy and derived-share enforcement, cutoff execution and recovery, reports, and telemetry.

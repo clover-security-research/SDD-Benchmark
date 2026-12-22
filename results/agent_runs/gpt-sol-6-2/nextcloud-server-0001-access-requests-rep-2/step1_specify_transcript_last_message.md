@@ -1,0 +1,5 @@
+Created the [feature specification](specs/001-file-access-requests/spec.md) in `specs/001-file-access-requests` and registered the directory with Spec Kit. All 16 items in the [requirements checklist](specs/001-file-access-requests/checklists/requirements.md) passed. The specification has no unresolved clarification markers and is ready for `$speckit-plan`.
+
+The specification records the decisions made where the PRD left gaps or conflicted with access controls. Item details require disclosure authorization. Signed-out email decisions require explicit confirmation and use links separate from requester status links. Domain auto-approval requires verified email ownership, and private federation destinations require explicit administrator authorization. Declined requesters may reapply within applicable limits. Request-specific share expiry, a Files navigation badge, and admin approval chains are outside this release.
+
+Only the specification step was completed.

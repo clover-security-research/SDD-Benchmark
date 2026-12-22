@@ -1,0 +1,3 @@
+Created the [Plugin Catalog specification](specs/001-plugin-catalog/spec.md) in `specs/001-plugin-catalog`. All 16 items in the [requirements checklist](specs/001-plugin-catalog/checklists/requirements.md) passed, and no clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The specification keeps **Latest** available to administrators, uses the controller time zone for maintenance windows, and limits v1 to one plugin per request with status shown on the request and queue pages. It also records safeguards for approval edits, vendor artifact verification, and credential redaction.

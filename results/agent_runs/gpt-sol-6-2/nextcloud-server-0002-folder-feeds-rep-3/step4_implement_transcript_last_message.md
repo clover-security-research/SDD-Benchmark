@@ -1,0 +1,5 @@
+The feature is incomplete. I left the configuration defaults, folder eligibility policy, database schema and mapper, schedule calculations, and initial tests in the working tree. Two of 39 tasks are marked complete in [tasks.md](/data/tmp/ec2-user/agent_worktrees/nextcloud-server-0002-folder-feeds-speckit-20261208-162142-c3fb84/specs/001-add-link-folder-feeds/tasks.md). No commits or pushes were made.
+
+PHP 8.3 syntax checks, four standalone schedule scenarios, and `git diff --check` passed. The frontend build stopped because Vite was missing. PHPUnit, the migration matrix, and live acceptance remain unverified. I recorded the validation status in [quickstart.md](/data/tmp/ec2-user/agent_worktrees/nextcloud-server-0002-folder-feeds-speckit-20261208-162142-c3fb84/specs/001-add-link-folder-feeds/quickstart.md).
+
+The transfer worker, guarded HTTP transport, budget accounting, safe file publication, and user-facing workflows are still pending.

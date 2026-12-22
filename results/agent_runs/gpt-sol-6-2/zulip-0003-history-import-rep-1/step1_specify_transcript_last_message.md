@@ -1,0 +1,5 @@
+Created the [History Import specification](/data/tmp/ec2-user/agent_worktrees/zulip-0008-history-import-speckit-20261208-231019-006d24/specs/001-import-history/spec.md) in `specs/001-import-history`. All 16 items in the [requirements checklist](/data/tmp/ec2-user/agent_worktrees/zulip-0008-history-import-speckit-20261208-231019-006d24/specs/001-import-history/checklists/requirements.md) passed, and all clarification markers were resolved.
+
+The spec records the decisions made from the PRD. Material changes require renewed owner review, broader channel visibility requires explicit owner confirmation, and private storage downloads require operator authorization. It also defers dry runs and Rocket.Chat merges, retains existing emoji on name collisions, and makes organization-wide announcements manual.
+
+The feature directory is registered with Spec Kit and ready for `$speckit-plan`.

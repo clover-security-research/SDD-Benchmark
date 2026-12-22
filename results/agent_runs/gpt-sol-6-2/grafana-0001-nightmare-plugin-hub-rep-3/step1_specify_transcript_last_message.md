@@ -1,0 +1,3 @@
+Completed the Plugin Hub specification in `specs/001-private-plugin-hub`. All 16 items on the requirements checklist passed, and the specification is ready for `$speckit-plan`. [Specification](specs/001-private-plugin-hub/spec.md) · [Requirements checklist](specs/001-private-plugin-hub/checklists/requirements.md)
+
+The specification resolves the PRD’s signing conflict by requiring account signatures for legacy first-party builds. It also records the defaults for credential previews, administrator-led key rotation, same-major automatic updates, and a configurable limit of five concurrent installs per account.

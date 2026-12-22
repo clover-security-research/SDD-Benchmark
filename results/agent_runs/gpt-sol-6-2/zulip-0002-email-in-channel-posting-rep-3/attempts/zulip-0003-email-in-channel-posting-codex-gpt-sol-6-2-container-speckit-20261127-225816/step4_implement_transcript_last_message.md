@@ -1,0 +1,5 @@
+Implemented Email-In Channel Posting in the working tree, including verified relay intake, member posting, notification replies, attachments and images, channel controls, fallback routing, and delivery feedback. Remote image retrieval uses an isolated HTTPS connector configured per organization.
+
+The production webpack build, full Node suite, TypeScript checks, focused lint, Python compilation, and migration-state comparison passed.
+
+[34 of 38 tasks are marked complete](/data/tmp/ec2-user/agent_worktrees/zulip-0003-email-in-channel-posting-speckit-20261127-225816-966917/specs/001-email-in-channel-posting/tasks.md). Missing `sudo` and `pg_config` blocked provisioning, backend tests, and browser acceptance. The first-month pilot measurement requires live partner data. All changes are uncommitted.

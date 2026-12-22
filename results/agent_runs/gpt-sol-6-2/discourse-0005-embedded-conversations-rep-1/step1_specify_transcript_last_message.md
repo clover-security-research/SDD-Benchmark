@@ -1,0 +1,5 @@
+Created the [Embedded Conversations specification](specs/001-embedded-conversations/spec.md) in `specs/001-embedded-conversations`. All 16 items in the [requirements checklist](specs/001-embedded-conversations/checklists/requirements.md) passed. The specification has no unresolved clarification markers and is ready for `$speckit-plan`.
+
+The spec records four product decisions: routine key rotation lets active sessions expire naturally, moderation notices say “the moderators,” feed pagination and backfill are deferred, and WordPress integration is intended for the existing plugin as a companion release.
+
+It also resolves PRD conflicts by requiring verified ownership for existing-account linking, scoping moderation to each host’s articles, limiting private-network imports to admin-approved origins, and limiting commenter exports to public profile fields and participation data.

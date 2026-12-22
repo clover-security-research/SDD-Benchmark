@@ -1,0 +1,5 @@
+Implemented Booking Replies in the working tree and marked **31 of 32 tasks complete**. The feature includes four inbound adapters, seat-scoped conversations, threaded relays, verified booking commands, and operator diagnostics.
+
+The forced repository type check passed all nine tasks. Eight unit tests and the PostgreSQL integration test passed, and Prisma reported no migration drift.
+
+[T032](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0006-booking-replies-speckit-20261209-061108-302e3f/specs/001-booking-replies/tasks.md) remains open for live provider timing, live booking integration parity, and beta cohort measurements. The local results are recorded in the [quickstart](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0006-booking-replies-speckit-20261209-061108-302e3f/specs/001-booking-replies/quickstart.md).

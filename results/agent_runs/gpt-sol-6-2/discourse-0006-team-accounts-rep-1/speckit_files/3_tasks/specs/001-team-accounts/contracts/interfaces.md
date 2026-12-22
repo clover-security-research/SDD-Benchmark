@@ -1,0 +1,25 @@
+# Interface contracts — Team Accounts
+
+These proposed Rails REST paths use the same services and Guardian policies for browser sessions, scoped API keys and user API keys. Cookie writes use existing CSRF protection. Integration callers must resolve to an authorized personal actor. The server resolves team identity and attribution from the actor and target and rejects stale or unauthorized explicit team selections.
+
+| Operation | Request and response | Policy |
+| --- | --- | --- |
+| Convert | `POST /admin/users/:id/team-account.json` with existing group ID or new group fields, category IDs and confirmed enrollment settings. Return 201 with configuration and link. | Personal admin. Feature enabled. Reject conflicting links and cap before any credential changes. |
+| Revert | `DELETE /admin/users/:id/team-account.json`. Return 204. Use ordinary admin recovery flow for the replacement address and reset. | Personal admin. Available for cleanup while disabled. |
+| View and update settings | `GET /groups/:name/team.json` returns permitted team summary, roster, categories, review policy and paginated recent posts. `PUT` takes category IDs and/or review enabled and returns saved settings. | Enforce group and roster visibility, filter posts and categories by viewer visibility, and require manager or staff for changes. |
+| List composer identities | `GET /team-accounts/eligible.json` with category or topic ID returns eligible team IDs and display/avatar fields. Client adds Me. | Current member or owner, personally visible destination, configured category and team capability. Recheck all at write. |
+| Create | Extend `POST /posts.json` with optional `team_account_id` and existing topic/reply fields. Return the ordinary created post response or pending moderation response with no public post ID for queued content. | Current writer or manager, personal visibility and team posting permission/limits. An explicit team failure returns an error. |
+| Load edit and save | Extend `GET /posts/:id.json` with delegated edit context to return the authorized raw/edit fields. Extend `PUT /posts/:id.json` with `team_account_id` and ordinary edit fields. Return updated post. | Same authored-by-team, delegation, personal visibility, team age/grace/lock and content-only rules on both paths. Category selection is irrelevant to editing. |
+| Review | Existing `/review` list/detail and `PUT /review/:reviewable_id/perform/:action_id` endpoints with team approve/reject actions. Return existing review response with resulting post on successful publication. | Team manager or authorized staff with destination visibility. A stale decision conflicts and cannot publish again. |
+| Switch and return | `POST /session/team-account.json` with team ID and `DELETE /session/team-account.json` to switch back. Return 200 with active context after switch and 204 after return. Bootstrap exposes current team and return affordance only in a valid switched session. | Interactive manager with valid personal login. Revalidate on each request. The original personal credential stays bound to the personal session. |
+| Shared notifications | `GET /notifications/team.json` returns paginated rows and combined unread count. `PUT /notifications/team/read.json` marks scoped IDs read and returns 204. | Team tab in personal context shows personally visible public rows. PM rows are available in the switched manager context. Counts and read operations use the same audience. |
+
+Use 401 for unauthenticated requests, 403 for disallowed actions, 404 for unavailable resources where existence is private, 409 for conflicting links or stale decisions, and 422 for invalid configuration. Preserve existing endpoint response conventions for moderation and rate limits. Rejected team requests surface an error and retain the draft.
+
+## UI and events
+
+- The admin user page previews the chosen group enrollment controls and conversion consequences. The Group Team tab follows ordinary roster access. Review, categories and recent posts use existing Discourse UI patterns.
+- Composer starts on Me for new topics and remembers an eligible choice per reply topic in the current browser. A stale server selection fails explicitly. In a switched context, the active team and return action remain visible throughout web and Hub use.
+- Public posts and revisions expose the team identity. Include writer/editor details only for current team members or staff with both post and roster visibility. Legacy posts without delegated attribution omit the fields.
+- The existing post create, edit and corresponding first-post/topic edit event payloads retain public authorship. Optional attribution includes event-time writer and revision editor, only when the subscriber explicitly opts in and its associated personal integration principal has current attribution access at delivery. Apply the rule to retries and redelivery.
+- Staff action log records conversion, reversion and review setting changes with actor and team. Group audit history records staffing through existing membership paths. Staff reports expose the aggregates defined in [research.md](../research.md).

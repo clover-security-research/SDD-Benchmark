@@ -1,0 +1,5 @@
+Created the Git-Backed Collections specification in `specs/001-git-backed-collections`. All 16 requirements checklist items passed, and the spec is ready for `$speckit-plan`. [Specification](specs/001-git-backed-collections/spec.md) · [Requirements checklist](specs/001-git-backed-collections/checklists/requirements.md)
+
+The spec resolves the four open questions: Git-only pages are read-only in Outline, each collection links to one folder, outbound changes use a 60-second window, and initial imports appear in the sync panel.
+
+It also resolves access and offboarding conflicts in the PRD. Generic webhooks require authentication, private repository details and diagnostics have restricted visibility, Git authorship requires independent verification before attribution to an Outline member, and sync pauses when the link owner loses authority.

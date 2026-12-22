@@ -1,0 +1,27 @@
+# Support Desk Data Model
+
+Plugin records use site-local PostgreSQL tables and existing Discourse identifiers. Use foreign keys where compatible with core lifecycle, explicit deletion handling for referenced groups, users, topics and uploads, and database uniqueness for race-sensitive invariants.
+
+| Record | Fields and relationships | Integrity and access |
+|---|---|---|
+| Desk | Inbox group, lead group, system author, normalized prefix, next number, title/logo, auto-close interval, SLA targets, host list | One desk per incoming inbox group, globally unique case-folded prefix per site, default SD when available. Prefix freezes at first allocation. Existing desk group reassignment validates routing and preserves ticket references. |
+| Ticket | Desk, private topic, number, requester identity, optional predecessor, status, priority, assignment/tags via topic, SLA due time, first public staff response, status entered at, last public update | Unique topic and unique desk/number. Number issued under desk-row lock with topic/ticket creation. Index desk/status, due time and public activity. Keep allocator high-water mark through deletions. |
+| Customer identity | Normalized mailbox plus existing or staged user mapping | Mailbox is the verified portal principal. Apply existing inbound alias resolution for sender attribution without combining independent portal mailboxes through a user ID. Account and email changes require current relationship checks. |
+| Participant membership | Ticket, customer identity, source, added by/at, removed by/at | One active membership per identity and ticket. Keep history, and use membership incarnation as welcome deduplication key. Requester role is separately anchored on the ticket. Index active memberships by identity. |
+| Mail receipt and threading mapping | Desk, normalized message identifier, direction, ticket/post, outcome and timestamps | Unique inbound receipt per desk and message ID. Where absent use a deterministic fingerprint of the delivered message and destination. Map outgoing IDs to tickets and preserve delivery metadata. |
+| Portal credential | Identity, token digest, purpose, expiry, redeemed at | Random opaque secret with digest at rest. Redeem atomically once. Signed portal cookie carries purpose, identity and expiry. Current membership governs each action. |
+| Macro | Desk, normalized name, optional reply text, ordered validated action payload, revision, last editor | Unique case-insensitive name within desk. Validate typed action payload and substitution names. Snapshot revision on execution. |
+| Group grant | Desk, target group, authorizer, authorization and revocation times | Recheck authority and eligibility at execution. Retain attribution in membership history. |
+| SLA rule and execution | Desk, condition, macro, duration, status interval identifier, due time, execution attribution | Rule fires once per qualifying interval. Index due times. Durable unique keys per trigger and effect support safe job retry. |
+| Solution cycle | Ticket, cycle number, solved timestamp, actor, public history cutoff, recipient delivery records | Append on actual transition into Solved. Preserve delivery audience at transition and recheck current relationship before sending. Staff export uses current thread. |
+| Rating | Solution cycle, recipient identity, Good/Bad, optional comment, timestamps | Unique cycle and eligible recipient. Edits update same row. Verify addressed-recipient credential and current ticket access. Attribute metrics to recorded resolving agent when applicable. |
+| Ticket event and pending effect | Desk/ticket, kind, actor, trigger, before/after metadata, effect key and delivery state | Append audit in the domain transaction. Store delivery intents and dispatch post-commit with durable deduplication. Keep internal details off customer projections. |
+| Linked file retrieval | Ticket/post, source URL, sender, attempt state, upload, timing and diagnostic | Unique work per reply/link. Persist attempts and retry scheduling. Attach only a completed, authorized Discourse upload. |
+
+## Lifecycle and concurrency
+
+- New and Normal are the intake defaults. A first public staff reply resolves the elapsed first-response clock and moves New to Open unless an explicit status action applies. Notes and delivery events have no SLA effect.
+- Authorized customer replies make actionable tickets Open. After Solved or its subsequent auto-close, reopen through 14 elapsed days from the latest solve. Later replies create a new linked ticket, carrying forward still-authorized customers and consuming a fresh number. Serialize transitions against simultaneous replies, auto-close and manual changes.
+- Each new solve creates one cycle. Schedule auto-close from that cycle using the desk interval, default 14 days. A delayed job verifies the cycle and current status before changing state.
+- Bulk conversion processes eligible topics in creation time and topic ID order, skips mapped topics, and serializes allocation against desk intake. Use bounded resumable batches and retain pending inbound processing during the conversion allocation window.
+- Record durable work with stable keys for receipt, macro invocation/action, solve/recipient, and welcome/membership. Recover pending work after interrupted commits. Stable outgoing message IDs and delivery logs mitigate duplicate sends after ambiguous SMTP outcomes.

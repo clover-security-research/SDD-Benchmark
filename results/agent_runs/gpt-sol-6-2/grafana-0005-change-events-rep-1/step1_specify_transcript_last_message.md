@@ -1,0 +1,5 @@
+Created the [Change Events specification](/data/tmp/ec2-user/agent_worktrees/grafana-0008-change-events-speckit-20261208-215211-a13cac/specs/001-change-events/spec.md) in `specs/001-change-events`. All 16 items in the [requirements checklist](/data/tmp/ec2-user/agent_worktrees/grafana-0008-change-events-speckit-20261208-215211-a13cac/specs/001-change-events/checklists/requirements.md) passed, and no clarification markers remain.
+
+The spec records the decisions on the PRD’s five open questions and resolves the lifecycle conflict. Disabling stops the next delivery. Recently deleted sources that were enabled continue accepting deliveries during retention so accidental deletion can be reversed without a timeline gap. It also records the access rules for cross-org posting, raw deliveries, replay, enrichment, and deploy silences.
+
+The specification is ready for `$speckit-plan`. Only the specification step was run.

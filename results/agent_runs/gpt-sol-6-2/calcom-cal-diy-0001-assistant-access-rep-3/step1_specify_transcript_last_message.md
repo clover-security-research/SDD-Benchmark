@@ -1,0 +1,5 @@
+Created the [Assistant Access specification](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0001-assistant-access-speckit-20261208-163926-86e449/specs/001-assistant-access/spec.md) in `specs/001-assistant-access`. All 16 [quality checks](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0001-assistant-access-speckit-20261208-163926-86e449/specs/001-assistant-access/checklists/requirements.md) passed, and no clarification markers remain.
+
+The specification resolves the PRD’s open questions with individual confirmation, a fixed 07:00 local digest, and no delegated booking creation or per-event-type visibility rules in v1. It also records instance approval for internal webhook destinations and source-level attribution for shared-chat decisions.
+
+The specification is ready for `$speckit-plan`.

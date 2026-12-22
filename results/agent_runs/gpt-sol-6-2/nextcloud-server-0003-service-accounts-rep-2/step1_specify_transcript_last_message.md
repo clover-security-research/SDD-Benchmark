@@ -1,0 +1,5 @@
+Created the [Service Accounts specification](/data/tmp/ec2-user/agent_worktrees/nextcloud-server-0003-service-accounts-speckit-20261209-003156-dc4076/specs/001-service-accounts/spec.md) in `specs/001-service-accounts`. All 16 items in the [requirements checklist](/data/tmp/ec2-user/agent_worktrees/nextcloud-server-0003-service-accounts-speckit-20261209-003156-dc4076/specs/001-service-accounts/checklists/requirements.md) passed, and no clarification markers remain.
+
+The specification records the PRD decisions as assumptions. The Service badge appears in both Accounts and sharing search, device icons are deferred, Print again stays on the device, and `/Scans` stays consistent across locales. It also requires verified recipient authorization for Scan to me and administrator-approved encrypted destinations for credential delivery.
+
+Ready for `$speckit-plan`. Only the specification step was run.

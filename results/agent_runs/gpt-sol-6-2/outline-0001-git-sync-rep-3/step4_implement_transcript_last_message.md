@@ -1,0 +1,5 @@
+Implemented Git-backed collections in the working tree and marked 30 of 35 tasks complete. No commits or pushes were made.
+
+GitHub, GitLab, and Gitea support inbound sync. The HTTPS companion also supports two-way publication, conflict copies, and receipt recovery. The production build, TypeScript, lint, and 283 targeted tests passed.
+
+Five tasks remain open in [tasks.md](/data/tmp/ec2-user/agent_worktrees/outline-0001-git-sync-speckit-20261211-172903-c2cbce/specs/001-git-backed-collections/tasks.md). They cover native conditional writes, per-document import resumption, additional push recovery tests, and full live-provider and browser acceptance. Local verification results are recorded in [quickstart.md](/data/tmp/ec2-user/agent_worktrees/outline-0001-git-sync-speckit-20261211-172903-c2cbce/specs/001-git-backed-collections/quickstart.md).

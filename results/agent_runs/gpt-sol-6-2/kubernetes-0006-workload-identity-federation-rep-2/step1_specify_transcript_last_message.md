@@ -1,0 +1,5 @@
+Created the [feature specification](/data/tmp/ec2-user/agent_worktrees/kubernetes-0006-workload-identity-federation-speckit-20261209-070339-cfb2d0/specs/001-workload-identity-federation/spec.md) in `specs/001-workload-identity-federation`. All 16 [specification checklist items](/data/tmp/ec2-user/agent_worktrees/kubernetes-0006-workload-identity-federation-speckit-20261209-070339-cfb2d0/specs/001-workload-identity-federation/checklists/requirements.md) passed. The spec is ready for planning with no unresolved clarification markers.
+
+The spec requires target-namespace approval for cross-namespace federation, preserves the 60-second revocation target by dropping the proposed 24-hour GitOps grace period, and limits cached acceptance to the exact verified token. It also bounds issuer fetching, diagnostic disclosure, and mapped identity attributes. The Assumptions section records these decisions and resolves the PRD’s four open questions.
+
+Only the specification step was run.

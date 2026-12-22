@@ -1,0 +1,5 @@
+Implemented Embedded Conversations in the working tree. The feature is off by default and includes publisher sign-in, embedded replies, first-party forum handoff, host-scoped moderation and reporting, and feed imports.
+
+PostgreSQL migrations, the frontend build, and lint passed. Verification also passed 476 Rails examples, 10 QUnit examples, four browser system examples, and local browser checks with third-party cookies blocked.
+
+[T001–T036 are complete](/data/tmp/ec2-user/agent_worktrees/discourse-0005-embedded-conversations-speckit-20261209-050534-00ff44/specs/001-embedded-conversations/tasks.md). T037 remains open for the full end-to-end matrix and staging performance measurements. [Local validation results](/data/tmp/ec2-user/agent_worktrees/discourse-0005-embedded-conversations-speckit-20261209-050534-00ff44/specs/001-embedded-conversations/quickstart.md#local-implementation-validation)

@@ -1,0 +1,28 @@
+# Account Move data model
+
+## Durable records
+
+| Record | Fields and relations | Invariants |
+|---|---|---|
+| Export | ID, owner User ID, creation/expiry, status, ready time, token digest, blob ID, size, notification state | One current entitlement per owner, enforced under an owner lock or a unique current slot. Token random and unguessable. Store only its digest for lookup. Owner-only recovery of a copyable link can use a separately encrypted token. |
+| Move blob | ID, encrypted chunk rows keyed by blob and sequence, length, digest, state and expiry | Private by default. Only finalized objects can be parsed or streamed. Purge abandoned staging and revoked/expired objects. |
+| Import item | ID, entry point, initiator or signup continuation, target User ID when assigned, optional batch ID, safe source label, input blob, input deadline, approved identity choices, preview digest, status | A batch is a grouping of independent items. Keep admin decisions server-side. Bind each item irrevocably to its target once assigned. Signup continuations are short-lived and proof-bound. |
+| Import attempt and report | Item ID, attempt number, state, lease/fencing token, timestamps, step checkpoints and counters, safe warning codes and diagnostic excerpt | Reports survive input purges. Report rows uniquely identify attempt and step. Distinguish queued, running, blocked on verification, succeeded, completed with warnings, and failed. |
+| Mapping | Destination user, stable source instance/account namespace, entity kind, source ID, destination ID, last applied snapshot version/time | Unique by destination and namespaced source entity. Validate destination ownership on reuse. Resolve source references through maps, never local primary key coincidence. |
+
+Export transitions from queued to running to ready or failed. Replacement, deletion and expiry revoke the entitlement immediately. Workers check current status before publishing and cleanup deletes bytes independently. Retained input expires 30 days from staging and retry does not reset that deadline. A replacement starts a new input revision. Authorize report and retry separately from possession of an input link. Store sensitive staging metadata with the encrypted input and destroy it on expiry or destination revocation.
+
+## Portable records and validation
+
+| Section | Portable entities and links | Destination rules |
+|---|---|---|
+| Manifest | Stable installation ID plus safe instance label, source account ID, export ID/time, version, counts, optional signed email claim | Verify schema and exact supplied counts. Use opaque installation identity that survives host changes. Supplied counts for edited archives must reflect edits. |
+| Profile | Username proposal, display fields, locale, timezone, booking page preferences and image references | Apply an allowlist. Signed-in import preserves email, password, role, lock and security settings. Preserve current username on collision. Signup offers and admin reports an available normalized alternative. Never trust an editable verification field. |
+| Schedules | Source keys, availability hours/date overrides, default schedule reference, travel schedules, out-of-office intervals | Map schedule and default references after creation. Validate timezone and ranges, omit foreign delegate/reason references without an eligible mapping, and preserve omissions. |
+| Event types | Personal source key and slug, mapped schedule, locations, fields, limits, translations, images and app settings | Reuse mapped owned event, otherwise match owned personal slug. If unavailable, allocate first free suffix starting at `-2` and persist the mapping. Remap app/credential references after apps step. Scope translations to the destination event and creator. |
+| Apps | Connector identifier, encrypted portable record, selected calendars and destination calendar references | Allowlist supported providers. Re-encrypt for the destination provider path, remap credential and calendar FKs and report unsupported or incompatible connections. Omit installation keys and OAuth clients. |
+| Bookings | Global UID, state, start/end, attendee/answer data, original external reference identifiers, iCal UID/sequence, recurrence and reschedule linkage, eligible seat references | Export rows hosted by the source user, historical rows with end time within 24 months of export, and eligible future rows across statuses. Recheck destination UID ownership atomically. Update owned bookings in place. Rebuild child associations without duplicating them. Remap owned FKs, drop source internal tokens and jobs. If the event type cannot be mapped, use a nullable association only where normal actions work, otherwise warn and skip. |
+| Images | Content-addressed raster bytes linked from portable profile and event types | Verify type, size and decoded dimensions. Attach destination-local URLs after successful storage. Preserve existing image or default on failure and allow retry to fill gaps. |
+| Webhooks | Owned subscription identifier, endpoint, trigger configuration, optional mapped event type | Restore disabled and omit delivery history and signing secrets. Skip conflicts with unrelated destination subscriptions. |
+
+Missing sections or records leave existing rows in place. Reject malformed inputs and ambiguous duplicate source IDs before applying. Serialize imports into one target. Recheck booking/event ownership within each transaction and persist the mapping/checkpoint with the written records. Reject stale snapshot writes when a newer revision was already applied to the same mapping. Keep source records outside the write path.

@@ -1,0 +1,21 @@
+# Data Model: Just-in-Time Workload Access
+
+| Entity | Fields and invariants |
+|---|---|
+| WorkloadAccessRequest | Namespaced object with immutable server-captured requester username, UID and groups. Mutable reason, incident reference, severity, target and operation proposal, duration and optional session cap. Server owns status, approval history, policy snapshot, grant and change history. |
+| Target | Kind, name, namespace where applicable, resolved UID and node access mode where applicable. Resolve all targets before approval. Pod owner chains require trusted controller provenance and UID continuity. A recreated root requires a new approval. |
+| Grant and proposal | Grant revision, effective scope and cap, first approval time, effective expiry and original eight-hour ceiling, effective and historical approval identities, terminal reason/time and optional pending expansion revision. Record field-level diffs with actor and time. |
+| Admission ledger | Durable private state keyed by request UID. Contains committed count, bounded leases keyed by unique attempt ID, and active session bindings. Grant changes, reservation, and admission commit use the same CAS boundary. Leases bound transient contention and expired pre-commit attempts are reclaimable. Completed sessions contribute via the counter. |
+| Session and recording | Distinct session ID, request UID, approving revision, requester and approver identity, operation, resolved target UID, start/end and outcome. Header and committed budget update share the admission commit, with separate recording metadata projected idempotently. Chunks carry sequence, monotonic relative time, channel, and bytes or port connection ID, port and directional counters. TTY streams capture the actual merged output channel. |
+| Credential | Public mint response contains the bearer value once. Private store has digest, request UID, requester UID, issue time and hard expiry. Credentials are request-scoped and are unusable when the grant is inactive. |
+| Namespace policy | Singleton default in each namespace. Require a positive session cap when configured, enforce a positive maximum duration at or below eight hours, optionally restrict the operations and disable node targets. |
+| Diagnostic environment | Grant UID, Node UID, access mode, Pod UID, readiness and cleanup state. Only the server-selected Pod is eligible for the node grant. |
+| History | Immutable events keyed by request UID and sequence. Capture decisions, edits, escalation, termination and recording failures. Retain until terminal time plus configured retention. |
+
+## Validation and state transitions
+
+- Require reason, at least one target and operation, and valid severity if supplied. Duration defaults to one hour. Duration and cap must be positive. A cap may be omitted when policy permits. Nodes accept exec and attach only. Reject scope combinations that would grant an operation unsupported by any listed target.
+- Pending enters Active on approval or Denied on denial. Active may carry a pending expansion. Approving that revision replaces the effective scope within the original ceiling. Denying it clears the proposal and preserves the active grant. Reapproval uses a fresh explicit revision precondition and the applicable current policy and target facts.
+- Apply approved-bound edits immediately, including a shorter duration and a lowered cap. Reduced caps restrict future admissions even when the consumed count already exceeds the new cap. Expansion includes a higher cap or removing it. Context edits are recorded even when scope is unchanged. Expiry at or before server time is terminal.
+- Active ends as Revoked, Done or Expired. Terminal requests cannot be reactivated. Retention deletes recording chunks and history before removing the request. Retry idempotently by UID. Keep the request visible in collection until cleanup completes.
+- An attempt moves from Reserved to Committed or Released. A committed session ends as Closed or Failed. Reconciliation resolves orphaned sessions and preserves the last durable chunk plus a failure marker. Pending sev1 proposals use a deduplicated escalation event after ten minutes for initial pending requests.

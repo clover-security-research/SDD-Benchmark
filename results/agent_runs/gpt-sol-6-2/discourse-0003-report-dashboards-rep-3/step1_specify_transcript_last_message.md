@@ -1,0 +1,5 @@
+Created the [Report Dashboards specification](specs/001-report-dashboards/spec.md) in `specs/001-report-dashboards` and registered it in [.specify/feature.json](.specify/feature.json). All 16 [quality checks](specs/001-report-dashboards/checklists/requirements.md) passed. The specification has no unresolved clarification markers and is ready for planning.
+
+To resolve conflicts in the PRD, the specification requires admins to share reports with the destination group before cross-group tiles can publish. Managers can import dashboards using reports already approved for the destination group. Recipient management uses stable, private links scoped to each recipient.
+
+The assumptions also retain the List tab, define weekdays as Monday through Friday in the schedule timezone, keep email charts tabular in v1, and add no hosted-plan restriction. Only the specification step was run.

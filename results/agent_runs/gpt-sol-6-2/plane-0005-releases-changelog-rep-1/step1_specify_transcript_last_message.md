@@ -1,0 +1,3 @@
+Created the Releases & Public Changelog specification in `specs/001-releases-changelog`. All 16 quality checks passed, and the spec is ready for `$speckit-plan`. [Specification](specs/001-releases-changelog/spec.md) · [Requirements checklist](specs/001-releases-changelog/checklists/requirements.md)
+
+The spec records the PRD decisions under Assumptions. Scheduled releases enter the public feed at publication, widget identity uses a confidential credential separate from the public embed key, and failed image copies show placeholders. It also resolves the five product questions on section mapping, reaction counts, archived emails, widget theming, and feed length.

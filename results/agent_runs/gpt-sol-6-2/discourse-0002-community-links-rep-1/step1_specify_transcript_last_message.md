@@ -1,0 +1,5 @@
+Created and validated the [Community Links specification](/data/tmp/ec2-user/agent_worktrees/discourse-0002-community-links-speckit-20261208-155358-c22196/specs/001-community-links/spec.md) in `specs/001-community-links`. All 16 items in the [requirements checklist](/data/tmp/ec2-user/agent_worktrees/discourse-0002-community-links-speckit-20261208-155358-c22196/specs/001-community-links/checklists/requirements.md) passed, and no clarification markers remain.
+
+The spec records the decisions made where the PRD was open or conflicting. Immediate revocation takes precedence over the 72-hour delivery allowance. Backfill includes closed topics, shadow usernames use dot notation, and badge customization and partner topic counts are deferred. The spec also requires explicit approval for private-network destinations, verified consent for account matching, and partner moderation limited to shared content.
+
+The feature directory is recorded in `.specify/feature.json`. The specification is ready for `$speckit-plan`.

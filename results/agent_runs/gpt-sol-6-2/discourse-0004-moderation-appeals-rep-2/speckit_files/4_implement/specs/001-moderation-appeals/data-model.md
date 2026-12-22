@@ -1,0 +1,23 @@
+# Data model
+
+The table and field names below are proposed. Times are persisted in UTC. References use the decision year in the site time zone.
+
+| Entity | Fields and relationships | Invariants |
+| --- | --- | --- |
+| Recorded decision | Existing statement UUID and payload, reference year and sequence, decision timestamp and deadline, supported decision kind, actor, affected account or retained deleted-party contact, notice and original category links, rule/facts, public rule label, source target and action generation, original end, nullable captured snapshot | Unique reference and year/sequence. Maintain references for every statement. Preserve source identifiers when an account, post or reviewable disappears. Public label comes from vetted site configuration. |
+| Reference counter | Year and last allocated sequence | Unique year per site. Lock counter during allocation and historical cutover. |
+| Appeal | Unique statement ID, filed/decided timestamps, category/appeals-group/admin routing, assignee, deciding reviewer, outcome, reason, requested end and stable team attribution | Created by first filing. Row-lock filing, pickup, reassignment and decision. No second appeal. Original actor may never decide or hold assignment. |
+| Case party and invitation | Statement ID, role, member ID or protected verified email, represented party, inviter capability digest, grant issuance/expiration/revocation | Notice claimant must match linked notice email. Representative enrollment requires private invitation and verified email. Persist case-scoped party membership separately from the revocable browser grant. Grant expires after 30 days without sliding renewal. |
+| Draft and submission | Case reference or internal statement ID, party or reviewer author, sanitized text, draft owner and revision, submission timestamp and idempotency key | Drafts are private to their author. Original filing requires 50–20,000 characters. A concurrent valid filing joins the open conversation once. A decided case is read-only. |
+| Evidence | Submission ID, type, private upload reference, external URL or immutable local snapshot (author, date, category, text), disclosure scope | At most ten items per submission. Stage uploads to owner and case, consume only in that case. Sanitize snapshot display and validate disclosures for existing and incoming parties. |
+| Case event | Case and timeline event type, actor, time, payload, public visibility and message/action reference | Append-only. Record filing, joining, successful access/enrollment, evidence, assignment, decision and application. Shared event serializer uses explicit fields and team attribution. |
+| Application record | Unique appeal and operation key, status, attempts, retry deadline, result, completion time and private error details | Persist with decision. Lock case and original effect, commit result with domain mutation, and deliver durable deduplicated side effects after commit. |
+| Register entry | Computed projection of statement and optional appeal | Expose only contract fields. Index source rows for register filters and appeals for queue and metrics. No separately editable public record. |
+
+## Transitions
+
+- A supported decision starts eligible until its fixed deadline. First valid submission before the deadline atomically creates the appeal, opening it. At expiry an unfiled decision becomes read-only. An open appeal continues after expiry.
+- Open cases may be unassigned or assigned. A routed reviewer or admin may pick up an unassigned case. Admins and appeals-group members may reassign to an eligible reviewer. The original actor remains excluded regardless of roles.
+- Decision closes the conversation and creates pending application. Uphold validates its reason and records successful application with no domain write. Overturn and Modify use the remedy matrix in the [specification](spec.md). Modify is limited to recover-and-hide or an earlier future end for the original restriction, as applicable.
+- Application becomes applied, expired, superseded, or failed. Expired and superseded are terminal recorded results with no sanction write. Missing or unverifiable original effects are recorded explicitly for staff, with no speculative mutation. Transient errors keep application pending until success or the 24-hour cutoff. A periodic sweep picks up pending records whose job was lost.
+- Keep outcome and application status separate. An account-deletion overturn records the outcome and sends a re-registration invitation to the verified party. A No action overturn creates at most one pending reviewable tied to the reported target and appeal.

@@ -1,0 +1,5 @@
+Implemented the disabled-by-default Legal Hold and eDiscovery app, including case access, Files preservation, notices, evidence search and review, ZIP exports, and delivery. All changes remain in the working tree.
+
+Validation passed with 25 feature tests each on SQLite and PostgreSQL, five frontend tests, a production build, and the autoloader check. Live fixtures verified overlapping holds, SMTP notices, audit events, ZIP integrity, and delivery through WebDAV, S3, and a Relativity ingestion endpoint. [Validation results](/data/tmp/ec2-user/agent_worktrees/nextcloud-server-0005-legal-hold-speckit-20261209-051700-b3531c/specs/001-legal-hold-ediscovery/quickstart.md)
+
+**47 of 48 tasks are complete.** T048 remains open because measuring first-attempt completion requires beta participants. [Task checklist](/data/tmp/ec2-user/agent_worktrees/nextcloud-server-0005-legal-hold-speckit-20261209-051700-b3531c/specs/001-legal-hold-ediscovery/tasks.md)

@@ -1,0 +1,17 @@
+# Email to Outline data model
+
+| Record | Fields and relationships | Invariants |
+|---|---|---|
+| Collection email address | UUID, workspace/team FK, collection FK, enabling user FK, canonical local part and domain, enabled and retired timestamps, retirement reason, last received time | Partial unique active index per collection. Unique canonical address across active and retired rows. Create tokens with a CSPRNG and retry uniqueness collisions. Keep retired addresses resolvable for drop logging. |
+| Inbound delivery | UUID, provider/integration ID, stable request ID, provider message identity, canonical envelope recipient, resolved route identity, Message-ID digest or provider fallback, received time, sender and subject, nullable mail verdicts, state, reason, attempt count, next attempt, lease, omission summary, sender and actor IDs, optional page/thread/comment IDs | Separate provider replay and logical message uniqueness. For append routing use the canonical requested page URL ID, including on fallback. Normalize equivalent bare ID and full slug. Distinct requested targets remain distinct. Exclude raw MIME and secrets from delivery logs. |
+| Page email provenance | Page FK, independent source delivery UUID, received time, operation, verified sender and acting user references, original attachment FK and imported attachment links | One record per successful filing or append. Retain independently of the 30-day log. Attach every object to the destination document and follow its lifecycle. Preserve sender attribution subject to normal account deletion rules. |
+| Comment reply destination | Signed root comment identity, key version and route purpose, with workspace and page derived from the live comment relationship | No separate destination row. Require a current root thread, active workspace and current commenting permission on its document. |
+| Confirmation outbox | Unique delivery UUID, page and recipient IDs, optional preceding paragraph snapshot, status and attempt metadata | Commit with provenance. Recheck recipient access before including the excerpt or sending a usable link. Minimize retention of excerpt content. |
+| Replay tombstone | Keyed delivery identity, keyed logical message identity and retention metadata | Remove visible delivery rows after 30 days. Keep minimal replay state independent of page originals and visible logs. |
+
+## Lifecycle
+
+- Address changes serialize on the collection row. Enable creates an active address, regenerate retires and replaces it atomically, and disable retires it. Workspace disablement gates the existing addresses. Re-enabling resumes any still-active address.
+- Delivery progresses from received to processing and then to filed, appended, replied, dropped or failed. Transient errors move it to retry pending. A recoverable lease permits worker restarts. Recheck feature gates, route state, sender and relevant permissions before committing content.
+- Invalid sender, retired route, permission denial and empty reply are drops. A malformed raw message, missing delegated actor or exhausted retries produces a visible failure for a known collection. Oversized raw MIME produces no partial filing. File and linked-image omissions can accompany success.
+- Use document and root-thread locks to serialize append and reply operations. A reply reopens and creates the child comment in the same transaction. Document activity, revisions and comment events identify email origin and distinguish sender from delegated creator.

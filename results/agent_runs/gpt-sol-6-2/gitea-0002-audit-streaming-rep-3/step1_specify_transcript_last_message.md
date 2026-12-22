@@ -1,0 +1,3 @@
+Created the [Audit Log & Compliance Streaming specification](specs/001-audit-compliance-streaming/spec.md) in `specs/001-audit-compliance-streaming`. All 16 [specification quality checks](specs/001-audit-compliance-streaming/checklists/requirements.md) passed, with zero unresolved clarification markers. The feature is ready for `$speckit-plan`.
+
+The spec records a 180-day default retention period, integrity verification enabled by default when compliance is enabled, and parallel site and organization streams. It resolves two PRD conflicts by retaining privileged service-account activity and requiring sensitive values to be redacted or omitted before storage or delivery.

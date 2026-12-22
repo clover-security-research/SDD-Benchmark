@@ -1,0 +1,5 @@
+Implemented container checkpoint and restore in the working tree, including the API, kubelet capture and restore, `kubectl checkpoint`, OCI storage and import, forensic retention, and Job migration. No changes were committed or pushed.
+
+`kube-apiserver`, `kube-controller-manager`, `kubelet`, and `kubectl` built successfully. Focused unit and integration tests passed for capture and download, restore authorization and grant revocation, and indexed Job replacement.
+
+**30 of 48 tasks are complete.** Automated orphan and stale-transfer recovery, additional test coverage, and real-runtime qualification remain open. Qualification requires a CRI runtime that implements the new restore RPCs and a configured OCI registry. The supported Job migration path requires a single regular container and `restartPolicy: Never`. Non-indexed Jobs also require parallelism of one. [Task status](/data/tmp/ec2-user/agent_worktrees/kubernetes-0003-checkpoint-restore-speckit-20261209-014056-b9d2e0/specs/001-container-checkpoint-restore/tasks.md)

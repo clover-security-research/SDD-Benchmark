@@ -1,0 +1,5 @@
+Implemented inbound webhooks for GitHub, GitLab, Bitbucket Cloud, and Generic senders. The feature includes durable duplicate protection, owner-authorized builds, job routing, redacted delivery history, replay, result callbacks, CLI commands, and legacy-token conversion. Changes are in the working tree.
+
+The Jenkins WAR built, and all 21 webhook tests passed. At 50 deliveries per second, acknowledgement p99 was **173.47 ms**. A separate sample measured **39.5 ms** median receipt-to-build-start latency. Duplicate protection and replay history survived a controller restart. [Validation results](/data/tmp/ec2-user/agent_worktrees/jenkins-0002-webhook-triggers-speckit-20261208-175751-cbb0e7/specs/001-inbound-webhook-triggers/quickstart.md)
+
+**40 of 41 tasks are complete.** T041 remains open for Pipeline Graph View coordination, design-partner measurements, and post-LTS adoption data. [Task tracker](/data/tmp/ec2-user/agent_worktrees/jenkins-0002-webhook-triggers-speckit-20261208-175751-cbb0e7/specs/001-inbound-webhook-triggers/tasks.md)

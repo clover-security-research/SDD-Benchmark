@@ -1,0 +1,5 @@
+Created the [Scheduled Backups specification](specs/001-scheduled-backups/spec.md) in `specs/001-scheduled-backups` and registered it in [.specify/feature.json](.specify/feature.json). All 16 items in the [requirements checklist](specs/001-scheduled-backups/checklists/requirements.md) passed. The spec is ready for planning, with every open question resolved and recorded.
+
+The specification keeps personal collections out of whole-workspace backups, limits this release to S3-compatible storage and count-based retention, and shows the last successful backup time to anyone who can read the collection.
+
+It also revises three PRD behaviors: configuration reads return credential-change metadata, connection checks show redacted provider diagnostics, and private endpoints require approved connectivity. Managers can maintain shared schedules, while changes that affect where other collections’ data goes require authority over those collections.

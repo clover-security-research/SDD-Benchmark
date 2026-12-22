@@ -1,0 +1,5 @@
+Implemented Email to Outline in the working tree, including collection filing, comment replies, collaborative append, delivery history, and page-scoped downloads.
+
+The production build, TypeScript, and lint checks passed. The regression run passed 354 tests, and the expanded inbound suite passed all 10. Browser checks verified original downloads and anonymous share previews at 390px, and confirmed that two simultaneous email appends and a live edit survived reload.
+
+**30 of 33 tasks are complete.** T030, T032, and T033 remain open for live SES and Mailgun walkthroughs and rollout measurements. Those checks require provisioned provider accounts and production or beta data. [tasks.md](/data/tmp/ec2-user/agent_worktrees/outline-0003-email-in-speckit-20261209-010051-671bad/specs/001-email-to-outline/tasks.md)

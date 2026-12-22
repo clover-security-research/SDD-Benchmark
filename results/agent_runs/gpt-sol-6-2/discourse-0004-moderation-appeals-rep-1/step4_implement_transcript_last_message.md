@@ -1,0 +1,5 @@
+Implemented moderation appeals in the working tree. The feature includes private case filing for members, notice submitters, and representatives, restricted sign-in for suspended members, independent review, outcome application with retries, and public and admin reporting.
+
+The frontend build, changed-file lint, 66 focused Rails examples, and the focused QUnit suite passed.
+
+[46 of 47 tasks are complete](/data/tmp/ec2-user/agent_worktrees/discourse-0004-moderation-appeals-speckit-20261208-235400-f150df/specs/001-moderation-appeals/tasks.md). T047 remains open for the hosted beta, GA validation, and partner measurements documented in the [release runbook](/data/tmp/ec2-user/agent_worktrees/discourse-0004-moderation-appeals-speckit-20261208-235400-f150df/specs/001-moderation-appeals/quickstart.md).

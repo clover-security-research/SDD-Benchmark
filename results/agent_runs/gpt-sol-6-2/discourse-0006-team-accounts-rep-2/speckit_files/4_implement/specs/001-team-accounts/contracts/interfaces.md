@@ -1,0 +1,22 @@
+# Interface contracts — Team Accounts
+
+Paths below are planned core JSON routes. Use the same services for browser and authorized integration requests. Existing clients can omit team parameters and retain personal behavior. Browser mutations use CSRF protection. API callers need the existing operation scope and a verifiable personal principal that passes the same policy. Administrative actions require site-admin authorization. Authentication failures follow existing Discourse conventions, unauthorized actions return 403, visibility-sensitive missing resources return 404, invalid inputs return 422 and state conflicts return 409. Delegation expires at request authorization time.
+
+| Operation | Request | Successful response and access |
+|---|---|---|
+| Convert | `POST /admin/users/:user_id/team-account.json` with existing group ID or new group attributes, and category IDs | 201 with team resource. Validate eligibility, unique active links, email availability and cap before mutating. |
+| Revert | `DELETE /admin/users/:user_id/team-account.json` with recovery email | 204 after recording reversion and scheduling recovery. |
+| Group Team tab | `GET /g/:name/team.json` | 200 with configuration where authorized, roster under existing group visibility and up to 20 visible recent posts. Apply attribution policy per post. |
+| Configure | `PUT /g/:name/team.json` with category IDs and review boolean | 200 with updated configuration for managers or authorized staff. |
+| Publish | Existing `POST /posts.json` with optional `team_account_id` | Existing created or queued response. Resolve the actor from the credential. Validate actor access, team access and category scope, then apply team posting limits. An unavailable selection requires a fresh author choice. |
+| Edit text | `GET /posts/:id/edit-text.json` with optional team ID | 200 with current editable raw text after post visibility and edit checks. |
+| Edit | Existing `PUT /posts/:id.json` with optional team ID and existing edit parameters | Existing success shape, with unchanged public author. Check edit limits and optimistic conflict handling. |
+| Review | Existing review queue list, item and action endpoints | Only current managers of the team and authorized staff with destination access can see the item or act. Approval checks current team and destination rules, publishes once and returns the published post through the review response. A repeated decision returns existing conflict behavior. |
+| Switch | `POST /session/team-account.json` with team ID and `DELETE /session/team-account.json` to return | 200 with updated identity and session context for switching, 204 to clear it. Bind browser context to the personal session and mobile context to the originating scoped device credential. Current-session payload provides active identity and return affordance. |
+| Notifications | `GET /notifications/team.json` with team ID and pagination, `PUT /notifications/team/mark-read.json` with team ID and notification IDs | 200 with viewer-filtered feed and unread count, 204 for idempotent authorized read changes. Totals include the sum of eligible team unread counts plus existing personal totals. |
+
+The composer offers Me and currently eligible teams, updates the avatar, and remembers the last successful choice per actor and topic. New topics start with Me. On revocation, discard stale choices and keep draft text available for a fresh selection. The switched header identifies the team and provides Switch back. A manager can operate team PMs, avatar, preferences and notifications, while administrative and moderation operations continue under their personal authorization. Session listings expose the originating manager to authorized viewers.
+
+Authorized managers and staff can receive optional writer or editor fields after content visibility and attribution checks. Historical content with no attribution omits the fields. Public author fields, revision diffs and existing webhook envelopes preserve team presentation. Existing signed post deliveries omit restricted attribution unless an effective recipient viewer can be verified at delivery. An authorized integration can fetch protected attribution using scoped personal credentials.
+
+DiscourseHub uses current device authorization and the same switch lifecycle, with a context bound to its authorized device. Apply the same visibility rules to push, and follow device notification settings. A matching native release supplies the menu, active identity and return action.

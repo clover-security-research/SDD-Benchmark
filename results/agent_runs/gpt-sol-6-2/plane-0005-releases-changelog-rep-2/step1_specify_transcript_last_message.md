@@ -1,0 +1,3 @@
+Created the [Releases & Public Changelog specification](specs/001-releases-public-changelog/spec.md) in `specs/001-releases-public-changelog`. All 16 items in the [specification quality checklist](specs/001-releases-public-changelog/checklists/requirements.md) passed. The spec has no unresolved clarification markers and is ready for `$speckit-plan`.
+
+The spec records the five PRD open-question decisions and resolves three conflicts: scheduled releases enter the feed at publication, widget identity uses a private credential separate from the public embed key, and failed image copies use placeholders with private diagnostics.

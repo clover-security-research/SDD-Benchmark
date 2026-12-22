@@ -1,0 +1,3 @@
+Created the [Support Center specification](specs/001-support-center/spec.md) in `specs/001-support-center` and registered it as the active Spec Kit feature. All 16 items in the [quality checklist](specs/001-support-center/checklists/requirements.md) passed, with no unresolved clarification markers. The spec is ready for planning.
+
+The spec resolves the PRD’s conflicting share-link rules in favor of a fixed seven-day default. It also records text-only HAR previews, a 2,000-line log default for Cloud, continued `.tar.gz` downloads, and deferred profiling. Diagnostic requirements use sanitized request exports, operator-approved endpoint destinations, and org-isolated logging for org-admin recipes.

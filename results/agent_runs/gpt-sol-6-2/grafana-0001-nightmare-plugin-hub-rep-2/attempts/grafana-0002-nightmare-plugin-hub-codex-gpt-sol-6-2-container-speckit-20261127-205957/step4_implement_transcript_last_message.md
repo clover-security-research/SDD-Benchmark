@@ -1,0 +1,3 @@
+Implementation is blocked at setup. The task plan requires integrating the latest `grafana/grafana` `main` before implementation and testing. This checkout has no local or remote `main` ref, and the environment redirects upstream fetches to a path that does not exist.
+
+The requirements checklist passed all 16 checks. No code was changed, no tests were run, and all 40 tasks remain unchecked. A usable upstream `main` ref is needed to proceed.

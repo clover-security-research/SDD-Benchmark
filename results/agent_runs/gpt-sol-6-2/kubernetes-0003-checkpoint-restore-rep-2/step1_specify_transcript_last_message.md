@@ -1,0 +1,5 @@
+Created the [feature specification](/data/tmp/ec2-user/agent_worktrees/kubernetes-0003-checkpoint-restore-speckit-20261209-013904-d5961c/specs/001-checkpoint-restore-api/spec.md) in `specs/001-checkpoint-restore-api`. The [requirements checklist](/data/tmp/ec2-user/agent_worktrees/kubernetes-0003-checkpoint-restore-speckit-20261209-013904-d5961c/specs/001-checkpoint-restore-api/checklists/requirements.md) passed with public API names treated as product requirements. All six user journeys have acceptance scenarios, and no clarification markers remain.
+
+The spec retains `ContainerCheckpoint`, makes Job preemption capture opt-in, restarts interrupted downloads from the beginning, and defers explicit TCP repair controls. It also makes the Never policy apply to every capture, requires explicit cross-namespace restore and archive download permissions, enforces destination security policy on restore, sanitizes registry diagnostics, and protects active forensic holds and shared archives. The assumptions record these decisions and the proposed acceptance thresholds.
+
+Ready for `$speckit-plan`.

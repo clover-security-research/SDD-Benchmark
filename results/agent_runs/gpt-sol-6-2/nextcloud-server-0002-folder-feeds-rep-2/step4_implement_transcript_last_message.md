@@ -1,0 +1,3 @@
+The feature is incomplete. I implemented T038, which redacts trigger capability URLs from Nextcloud’s structured request logs, added a regression test, and documented HTTPS and access-log redaction in the quickstart. I marked only T038 complete.
+
+`git diff --check` passed. PHP was unavailable, so the regression test and autoloader check could not run. The remaining 47 tasks and build validation are outstanding. The changes are in the working tree.

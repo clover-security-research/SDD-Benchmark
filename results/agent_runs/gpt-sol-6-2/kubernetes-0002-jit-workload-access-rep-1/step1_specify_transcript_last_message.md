@@ -1,0 +1,5 @@
+Created the [Just-in-Time Workload Access specification](/data/tmp/ec2-user/agent_worktrees/kubernetes-0002-jit-workload-access-speckit-20261208-173943-1dd6b0/specs/001-jit-workload-access/spec.md) in `specs/001-jit-workload-access`. All 16 [requirements checklist](/data/tmp/ec2-user/agent_worktrees/kubernetes-0002-jit-workload-access-speckit-20261208-173943-1dd6b0/specs/001-jit-workload-access/checklists/requirements.md) items passed, and no clarification markers remain.
+
+The spec records the decisions that resolve conflicting PRD requirements. Sev1 escalation prompts human review, scope expansions require fresh approval, delegated credentials are checked against the current grant, session limits apply across concurrent opens, and shared-host access requires cluster approval.
+
+The specification is ready for `$speckit-plan`. Only the specification step was run.

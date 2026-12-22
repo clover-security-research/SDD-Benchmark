@@ -1,0 +1,5 @@
+Created the [Support Desk specification](/data/tmp/ec2-user/agent_worktrees/discourse-0001-support-desk-speckit-20261208-154432-3ab2d0/specs/001-support-desk/spec.md) in `specs/001-support-desk`. All 16 items in the [requirements checklist](/data/tmp/ec2-user/agent_worktrees/discourse-0001-support-desk-speckit-20261208-154432-3ab2d0/specs/001-support-desk/checklists/requirements.md) passed. The spec is ready for `$speckit-plan`.
+
+I recorded the v1 decisions in the spec: ticket prefixes lock after the first ticket, closed tickets appear in portal history, individual CSAT is visible to leads and admins, and SLA clocks run 24/7. Customer PDFs contain public replies, while staff exports also include internal notes. The spec also requires verified authorization for sensitive email actions, admin delegation for macro group grants, and site network authorization for linked-file downloads.
+
+Only the specification step was run.

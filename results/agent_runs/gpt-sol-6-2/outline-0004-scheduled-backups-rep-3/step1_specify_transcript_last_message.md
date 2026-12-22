@@ -1,0 +1,5 @@
+Created the [Scheduled Backups specification](/data/tmp/ec2-user/agent_worktrees/outline-0004-scheduled-backups-speckit-20261209-013852-b9d35f/specs/001-scheduled-backups/spec.md) in `specs/001-scheduled-backups` and registered the directory with Spec Kit. All 16 [quality checks](/data/tmp/ec2-user/agent_worktrees/outline-0004-scheduled-backups-speckit-20261209-013852-b9d35f/specs/001-scheduled-backups/checklists/requirements.md) passed. The spec has no unresolved clarification markers and is ready for `$speckit-plan`.
+
+The recorded assumptions keep personal collections out of whole-workspace backups, limit this release to S3-compatible storage and count-based retention, and show the last successful backup time to viewers and guests who can read the collection.
+
+The spec also tightens the PRD’s access rules. It uses redacted provider diagnostics and nonsecret drift metadata, requires authorization for private storage connections, and restricts archive access and schedule changes that could expose another collection’s content.

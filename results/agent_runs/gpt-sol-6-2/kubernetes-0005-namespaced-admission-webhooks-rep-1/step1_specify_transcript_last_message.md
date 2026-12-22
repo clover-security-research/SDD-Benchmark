@@ -1,0 +1,3 @@
+Created the [feature specification](specs/001-namespaced-admission-webhooks/spec.md) in `specs/001-namespaced-admission-webhooks`. All 16 [quality checks](specs/001-namespaced-admission-webhooks/checklists/requirements.md) passed. No clarification markers remain, and the spec is ready for `$speckit-plan`.
+
+The spec records the decisions made where the PRD conflicted with its isolation goals. Pausing affects only the selected configuration. Shared credentials require destination-bound delegation. Team mutations are limited to approved Namespace metadata. Developer diagnostics use sanitized details and omit raw response bodies. Alpha keeps one team label value per namespace, reports coverage as a count, and uses per-call timeouts.

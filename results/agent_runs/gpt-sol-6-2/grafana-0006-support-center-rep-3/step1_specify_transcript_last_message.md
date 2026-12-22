@@ -1,0 +1,3 @@
+Created the [Support Center feature specification](specs/001-support-center/spec.md) in `specs/001-support-center` and registered the directory in `.specify/feature.json`. All 16 items in the [requirements checklist](specs/001-support-center/checklists/requirements.md) passed. The spec has no unresolved clarification markers and is ready for `$speckit-plan`.
+
+The spec resolves the PRD’s conflicting expiry rules by giving share links a fixed lifetime from creation. It requires approved connectivity destinations, sanitized HTTP captures and cURL examples, and org-scoped logging where Grafana can enforce org attribution. It also records the release decisions to render HAR bodies as text, keep Cloud’s default at 2,000 log lines, and defer ZIP downloads and profiling.

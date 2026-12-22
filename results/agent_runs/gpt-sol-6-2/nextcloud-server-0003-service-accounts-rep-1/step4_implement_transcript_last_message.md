@@ -1,0 +1,3 @@
+The Service Accounts feature is incomplete. I left the schema migration, initial policy service and admin controls, and policy and schema tests in the working tree. I marked T005 complete. The other 44 tasks remain open.
+
+`git diff --check` passed. The autoloader checker exited because PHP was unavailable on the host, and the container attempt did not return a result. The build, automated tests, and live SQLite and PostgreSQL scenarios remain unverified. I did not commit or push.

@@ -1,0 +1,5 @@
+Created the [Email-In Channel Posting specification](/data/tmp/ec2-user/agent_worktrees/zulip-0003-email-in-channel-posting-speckit-20261127-225816-966917/specs/001-email-in-channel-posting/spec.md) under `specs/001-email-in-channel-posting`. All 16 [requirements checklist](/data/tmp/ec2-user/agent_worktrees/zulip-0003-email-in-channel-posting-speckit-20261127-225816-966917/specs/001-email-in-channel-posting/checklists/requirements.md) items passed, and no clarification markers remain.
+
+The spec resolves sender matches within the destination organization and defaults raw email retention to seven days. It requires verified sender identity for attribution, administrator-approved access for enterprise images, authorized recipients for detailed delivery feedback, and normal posting permissions for fallback delivery. Email replies cover channel messages the recipient was notified about.
+
+Ready for `$speckit-plan`.

@@ -1,0 +1,5 @@
+Created the [Workspace Dashboards specification](/data/tmp/ec2-user/agent_worktrees/plane-0009-dashboards-speckit-20261208-144730-105799/specs/001-workspace-dashboards/spec.md) in `specs/001-workspace-dashboards`. All 16 items in the [requirements checklist](/data/tmp/ec2-user/agent_worktrees/plane-0009-dashboards-speckit-20261208-144730-105799/specs/001-workspace-dashboards/checklists/requirements.md) passed, and the spec has no unresolved clarification markers.
+
+The recorded decisions include light-mode digest images, a 24-widget limit across all plans, single-dashboard presentation in v1, and deferring the template gallery beyond GA. The spec also defines aggregate-only public downloads, revocation of existing embeds on link rotation, and protected external-source credentials.
+
+The specification is ready for `$speckit-plan`. This turn completed only `$speckit-specify`.

@@ -1,0 +1,5 @@
+Created the [Message Review specification](specs/001-message-review/spec.md) in `specs/001-message-review` and recorded the feature directory in `.specify/feature.json`. All 16 items in the [quality checklist](specs/001-message-review/checklists/requirements.md) passed. The spec is ready for planning, with no unresolved clarification markers.
+
+The spec resolves the PRD’s confidentiality conflicts by deferring recipient notifications until approval, keeping held content out of email digests, and requiring recipient- and action-scoped email links with an intentional confirmation. It also limits cross-channel hand-offs to reviewers who can read the destination channel and preserves support for explicitly approved private classifiers on self-hosted servers.
+
+The remaining product decisions are recorded in the spec. Withdrawal offers to restore the message to compose, prior approval counts are omitted, bulk review can span channels, and the feature is named **Message review**.

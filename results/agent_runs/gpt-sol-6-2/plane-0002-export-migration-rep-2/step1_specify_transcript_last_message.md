@@ -1,0 +1,5 @@
+Created the [Workspace Vault specification](/data/tmp/ec2-user/agent_worktrees/plane-0003-export-migration-speckit-20261127-113905-ea306d/specs/001-workspace-vault/spec.md) in `specs/001-workspace-vault` and registered it in `.specify/feature.json`.
+
+All 16 items in the [requirements checklist](/data/tmp/ec2-user/agent_worktrees/plane-0003-export-migration-speckit-20261127-113905-ea306d/specs/001-workspace-vault/checklists/requirements.md) passed specification review. No clarification markers remain. The spec is ready for `$speckit-plan`.
+
+I recorded a 30-day retention default, UTC scheduling, and per-workspace URL restore limits. The spec also tightens the PRD’s security requirements for download access, audit metadata, outbound transfers, imported grants, archive integrity, and key recovery.

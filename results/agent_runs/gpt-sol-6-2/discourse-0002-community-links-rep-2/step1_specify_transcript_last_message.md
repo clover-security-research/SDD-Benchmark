@@ -1,0 +1,5 @@
+Created the [Community Links specification](specs/001-community-links/spec.md) in `specs/001-community-links` and registered the directory in `.specify/feature.json`. All 16 items in the [quality checklist](specs/001-community-links/checklists/requirements.md) passed, and no clarification markers remain.
+
+The spec resolves the PRD’s conflicting unlink rules by stopping queued and new sharing immediately on the removing site. The partner stops when it receives the authenticated removal notice. It also records the v1 decisions to backfill open and closed topics, use the standard badge and dot-form shadow usernames, and omit partner-side topic counts. Other recorded decisions require independent verification for account matching and moderator authority, and local admin approval for private-network destinations.
+
+The specification is ready for `$speckit-plan`.

@@ -1,0 +1,3 @@
+Created the [Data Rooms specification](specs/001-add-data-rooms/spec.md) in `specs/001-add-data-rooms`. The [requirements checklist](specs/001-add-data-rooms/checklists/requirements.md) passed all 16 checks. The spec has no unresolved clarification markers and is ready for `$speckit-plan`.
+
+The spec uses the room owner’s time zone when setting the deadline, omits index page counts and reminder emails, and keeps Activity export CSV-only. It also records assumptions for bidder isolation, session revocation, and instance approval of webhook destinations.

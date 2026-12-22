@@ -1,0 +1,5 @@
+Created the [Gitea Apps specification](/data/tmp/ec2-user/agent_worktrees/gitea-0011-apps-speckit-20261208-132535-e56320/specs/001-gitea-apps/spec.md) in `specs/001-gitea-apps` and registered the directory in [Spec Kit’s feature configuration](/data/tmp/ec2-user/agent_worktrees/gitea-0011-apps-speckit-20261208-132535-e56320/.specify/feature.json).
+
+All 16 [requirements checklist](/data/tmp/ec2-user/agent_worktrees/gitea-0011-apps-speckit-20261208-132535-e56320/specs/001-gitea-apps/checklists/requirements.md) items passed specification review. No clarification markers remain. The feature is ready for `$speckit-plan`.
+
+The spec records the decisions made from the PRD. Suspension blocks new requests immediately, delegated actions require both user and installation permissions, and permission or event expansions require installation-owner approval. Internal logo sources require administrator approval, and diagnostics show status and content type while omitting response bodies. Basic check runs are in scope for 1.29, with annotations deferred. Install counts are site-admin-only, administration uses a dedicated Apps page, and the UI uses “bot account.”

@@ -1,0 +1,17 @@
+# Quickstart Validation
+
+Run these acceptance scenarios once implementation lands. Use Grafana's pinned Go and Node versions, pnpm and a disposable SQLite environment. Merge the latest upstream main before testing as required by AGENTS.md. Install frontend dependencies with `pnpm install --frozen-lockfile`, then start the backend with `make run` and the frontend with `pnpm start` in separate shells.
+
+Use entitled Enterprise or Cloud builds for deployment validation. For OSS integration tests, inject fixture adapters for entitlement, account ownership and stack execution. Prepare two isolated accounts, two stacks in one account, separate author, curator and stack-admin identities, a local registered store, valid signed fixtures for both stack origins and a signed public fixture. Enable the Hub for the first account and enroll one stack in fleet provisioning. Use a disposable credential and a data source endpoint whose query response confirms successful provisioning.
+
+| Scenario | Exercise | Expected |
+|---|---|---|
+| Gate and isolation | Open Hub as both accounts and exercise review and deployment permissions with different roles. Disable Hub and visit the normal plugin page. | Only authorized operations and eligible account records appear. Local plugins still work with Hub disabled. |
+| Review | Submit a signed version, approve as curator, submit a second version and inspect the review. Retry the first version submission. | First review has no baseline. Second review includes file and permission changes. Duplicate content cannot replace the reviewed version. |
+| Fleet and manual install | Approve a private version, wait for the opted-in stack and request installation twice with the same request ID on the other stack. | Only the opted-in stack installs automatically. The manual requests refer to one operation and both installations are usable. |
+| Trust | Exercise valid public installation and isolated rejection fixtures for altered content, invalid or absent signature, wrong origin, unregistered redirect or asset, and removed trust. Repeat source checks through prefetch. | Only allowed verified artifacts become usable. Refusals surface safe status and keep existing versions active. |
+| Offline | Require local-only traffic, run private installation and observe the network through approval, install and reporting intervals. | Successful private activation with no external requests or telemetry. |
+| Template | Preview and install a template-backed data source, query it, and inspect catalog, data-source responses and audit output. | Query succeeds without manually entering credentials. Responses and audit omit credential values. |
+| Updates and queue | Pin one stack, approve a same-major release and then a major release. Revoke a target, force a staged update failure, and enqueue more jobs than account capacity. | Pins and majors are respected, revoked targets are blocked and identifiable, unsuccessful updates preserve active state, and overflow jobs wait for capacity. |
+
+Planned backend command once the package exists is `go test ./pkg/services/pluginhub/...`. Run component suites with `pnpm exec jest --no-watch public/app/features/plugins/admin` and run the Hub browser scenarios using the repository Playwright runner. Check audit attribution and connected usage measurements against FR-009 and FR-010 in the [specification](spec.md). The staged rollout measures SC-001 through SC-005 using eligible account, opted-in fleet and first-attempt install cohorts.

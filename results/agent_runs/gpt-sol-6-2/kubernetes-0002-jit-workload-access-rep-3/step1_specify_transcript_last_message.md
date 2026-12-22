@@ -1,0 +1,5 @@
+Created the [Just-in-Time Workload Access specification](/data/tmp/ec2-user/agent_worktrees/kubernetes-0002-jit-workload-access-speckit-20261208-174051-6f83c4/specs/001-jit-workload-access/spec.md) in `specs/001-jit-workload-access`. All 16 [specification checklist items](/data/tmp/ec2-user/agent_worktrees/kubernetes-0002-jit-workload-access-speckit-20261208-174051-6f83c4/specs/001-jit-workload-access/checklists/requirements.md) passed, and no clarification markers remain.
+
+The spec records three material departures from the PRD. Sev1 escalation pages the configured notification channel while approval remains a human decision. Delegated credentials are checked against current grant state. Node access is scoped to tenant-isolated diagnostics, with privileged host shells and host filesystem access excluded. The assumptions also record the Alpha CLI and replay choices.
+
+Ready for `$speckit-plan`. Only the specification step was run.

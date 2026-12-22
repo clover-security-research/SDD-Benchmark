@@ -1,0 +1,5 @@
+Created the [feature specification](/data/tmp/ec2-user/agent_worktrees/gitea-0006-external-secrets-speckit-20261127-103203-947201/specs/001-actions-external-secrets/spec.md) in `specs/001-actions-external-secrets` and registered it with Spec Kit.
+
+The spec records Vault and AWS Secrets Manager as the launch backends, defers version pinning, and makes passthrough opt-in. It requires explicit path grants, backend-verifiable repository and environment identity, and current authorization and freshness checks before a cached value can be served.
+
+All 16 [quality checklist items](/data/tmp/ec2-user/agent_worktrees/gitea-0006-external-secrets-speckit-20261127-103203-947201/specs/001-actions-external-secrets/checklists/requirements.md) passed. The spec is ready for `$speckit-plan` with no unresolved clarification markers.

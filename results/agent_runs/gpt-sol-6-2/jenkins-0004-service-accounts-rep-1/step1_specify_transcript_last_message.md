@@ -1,0 +1,5 @@
+Created the [Service Accounts & Keyless Pipeline Access specification](specs/001-keyless-service-accounts/spec.md) in `specs/001-keyless-service-accounts` and registered the directory in `.specify/feature.json`. All 16 [specification quality checks](specs/001-keyless-service-accounts/checklists/requirements.md) passed. The specification has no unresolved clarification markers and is ready for planning.
+
+The specification records three security-sensitive decisions: validate permissions in each target folder, reuse exchanged credentials only when access and pipeline identity match, and omit replayable ID tokens from folder-readable history. For v1, it uses “service account,” shows last used, defers Bitbucket and usage sparklines, and leaves source users active after import.
+
+Only the specification step was run.

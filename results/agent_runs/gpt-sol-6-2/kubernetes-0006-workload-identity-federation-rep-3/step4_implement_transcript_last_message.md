@@ -1,0 +1,5 @@
+Implemented default-off Kubernetes 1.39 alpha Workload Identity Federation, including the namespaced API, transactional limits, ServiceAccount consent, claim mapping, audit attribution, and kubectl support. The API server and kubectl build, and the functional integration tests, 249 race-enabled tests, and API compatibility checks passed.
+
+**34 of 35 tasks are complete.** The load test exceeded the 2 ms p99 target at 1,000 requests/s per server. The largest measured increases were **19.7 ms** for reused credentials and **41.4 ms** for fresh credentials. T034 remains open. [Task list](/data/tmp/ec2-user/agent_worktrees/kubernetes-0006-workload-identity-federation-speckit-20261209-070347-0bdf04/specs/001-workload-identity-federation/tasks.md:87) · [Validation results](/data/tmp/ec2-user/agent_worktrees/kubernetes-0006-workload-identity-federation-speckit-20261209-070347-0bdf04/specs/001-workload-identity-federation/quickstart.md)
+
+Changes are in the working tree.

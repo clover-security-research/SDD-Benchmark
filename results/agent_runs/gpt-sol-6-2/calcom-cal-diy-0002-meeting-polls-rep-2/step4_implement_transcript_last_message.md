@@ -1,0 +1,5 @@
+Implemented Meeting Polls and completed all 49 Spec Kit tasks. The feature includes group voting and booking, capacity-limited sign-up sheets, invitations and delegation, calendar suggestions, public discovery, and embeds. Changes are in the working tree.
+
+The PostgreSQL migration, CI type check, 11 Vitest tests, and five Playwright scenarios passed. In 400 HTTP attempts, four simultaneous requests per burst reached **127.3 ms p95**, with 60 accepted bookings and zero capacity or participant-limit violations. Ten-request bursts reached **449.6 ms p95**.
+
+Live calendar and conferencing delivery and beta usability measurements remain pending. [Validation record](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0002-meeting-polls-speckit-20261208-164753-2f32fb/specs/001-add-meeting-polls/quickstart.md)

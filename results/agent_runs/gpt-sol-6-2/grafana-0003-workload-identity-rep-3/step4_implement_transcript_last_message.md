@@ -1,0 +1,5 @@
+Implemented Grafana workload identity in the working tree. It includes OIDC token exchange, org-bound service-account authentication, delegated trust-policy management, diagnostics, and credential retention.
+
+The backend build, Go suites, SQLite/PostgreSQL/MySQL integration tests, TypeScript check, 19 frontend tests, and HTTP smoke test passed.
+
+**32 of 35 tasks are complete.** T032–T034 remain open for maintainer-owned client releases, client smoke tests, and performance and usability acceptance. Local load tests recorded zero authentication failures. Both credential types fell short of 2,000 requests per second. [Task list](/data/tmp/ec2-user/agent_worktrees/grafana-0006-workload-identity-speckit-20261208-132535-91f28e/specs/001-workload-identity/tasks.md) · [Validation evidence](/data/tmp/ec2-user/agent_worktrees/grafana-0006-workload-identity-speckit-20261208-132535-91f28e/specs/001-workload-identity/quickstart.md)

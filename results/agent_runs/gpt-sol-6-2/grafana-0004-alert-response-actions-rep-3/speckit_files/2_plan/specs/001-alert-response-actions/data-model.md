@@ -1,0 +1,24 @@
+# Data Model — Alert Response Actions
+
+All durable keys and references are org-scoped. Store times in UTC, use portable SQL constraints, and maintain indexes for worker eligibility, expiry, rule/action history and retention sweeps.
+
+| Entity | Fields and relationships |
+|---|---|
+| Action | UID, revision, name, description, HTTP or Grafana type, typed input schema, settings, approval quorum, notice destinations, created/updated timestamps and deletion marker. Header entries include name, secure flag and either public value or encrypted secret reference. |
+| Attachment | Stable UID within a Grafana-managed rule, action UID, typed input bindings, Automatic or Manual mode and run-on-resolve flag defaulting false. Stored with rule configuration. |
+| Episode | Org, rule UID, canonical instance fingerprint from stable sorted identity labels, generation, evaluation watermark and state. Keep high-water state across run retention so pruning cannot enable replay. |
+| Run | UID, action/rule/attachment/episode references where applicable, instance fingerprint, trigger, phase, requester, immutable snapshot and sanitized review summary, timestamps, expiry, state, duration, error category and outcome. Rule/action labels for display are historical snapshots. |
+| Decision | Run UID, actor identity, approve/reject, source and decision time. Unique by org/run/actor. |
+| Attempt | Run UID, ordinal, reserved time, lease fencing token, start/end, sanitized request/response evidence, outcome and retry eligibility. Unique by run/ordinal. |
+| Admission | Org, rolling 60-second window of admitted attempts, serialized by org during quota reservation. Prune elapsed entries independently of run history. |
+| Issued link and receipt | Random issuance UID, org, authoritative alert reference, immutable authorized operation and arguments, expiry, token purpose/key ID and receipt result or in-progress state. Run/anonymous operations dedupe per issuance, decisions per issuance and user. |
+| Acknowledgement | Episode/instance and rule reference, issuance UID, timestamp and anonymous actor or verified actor. Persist with receipt in the same transaction. |
+
+## Validation and state transitions
+
+- Support string, boolean, integer and number inputs in preview. Require unique nonempty input names, type-check defaults and bindings and reject missing required values. HTTP defaults to 2xx and 10 seconds. Validate method, headers, status codes and 60-second maximum. Validate Grafana methods and relative paths against the registered operations. Validate quorum as absent or 1–3. Redact the review summary and retain encrypted parameters separately. Prepare ciphertext outside SQL transactions or use immutable versioned secret references through the deployment's secret service.
+- Order accepted observations by scheduled evaluation time, ignoring duplicates and older observations. Mark an episode active on entry to Firing. Preserve it through keep-firing recovery. Close it on return to Normal, excluding deletion and stale-instance cleanup. Insert run intents in the same transaction as the episode advance with a unique org/rule/instance/generation/attachment/phase key. Include either attachment mode on opted-in resolution. Record deleted action references as failure outcomes.
+- Requests start in Pending approval when gated, otherwise Queued. Persist an eligible decision and quorum transition together. Rejection, expiry or authorization invalidation terminate a pending run. Check the decision row after authenticating and authorizing a repeat to return “Already approved by you” even after quorum. Share decision identity across channels.
+- Queued runs become Running through one conditional claim. Running becomes Succeeded, Failed, Retry scheduled, Rate limited or Outcome unknown. Retry scheduled returns to Running through the same claim path. Durable attempts reserve quota and fence changes by lease generation. Expired leases can recover work proven unsent. If dispatch may have begun, record Outcome unknown unless the destination provides safe reconciliation. Keep execution provenance for resolution runs so their retry policy follows automatic admission.
+- A terminal timestamp starts retention. Delete child evidence and decisions with their runs. Retain bounded link receipts and issuance tombstones through token validity so a repeated confirmation cannot recreate the effect. Index rule and instance projections without duplicating run data, and recheck current read permission before returning details.
+- For HTTP, retain attempted method, URL, headers and body and the received status, headers and up to 4 KiB of body preview with truncation flag. Represent missing response fields as empty. Sanitize before any durable evidence, logs or API output. Carry read-only redaction metadata so curl export can emit placeholders while preserving shell argument boundaries.

@@ -1,0 +1,30 @@
+# Compliance Data Model
+
+All mutable entities carry a realm foreign key. Resolve every externally supplied reference within the authenticated realm and enforce realm agreement on relationships. Stable source IDs and audit references use scalar identifiers where ordinary object deletion must preserve identity. Store timestamps in UTC.
+
+| Entity | Fields and relationships | Invariants |
+| --- | --- | --- |
+| Compliance membership | Realm, active human user, granting owner, granted time | Unique realm/user. Owner manages membership. Operator actions require active membership, even for owners. |
+| Custodian identity | Realm, original user ID, preserved identity and review settings | Unique realm/source user. Survives removal and links to original message sender IDs. Current settings are snapshotted where available. |
+| Hold | Realm, hold ID, matter reference, creating actor/time, releasing actor/time | At least one distinct custodian through HoldCustodian. Active to released is irreversible. Multiple active holds can cover the same source message. |
+| Preserved evidence | Realm, source message ID, latest available evidence and historical metadata, original relations, archived provenance and asset references | Unique logical message per realm/source ID. Multiple holds share evidence. Removed or historical dependencies are retained with provenance. |
+| Asset reference | Realm, immutable storage version, source attachment key, size and digest | Referenced by hold evidence or staged collection. GC only after all committed references and active collection fences clear. |
+| Export job | Realm, realm-local sequence number, requesting actor/token or schedule, optional matter, normalized scope, destination revision, state, attempts and collection metadata | Unique realm/job number allocated with a locked counter. Scope immutable. Optional explicit channel IDs and DM flag. Nonempty custodian set. Date bounds are half-open. |
+| Collection attempt and bundle | Job, claim generation, snapshot ID/time, manifest inventory, encrypted storage key, checksum, size, ready/expiry timestamps | Ready references exactly one sealed collection. Durable lease and claim generation fence stale workers. New attempts never replace an already published bundle. |
+| Download grant | Realm, bundle revision, audience, token digest, expiry, redeemed time | One-use. Operator audience binds user and, if used, issuing automation token. Destination audience binds exact approved revision. |
+| Destination revision | Realm, destination ID/revision, method, canonical endpoint, approved route, verification and revocation timestamps, secret reference, recipient credential verifier | Endpoint and credential edits produce a new unverified revision. Revocation fences queued delivery and grant redemption. |
+| Schedule | Realm, authorizing operator, immutable scope and destination revision per run, weekly UTC anchor, cursor and next due time, status | Unique run per schedule and half-open interval. Lease prevents duplicate claims. Pauses on authorization loss, destination revocation or exhausted retries. |
+| Delivery | Job, destination revision, stable logical delivery ID, phase, attempts, next due time, result code, checksum or acknowledgment | One logical delivery per job. Retries reuse identity and object key. Only verified success advances schedule. |
+| Token | Realm, operator, public ID, label, secret digest, created/revoked timestamps | Export-only. Raw secret shown once. Check live authorization. Inventory excludes digests. |
+| Audit event | Realm, event ID/time/type/outcome, actor and subject snapshots, token/schedule IDs, job/hold IDs, matter, normalized scope, destination ID/revision, safe error code | Append-only and independent of job, group and user deletion. Never includes evidence text, secrets or fetch URLs. |
+
+## Transaction boundaries
+
+- Hold activation serializes against relevant send, edit and destruction boundaries. Seed hold coverage for live and recoverable archived messages. Later evidence is covered by active custodian membership at the transactional message boundary. Archive purge, account anonymization and asset cleanup consult preservation state. Use the same lock ordering across these paths.
+- Capture related evidence before destructive changes. For a still-live message the collection snapshot uses its current rows, incorporating preserved dependencies when current rows have lost their original values. For an archived or removed message use the available archived or held representation. Deduplicate by original ID and stop on contradictory or unresolved dependencies.
+- Release removes only that hold's protection. Ordinary retention and archive cleanup resume once the final applicable hold ends. Independent in-flight collections retain their leased references.
+- Generation follows queued → collecting → ready or failed, with automatic recovery of an abandoned claim. Hosted availability is independent of generation outcome and goes from available to expired or deleted. Deletion can also cancel queued or collecting jobs.
+- Delivery follows pending → transferring → succeeded, retry due or terminal failure. HTTPS moves through notice sent and awaiting fetch confirmation before success. Delete, expiry, disable and revoked destination fences prevent new transfer claims. Already-started streams may finish and an acknowledged external copy remains with the recipient.
+- Commit state, audit and work intent together. Reconcile storage writes and deletions after failures using fenced job revisions and an orphan sweep. Physical storage deletion can retry after access is revoked.
+
+A schedule seals its next interval only after the interval ends. Coordinate the upper boundary with the send transaction boundary so a message with an original send timestamp inside the interval cannot commit after that interval is sealed. Keep the same sealed collection through delivery retries. If expiry makes a pending interval undeliverable, keep the cursor and require an explicit recovery attempt with a new, audited collection boundary.

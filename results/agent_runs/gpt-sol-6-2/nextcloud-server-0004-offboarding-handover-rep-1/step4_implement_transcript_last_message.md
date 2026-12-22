@@ -1,0 +1,5 @@
+Implemented Nextcloud offboarding in the working tree, including departure scheduling, cutoff and recovery, successor previews, personal-file exclusion and ZIP export, handover reports, and signed HR connectors. No changes were committed or pushed.
+
+**Verified:** 380 PHP tests passed on each of SQLite and PostgreSQL, all 1,606 frontend tests passed, and all three offboarding Playwright cases passed. The production build, lint, and autoloader check passed. On a disposable Nextcloud instance, marking a folder Personal revoked the successor’s WebDAV access and included the file once in the leaver’s ZIP.
+
+**46 of 57 tasks are checked off.** The remaining work includes durable SMTP deduplication after a lost acknowledgement, Survey Client integration, a live 35-to-36 upgrade, and broader cutoff, HR, client, and beta acceptance coverage. See the [task checklist](specs/001-offboarding-handover/tasks.md) and [validation record](specs/001-offboarding-handover/quickstart.md).

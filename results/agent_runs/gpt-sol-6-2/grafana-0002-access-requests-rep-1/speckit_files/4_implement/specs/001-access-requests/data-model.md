@@ -1,0 +1,25 @@
+# Data Model
+
+All workflow times use server UTC. Org-scoped foreign keys or explicit transactional checks enforce tenant consistency. Public request and grant IDs are opaque. Store resource kind, UID, owning org and stable incarnation identifiers where the underlying service exposes them.
+
+| Entity | Fields and relationships | Invariants |
+|---|---|---|
+| Org settings | Org ID, admission enabled, elevation enabled, default policy reference | One row per org. Role delegation is org-admin controlled and scoped to home, entitlement and principal or schedule source. |
+| Approval policy | Org ID, typed home, revision, enabled kinds, approver user/team refs, threshold, default/max seconds, permanent team flag, receiver/integration ref, schedule source ref, discoverability authorization | One current policy per home. Threshold is 1 or 2. Positive default ≤ policy max. Instance caps timed access to a configurable ceiling with an absolute 24-hour limit. Discoverability changes require authority over the exposed target or inherited policy scope. |
+| Schedule source | Org ID, source type and endpoint/region selector, schedule identifier, encrypted credential ref and revision | Scope credentials and cached results by org and source revision. Persist provider identity links from verified identities. Expose sanitized status only. |
+| Request | ID, owner org, requester ID, target identity, home, entitlement, duration or permanent marker, justification, policy snapshot/revision, state/revision, timestamps, optional extension grant ID and original end time | Store explicit home and verify against resolved context. Require trimmed justification of 1–500 characters. Allow permanent only for team Member under policy. Preserve submission routing and approval threshold, recheck authority and current limits before application. |
+| Resource summary and roster | Request ID, allowlisted snapshot fields, per-field visibility requirements, eligible resolved users with routing provenance, contacted-recipient references | Exclude credentials and requester from solicitation. Reapply current visibility and filter children individually on read. Details accessible to requester, resolved approvers and owning-org admins. |
+| Decision | Request ID, actor user ID or schedule source provenance, outcome, channel, timestamp | Unique human actor per request. Schedule actor is separate. Terminal outcomes immutable. |
+| Grant | ID, original request ID, target, entitlement, beneficiary, start/end, state/revision, application and reversal status | One grant per original request. Start when effective. Active extension updates end and increments revision. Permanent end is null. |
+| Contribution | Grant ID, entitlement key, attributable role/assignment ID or managed projection reference | Resource role assignments scoped to the exact resource and named by stable grant ID. Team/org baseline records use an org/user/target key and revision to retain concurrent independent writes. |
+| Event, work and delivery | Event ID, org/request/grant refs, event kind, actor/channel, timestamp, sanitized result. Work item kind, stable dedupe key, due time, lease, attempts and status. Delivery channel, recipient ref, provider message binding and delivery status. | Commit events and intent with state changes. Do not store callback secrets in events. In-app entries belong to a recipient. Reminder dedupe includes the grant end revision. |
+
+## State transitions
+
+- Request starts Pending. One or two distinct approvals move it to Applying at threshold. A denial while Pending moves it to Denied. Verified schedule approval moves an eligible one-approval request to Applying.
+- Applying becomes Granted after effective access is confirmed. Recoverable errors retain Applying and queue retries. Missing or replaced targets and invalidated authority or policy limits close the request as Unfulfillable.
+- Grant progresses from Applying to Active, then Reversing to Expired or Revoked. Retry partial application or reversal using stable effect identifiers. Terminal reversal is visible after the contribution has been removed. Update the original request status from the linked grant.
+- An active timed grant can have linked Pending extension requests. Apply an approved extension only if the grant is still active and the proposed end (approval time plus duration) exceeds the current end under current ceilings. Preserve the original start. If the grant ends first, close the outstanding extension as Unfulfillable. An extension never creates a second contribution.
+- Reminders fall due at the later of grant start and end minus 15 minutes. An extension reschedules outstanding reminder and expiry work. Workers recheck the persisted end and revision before acting.
+
+Index requester and owning-org lists by state and creation order, resolved inbox membership by actor and request, and work by status and due time. Use an explicit revision check on competing final decisions, extensions and reversals. Retain durable events when resource records disappear.

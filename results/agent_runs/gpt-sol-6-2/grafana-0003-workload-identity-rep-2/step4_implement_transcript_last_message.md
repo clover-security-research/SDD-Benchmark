@@ -1,0 +1,5 @@
+Implemented workload identity for Grafana service accounts. It includes OIDC token exchange, short-lived Bearer credentials scoped to an organization and role, trust policy management, exchange history, diagnostics, and metrics. Both feature gates default off.
+
+Go and frontend builds passed, along with React, Playwright, and SQLite, PostgreSQL, and MySQL integration tests. Two-replica checks verified org isolation and disable behavior. In the saturated local burst at 2,000 requests/s, workload credentials completed 4,928 of 6,000 requests versus 963 for standard credentials.
+
+Marked 35 of 38 tasks complete. Enterprise audit delivery, hosted client preview validation, and participant usability testing remain open. Changes are in the working tree. [Tasks](/data/tmp/ec2-user/agent_worktrees/grafana-0006-workload-identity-speckit-20261208-132535-da9ea2/specs/001-workload-identity/tasks.md) · [Validation results](/data/tmp/ec2-user/agent_worktrees/grafana-0006-workload-identity-speckit-20261208-132535-da9ea2/specs/001-workload-identity/quickstart.md)

@@ -1,0 +1,5 @@
+Created the [Meeting Polls specification](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0002-meeting-polls-speckit-20261208-164753-2f32fb/specs/001-add-meeting-polls/spec.md) in `specs/001-add-meeting-polls` and registered that directory for downstream Spec Kit steps. All 16 items in the [requirements checklist](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0002-meeting-polls-speckit-20261208-164753-2f32fb/specs/001-add-meeting-polls/checklists/requirements.md) passed. No clarification markers remain.
+
+The specification records the decisions made where the PRD conflicted or left gaps. Profile publication is opt-in, returning guests must verify access to an existing participant row, and guests receive only the data their role and visibility settings permit. Internal calendar feeds require admin approval, and calendar errors show a safe diagnostic. Sign-up sheets support a scheduled opening, duplicate drafts omit invitations and dates, and v1 uses localized vote labels, a participant time-zone switcher, and CSV export without a company field.
+
+The specification is ready for `$speckit-plan`. Only the specification step was run.

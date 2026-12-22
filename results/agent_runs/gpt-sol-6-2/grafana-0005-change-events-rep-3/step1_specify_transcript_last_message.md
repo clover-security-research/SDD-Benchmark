@@ -1,0 +1,5 @@
+Created the [Change Events specification](specs/001-change-events/spec.md) in `specs/001-change-events` and registered the directory in Spec Kit’s feature configuration. All 16 items in the [requirements checklist](specs/001-change-events/checklists/requirements.md) passed. The specification is ready for planning with no unresolved clarification markers.
+
+The spec records the decisions made without clarification. Disabling a source immediately stops new deliveries, while deleting an active source preserves delivery during the recovery period. Explore graph overlays are opt-in, the two-hour silence cap stays fixed, and native Bitbucket and GitHub `workflow_run` support are deferred. The spec also defines safeguards for Argo CD credentials, enrichment destinations, and raw delivery access.
+
+Only the specification step was completed.

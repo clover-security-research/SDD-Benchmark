@@ -1,0 +1,25 @@
+# Directory Sync data model
+
+| Entity | Fields, relationships and constraints |
+| --- | --- |
+| DirectoryConnection | UUID, unique teamId, provider preset, enabled flag, default role (Member), policy revision and timestamps. Team owns one connection. A configuration change increments the revision where role policy is affected. |
+| DirectoryToken | Connection FK, indexed unique digest, issuance time, optional expiry and revocation timestamp. One current plus at most one previous usable credential per connection. Serialize issuance and disablement. Retired digests expire from lookup and are purged by maintenance. |
+| DirectoryManagerGrant | Unique team/user pair, granting admin, timestamps. Require active same-team membership and revalidate on every operation. |
+| DirectoryUserBinding | Unique connection/user pair and unique non-null externalId within the connection. Stores the local user FK, optional explicit role and provider attributes not already modeled. Canonical resource ID is the local user UUID. Add title to the existing User profile. |
+| DirectorySuspension | Unique source connection/target user pair, original suspension timestamp and source. Keep independent local suspension provenance separately and derive effective suspension from the union. Preserve existing independent suspensions on migration. |
+| DirectoryGroupBinding | Unique connection/group pair, unique non-null externalId within the connection. Group holds the name, GroupUser holds directory membership for the bound group. Never silently adopt an unrelated existing group by name. |
+| DirectoryRoleMapping | Unique connection/pushed-group pair and validated workspace role. Deleting the group removes mappings and triggers affected role recomputation. |
+| DirectoryWorkspaceLink | Unique sorted pair of team UUIDs, explicit approved domain set, per-side approver and approval time, status. Both sides approve the same domain set and either can revoke. Domain changes require fresh approval, and live eligibility intersects the stored set and both teams' allowed domains. |
+| DirectoryRequestLog | Connection FK, timestamp, method, normalized resource, redacted path/query/headers/bodies, status, duration, request ID, and normalized redacted identity search fields extracted from the request. Index connection/time/ID and scoped filter columns. |
+| DirectorySigninLink | User FK, unique random-token digest, purpose, recipient email, generation, issue and expiry timestamps. Validated under the user lock. Retain only while valid. |
+| DirectoryHandover | Source transition ID, team FK, previous owner, integration FK, deactivatedAt, expiresAt, state, successor, reassignedAt. Unique per integration and effective suspension transition. |
+| Directory delivery intent | Durable keyed work records for email, role recomputation and access invalidation, created with their triggering transaction. Dedupe by transition, user or connection/revision as appropriate. Retain credential-bearing mail delivery data encrypted until delivered or expired. |
+
+## Validation and transitions
+
+- Index exact case-insensitive `(teamId, lower(email))` lookup. Inspect historical duplicates. Coordinate all relevant writers before match/create/update and report ambiguous or conflicting local identities as 409 without changing any account. Cross-workspace propagation skips missing or ambiguous candidates. Conflicting verified target email updates roll back the whole write.
+- Start from a disabled connection. Enablement authorizes issuance. Rotation grants the old current token one hour and revokes any older token. Disable revokes both immediately and releases managed field controls while preserving groups, bindings and account states. Re-enablement resumes management of retained bindings. Link revocation removes future authority and preserves current states.
+- Map valid explicit role first, then highest mapped group role in Admin, Member, Viewer, Guest order, then default. Validate whole group updates before replacing memberships and commit membership diffs and affected roles together. Maintain the existing last-active-admin invariant.
+- Suspend on DELETE or inactive updates. Keep directory memberships current, revoke existing credentials on the effective transition and record only one handover window per transition. Reactivate only the originating directory's suspension. Issue a new welcome link on effective reactivation. Profile email changes increment the generation, update the sign-in address and enqueue an email-change notice. Content remains connected to the original user.
+- Transfer pending handover records before expiry to an active same-team owner using newly authorized credentials. Enforce idempotency and authorize again inside the transfer transaction. Pending records become reassigned, ineligible or expired. Daily notices list remaining eligible records until the 14-day deadline.
+- Return logs younger than 30 days even if physical batched cleanup lags. Stream the same redacted record shape and filter as the view using a fixed cutoff and time/ID order.

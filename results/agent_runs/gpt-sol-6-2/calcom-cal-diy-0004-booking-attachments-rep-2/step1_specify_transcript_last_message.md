@@ -1,0 +1,5 @@
+Created the [Booking Attachments specification](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0004-booking-attachments-speckit-20261209-004935-43746c/specs/001-booking-attachments/spec.md) in `specs/001-booking-attachments` and registered it as the active Spec Kit feature.
+
+All 16 items in the [requirements checklist](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0004-booking-attachments-speckit-20261209-004935-43746c/specs/001-booking-attachments/checklists/requirements.md) passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The recorded assumptions resolve the privacy conflicts in the PRD. Administrators can inspect storage metadata and delete files, while opening files requires separate booking access. Seat attendees see their own submissions and shared resources. Reuse across bookings requires verified control of the attendee email. The release keeps the five-file ceiling per seat and fixed retention periods, preserves HEIC originals without generating previews, and limits calendar and conferencing descriptions to permitted file numbers and names.

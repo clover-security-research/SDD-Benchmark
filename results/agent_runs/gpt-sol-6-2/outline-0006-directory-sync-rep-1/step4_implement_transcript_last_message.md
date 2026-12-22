@@ -1,0 +1,5 @@
+Implemented Directory Sync (SCIM 2.0) in the working tree, including user and group provisioning, linked-workspace offboarding, delegated credential management, sign-in invitations, and diagnostics export.
+
+Verified fresh migrations, client and server builds, type checking, lint, and 382 focused tests. The local acceptance run completed 9,000 lookups in 393 seconds. Cross-node offboarding closed access in 493 ms, and Chromium verified credential generation and clearing on navigation.
+
+[41 of 42 tasks are checked](/data/tmp/ec2-user/agent_worktrees/outline-0006-directory-sync-speckit-20261209-064555-c3f9b6/specs/001-directory-sync/tasks.md). T042 remains open because live Okta, Microsoft Entra ID, OneLogin, and JumpCloud sandbox credentials were unavailable. The [verification results](/data/tmp/ec2-user/agent_worktrees/outline-0006-directory-sync-speckit-20261209-064555-c3f9b6/specs/001-directory-sync/quickstart.md) distinguish local fixture coverage from live provider acceptance.

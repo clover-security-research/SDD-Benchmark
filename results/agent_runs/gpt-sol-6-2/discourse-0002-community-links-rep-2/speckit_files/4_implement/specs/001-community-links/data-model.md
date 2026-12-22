@@ -1,0 +1,20 @@
+# Community Links data model
+
+Use plugin-prefixed PostgreSQL tables and local foreign keys. Exchange opaque immutable UUIDs across sites. Scope partner identifiers by link and never resolve an incoming ID as an unrestricted local record lookup.
+
+| Entity | Fields and relationships | Invariants and lifecycle |
+|---|---|---|
+| Link | UUID, local handle, peer site identity, canonical base URL, display name, title, logo, status, last success by direction, removal time | Pending → active → removed, or pending → expired. Serialize capacity changes per site. Expired and removed records release capacity. Removal is terminal |
+| Invitation | Link, hashed code, intended canonical partner URL, expiration, consumed time | Seven-day lifetime. Atomic compare and consume during bilateral confirmation. Return the secret once |
+| Credential | Link, peer key ID, peer public verification key, local signing key encrypted at rest, activation and retirement timestamps | Active key plus previous key during 24-hour overlap. Validate link state independently of key validity |
+| Destination approval | Link, purpose, advertised origin, locally approved endpoint/address scope, scheme policy, change and approval timestamps | Daily discovery stages changes. Only the intersection of current advertisement and local approval may be used for media |
+| Bridge | UUID, link, local category and remote category ID, consent revision, direction relative to proposer, bilateral approvals, audience constraints, state and cutoff | Proposed → active ↔ paused → removed. Link removal transitions every bridge to removed. Local authorization always applies |
+| Category mapping | Bridge, remote category path IDs, local category ID, parent mapping | Unique per bridge and remote category ID. Create descendants under approved local parents with equivalent or narrower access |
+| Shared topic and post maps | Bridge, origin site and UUID, local record IDs, canonical sequence, post parent UUID and stable display position | One bridge per local topic. Unique canonical identity and local mapping. Preserve tombstones and assignment across moves, deletion and dedup expiry |
+| Remote author and moderator grant | Link, remote account ID, local shadow ID, optional matched account and verification state. Grant also identifies bridge, authority revision, group and expiration | One shadow per link and remote account. Shadow has no primary email or login path. Group is staff-visible and ownerless, with category-slug-based name. Effective grants require current authority and an eligible shared item |
+| Delivery | Event UUID, link/bridge/topic, actor, dependencies, canonical sequence when committed, type, payload, source age, attempts, next attempt, outcome | Unique inbound event per link for at least 30 days. Persistent object IDs and sequence watermarks prevent stale replay afterward. Keep control notices independent of content retry retention |
+| Mirrored upload | Link, remote media identity, local upload ID, source reference, import result and post references | Local access derives from the destination post. Failed imports retain the original reference |
+| Shared flag | Stable flag UUID, shared post UUID, local reviewable/score mapping, minimal reason, actor, canonical resolution and sequence | Pending → resolved; first authorized resolution committed by sequencer wins. Project one review state at each site |
+| Activity and audit | Link, date, direction, event outcome, latest sanitized error, latency samples or distribution, actor and audit transition | Deduplicate retries in counts. Report median for committed deliveries, retain restricted audit attribution and aggregate product metrics |
+
+Acquire locks consistently in link, bridge, topic order when crossing lifecycle boundaries. Commit accepted deliveries and mappings with their local effects. Use fenced state revisions for queued work, and recheck status and audience before mutation or dispatch. Preserve original source timestamps when replaying work after a pause.

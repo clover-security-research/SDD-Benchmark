@@ -1,0 +1,5 @@
+Created the [Releases & Public Changelog specification](/data/tmp/ec2-user/agent_worktrees/plane-0011-releases-changelog-speckit-20261208-225426-bb4465/specs/001-releases-public-changelog/spec.md) in `specs/001-releases-public-changelog`. All 16 items in the [quality checklist](/data/tmp/ec2-user/agent_worktrees/plane-0011-releases-changelog-speckit-20261208-225426-bb4465/specs/001-releases-public-changelog/checklists/requirements.md) passed, and no clarification markers remain.
+
+The spec records the decisions made from the PRD. Scheduled entries join the feed at publication, reader identification uses a credential separate from the public embed key, and preview and audience-specific responses stay isolated from shared caches. It also records the image import controls and resolves all five open product questions.
+
+Ready for `$speckit-plan`. Only the specification step was run.

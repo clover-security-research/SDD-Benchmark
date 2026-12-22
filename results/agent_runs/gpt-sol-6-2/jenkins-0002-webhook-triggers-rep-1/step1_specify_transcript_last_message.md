@@ -1,0 +1,3 @@
+Created the Inbound Webhook Triggers specification in `specs/001-inbound-webhook-triggers`. All 16 checklist items passed, and no clarification markers remain. The feature is ready for `$speckit-plan`. [Specification](specs/001-inbound-webhook-triggers/spec.md) · [Requirements checklist](specs/001-inbound-webhook-triggers/checklists/requirements.md)
+
+The spec records the decisions made where the PRD was open or conflicted. Redelivery requires build permission on all targets, delivery details are redacted, query overrides require integrity protection, and callbacks use administrator-approved HTTPS destinations. The Generic request example is in scope. Sample deliveries, a dedicated Bitbucket Data Center preset, and NDJSON export are deferred.

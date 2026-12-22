@@ -1,0 +1,17 @@
+# Data Model: Email-In Channel Posting
+
+| Entity | Fields and relationships | Invariants and lifecycle |
+| --- | --- | --- |
+| Organization policy | Realm, verified gateway host, pilot enrollment, nullable fallback Stream | Unique normalized gateway host. Fallback must belong to the active realm and be enabled and unarchived when configured and at use. A deleted fallback clears the reference. |
+| Channel route | Stream, realm through Stream, opaque credential, enabled flag | One route per channel. Store a protected copy for authorized address retrieval and use constant-time verification against the assigned channel. Disabled by default. Disablement retains the address. Archived and deleted channels cannot receive mail. |
+| Notification reply | Unique token digest, notification identifier, recipient UserProfile, anchor Message, originating Stream and Realm, creation timestamp | Issue a fresh high-entropy token for each generated channel notification. No age-based expiry or use-count limit. Deletion of bound objects renders the token unusable. A channel move requires both channels to belong to the same realm and be enabled. |
+| Inbound delivery | Trusted relay identity, submission ID, canonical envelope recipient key, realm, verified From and optional verified return mailbox, raw object reference and expiry, nullable resolved user/channel/message IDs, eligibility, status, reason, timestamps | Unique on relay, submission ID and envelope recipient key. Store a keyed digest as the recipient key so the ledger does not expose routing credentials. No identity lookup before realm routing. Resolve a unique active account or reject. Preserve final state if the post is later deleted. |
+| Delivery work | Delivery reference, stage, attempt and lease timestamps, scoped upload staging references | One work record per stage. Reconcile unpublished and expired work from durable state. Only finalizing delivery can claim staged uploads for a message. Delete unclaimed staged content through bounded cleanup. |
+| Delivery event | Delivery, outcome, sender mailbox if available, nullable user and stream IDs, timestamp, standardized reason | Record posted, fallback, rejected and verified feedback outcomes. Restrict access to authorized operators. Keep raw email and routing token values out of events. |
+
+## State transitions
+
+- **Accepted → processing → awaiting images → processing → posted or rejected.** Processing may finalize directly when there are no eligible remote images. Temporary faults release or expire the lease for retry. Terminal delivery state is immutable. A fallback post uses the posted terminal state with its own event and route classification.
+- **Posted or rejected → raw purged.** Purge is an independent lifecycle, including abandoned deliveries. Raw expiry never resets deduplication. Retain the minimal deduplication key after raw purge for the supported replay horizon and reject out-of-window authenticated submissions.
+- **Rejected → feedback queued → sent, suppressed, or failed.** Use one durable feedback decision per delivery, with bounded retries and an outbound idempotency key where supported.
+- Lock the delivery row in the final transaction. For replies, lock and reload the referenced message before deriving its current destination. Coordinate configuration checks with concurrent updates, then commit the standard Zulip send and terminal outcome together. Apply per-sender rate charging once per distinct delivery.

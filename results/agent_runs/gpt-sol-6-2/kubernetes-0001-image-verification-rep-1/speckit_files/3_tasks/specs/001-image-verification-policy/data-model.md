@@ -1,0 +1,18 @@
+# Data Model | Image verification
+
+| Entity | Scope and fields | Validation and relationships |
+|---|---|---|
+| ImageVerificationPolicy | Cluster. `spec.imagePatterns`, `matchResources`, `namespaceSelector`, `allowDelegation`, `trust`, `attestations`, `validationActions`, `failurePolicy` | Nonempty patterns and actions, unique actions and predicate types, supported Pod operations and resources, valid selectors and bounded boolean CEL expressions over `predicate`. Trust selects exactly one signature mode. |
+| ImageVerificationPolicyBinding | Namespace. `spec.policyName`, `activation`, `podSelector`, optional `paramRef` | Required activation needs operator authority. Delegated activation requires policy opt-in. Bindings narrow policy matching within their namespace and inherit actions and failure policy. |
+| Parameter reference | `kind`, `name`, optional `namespace`, `parameterNotFoundAction` | Named local ConfigMap or TrustBundle only. Explicit namespace must equal the binding namespace. Required bindings use only operator-controlled trust catalog inputs or inline trust. ConfigMap uses `data["publicKeys.pem"]`. |
+| TrustBundle | Namespaced CRD. `spec.publicKeys` | Bounded nonempty PEM public keys. References are permitted only by a delegated key-based policy. |
+| Operator trust catalog | Admission configuration keyed by name. Public keys, certificate trust and transparency roots, approved Rekor and Fulcio endpoints and optional TUF mirrors, registry access rules and credential references | Validate at startup. Roots and endpoints are operator-controlled. Provide a `sigstore-public` entry and validate the configured default root. Offline validation uses provisioned roots and bundled evidence. |
+| Verification input | Canonical registry, repository, digest, policy and binding UID and resource version, parameter UID and resource version, root revision and access identity | Include namespace, ServiceAccount, ordered matching credentials and source revisions in the access identity using an opaque fingerprint. Read current observed inputs before cache lookup. |
+| Cache entry | Effective input key, verified outcome, expiration | Store successful results until TTL or bounded eviction. Expire no later than any verification validity cutoff. Input rotation changes the key, including deletion and recreation. |
+| Audit decision | Policy and binding identity, image and observed digest when available, result, disposition and safe reason | One entry per evaluated binding and distinct image, plus binding skips and namespace exemptions as applicable. Never include credentials, raw evidence or arbitrary dependency payloads. |
+
+## Trust and decision lifecycle
+
+Key-based policy trust selects inline PEM, an operator catalog entry or delegated PEM. Keyless trust selects an approved root and a nonempty list of paired issuer and full SAN patterns. An optional transparency requirement on keyed trust requires an approved proof root. Compile and bound patterns during policy validation. CEL evaluates only the authenticated parsed predicate from a digest-bound attestation. Each required predicate type needs at least one trusted candidate whose expression returns true.
+
+After input resolution, verification produces success, failure or operational error. A missing parameter with Allow produces an audited binding skip. Deny produces an admission rejection independently of actions. An authorized namespace exemption ends evaluation and records an exemption. Operational errors follow failure policy. Only successful evaluations can enter the cache. Existing requests use their captured snapshot and requests observing newer inputs resolve a new key.

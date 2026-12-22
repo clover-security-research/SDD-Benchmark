@@ -1,0 +1,5 @@
+Implemented Gitea Service Desk in the working tree and marked 37 of 39 tasks complete. The implementation covers email and web intake, the agent queue, the verified customer portal, engineering escalation, and scoped API and webhook access. No commits or pushes were made.
+
+The build, focused Go tests, SQLite migration test, Swagger validation, and template lint passed. Web smoke tests on public and private desks verified that customers could reply through the portal while internal notes and attachments stayed agent-only.
+
+T038 and T039 remain open. Repository-wide Go lint reported a package-import error, and the full release access matrix, live mail trials, and timed participant and agent trials remain pending. The completed checks and rollout follow-up are recorded in the [quickstart](/data/tmp/ec2-user/agent_worktrees/gitea-0014-service-desk-speckit-20261209-025109-0fe37d/specs/001-service-desk/quickstart.md).

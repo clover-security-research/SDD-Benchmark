@@ -1,0 +1,5 @@
+Created the [Agent Pools & Self-Enrollment specification](/data/tmp/ec2-user/agent_worktrees/jenkins-0001-agent-self-enrollment-speckit-20261208-175019-e0fad8/specs/001-agent-pool-enrollment/spec.md) in `specs/001-agent-pool-enrollment` and registered the directory for downstream Spec Kit commands.
+
+The [requirements checklist](/data/tmp/ec2-user/agent_worktrees/jenkins-0001-agent-self-enrollment-speckit-20261208-175019-e0fad8/specs/001-agent-pool-enrollment/checklists/requirements.md) passed all 16 checks. The spec contains no unresolved clarification markers and is ready for `$speckit-plan`.
+
+The assumptions require all tokens to expire, restrict bootstrap credentials to pool maintainers and administrators, require verified machine identity for agent reuse and authorized pool moves, and give administrators control over routing labels, executor limits, and admission-hook destinations. Cost estimates, maintenance mode, Ansible snippets, and job-label autocomplete are deferred from v1.

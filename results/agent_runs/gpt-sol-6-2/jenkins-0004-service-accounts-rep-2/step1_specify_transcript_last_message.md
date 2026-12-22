@@ -1,0 +1,5 @@
+Created the [Service Accounts & Keyless Pipeline Access specification](specs/001-service-accounts-keyless/spec.md) in `specs/001-service-accounts-keyless` and registered the directory in [Spec Kit’s feature configuration](.specify/feature.json).
+
+All 16 items in the [requirements checklist](specs/001-service-accounts-keyless/checklists/requirements.md) passed. The specification has no unresolved clarification markers and is ready for `$speckit-plan`.
+
+The spec records three substantive adjustments to the PRD. Cross-folder grants require authority in the destination folder. Exchanged credentials are reused only when scope, rule, lifetime policy, and pipeline attribution match. Exchange history retains safe claims for diagnostic replay instead of raw ID tokens. For the first release, the spec uses **Service accounts** as the name, shows last-used time, supports GitHub Actions and GitLab CI, and leaves imported users intact.

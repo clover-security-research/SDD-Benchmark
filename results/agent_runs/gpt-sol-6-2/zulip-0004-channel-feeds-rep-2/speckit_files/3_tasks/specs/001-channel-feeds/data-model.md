@@ -1,0 +1,20 @@
+# Channel Feeds data model
+
+| Entity | Persisted fields and relationships | Invariants |
+| --- | --- | --- |
+| Channel feed | ID, realm, destination stream FK, creator FK, display name, topic template, interval, safe source projection, auth mode, encrypted secret payload and key identifier, approved origin, internal designation, activation state, configuration revision | Destination belongs to the realm. Interval is 5, 15, 30 or 60 minutes. Topic expansion allows only `{feed}` and `{author}` and must produce a valid Zulip topic. Authenticated state requires a readable encrypted payload. Edits preserve feed ID and creator. |
+| Poll state | One per feed, next due time, lease and expiry, last status/time, conditional validators, consecutive failure count, first failure timestamp, notice message reference, initial-delivery flag | Index active due work. Match lease and configuration revision before committing. Keep validators scoped to the effective resource. Persist safe enums and status codes rather than upstream payloads. |
+| Seen item | Feed FK, stable identity digest, first-seen time, optional posted message FK | Unique (feed, identity digest). Use identity from GUID or ID, then item link, with no timestamp component. Preserve row if message is deleted. Feed deletion removes owned poll state and seen rows. |
+| Realm feed settings | Group permission for creation, managed Feed Bot reference | Default Members. Bot is realm-local and independent of creator lifecycle. |
+| Feed view | Opaque ID, realm, kind, canonical narrow or topic target, optional personal owner | Reuse equivalent descriptors where possible. Public descriptors cover explicit web-public channels or topics only. Personal descriptors carry an owner, including for viewer-relative searches. |
+| Topic target | Stable opaque ID, current stream FK and normalized topic coordinate, optional canonical target on merge | At most one canonical target per coordinate. Whole-topic move or rename updates references in the message mutation transaction. A merge rehomes existing handles without breaking them. Partial moves leave existing targets attached to the original topic. |
+| Personal link generation | Per-user random generation, initialized lazily or by additive default | Rotate on reset and every deactivation. Reactivation does not restore an earlier generation. |
+| OPML transfer | Parsed outline with title, safe address, route, interval, auth mode and internal designation | A transfer is an input/output document. Imported configurations have new IDs and fresh histories. |
+
+## Processing state
+
+- New interactive save validates and sends at most three items. Sort by publication date with source order as deterministic fallback and tie-breaker. Send the selected batch oldest first. Missing ID and link skips the item. A usable ID without a safe link gets a bold unlinked title.
+- Active feeds advance the due time after each attempt. New items beyond the ten-message cap produce one overflow notice and are remembered with the rest of the snapshot. Atomic item and message writes make retried or overlapping work idempotent. Treat blocked posting as a distinct status and leave undelivered items eligible when posting becomes possible.
+- A failed fetch increments the streak. At three failures create one notice for that incident. Once continuous failure reaches seven days, automatically pause and update that notice. Evaluate the threshold on the first failed attempt at or after seven days. If delivery is blocked, preserve the health state and suppress the notice. Any success, including 304, clears the streak. Resume schedules a fresh attempt with a new incident.
+- Manual pause, automatic pause, and pending setup are distinct from active. Imported entries missing credentials, address or approval remain pending until resolved. A source or destination edit retains seen history and the active/paused choice. Changes affecting fetch input clear stale conditional and failure state.
+- Feed representations are derived from the authorized message snapshot. Stable output identity uses realm and message ID. Cache data is disposable and cannot grant access.

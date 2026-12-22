@@ -1,0 +1,5 @@
+Created the [Deployment Environments & Approval Gates spec](/data/tmp/ec2-user/agent_worktrees/gitea-0003-deployment-environments-speckit-20261127-211615-025985/specs/001-deployment-environments/spec.md) in `specs/001-deployment-environments`. All 16 [quality checks](/data/tmp/ec2-user/agent_worktrees/gitea-0003-deployment-environments-speckit-20261127-211615-025985/specs/001-deployment-environments/checklists/requirements.md) passed. The spec has no open clarification markers and is ready for `$speckit-plan`.
+
+The spec records the decisions to make secrets write-only, defer environment-specific OIDC claims beyond 1.28, and recheck reviewer eligibility before release or retry. It also requires authenticated external decisions tied to a specific deployment, applies instance outbound policy, and limits emergency release to eligible pending deployments.
+
+Only the specification step was completed.

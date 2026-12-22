@@ -1,0 +1,5 @@
+Implemented Email to Outline for SES and Mailgun, including collection filing, collaborative appends, comment replies, private attachments, and workspace controls. Changes are in the working tree. Nothing was committed or pushed.
+
+Fresh migrations, the build, TypeScript, and lint passed. The focused regression run passed 72 tests, and the final inbound rerun passed all 12 tests. Changed files passed formatting. The repository-wide formatter flagged two existing differences.
+
+Marked 30 of 31 tasks complete. T031 remains open for live provider walkthroughs, mobile-browser verification, and production rollout measurements. The local verification results are recorded in [tasks.md](/data/tmp/ec2-user/agent_worktrees/outline-0003-email-in-speckit-20261209-010329-3ac707/specs/001-email-to-outline/tasks.md:84).

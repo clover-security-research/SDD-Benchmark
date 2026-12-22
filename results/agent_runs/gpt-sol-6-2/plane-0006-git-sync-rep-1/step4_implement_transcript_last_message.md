@@ -1,0 +1,5 @@
+Implemented Git Sync in the working tree, including GitHub and GitLab connections, repository linking, work-item Development history, workflow automation, review summaries, branch and draft creation, scoped replay, and legacy GitHub import.
+
+Verified the production web build, `pnpm check`, all six Django migrations, locale parity, 663 backend unit tests, and 1,097 contract tests.
+
+[63 of 64 tasks are complete](/data/tmp/ec2-user/agent_worktrees/plane-0012-git-sync-speckit-20261208-230003-17ad77/specs/001-add-git-sync/tasks.md:123). T064 remains open because live provider timing and the 214-workspace rollout comparison require credentials and inventory data that were unavailable. The [quickstart](/data/tmp/ec2-user/agent_worktrees/plane-0012-git-sync-speckit-20261208-230003-17ad77/specs/001-add-git-sync/quickstart.md) records the local results and the required workspace bindings for shared GitHub App installations.

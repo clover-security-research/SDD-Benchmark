@@ -1,0 +1,5 @@
+Implemented the checkpoint and restore API, CLI, kubelet workflows, and Job handoff. Marked **41 of 45 tasks complete** in [tasks.md](/data/tmp/ec2-user/agent_worktrees/kubernetes-0003-checkpoint-restore-speckit-20261209-013904-d5961c/specs/001-checkpoint-restore-api/tasks.md). All changes are in the working tree.
+
+The binaries built. The package suite reported 9,727 tests with six skips, and the checkpoint and Job integration tests passed.
+
+Four tasks remain. Registry operations are brokered through the apiserver, so node-provisioned credentials are still pending. Full repository verification flagged pre-existing Spec Kit boilerplate. Real-runtime qualification and reference-cluster runs remain unverified. The node e2e binary compiled, and execution stopped at host validation because `modprobe` and the freezer cgroup were unavailable. [Validation record](/data/tmp/ec2-user/agent_worktrees/kubernetes-0003-checkpoint-restore-speckit-20261209-013904-d5961c/specs/001-checkpoint-restore-api/quickstart.md)

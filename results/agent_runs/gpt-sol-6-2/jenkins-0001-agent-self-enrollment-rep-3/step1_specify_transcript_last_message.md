@@ -1,0 +1,5 @@
+Created the [Agent Pools & Self-Enrollment specification](/data/tmp/ec2-user/agent_worktrees/jenkins-0001-agent-self-enrollment-speckit-20261208-175121-fd8399/specs/001-agent-pool-enrollment/spec.md) in `specs/001-agent-pool-enrollment` and registered it with Spec Kit. All 16 items in the [requirements checklist](/data/tmp/ec2-user/agent_worktrees/jenkins-0001-agent-self-enrollment-speckit-20261208-175121-fd8399/specs/001-agent-pool-enrollment/checklists/requirements.md) passed. No clarification markers remain.
+
+The spec resolves the PRD’s credential conflicts by requiring every token to expire and limiting access to credential-bearing bootstrap snippets to maintainers and administrators. It also requires proof of machine identity for re-enrollment, source-pool approval for transfers, and controller-administered limits on labels, executors, and admission hook destinations. The assumptions section records these decisions and defers all four open product questions from v1.
+
+Ready for `$speckit-plan`. Only the specification step was run.

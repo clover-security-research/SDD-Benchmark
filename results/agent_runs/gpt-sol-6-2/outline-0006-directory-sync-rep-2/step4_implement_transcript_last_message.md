@@ -1,0 +1,5 @@
+Implemented SCIM 2.0 Directory Sync, including delegated settings, user and group provisioning, cross-workspace offboarding, welcome sign-in, and searchable diagnostic exports. Changes are in the working tree.
+
+Completed T001–T038. Fresh PostgreSQL migrations, server and client builds, type checking, lint, formatting, and 52 targeted tests passed. A two-process smoke test verified SMTP delivery and revocation of existing web, notification, and collaboration sessions. [Validation results](/data/tmp/ec2-user/agent_worktrees/outline-0006-directory-sync-speckit-20261209-064711-77a01e/specs/001-scim-directory-sync/quickstart.md#implementation-validation)
+
+T039 remains open. Live validation with Okta, Entra ID, JumpCloud, and OneLogin requires provider test tenants and a reachable HTTPS instance. Local protocol fixtures passed for all four presets. [Task checklist](/data/tmp/ec2-user/agent_worktrees/outline-0006-directory-sync-speckit-20261209-064711-77a01e/specs/001-scim-directory-sync/tasks.md:94)

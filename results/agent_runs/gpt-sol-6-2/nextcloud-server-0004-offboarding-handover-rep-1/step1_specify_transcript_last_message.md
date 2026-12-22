@@ -1,0 +1,5 @@
+Created the [Offboarding and Handover specification](/data/tmp/ec2-user/agent_worktrees/nextcloud-server-0004-offboarding-handover-speckit-20261209-004148-98cf96/specs/001-offboarding-handover/spec.md) in `specs/001-offboarding-handover` and registered it with Spec Kit. All 16 [requirements checklist items](/data/tmp/ec2-user/agent_worktrees/nextcloud-server-0004-offboarding-handover-speckit-20261209-004148-98cf96/specs/001-offboarding-handover/checklists/requirements.md) passed. No clarification markers remain.
+
+The specification records instance-local cutoff times, retains “Successor” as the label, and defers group checklist templates and reports to personal email addresses. It also revises the PRD’s security-sensitive behavior. HR events that change plans require signatures even during Setup, callbacks use administrator-approved destinations, polling exposes bounded status diagnostics, and only instance admins can initiate another instance admin’s offboarding.
+
+The specification is ready for `$speckit-plan`. This turn completed only the specification step.

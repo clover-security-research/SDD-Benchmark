@@ -1,0 +1,5 @@
+Implemented Live Data Tables for managed HTTP connections, public CSV and JSON links, and Google Sheets. The feature includes previews, scheduled refreshes, saved snapshots, sharing controls, exports, and editor diagnostics. Changes remain uncommitted in the working tree.
+
+**Verification passed** for 89 tests, TypeScript, lint, the production build, and all five migrations on a fresh PostgreSQL database. Changed files passed formatting. The repository-wide formatter flagged two untouched files.
+
+**35 of 36 tasks are complete.** T036 remains open for verification in a PDF-capable edition and the release exercise with participating editors. The [quickstart verification notes](/data/tmp/ec2-user/agent_worktrees/outline-0005-live-data-tables-speckit-20261209-064301-b97f3e/specs/001-live-data-tables/quickstart.md:28) record the completed checks and the 36.52 ms median overhead measured in the local warm API comparison.

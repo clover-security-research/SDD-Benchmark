@@ -1,0 +1,5 @@
+Created the [Compliance Export & eDiscovery specification](/data/tmp/ec2-user/agent_worktrees/zulip-0001-compliance-export-ediscovery-speckit-20261130-013305-801b3d/specs/001-compliance-export-ediscovery/spec.md) in `specs/001-compliance-export-ediscovery`. All 16 [quality checks](/data/tmp/ec2-user/agent_worktrees/zulip-0001-compliance-export-ediscovery-speckit-20261130-013305-801b3d/specs/001-compliance-export-ediscovery/checklists/requirements.md) passed, and no clarification markers remain.
+
+The spec records that holds stay confidential after release, held evidence survives custodian account deletion, and export scope selects custodian-authored messages. It also narrows the PRD’s token-listing exclusion to routine polling in the default action view. Authorized reviewers can still inspect active tokens and trace consequential actions. Customer-managed delivery endpoints require verified authorization.
+
+The feature directory is registered with Spec Kit and ready for `$speckit-plan`.

@@ -1,0 +1,26 @@
+# Service Desk data model
+
+| Entity | Fields and relationships | Integrity and access |
+|---|---|---|
+| Desk | Repository ID, enabled flag, display name derived from desk repository, acknowledgement template, form and remote-image toggles, excluded forwarding aliases | One per repository. Teams use repository unit grants. Admin-only settings and audit. Remote images default on. |
+| Desk route | Normalized recipient token, desk ID and current or historical status | Exact lookup of plain routes and complete request routes, with ambiguity rejected across both shapes. Stable desk identity survives renames. |
+| Owner bot | Owner ID and bot user ID | One stable bot per owner, usable only by scoped service operations. No interactive sign-in or externally usable credentials. |
+| Request | Issue ID, desk ID, source, reporter participant ID, waiting flag, last activity, first public agent reply timestamp | One request per issue. Create issue, marker and reporter together. Issue owns title, status, labels, projects, milestones and assignees. Apply request visibility even after a desk is disabled. |
+| Participant | Request ID, normalized address, claimed name, reporter or CC role, origin, verified account ID if known, verification and delivery status | Unique request plus address. Exactly one reporter. Exclude desk routes, instance sender and configured aliases from delivery. Portal access requires proof of the exact participant address or an active verified account address. |
+| Request message | Issue body or comment ID, request ID, source, claimed author, verified actor if available, public or internal visibility | Initial body is customer-visible. Internal notes and engineering event notes are agent-only. Preserve visibility on edits, indexing and event conversion. |
+| Attachment | Existing attachment UUID and storage key, issue or comment ownership, upload state | Authorization follows parent visibility. Bind uploads to the initiating principal and request, verify ownership before linking, and restrict unbound uploads to the uploader. |
+| Inbound receipt | Desk ID, canonical Message-ID when present, resulting request or comment ID | Unique desk plus supplied Message-ID. Write atomically with acceptance. Use mailbox UID and UIDVALIDITY for retry tracking when Message-ID is absent. |
+| Outbound message | Unique Message-ID, desk/request, recipient, public message reference, event, delivery state | Persist before send. Same-desk references resolve to a committed request. Stable Message-ID on retry. Outbound contents and quoting use the customer projection. |
+| Pending work | Stable event key, owning desk/request, resource reference, kind, claim and result state | Record mail, command or remote-image intent alongside its source mutation. Enqueue committed work and retry pending records. Keep image bytes in attachment storage. |
+| Sign-in link | Token digest, normalized address, issued/expiry timestamp, consumed timestamp | Unique digest, seven-day configurable lifetime, atomic single use. Link reveals no request data before redemption. |
+| Portal session | Session ID in existing session store, verified address and expiry | Rotate session on redemption. Scope to customer actions, enforce CSRF for writes and check participation on each request access. |
+| Escalation | Source issue ID, target issue ID, initiating agent, approval record, creation time | Unique source issue, stable target identity. One target per request. Read linked title/state only after authorizing the source view. Event mirror deduplicates by target event ID or comment ID. |
+| Desk audit and metrics | Actor, desk, event/time, settings change or request transition | Record enable/disable, agent grants and form toggles. Count creations by source and completed escalations. Count only closed-to-open customer transitions. Compute median creation-to-first-public-agent-reply from completed samples. |
+
+## Lifecycle
+
+- New requests are open. A permitted agent sets or clears waiting on customer. A participant reply clears waiting and reopens a closed request in the same transaction as the comment. Engineering changes leave request state independent.
+- Save an agent comment before applying its eligible commands. Track outcomes by comment and command position so processing can resume without duplicating side effects. Errors are visible to agents.
+- Escalation creation and linkage share a database transaction where the issue service supports it. Defer notifications and indexing until commit. If creation fails, preserve the request and report the error. A linked issue can close or reopen repeatedly. A deleted or unavailable target is shown as unavailable to agents.
+- Desk disable stops new intake and closes public form entry. Existing records and their authorized follow-up remain accessible. The default-off setting disables new feature entry without exposing retained data.
+- Database migrations add explicit indexes for queue order, participant address and threading lookups. Any denormalized visibility markers default to ordinary behavior for existing issues and comments. Delete or archive related desk records through existing repository and issue lifecycle services.

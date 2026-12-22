@@ -1,0 +1,3 @@
+Created the [Email-In Channel Posting specification](specs/001-email-in-channel-posting/spec.md) in `specs/001-email-in-channel-posting`. All 16 [quality checklist items](specs/001-email-in-channel-posting/checklists/requirements.md) passed. The spec has no unresolved clarification markers and is ready for `$speckit-plan`.
+
+The spec records seven-day raw mail retention and realm-scoped account matching. It also records where it narrows the PRD: posting requires verified sender identity, remote images require approved and isolated sources, failure notices omit the original message, and catch-all routing applies only to eligible mail within one realm. Email replies cover channel messages that generate an email notification.

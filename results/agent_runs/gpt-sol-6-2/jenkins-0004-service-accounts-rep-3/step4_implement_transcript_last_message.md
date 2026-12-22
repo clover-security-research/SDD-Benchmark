@@ -1,0 +1,3 @@
+Implemented folder-scoped service accounts with static tokens, GitHub and GitLab OIDC exchange, live authorization for HTTP and CLI, build attribution, diagnostics, and JCasC support. The Jenkins WAR built successfully, and 10 integration tests and 2 unit tests passed. Changes are in the working tree.
+
+**28 of 29 tasks are complete.** T029 remains open in [tasks.md](/data/tmp/ec2-user/agent_worktrees/jenkins-0004-service-accounts-speckit-20261209-022519-68595c/specs/001-service-account-access/tasks.md). The final load run completed all 256 concurrent exchanges and 4,000 API requests within their one-minute limits. Warm exchange p95 was **588 ms**, above the **150 ms** target.

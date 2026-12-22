@@ -1,0 +1,23 @@
+# Data Model: Gitea Apps
+
+| Entity | Fields and relationships | Invariants |
+| --- | --- | --- |
+| App | ID, owner account ID, bot user ID, OAuth client ID, name, slug, homepage, description, logo storage reference, webhook ID, install callback, OAuth redirects, visibility, requested permissions/events, revision, site suspension generation, timestamps | Canonical unique slug, owner quota checked with registration, distinct bot and OAuth client. Owner is a personal or organization account |
+| Bot and retired app identity | Bot user ID, reserved slug, app ID and display label, retirement timestamp | One bot per app. Reserved name is stable. Deleted app retains minimal attribution and removes credentials, config and grants |
+| Signing key | App ID, fingerprint, public key, creation and deletion timestamps | At most two active keys. Ordinary private key material exists only for initial disclosure |
+| Installation | ID, app ID, account ID, selection mode, approved permissions/events, approval revision, suspension generation and timestamps | Unique active app/account pair, account-owned repositories only. Current requested and approved values bound new access |
+| Selected repository grant | Installation ID, repository ID, grant version | Stable across rename. Remove or transfer out invalidates token coverage for that ID. All-repository coverage is computed from current ownership |
+| Installation token | Digest, installation ID, app and installation generations, issuance/expiry/revocation, permission snapshot, all-repositories-at-issue flag | One installation. Maximum one hour. Per-token repository snapshot stores IDs and coverage versions. Removal can invalidate those rows without revoking unrelated repositories |
+| Delegated authorization and credential | OAuth grant keyed by app client and user, consent state, credential provenance and issue time, refresh expiry, app revocation generation | Scope resolved from current user and installation at use time. Account installation restoration/recreation checks the credential issuance time against the latest access boundary |
+| Attribution | App ID and persisted label reference on supported records, or repository ID and commit SHA for API-created commits | Author remains user for delegated operations and bot for installation operations |
+| Check run | Repository ID, commit SHA, app ID, name, status, nullable conclusion, optional summary/details URL, start/completion timestamps | App owns updates. Run transitions queued → in progress → completed, allowing direct completion. Completed runs require a conclusion. Required-check evaluation identifies the producer |
+| Manifest preview and conversion | Owner/session binding, validated manifest, staged logo, expiry. Conversion record has code digest, app ID, encrypted secret bundle, expiry and consumed state | Confirmation commits once. Only one successful redemption within ten minutes. Purge secret bundle on redemption or expiry |
+| Delivery | Existing webhook task plus app, installation, account, event family, optional repository, lifecycle class and event-time snapshot for deletions | Ordinary sends and replay require current eligibility. Lifecycle entries can reference a removed installation |
+| Audit and reporting | Actor, action, target IDs, changed field names, timestamp, issuance scope summary. Aggregate app/installation counts and delivery attempt outcomes | Secret values excluded. Design-partner confirmations link a baseline machine user to its replacement installation in the rollout report |
+
+## State transitions and persistence
+
+- Installation creation begins active. Suspension advances the generation and blocks issuance, access and ordinary delivery. Restore reopens access for newly issued credentials. Uninstall removes the grant and records the lifecycle event. Site suspension applies across installations and preserves individual suspension state on restore.
+- Permission values are ordered none, read, write. Metadata is always read. Members permit none or read. Permission and event expansions remain pending until approval. Repository and package checks use live account ownership and any package repository association.
+- Use `db.WithTx` for coupled state, uniqueness constraints for identities and conditional updates for single use or concurrent changes. Index owner and slug, app/account pair, token digest, repository coverage, app delivery state and expiry cleanup. Use durable delivery rows and audit records within their corresponding state transitions where supported by the existing services.
+- Coordinate logo storage with database visibility. Persist the new image before referencing it, clean failed uploads, and remove superseded images after commit.

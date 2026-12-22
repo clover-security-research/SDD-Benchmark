@@ -1,0 +1,5 @@
+Created the [Moderation Appeals specification](/data/tmp/ec2-user/agent_worktrees/discourse-0004-moderation-appeals-speckit-20261208-235451-cb4a64/specs/001-moderation-appeals/spec.md) in `specs/001-moderation-appeals` and recorded the directory in `.specify/feature.json`. All 16 items in the [requirements checklist](/data/tmp/ec2-user/agent_worktrees/discourse-0004-moderation-appeals-speckit-20261208-235451-cb4a64/specs/001-moderation-appeals/checklists/requirements.md) passed. No clarification markers remain.
+
+The spec makes eligible historical decisions appealable at launch, requires a private invitation for representative access, and excludes staff identities and notes from party downloads. It also records the defaults for the PRD’s four open questions: all reporting years, browser locale for guests, no reviewer extensions in v1, and admin-configured Article 21 links.
+
+Ready for `$speckit-plan`.

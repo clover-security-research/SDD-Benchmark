@@ -1,0 +1,5 @@
+Implemented the default-off Support Desk plugin and completed **41 of 42 tasks**. The changes are in the working tree. No commits or pushes were made. [Task list](/data/tmp/ec2-user/agent_worktrees/discourse-0001-support-desk-speckit-20261208-154517-fe25be/specs/001-support-desk/tasks.md)
+
+Migrations, the frontend build, lint, 32 feature specs, 751 core regression specs, and 2 QUnit tests passed. The local workload served 5,200 portal requests while delivering 1,400 solved notices to a test mail sink. Portal p95 was **127.72 ms for HTML** and **74.45 ms for JSON**, with zero internal notes exposed. Participant removal revoked ticket and attachment access on the existing session. [Validation results](/data/tmp/ec2-user/agent_worktrees/discourse-0001-support-desk-speckit-20261208-154517-fe25be/specs/001-support-desk/quickstart.md)
+
+**T042 remains open.** Hosted entitlement, live private egress, rollout coordination, and production measurements require access to hosted systems and customer sites that this workspace lacks.

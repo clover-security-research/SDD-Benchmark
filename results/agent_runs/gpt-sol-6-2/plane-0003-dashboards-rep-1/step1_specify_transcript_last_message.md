@@ -1,0 +1,5 @@
+Created the [Custom Workspace Dashboards specification](/data/tmp/ec2-user/agent_worktrees/plane-0009-dashboards-speckit-20261208-144730-69ca26/specs/001-custom-workspace-dashboards/spec.md) in `specs/001-custom-workspace-dashboards`. All 16 [specification quality checks](/data/tmp/ec2-user/agent_worktrees/plane-0009-dashboards-speckit-20261208-144730-69ca26/specs/001-custom-workspace-dashboards/checklists/requirements.md) passed, and no clarification markers remain.
+
+The spec records the v1 decisions to defer presentation playlists and the template gallery, use light-theme digest images, and retain the 24-widget cap across plans. It also defines limited guest ownership for private copies, scopes external credentials to approved sources, and makes public downloads aggregate-only. Rotating a public link revokes existing embeds.
+
+The feature directory is registered in `.specify/feature.json` and ready for `$speckit-plan`.

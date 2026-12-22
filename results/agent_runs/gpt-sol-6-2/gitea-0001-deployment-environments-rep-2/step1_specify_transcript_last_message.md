@@ -1,0 +1,5 @@
+Created the [Deployment Environments & Approval Gates specification](/data/tmp/ec2-user/agent_worktrees/gitea-0003-deployment-environments-speckit-20261127-103203-c57c87/specs/001-deployment-environments/spec.md) in `specs/001-deployment-environments`. All 16 items in the [requirements checklist](/data/tmp/ec2-user/agent_worktrees/gitea-0003-deployment-environments-speckit-20261127-103203-c57c87/specs/001-deployment-environments/checklists/requirements.md) passed, and no clarification markers remain.
+
+The spec records write-only secret values, current reviewer eligibility for quorum, and job-specific approvals that can carry forward only to an unchanged retry. It defers external gates, shared environments, full deployment history, and break-glass to 1.29. External decisions require authentication and must comply with instance outbound policy.
+
+The specification is ready for `$speckit-plan`.

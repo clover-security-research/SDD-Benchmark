@@ -1,0 +1,5 @@
+Created the [Live Data Tables specification](/data/tmp/ec2-user/agent_worktrees/outline-0005-live-data-tables-speckit-20261209-064301-b97f3e/specs/001-live-data-tables/spec.md) in `specs/001-live-data-tables`. All 16 [quality checks](/data/tmp/ec2-user/agent_worktrees/outline-0005-live-data-tables-speckit-20261209-064301-b97f3e/specs/001-live-data-tables/checklists/requirements.md) passed, and the spec is ready for `$speckit-plan`.
+
+The spec resolves the four PRD questions with a 5,000-row cap for Sheets, update timestamps on public shares, CSV downloads limited to visible columns, and `/data` as the insertion command.
+
+It also records decisions for conflicting requirements. Google credential use ends immediately on offboarding, with up to 30 days of access to eligible saved rows. Inspector output redacts sensitive values, internal requests require approved destinations, and personalized results stay scoped to the signed-in reader.

@@ -1,0 +1,3 @@
+Created the [Directory Sync specification](specs/001-scim-directory-sync/spec.md) in `specs/001-scim-directory-sync`. All 16 items in the [requirements checklist](specs/001-scim-directory-sync/checklists/requirements.md) passed. The specification is ready for planning, and all open questions are resolved in its Assumptions section.
+
+The specification makes four security-related changes to the draft PRD. It requires access revocation within 60 seconds, mutual admin approval for cross-workspace sync, credential redaction in diagnostic logs and single-use welcome links with replacements available. It also retains group assignments during suspension, limits provider badges to member administration, rejects oversized group names and keeps Member as the initial default role.

@@ -1,0 +1,5 @@
+Implemented Session Packs and left the changes in the working tree. The feature covers catalog publishing, Stripe Connect checkout, shared balances, web and embed booking, cancellations and reschedules, holder management, reminders, and reporting.
+
+Verified with a fresh PostgreSQL migration, 16 integration tests, 27 unit and regression tests, and a passing `yarn type-check:ci --force`. The Playwright journey confirmed that web and embed bookings each consumed one session and that archiving removed the public sales page.
+
+[40 of 44 tasks are complete](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0005-session-packs-speckit-20261209-060347-541367/specs/001-sell-session-packs/tasks.md). The four open tasks require provider sandbox qualification or beta usability results. Alby, BTCPay Server, HitPay, and PayPal remain unavailable for pack checkout, and the beta flag defaults off.

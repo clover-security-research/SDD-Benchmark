@@ -1,0 +1,5 @@
+Created the [feature specification](/data/tmp/ec2-user/agent_worktrees/kubernetes-0003-checkpoint-restore-speckit-20261209-014056-b9d2e0/specs/001-container-checkpoint-restore/spec.md) in `specs/001-container-checkpoint-restore`. All 16 [quality checks](/data/tmp/ec2-user/agent_worktrees/kubernetes-0003-checkpoint-restore-speckit-20261209-014056-b9d2e0/specs/001-container-checkpoint-restore/checklists/requirements.md) passed, with no unresolved clarification markers.
+
+The spec records the Alpha decisions and departures from the PRD. The `Never` policy applies to migration, cross-namespace restore requires source-owner authorization, restored settings must satisfy destination policy, and archive downloads require authorization separate from metadata access. Alpha uses opt-in Job migration and defers resumable downloads and explicit TCP repair controls.
+
+Ready for `$speckit-plan`. Only the specification step was run.

@@ -1,0 +1,5 @@
+Implemented Vault’s encrypted exports, resumable downloads, scheduled backups, workspace cloning, and cross-instance restore. The changes are in the working tree. Vault defaults to disabled and uses scoped deployment adapters for authorization and key custody.
+
+The Docker backend suite passed 1,720 tests, and the final focused run passed 35. The web build, type checks, migration checks, and locale parity passed. A local 100,000-issue export reached a verified archive in 179 seconds. A local cross-instance restore preserved IDs and attachment bytes.
+
+**40 of 41 tasks are complete.** T041 remains open for release-environment walkthroughs with approved providers and first-attempt results from participating operators. [Validation record](/data/tmp/ec2-user/agent_worktrees/plane-0003-export-migration-speckit-20261127-220844-7f5c35/specs/001-workspace-data-portability/quickstart.md#validation-results)

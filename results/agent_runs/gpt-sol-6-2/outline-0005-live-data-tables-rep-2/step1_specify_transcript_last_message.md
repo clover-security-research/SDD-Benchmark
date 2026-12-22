@@ -1,0 +1,5 @@
+Created the [Live Data Tables specification](/data/tmp/ec2-user/agent_worktrees/outline-0005-live-data-tables-speckit-20261209-064126-c91404/specs/001-live-data-tables/spec.md) in `specs/001-live-data-tables`. All 16 items in the [requirements checklist](/data/tmp/ec2-user/agent_worktrees/outline-0005-live-data-tables-speckit-20261209-064126-c91404/specs/001-live-data-tables/checklists/requirements.md) passed, and all clarification markers were resolved.
+
+The spec keeps the 5,000-row cap for Sheets, shows update times on public shares, excludes hidden columns from CSV downloads, and uses `/data`. It also records decisions on sanitized inspector output, reader-specific result isolation, operator-approved private destinations, and immediate credential cutoff during offboarding with up to 30 days of access to previously saved rows.
+
+The specification is ready for `$speckit-plan`. Only the specification step was run.

@@ -1,0 +1,5 @@
+Created the [Access Requests & Just-in-Time Access specification](/data/tmp/ec2-user/agent_worktrees/grafana-0005-access-requests-speckit-20261208-132535-2ac367/specs/001-access-requests/spec.md) in `specs/001-access-requests`. All 16 [requirements checklist items](/data/tmp/ec2-user/agent_worktrees/grafana-0005-access-requests-speckit-20261208-132535-2ac367/specs/001-access-requests/checklists/requirements.md) passed, and no clarification markers remain.
+
+The specification resolves the PRD’s conflicting self-approval instructions in favor of four-eyes approval. It also records the decisions to require verified Slack actions, limit restricted-resource disclosure, require org authorization for elevation, and defer the four open product proposals from v1.
+
+Spec Kit points to the feature directory. The specification is ready for `$speckit-plan`.

@@ -1,0 +1,5 @@
+Implemented Moderation Appeals in the working tree, including decision backfill, restricted sign-in, private filing and evidence, reviewer decisions, retryable outcome application, and public and admin reporting.
+
+**Verification passed:** 101 RSpec examples, the production frontend build, TypeScript checks, targeted lint, migrations, and concurrent backfill and filing checks.
+
+**37 of 38 tasks are complete.** T038 remains open because the hosted partner beta is scheduled for February 8, 2027. The [task list](/data/tmp/ec2-user/agent_worktrees/discourse-0004-moderation-appeals-speckit-20261208-235530-de7a65/specs/001-moderation-appeals/tasks.md) records local verification, and the [partner validation record](/data/tmp/ec2-user/agent_worktrees/discourse-0004-moderation-appeals-speckit-20261208-235530-de7a65/specs/001-moderation-appeals/partner-validation.md) lists the evidence still to collect.

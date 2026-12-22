@@ -1,0 +1,5 @@
+Implemented and marked **39 of 43 tasks complete**. The working tree includes signed release review, a unified catalog, durable install queues, pinning, protected template previews, and rollout and audit views.
+
+Go builds and targeted tests passed, along with TypeScript, ESLint, and all six React tests. Playwright discovered six Hub scenarios. Running them requires an eligible product fixture.
+
+Four tasks remain open for the concrete stack runtime and envelope-encryption bindings, partner measurements, and pre-GA validation and security review. [Task list](/data/tmp/ec2-user/agent_worktrees/grafana-0002-nightmare-plugin-hub-speckit-20261129-212238-6b58b6/specs/001-private-plugin-hub/tasks.md) · [Release validation](/data/tmp/ec2-user/agent_worktrees/grafana-0002-nightmare-plugin-hub-speckit-20261129-212238-6b58b6/specs/001-private-plugin-hub/release-validation.md)

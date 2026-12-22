@@ -1,0 +1,5 @@
+Created the [feature specification](specs/001-service-account-access/spec.md) in `specs/001-service-account-access`. All 16 items in the [requirements checklist](specs/001-service-account-access/checklists/requirements.md) passed, and no clarification markers remain. The spec is ready for `$speckit-plan`.
+
+The spec records three security-sensitive decisions that depart from the PRD. Shared-folder grants require permission on the target folder, exchanged credentials can only be reused for equivalent pipeline identities and authority, and exchange history retains diagnostic claims without storing reusable ID tokens. It also resolves the release choices in favor of last-used display, GitHub Actions and GitLab CI support, the “service account” name, and keeping legacy users active after import.
+
+Only the specification step was run.

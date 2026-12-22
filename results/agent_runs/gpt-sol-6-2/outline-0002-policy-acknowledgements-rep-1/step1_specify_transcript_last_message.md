@@ -1,0 +1,3 @@
+Created the [Policy Acknowledgements specification](specs/001-policy-acknowledgements/spec.md) in `specs/001-policy-acknowledgements`. The [quality checklist](specs/001-policy-acknowledgements/checklists/requirements.md) passed all 16 checks, and no clarification markers remain. The spec is ready for `$speckit-plan`.
+
+I resolved three PRD conflicts in favor of reliable audit evidence: withdrawal preserves existing responses, exports include the exact policy versions people acknowledged, and signed-out email confirmation requires a deliberate action so automated link previews cannot record an attestation. The spec records these decisions and the remaining assumptions.

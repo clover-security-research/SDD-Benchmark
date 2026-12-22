@@ -1,0 +1,5 @@
+Created the [Directory Sync specification](/data/tmp/ec2-user/agent_worktrees/outline-0006-directory-sync-speckit-20261209-065135-364496/specs/001-scim-directory-sync/spec.md) in `specs/001-scim-directory-sync`. All 16 items in the [quality checklist](/data/tmp/ec2-user/agent_worktrees/outline-0006-directory-sync-speckit-20261209-065135-364496/specs/001-scim-directory-sync/checklists/requirements.md) passed. The spec has no unresolved clarification markers and is ready for `$speckit-plan`.
+
+The spec resolves three consequential PRD conflicts. Offboarding revokes all access within 60 seconds, with 14 days for admins to transfer eligible integrations. Cross-workspace sync requires approval from both workspace admins. Diagnostic logs preserve provider details with secrets redacted.
+
+It also records decisions to retain directory memberships during suspension, limit the “Managed by” badge to management settings, reject group names over 255 characters, and keep Member as the default role on every eligible plan.

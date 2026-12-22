@@ -1,0 +1,510 @@
+diff --git a/app/jobs/scheduled/purge_embedded_conversation_signing_keys.rb b/app/jobs/scheduled/purge_embedded_conversation_signing_keys.rb
+new file mode 100644
+index 00000000000..ff127f56de8
+--- /dev/null
++++ b/app/jobs/scheduled/purge_embedded_conversation_signing_keys.rb
+@@ -0,0 +1,11 @@
++# frozen_string_literal: true
++
++module Jobs
++  class PurgeEmbeddedConversationSigningKeys < ::Jobs::Scheduled
++    every 10.minutes
++
++    def execute(args)
++      EmbeddedConversationSigningKey.purge_expired!
++    end
++  end
++end
+diff --git a/app/models/embeddable_host.rb b/app/models/embeddable_host.rb
+index fb6ab545344..d88361347ed 100644
+--- a/app/models/embeddable_host.rb
++++ b/app/models/embeddable_host.rb
+@@ -32,6 +32,10 @@ class EmbeddableHost < ActiveRecord::Base
+   end
+ 
+   def self.record_for_url(uri)
++    records_for_url(uri).first
++  end
++
++  def self.records_for_url(uri)
+     if uri.is_a?(String)
+       uri =
+         begin
+@@ -40,28 +44,26 @@ class EmbeddableHost < ActiveRecord::Base
+         end
+     end
+ 
+-    return false if uri.blank?
++    return [] if uri.blank?
+ 
+-    host = uri.host
+-    return false if host.blank?
++    host = uri.host&.downcase
++    return [] if host.blank?
+ 
+     host << ":#{uri.port}" if uri.port.present? && uri.port != 80 && uri.port != 443
+ 
+-    path = uri.path
++    path = uri.path.dup
+     path << "?" << uri.query if uri.query.present?
+ 
+-    where("lower(host) = ?", host).each do |eh|
+-      return eh if eh.allowed_paths.blank?
++    where("lower(host) = ?", host).order(:id).select do |eh|
++      next true if eh.allowed_paths.blank?
+ 
+       begin
+         path_regexp = Regexp.new(eh.allowed_paths)
+-        return eh if path_regexp.match(path) || path_regexp.match(UrlHelper.unencode(path))
++        path_regexp.match?(path) || path_regexp.match?(UrlHelper.unencode(path))
+       rescue RegexpError
+-        next
++        false
+       end
+     end
+-
+-    nil
+   end
+ 
+   def self.url_allowed?(url)
+diff --git a/app/models/embedded_conversation_reader_link.rb b/app/models/embedded_conversation_reader_link.rb
+new file mode 100644
+index 00000000000..c848edf9c1f
+--- /dev/null
++++ b/app/models/embedded_conversation_reader_link.rb
+@@ -0,0 +1,8 @@
++# frozen_string_literal: true
++
++class EmbeddedConversationReaderLink < ActiveRecord::Base
++  belongs_to :embeddable_host
++  belongs_to :user, optional: true
++
++  validates :reader_id, presence: true, length: { maximum: 255 }
++end
+diff --git a/app/models/embedded_conversation_signing_key.rb b/app/models/embedded_conversation_signing_key.rb
+new file mode 100644
+index 00000000000..659faaef059
+--- /dev/null
++++ b/app/models/embedded_conversation_signing_key.rb
+@@ -0,0 +1,37 @@
++# frozen_string_literal: true
++
++class EmbeddedConversationSigningKey < ActiveRecord::Base
++  belongs_to :embeddable_host
++
++  scope :usable, -> { where("expires_at IS NULL OR expires_at > ?", Time.current) }
++
++  def self.rotate!(host)
++    host.with_lock do
++      keys = where(embeddable_host: host)
++      keys.where.not(expires_at: nil).delete_all
++      keys.where(expires_at: nil).update_all(expires_at: 1.hour.from_now)
++
++      secret = SecureRandom.urlsafe_base64(32)
++      kid = SecureRandom.uuid
++      keys.create!(kid:, encrypted_secret: encryptor.encrypt_and_sign(secret, purpose: kid))
++      { kid:, secret: }
++    end
++  end
++
++  def self.purge_expired!
++    where(expires_at: ..Time.current).delete_all
++  end
++
++  def self.encryptor
++    cipher = "aes-256-gcm"
++    key = Rails.application.key_generator.generate_key(
++      "embedded conversation signing keys",
++      ActiveSupport::MessageEncryptor.key_len(cipher),
++    )
++    ActiveSupport::MessageEncryptor.new(key, cipher:)
++  end
++
++  def secret
++    self.class.encryptor.decrypt_and_verify(encrypted_secret, purpose: kid)
++  end
++end
+diff --git a/app/models/topic_embed.rb b/app/models/topic_embed.rb
+index e56de2fa630..8ae3680139a 100644
+--- a/app/models/topic_embed.rb
++++ b/app/models/topic_embed.rb
+@@ -6,6 +6,7 @@ class TopicEmbed < ActiveRecord::Base
+   EMBED_CONTENT_CACHE_MAX_LENGTH = 32_000
+ 
+   belongs_to :topic
++  belongs_to :embeddable_host, optional: true
+   belongs_to :post
+   has_many :topic_embed_aliases, dependent: :delete_all
+   validates :embed_url, presence: true
+@@ -343,12 +344,10 @@ class TopicEmbed < ActiveRecord::Base
+       alias_attributes = TopicEmbedAlias.key_attributes(url)
+ 
+       if topic_embed && alias_attributes[:url_key] != embed_url_key(topic_embed.embed_url)
+-        TopicEmbedAlias.upsert(
+-          alias_attributes.merge(topic_embed_id: topic_embed.id),
+-          unique_by: :url_hash,
+-        )
++        TopicEmbedAlias.register!(topic_embed, alias_attributes)
+       end
+ 
++      conversation_for_url(url) if topic_embed
+       post
+     end
+   end
+@@ -399,6 +398,27 @@ class TopicEmbed < ActiveRecord::Base
+       )
+   end
+ 
++  def self.conversation_for_url(url)
++    return unless SiteSetting.embed_conversations_enabled
++
++    article = topic_embed_by_url(url)
++    return unless article
++
++    article.with_lock do
++      unless article.host_ownership_reserved?
++        urls = [article.embed_url, *article.topic_embed_aliases.pluck(:url_key)]
++        hosts = urls.map { |key| EmbeddableHost.records_for_url("https://#{embed_url_key(key)}") }
++        candidate = hosts.first.sole if hosts.all?(&:one?)
++        if candidate && hosts.all? { |matches| matches.first.id == candidate.id }
++          article.update!(embeddable_host: candidate, host_ownership_reserved: true)
++        end
++      end
++
++      host = article.embeddable_host
++      article if host && EmbeddableHost.records_for_url(url).any? { |match| match.id == host.id }
++    end
++  end
++
+   def self.with_embed_urls(urls)
+     variants =
+       urls.flat_map do |url|
+diff --git a/app/models/topic_embed_alias.rb b/app/models/topic_embed_alias.rb
+index ee92681a994..5b445196a13 100644
+--- a/app/models/topic_embed_alias.rb
++++ b/app/models/topic_embed_alias.rb
+@@ -3,6 +3,17 @@
+ class TopicEmbedAlias < ActiveRecord::Base
+   belongs_to :topic_embed
+ 
++  def self.register!(article, attributes)
++    article.with_lock do
++      if article.host_ownership_reserved?
++        host = article.embeddable_host
++        return unless host && EmbeddableHost.records_for_url("https://#{attributes[:url_key]}") == [host]
++      end
++
++      insert_all([attributes.merge(topic_embed_id: article.id)], unique_by: :url_hash)
++    end
++  end
++
+   def self.key_attributes(url)
+     url_key = TopicEmbed.embed_url_key(url)
+     { url_key:, url_hash: Digest::SHA256.hexdigest(url_key) }
+diff --git a/config/locales/server.en.yml b/config/locales/server.en.yml
+index eb39e027c9f..fe91d5ea137 100644
+--- a/config/locales/server.en.yml
++++ b/config/locales/server.en.yml
+@@ -3116,6 +3116,10 @@ en:
+     embed_support_markdown: "Support Markdown formatting for embedded posts."
+     allowed_embed_selectors: "A comma separated list of CSS elements that are allowed in embeds."
+     allowed_href_schemes: "Schemes allowed in links in addition to http and https."
++    embed_conversations_enabled: "Enable reader accounts, commenting and host management for embedded conversations."
++    embed_reader_credential_lifetime_hours: "Maximum lifetime in hours for a publisher-signed reader credential."
++    embed_conversations_min_trust_level: "Minimum forum trust level required to reply to an embedded conversation."
++    embed_feed_interval_minutes: "Interval in minutes between scheduled publisher feed checks."
+     embed_full_app: "Enable full app mode for embedded comments. When enabled, embedded comments will load the full Discourse application in an iframe, allowing users to interact with topics directly"
+     embed_full_app_signin_flow: "When full app mode is enabled, intercept logged-out actions inside the iframe with a guided flow that opens a top-level sign-in tab that auto-closes on success. Only enable this when the embed is same-site to the host page (e.g. `forum.example.com` on `blog.example.com`) or when {{setting:same_site_cookies}} is set to `None` — otherwise the iframe will not receive the session cookie after sign-in."
+     suppress_third_party_analytics_in_embed: "Skip rendering third-party analytics scripts (Google Tag Manager, Google Analytics, Adobe Analytics) when Discourse is loaded inside a full app embed iframe. Prevents duplicate pageviews and tag firing when the host page already loads the same scripts."
+diff --git a/config/site_settings.yml b/config/site_settings.yml
+index 557ee4568c4..dea295b25c2 100644
+--- a/config/site_settings.yml
++++ b/config/site_settings.yml
+@@ -3724,6 +3724,23 @@ navigation:
+     hidden: true
+ 
+ embedding:
++  embed_conversations_enabled:
++    default: false
++    area: "embedding"
++  embed_reader_credential_lifetime_hours:
++    default: 24
++    min: 1
++    max: 168
++    area: "embedding"
++  embed_conversations_min_trust_level:
++    default: 0
++    min: 0
++    max: 4
++    area: "embedding"
++  embed_feed_interval_minutes:
++    default: 15
++    min: 5
++    area: "embedding"
+   embed_full_app:
+     default: false
+     client: true
+diff --git a/db/migrate/20261209000001_add_embedded_conversation_ownership.rb b/db/migrate/20261209000001_add_embedded_conversation_ownership.rb
+new file mode 100644
+index 00000000000..c933d2c9f59
+--- /dev/null
++++ b/db/migrate/20261209000001_add_embedded_conversation_ownership.rb
+@@ -0,0 +1,11 @@
++# frozen_string_literal: true
++
++class AddEmbeddedConversationOwnership < ActiveRecord::Migration[8.0]
++  def change
++    add_column :embeddable_hosts, :commenting_enabled, :boolean, default: false, null: false
++    add_column :topic_embeds, :embeddable_host_id, :integer
++    add_column :topic_embeds, :host_ownership_reserved, :boolean, default: false, null: false
++    add_foreign_key :topic_embeds, :embeddable_hosts, validate: false, on_delete: :nullify
++    add_foreign_key :topic_embeds, :topics, validate: false, on_delete: :cascade
++  end
++end
+diff --git a/db/migrate/20261209000002_create_embedded_conversation_signing_keys.rb b/db/migrate/20261209000002_create_embedded_conversation_signing_keys.rb
+new file mode 100644
+index 00000000000..a6101903e08
+--- /dev/null
++++ b/db/migrate/20261209000002_create_embedded_conversation_signing_keys.rb
+@@ -0,0 +1,19 @@
++# frozen_string_literal: true
++
++class CreateEmbeddedConversationSigningKeys < ActiveRecord::Migration[8.0]
++  def change
++    create_table :embedded_conversation_signing_keys do |t|
++      t.references :embeddable_host, type: :integer, null: false,
++                   foreign_key: { on_delete: :cascade }
++      t.string :kid, null: false
++      t.text :encrypted_secret, null: false
++      t.datetime :created_at, null: false
++      t.datetime :expires_at
++
++      t.index :kid, unique: true
++      t.index :expires_at
++      t.index :embeddable_host_id, unique: true, where: "expires_at IS NULL",
++              name: "idx_embedded_signing_keys_active_host"
++    end
++  end
++end
+diff --git a/db/migrate/20261209000003_create_embedded_conversation_reader_links.rb b/db/migrate/20261209000003_create_embedded_conversation_reader_links.rb
+new file mode 100644
+index 00000000000..813623b32fd
+--- /dev/null
++++ b/db/migrate/20261209000003_create_embedded_conversation_reader_links.rb
+@@ -0,0 +1,20 @@
++# frozen_string_literal: true
++
++class CreateEmbeddedConversationReaderLinks < ActiveRecord::Migration[8.0]
++  def change
++    create_table :embedded_conversation_reader_links do |t|
++      t.references :embeddable_host, type: :integer, null: false,
++                   foreign_key: { on_delete: :cascade }, index: false
++      t.references :user, type: :integer, foreign_key: { on_delete: :nullify }
++      t.string :reader_id, null: false
++      t.string :avatar_source_fingerprint
++      t.datetime :privileged_verified_at
++      t.timestamps
++
++      t.index %i[embeddable_host_id reader_id], unique: true,
++              name: "idx_embedded_reader_links_host_reader"
++      t.index %i[embeddable_host_id user_id], unique: true,
++              name: "idx_embedded_reader_links_host_user"
++    end
++  end
++end
+diff --git a/lib/embedded_conversations/feed_parser.rb b/lib/embedded_conversations/feed_parser.rb
+new file mode 100644
+index 00000000000..f560602d387
+--- /dev/null
++++ b/lib/embedded_conversations/feed_parser.rb
+@@ -0,0 +1,57 @@
++# frozen_string_literal: true
++
++module EmbeddedConversations
++  class FeedParser
++    MAX_BYTES = 5.megabytes
++    MAX_NEW_ARTICLES = 100
++    ATOM_NAMESPACE = "http://www.w3.org/2005/Atom"
++    SITEMAP_NAMESPACE = "http://www.sitemaps.org/schemas/sitemap/0.9"
++
++    class InvalidFeed < StandardError
++    end
++
++    Entry = Struct.new(:url, :marker, keyword_init: true)
++
++    def self.parse(xml, host:)
++      raise InvalidFeed if xml.bytesize > MAX_BYTES
++
++      document = Nokogiri::XML(xml) { |options| options.strict.nonet }
++      raise InvalidFeed if document.internal_subset || document.external_subset
++
++      entries =
++        case [document.root&.name, document.root&.namespace&.href]
++        when ["rss", nil]
++          raise InvalidFeed unless document.root["version"] == "2.0"
++
++          document.xpath("/rss/channel/item").map do |item|
++            Entry.new(url: item.at_xpath("link")&.text, marker: item.at_xpath("pubDate")&.text)
++          end
++        when ["feed", ATOM_NAMESPACE]
++          document.xpath("/a:feed/a:entry", "a" => ATOM_NAMESPACE).map do |item|
++            link = item.at_xpath('a:link[not(@rel) or @rel="alternate"]', "a" => ATOM_NAMESPACE)
++            updated = item.at_xpath("a:updated", "a" => ATOM_NAMESPACE)
++            Entry.new(url: link&.[]("href"), marker: updated&.text)
++          end
++        when ["urlset", SITEMAP_NAMESPACE]
++          document.xpath("/s:urlset/s:url[s:lastmod]", "s" => SITEMAP_NAMESPACE).map do |item|
++            Entry.new(
++              url: item.at_xpath("s:loc", "s" => SITEMAP_NAMESPACE)&.text,
++              marker: item.at_xpath("s:lastmod", "s" => SITEMAP_NAMESPACE)&.text,
++            )
++          end
++        else
++          raise InvalidFeed
++        end
++
++      entries
++        .select do |entry|
++          entry.url = entry.url&.strip
++          entry.url&.match?(%r{\Ahttps?://}i) &&
++            EmbeddableHost.records_for_url(entry.url).any? { |match| match.id == host.id }
++        end
++        .uniq { |entry| TopicEmbed.embed_url_key(entry.url) }
++    rescue Nokogiri::XML::SyntaxError
++      raise InvalidFeed
++    end
++  end
++end
+diff --git a/lib/embedded_conversations/grants.rb b/lib/embedded_conversations/grants.rb
+new file mode 100644
+index 00000000000..25d3a7e9056
+--- /dev/null
++++ b/lib/embedded_conversations/grants.rb
+@@ -0,0 +1,84 @@
++# frozen_string_literal: true
++
++module EmbeddedConversations
++  class Grants
++    CONTINUATION_LIFETIME = 60
++
++    def self.issue(article:, link:, expires_at:)
++      store("session", article, link, expires_at)
++    end
++
++    def self.issue_continuation(token:, article:)
++      session = resolve(token, article:)
++      return unless session && session[:link].user.guardian.can_see?(article.topic)
++
++      deadline = [Time.current.to_i + CONTINUATION_LIFETIME, session[:expires_at]].min
++      store("continuation", article, session[:link], deadline)
++    end
++
++    def self.resolve(token, article:)
++      read("session", token, article:, consume: false)
++    end
++
++    def self.redeem(token)
++      grant = read("continuation", token, article: nil, consume: true)
++      return unless grant && grant[:link].user.guardian.can_see?(grant[:article].topic)
++
++      grant
++    end
++
++    def self.store(kind, article, link, expires_at)
++      return unless article.embeddable_host_id == link.embeddable_host_id && link.user_id
++
++      ttl = expires_at - Time.current.to_i
++      return unless ttl.positive?
++
++      token = SecureRandom.hex(32)
++      data = {
++        article_id: article.id,
++        host_id: link.embeddable_host_id,
++        link_id: link.id,
++        user_id: link.user_id,
++        expires_at:,
++      }
++      Discourse.redis.setex(key(kind, token), ttl, data.to_json)
++      token
++    end
++    private_class_method :store
++
++    def self.read(kind, token, article:, consume:)
++      return unless SiteSetting.embed_conversations_enabled
++      return unless token.is_a?(String) && token.match?(/\A[0-9a-f]{64}\z/)
++
++      redis_key = key(kind, token)
++      value = consume ? Discourse.redis.getdel(redis_key) : Discourse.redis.get(redis_key)
++      return unless value
++
++      data = JSON.parse(value, symbolize_names: true)
++      return if data[:expires_at] <= Time.current.to_i
++
++      article ||= TopicEmbed.find_by(id: data[:article_id])
++      return unless article&.id == data[:article_id]
++      return unless article.embeddable_host_id == data[:host_id]
++      return unless article.embeddable_host && article.topic
++
++      link = EmbeddedConversationReaderLink.find_by(
++        id: data[:link_id],
++        embeddable_host_id: data[:host_id],
++        user_id: data[:user_id],
++      )
++      user = link&.user
++      return unless user&.active? && !user.suspended?
++      return if SiteSetting.must_approve_users && !user.approved?
++      return if user.staff? && link.privileged_verified_at.nil?
++
++      { article:, link:, expires_at: data[:expires_at] }
++    end
++    private_class_method :read
++
++    def self.key(kind, token)
++      "embedded-conversations:#{kind}:#{Digest::SHA256.hexdigest(token)}"
++    end
++    private_class_method :key
++  end
++end
+diff --git a/lib/embedded_conversations/reader_credential.rb b/lib/embedded_conversations/reader_credential.rb
+new file mode 100644
+index 00000000000..66f77de4dbd
+--- /dev/null
++++ b/lib/embedded_conversations/reader_credential.rb
+@@ -0,0 +1,37 @@
++# frozen_string_literal: true
++
++module EmbeddedConversations
++  class ReaderCredential
++    MAX_TOKEN_BYTES = 16_384
++    FUTURE_SKEW = 60
++
++    def self.verify(token, host:, now: Time.current)
++      return unless token.is_a?(String) && token.bytesize <= MAX_TOKEN_BYTES
++
++      _, header = JWT.decode(token, nil, false)
++      return unless header["alg"] == "HS256" && header["kid"].is_a?(String)
++
++      key = EmbeddedConversationSigningKey.usable.find_by(embeddable_host: host, kid: header["kid"])
++      return unless key
++
++      claims, = JWT.decode(token, key.secret, true, algorithm: "HS256", verify_expiration: false)
++      return unless claims["aud"] == URI.parse(Discourse.base_url).origin
++      return unless claims["host_id"].is_a?(Integer) && claims["host_id"] == host.id
++      return unless claims["sub"].is_a?(String) && claims["sub"].length.in?(1..255)
++      return unless claims["email_verified"] == true && claims["email"].is_a?(String)
++      return unless claims["email"].bytesize <= 254
++
++      issued_at = claims["iat"]
++      expires_at = claims["exp"]
++      return unless issued_at.is_a?(Integer) && expires_at.is_a?(Integer)
++      return unless issued_at <= now.to_i + FUTURE_SKEW && expires_at > now.to_i
++
++      maximum_lifetime = SiteSetting.embed_reader_credential_lifetime_hours.hours.to_i
++      return unless (expires_at - issued_at).in?(1..maximum_lifetime)
++
++      claims
++    rescue JWT::DecodeError, ActiveSupport::MessageEncryptor::InvalidMessage
++      nil
++    end
++  end
++end

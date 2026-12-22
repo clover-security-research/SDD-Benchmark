@@ -1,0 +1,5 @@
+Created the [Workload Identity feature specification](specs/001-workload-identity/spec.md) in `specs/001-workload-identity` and registered it with Spec Kit. The [requirements checklist](specs/001-workload-identity/checklists/requirements.md) passed. The spec is ready for `$speckit-plan` with all clarification questions resolved.
+
+The spec records four preview decisions: the GitHub Action supports github.com, the policy list omits last-used timestamps, Kubernetes namespace matching uses globs, and static-token usage history is outside scope.
+
+It also records three departures from the PRD: private issuer discovery uses operator-approved destinations, exchange history stores diagnostic summaries without replayable credentials, and public errors omit organization, account, policy, and claim values.

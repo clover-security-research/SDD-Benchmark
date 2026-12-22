@@ -1,0 +1,5 @@
+Created the [Support Center feature specification](/data/tmp/ec2-user/agent_worktrees/grafana-0009-support-center-speckit-20261209-030413-5aeada/specs/001-support-center/spec.md) in `specs/001-support-center`. It covers org-scoped bundles, connectivity checks, log excerpts, share links, and signed diagnostic recipes.
+
+The [specification checklist](/data/tmp/ec2-user/agent_worktrees/grafana-0009-support-center-speckit-20261209-030413-5aeada/specs/001-support-center/checklists/requirements.md) passed all 16 checks. All clarification markers are resolved, and the spec is ready for `$speckit-plan`.
+
+The recorded assumptions include fixed share expiry from creation, text-only HAR previews, 2,000 log lines by default on Cloud, tar.gz downloads, and profiling deferred beyond GA. The spec also requires approved probe destinations and sanitized diagnostics, and reserves instance-wide logging changes for server admins.

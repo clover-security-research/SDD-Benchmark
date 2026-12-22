@@ -1,0 +1,3 @@
+Created the [feature specification](specs/001-workload-identity-federation/spec.md) in `specs/001-workload-identity-federation` and registered it in `.specify/feature.json`. All 16 [quality checks](specs/001-workload-identity-federation/checklists/requirements.md) passed, and no clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The specification records the main departures from the PRD. Central CI uses one federation per destination with explicit target namespace consent. Revocation takes precedence over the proposed 24-hour GitOps grace period. Verification reuse is bound to the credential, issuer fetches and claim mappings stay within operator-approved boundaries, and status exposes sanitized diagnostics.

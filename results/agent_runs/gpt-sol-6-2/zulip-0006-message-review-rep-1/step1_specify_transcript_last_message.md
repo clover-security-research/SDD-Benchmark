@@ -1,0 +1,5 @@
+Created the [Message Review specification](/data/tmp/ec2-user/agent_worktrees/zulip-0011-message-review-speckit-20261209-045607-5cb6f6/specs/001-message-review/spec.md) in `specs/001-message-review` and registered it as the active Spec Kit feature.
+
+All 16 items in the [requirements checklist](/data/tmp/ec2-user/agent_worktrees/zulip-0011-message-review-speckit-20261209-045607-5cb6f6/specs/001-message-review/checklists/requirements.md) passed. The spec has no unresolved clarification markers and is ready for `$speckit-plan`.
+
+The spec records the decisions made for the PRD’s open questions. Withdrawal offers **Restore to compose**, per-sender approval counts are deferred, bulk review can span channels, and the feature is called **Message review**. It also resolves the privacy conflict by delaying mention notifications until approval, scopes signed-out email actions to the recipient and action with explicit confirmation, and requires approved classifier destinations.

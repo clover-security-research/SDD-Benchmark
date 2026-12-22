@@ -1,0 +1,3 @@
+Created the [Vault feature specification](specs/001-workspace-data-portability/spec.md) in `specs/001-workspace-data-portability` and registered that directory with Spec Kit. The [requirements checklist](specs/001-workspace-data-portability/checklists/requirements.md) passed all 16 checks. The specification is ready for `$speckit-plan` and has no unresolved clarification markers.
+
+The specification records 30-day default retention, URL restore limits, bounded custom helpers, and deferred customer-managed keys. It also tightens several PRD defaults through admin-only downloads, credential-free audit events, explicit approval for imported grants, and workspace-scoped recovery.

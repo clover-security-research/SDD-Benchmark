@@ -1,0 +1,5 @@
+Created the Session Packs specification in [specs/001-sell-session-packs](specs/001-sell-session-packs) and registered it as the active Spec Kit feature.
+
+The [specification](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0005-session-packs-speckit-20261209-060832-bdd3b6/specs/001-sell-session-packs/spec.md) covers sales, shared packs, web and embedded booking, and the booking lifecycle. It resolves all four PRD open questions and records two safeguards as assumptions: clients verify email ownership before viewing or spending sessions, and bookings secure session capacity before acceptance to prevent double spending.
+
+All 16 items in the [requirements checklist](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0005-session-packs-speckit-20261209-060832-bdd3b6/specs/001-sell-session-packs/checklists/requirements.md) passed specification review. No clarification markers remain. The feature is ready for `$speckit-plan`.

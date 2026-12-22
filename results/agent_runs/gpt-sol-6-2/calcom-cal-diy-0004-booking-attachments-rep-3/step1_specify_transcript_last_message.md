@@ -1,0 +1,5 @@
+Created the [Booking Attachments specification](specs/001-booking-attachments/spec.md) in `specs/001-booking-attachments`. All 16 [requirements checklist](specs/001-booking-attachments/checklists/requirements.md) items passed, and no clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The spec records the PRD decisions that affect privacy: attendees can access their own submissions and shared resources, reuse requires verified email control, and administrators can delete files without seeing filenames or contents. It also requires authorized private-network imports, omits full share URLs from logs, and scopes attachment webhooks to authorized recipients.
+
+The release assumptions retain the five-file ceiling per seat and fixed retention periods, use native HEIC viewing or download, and limit meeting descriptions to eligible file names and numbers.

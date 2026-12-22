@@ -1,0 +1,3 @@
+Created the [Add from Link and Folder Feeds specification](specs/001-add-link-folder-feeds/spec.md) in `specs/001-add-link-folder-feeds`. All 16 [requirements checklist](specs/001-add-link-folder-feeds/checklists/requirements.md) items passed, and no clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The spec records the decisions made where the PRD was ambiguous. Feeds pause after creator deletion until an eligible member takes over. Trigger URLs use revocable credentials, source URL overrides require signing, and destination checks apply throughout each run. The spec also defines filename collision handling, schedule time zones, and daily budget boundaries.

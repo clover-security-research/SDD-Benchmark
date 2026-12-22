@@ -1,0 +1,5 @@
+Created the [Shared Build Links specification](/data/tmp/ec2-user/agent_worktrees/jenkins-0006-shared-build-links-speckit-20261209-074009-babe72/specs/001-shared-build-links/spec.md) in `specs/001-shared-build-links`. All 16 [specification quality checks](/data/tmp/ec2-user/agent_worktrees/jenkins-0006-shared-build-links-speckit-20261209-074009-babe72/specs/001-shared-build-links/checklists/requirements.md) passed, and no clarification markers remain.
+
+The specification resolves the PRD’s lifetime conflict by requiring every link to expire, including links to builds kept forever. It also records decisions on related-build access, job-owner opt-in for reruns, approved webhook destinations, delivery for aborted builds, and launch localization. QR codes and custom theme branding are outside launch scope.
+
+The feature is ready for `$speckit-plan`. Only the specification step was run.

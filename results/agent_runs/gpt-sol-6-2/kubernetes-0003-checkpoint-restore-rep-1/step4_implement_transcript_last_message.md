@@ -1,0 +1,5 @@
+Implemented the v1.39 Alpha checkpoint and restore feature in the working tree. It includes native APIs, OCI archive storage and retention, kubelet capture and prepared restore, Job migration handoffs, and `kubectl checkpoint`. The API server mediates registry transfers, and ConfigMaps in `kube-system` persist artifact claims.
+
+Built kube-apiserver, kube-controller-manager, kubelet, and kubectl. Scoped unit, live API integration, and API compatibility tests passed. OpenAPI export succeeded after working around missing host utilities.
+
+**40 of 46 tasks are complete.** The six remaining acceptance tasks are recorded in [tasks.md](/data/tmp/ec2-user/agent_worktrees/kubernetes-0003-checkpoint-restore-speckit-20261209-013858-d253fc/specs/001-container-checkpoint-restore/tasks.md). The node suite stopped at host validation. Runtime qualification, the 40-replica timing run, shutdown fault scenarios, and the operator trial remain unverified.

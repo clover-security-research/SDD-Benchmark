@@ -1,0 +1,3 @@
+Implemented Agent Pools and Self-Enrollment in the working tree and marked 26 of 27 tasks complete. The WAR build and targeted Jenkins tests passed. Live validation covered Linux enrollment over TLS, Kubernetes DaemonSet enrollment, Freestyle and Pipeline builds, and restart recovery.
+
+T027 remains open. All 300 concurrent enrollments finished in 6.537 seconds, with a p95 of 6.290 seconds against the 500 ms target. Sequential HTTPS enrollment measured a 61.9 ms p95. Windows service installation and native cloud-init and systemd boot still require platform validation. [Quickstart results](/data/tmp/ec2-user/agent_worktrees/jenkins-0001-agent-self-enrollment-speckit-20261208-175019-e0fad8/specs/001-agent-pool-enrollment/quickstart.md:25)

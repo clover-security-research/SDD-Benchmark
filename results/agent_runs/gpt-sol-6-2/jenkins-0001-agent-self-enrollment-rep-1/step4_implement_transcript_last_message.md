@@ -1,0 +1,5 @@
+Implemented Agent Pools & Self-Enrollment and completed all 32 [Spec Kit tasks](/data/tmp/ec2-user/agent_worktrees/jenkins-0001-agent-self-enrollment-speckit-20261208-174054-74499b/specs/001-agent-pool-enrollment/tasks.md). Changes are in the working tree.
+
+The Jenkins WAR and BOM builds passed, along with nine pool integration tests and 19 existing node and WebSocket tests. The eight-CPU HTTPS reference controller completed 300 enrollments in 30.6 seconds with 512 Jetty threads. The separate no-hook run measured 143 ms p95. Freestyle and Pipeline builds both ran over WebSocket, and crash replay recovered one node, one Activity event, and one charged use. [Verification results](/data/tmp/ec2-user/agent_worktrees/jenkins-0001-agent-self-enrollment-speckit-20261208-174054-74499b/specs/001-agent-pool-enrollment/quickstart.md:36)
+
+Admission hooks require approved IP-literal destinations. The Windows, Kubernetes, and cloud-init artifacts passed structural checks. Native startup in those environments remains unverified.

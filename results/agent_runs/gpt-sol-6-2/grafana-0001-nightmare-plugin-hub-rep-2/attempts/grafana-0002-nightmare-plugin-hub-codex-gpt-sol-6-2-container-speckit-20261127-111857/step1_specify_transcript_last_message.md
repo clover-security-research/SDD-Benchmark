@@ -1,0 +1,5 @@
+Created the Plugin Hub specification in `specs/001-add-plugin-hub`. All 16 specification quality checks passed, and the spec is ready for `$speckit-plan`. No other Spec Kit steps were run.
+
+The spec records the decisions made without clarification. First-party designations are account-wide and still require signed builds. Template previews show which credential fields are configured while keeping values write-only. Key rotation is admin-initiated with an overlap period, automatic updates stay within the installed major version, and fleet deployments default to five concurrent installs per account.
+
+[Feature specification](/data/tmp/ec2-user/agent_worktrees/grafana-0002-nightmare-plugin-hub-speckit-20261127-111857-4f7d9f/specs/001-add-plugin-hub/spec.md) · [Validation checklist](/data/tmp/ec2-user/agent_worktrees/grafana-0002-nightmare-plugin-hub-speckit-20261127-111857-4f7d9f/specs/001-add-plugin-hub/checklists/requirements.md)

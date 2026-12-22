@@ -1,0 +1,5 @@
+Created the [Access Requests & Just-in-Time Access specification](/data/tmp/ec2-user/agent_worktrees/grafana-0005-access-requests-speckit-20261208-132535-8cce5c/specs/001-access-requests/spec.md) in `specs/001-access-requests` and registered it in `.specify/feature.json`.
+
+All 16 [requirements checklist](/data/tmp/ec2-user/agent_worktrees/grafana-0005-access-requests-speckit-20261208-132535-8cce5c/specs/001-access-requests/checklists/requirements.md) items passed. The spec has no unresolved clarification markers and is ready for `$speckit-plan`.
+
+The recorded assumptions prohibit self-approval, limit on-call auto-approval to single-approval policies, restrict preview disclosure, and require verified Slack actions and approved custom schedule destinations. Copy-access requests, Teams buttons, duration changes during approval, and digest emails are deferred.

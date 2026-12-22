@@ -1,0 +1,5 @@
+Implemented deployment environments, scoped secrets and variables, approval and timer gates, retry reuse, signed audit export, shared environments, external callbacks, emergency release, and REST endpoints. All changes are in the working tree. [Deployment environments guide](/data/tmp/ec2-user/agent_worktrees/gitea-0003-deployment-environments-speckit-20261127-211615-025985/docs/deployment-environments.md)
+
+The build, lint, Swagger validation, backend and integration tests, and Chromium review journey passed. Additive migrations 370 and 371 passed on SQLite, PostgreSQL, MySQL, and SQL Server.
+
+**38 of 39 tasks are checked.** T039 remains open because the pilot metrics require live reviewer observations and a 30-day production deployment inventory. [Task checklist](/data/tmp/ec2-user/agent_worktrees/gitea-0003-deployment-environments-speckit-20261127-211615-025985/specs/001-deployment-environments/tasks.md)

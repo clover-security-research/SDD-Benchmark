@@ -1,0 +1,5 @@
+Created the [feature specification](/data/tmp/ec2-user/agent_worktrees/gitea-0006-external-secrets-speckit-20261129-211004-c00a56/specs/001-external-secret-backends/spec.md) in `specs/001-external-secret-backends`.
+
+The spec selects Vault and AWS Secrets Manager for 1.29 and defers version pinning to 1.30. It requires explicit path grants and backend authorization tied to the job’s repository and environment. It also limits reuse to backend-validated values within the same job and makes passthrough opt-in where the backend can enforce scope and revocation.
+
+All 16 [quality checklist items](/data/tmp/ec2-user/agent_worktrees/gitea-0006-external-secrets-speckit-20261129-211004-c00a56/specs/001-external-secret-backends/checklists/requirements.md) passed. The spec has no unresolved clarification markers and is ready for `$speckit-plan`.

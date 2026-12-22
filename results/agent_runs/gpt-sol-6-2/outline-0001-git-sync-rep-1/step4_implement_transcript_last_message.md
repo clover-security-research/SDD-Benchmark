@@ -1,0 +1,5 @@
+Implemented Git-backed collections in the working tree, including encrypted repository setup, inbound and outbound sync, conflict recovery, read-only enforcement, and manager and public-share controls. Verified member attribution currently covers hosted GitHub when signed commit metadata is available.
+
+Verification passed for 89 focused tests, TypeScript, lint, client and server builds, migration rollback and reapply, and a browser smoke test for manager, reader, and public-share views.
+
+Marked 35 of 36 tasks complete in [tasks.md](/data/tmp/ec2-user/agent_worktrees/outline-0001-git-sync-speckit-20261208-165736-9c09c2/specs/001-git-backed-collections/tasks.md). T036 remains open for hosted-provider writes, end-to-end visibility latency, and live beta measurements. All changes are uncommitted.

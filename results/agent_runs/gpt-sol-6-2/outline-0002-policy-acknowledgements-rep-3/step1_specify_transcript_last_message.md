@@ -1,0 +1,5 @@
+Created the [Policy Acknowledgements specification](/data/tmp/ec2-user/agent_worktrees/outline-0002-policy-acknowledgements-speckit-20261208-172142-3c7ba7/specs/001-policy-acknowledgements/spec.md) in `specs/001-policy-acknowledgements`. All 16 [specification quality checks](/data/tmp/ec2-user/agent_worktrees/outline-0002-policy-acknowledgements-speckit-20261208-172142-3c7ba7/specs/001-policy-acknowledgements/checklists/requirements.md) passed, and no clarification markers remain.
+
+The spec records the decisions made where the PRD conflicted or left choices open. Withdrawal preserves restricted evidence, exports include the exact acknowledged versions, email confirmation requires an explicit signed-out action, and enrollment respects existing sharing permissions. A policy pack counts as complete once every covered document is confirmed, with chapter-level progress visible in the report.
+
+The specification is ready for `$speckit-plan`.

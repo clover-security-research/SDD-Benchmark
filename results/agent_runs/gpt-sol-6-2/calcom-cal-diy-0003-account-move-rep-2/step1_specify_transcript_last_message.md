@@ -1,0 +1,5 @@
+Created the [Account Move specification](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0003-account-move-speckit-20261209-004558-52fb7c/specs/001-account-move/spec.md) in `specs/001-account-move` and registered it as the active Spec Kit feature. All 16 items in the [requirements checklist](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0003-account-move-speckit-20261209-004558-52fb7c/specs/001-account-move/checklists/requirements.md) passed. No clarification markers remain.
+
+The spec records the assumptions behind trusted email verification, destination admin approval for imported privileges, private-network sources, booking ownership conflicts, and retries after source expiry. It includes event-type translations, keeps imported webhooks disabled, and defers the old booking-page banner and Calendly import.
+
+The specification is ready for `$speckit-plan`. Only the specification step was run.

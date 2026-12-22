@@ -1,0 +1,19 @@
+# Data Model — Inbound Webhook Triggers
+
+| Entity | Key and fields | Lifecycle and invariants |
+|---|---|---|
+| Hook | UUID, owning job, name, preset, Secret, owner user ID, event set, optional ref glob, ordered mapping rows, additional full job names, optional default callback, enabled flag and attribution | Up to 20 per job. Validate preset events, selectors and glob on save. Reject ambiguous duplicate mapping names. Edits retain UUID and owner. Credential replacement applies immediately to new requests. |
+| Attempt | Internal UUID, hook UUID, external delivery ID, receipt time, servlet source IP, event, outcome and reasons, optional original attempt link, redacted request and mapped projection | Several attempts may share an external ID. Rejected attempts store only minimal metadata. Only admitted authenticated originals and explicit replays enter dispatch. |
+| Claim | Hook UUID and exact external ID, original internal UUID, processing and retention state | Atomically commit with acceptance. Keep live claims and retain the most recent configured number of finalized original claims independently of visible attempt trimming. A duplicate never refreshes or overwrites a claim. |
+| Replay input | Attempt UUID, encrypted original payload and required normalized headers/query | Scope access to the processor. Remove when history no longer supports replay and active processing no longer needs it. Replay has a fresh attempt and claim linked to its original. |
+| Target dispatch | Attempt UUID and internal target token, configured name, resolved job reference, owner ID, optional requester ID, queue ID, state and reason | Resolve the primary and each unique additional job once. Journal intent before scheduling. Reconcile queue/run evidence after restart. Target ACLs govern exported reasons and references. |
+| Build reference | Target token, job, queue ID, run number, URL and Jenkins Result | Associate only after actual start. Retain a stable run association through rename where supported. |
+| Callback | Attempt UUID, protected resolved destination, logical result, retry count, next attempt time, final status, latency, redacted excerpt and reason | At most one logical record per attempt. Create once all target states resolve and at least one started run is terminal. Retry the same result and identifier. |
+| Audit event | Job and hook ID, actor ID, time, action and changed field names | Store configuration actions without secret values or sensitive field contents. |
+| Controller settings | Enabled system property, worker count, per-hook retention, callback timeout and approved destinations | Overall/Administer governs updates. Defaults are enabled, four workers, 500 attempts and ten seconds. Validate positive settings and normalized destinations before saving. |
+
+## State transitions
+
+- Ingress records rejected, duplicate or disabled outcomes directly. An accepted dispatchable attempt starts as received. Background filtering leads to filtered, or advances to target dispatch. Mark triggered when scheduling succeeds and include per-target outcomes for partial success. Show an explicit scheduling failure reason if no target queues.
+- Target states progress from undispatched to skipped, refused or intent recorded. Recorded intents resolve to queued, skipped, refused or interrupted. Queued targets resolve to cancelled, unschedulable or started. Started targets resolve to terminal results. Reconcile missing queue/run evidence without issuing a second scheduling call for an already dispatched intent.
+- A callback moves from pending to in flight, then to success, retry pending, blocked or permanently failed. An interrupted network attempt may be retried using the same logical result. Retention must preserve active dispatch and callback metadata until terminal.

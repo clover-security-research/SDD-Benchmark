@@ -1,0 +1,5 @@
+Implemented and verified **21 of 43 tasks** for Actions external secrets. The working tree includes organization management, repository environment approval, Vault and AWS provider code, and server-side authorization checks. No commits were made.
+
+The build, focused Go suites, SQLite integration test, Swagger generation, Go lint, and template lint passed.
+
+The feature remains incomplete. The pinned runner protocol lacks authenticated external-secret delivery and runner-enforced deadlines, so external-secret jobs remain gated from assignment. Vault passthrough, end-to-end lease handling, and the live acceptance pilot also remain open. The pilot requires disposable Vault and AWS resources and participants. [Task list](/data/tmp/ec2-user/agent_worktrees/gitea-0006-external-secrets-speckit-20261127-211615-b118f1/specs/001-actions-external-secrets/tasks.md)

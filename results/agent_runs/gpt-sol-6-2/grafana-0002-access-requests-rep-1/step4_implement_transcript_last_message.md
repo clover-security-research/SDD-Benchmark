@@ -1,0 +1,3 @@
+The Access Requests implementation is incomplete. I left the instance settings, configuration tests, feature flag registration, and initial SQL migrations in the working tree. The rollout measurement guide is complete and T045 is marked done.
+
+`git diff --check` passed. Feature flag generation and the focused Go tests were still running at the last check, so the build remains unverified. The request workflow, grant lifecycle, API, and UI are still outstanding. No changes were committed or pushed.

@@ -1,0 +1,24 @@
+# History Import Data Model
+
+| Entity | Fields and relationships | Validation and persistence |
+| --- | --- | --- |
+| HistoryImport | Realm, creator, source kind, state and revision, archive reference, exclusions, active preview, current approval, UTC requested time, phase, counters, timestamps and failure code | Scope every lookup to the authenticated realm. Index due approved runs by requested time and ID. Protect mutations with row locks and expected revision checks. |
+| ImportArchive | Run, upload object or protected HTTPS location, immutable content identity, reader format, size, protected credential reference | Exactly one input. Validate upload size against the existing configured limit. Each source requires its designated credential fields where applicable. A verified same-content refresh changes location only. Version other replacements and invalidate authorization. |
+| ImportPreview | Run, revision, archive identity, source channel and person mappings, counts/date bounds, exclusions, role and active-status changes, membership deltas, access conflicts and scope digest | Store compact summaries plus paginated effects. Bind digest to stable source IDs, intended targets and effects, including visibility and audience conditions. Exclude changing statistics, time and location. Never include raw message content or retrieval secrets. |
+| ImportDecision | Run, preview revision and scope digest, owner actor, approved or declined, timestamp | Immutable audit evidence. Current authorization is effective only for its scope and state. Owner submission creates an approval in the same transaction. |
+| ImportSlot | Deployment slot 1 or 2, claimed run, heartbeat and fencing epoch | One claim per slot and one active writer per realm. Claim and run transition share a transaction and consistent lock order. Reject writes from stale epochs. |
+| ImportCheckpoint | Run, phase, stable source batch key or source entity key, destination reference, outcomes and committed counts | Unique by run and stable key. Write history rows and checkpoints in the same transaction. Stage files idempotently and reconcile storage separately. |
+| ImportSummary | Run, applied channel/user/message/file counts, unavailable file references with safe labels and reasons, partial results | Derive from committed effects. Limit UI page size. Store summarized timings and failure reasons for operators and analytics. |
+| Imported entities | Normal Zulip users, channels, subscriptions, recipients, messages, user-message metadata, reactions, emoji and attachments | Realm-local identity and recipient rules apply. Excluded channels produce no channel-scoped writes. Preserve exact mapped DM participants and normal upload access. |
+
+## Lifecycle
+
+- Setup starts or refreshes background preview. A successful preview returns to setup ready for submission. Stale preview responses are dropped by revision. A pre-start expired link is a recoverable blocker, with the existing authorization and schedule retained on verified refresh.
+- A valid submission moves setup to awaiting approval or directly to approved for an owner. Approval and decline require the reviewed revision. Decline is terminal. Preview drift returns to setup with revised effects and clears current approval. Resume from drift after owner authorization, preserving any already committed work under its original authorization.
+- Owners can cancel before execution and managers can cancel their own before approval. Owners or the creator with current manager permission can revise time and verified links until execution begins, with approvals retained. Requested times at or before the clock are due. Competing operations serialize on the import record.
+- A due claim marks running. Revalidate under destination mutation coordination before the first write and recheck relevant facts between batches. If a live change invalidates effects, stop further writes, preserve checkpoints, and return to review with partial counts. A recoverable interruption resumes from checkpoints with a new fencing epoch and repeats the applicable checks.
+- Completed, failed, cancelled and declined are terminal. File failures are recorded on successful completion. Unrecoverable interruption records a failed partial result. Terminal transitions release execution capacity, remove source credentials and queue the required audit and notification work.
+
+## Transaction and access invariants
+
+Reuse a realm-scoped lock or revision mechanism shared by relevant account, membership, visibility and channel mutations. Verify the approved effects under that mechanism at batch commit, considering already committed effects. Keep locks short and perform network I/O outside transactions. Preserve authorized audiences for both imported and existing private history, including during partial completion. Write the applicable audit entry in the transition transaction and dispatch notifications after commit.

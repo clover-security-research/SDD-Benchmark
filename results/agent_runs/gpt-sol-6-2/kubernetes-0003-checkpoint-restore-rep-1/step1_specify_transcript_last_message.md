@@ -1,0 +1,5 @@
+Created the [feature specification](specs/001-container-checkpoint-restore/spec.md) in `specs/001-container-checkpoint-restore` and recorded the directory in `.specify/feature.json`. All 16 [quality checks](specs/001-container-checkpoint-restore/checklists/requirements.md) passed. No clarification markers remain. The specification is ready for planning.
+
+The spec records the Alpha decisions to keep `ContainerCheckpoint`, make Job preemption capture opt-in, restart interrupted downloads from byte zero, and defer established TCP repair. It also resolves the PRD’s policy conflicts by applying `Never` to every capture purpose, requiring source approval for cross-namespace restore, enforcing destination security policy, and requiring explicit archive download permission.
+
+Only the specification step was run.

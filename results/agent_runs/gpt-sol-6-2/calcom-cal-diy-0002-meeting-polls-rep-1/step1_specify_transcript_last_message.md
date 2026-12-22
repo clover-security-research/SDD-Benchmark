@@ -1,0 +1,3 @@
+Created the [Meeting Polls specification](specs/001-meeting-polls/spec.md) in `specs/001-meeting-polls` and registered it in `.specify/feature.json`. All 16 items in the [requirements checklist](specs/001-meeting-polls/checklists/requirements.md) passed. The spec has no unresolved clarification markers and is ready for `$speckit-plan`.
+
+The specification records the decisions made from the PRD: returning guests verify email ownership before updating an existing row, booking-page discovery requires explicit publication, visibility rules apply to the data each viewer receives, and internal calendar checks require administrator-approved destinations. Calendar errors provide safe diagnostic guidance. The remaining product defaults are documented in the Assumptions section.

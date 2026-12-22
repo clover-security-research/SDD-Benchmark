@@ -1,0 +1,5 @@
+Created the [Support Desk specification](/data/tmp/ec2-user/agent_worktrees/discourse-0001-support-desk-speckit-20261208-154517-fe25be/specs/001-support-desk/spec.md) in `specs/001-support-desk`. All 16 items in the [requirements checklist](/data/tmp/ec2-user/agent_worktrees/discourse-0001-support-desk-speckit-20261208-154517-fe25be/specs/001-support-desk/checklists/requirements.md) passed. No clarification markers remain.
+
+The spec records the defaults for prefix editing, CSAT visibility, closed-ticket history, and 24/7 SLA timing. It also resolves the transcript conflict by giving customers a public-only PDF and desk staff a full export. Subject-based threading requires ticket access, and macro group grants and private file destinations require site-admin approval.
+
+The specification is ready for `$speckit-plan`.

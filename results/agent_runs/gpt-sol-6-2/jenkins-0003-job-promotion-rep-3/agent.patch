@@ -1,0 +1,3080 @@
+diff --git a/cli/src/main/java/hudson/cli/BundleInspectCommand.java b/cli/src/main/java/hudson/cli/BundleInspectCommand.java
+new file mode 100644
+index 0000000000..c7c6ed2c26
+--- /dev/null
++++ b/cli/src/main/java/hudson/cli/BundleInspectCommand.java
+@@ -0,0 +1,61 @@
++package hudson.cli;
++
++import java.io.Console;
++import java.io.IOException;
++import java.nio.file.Path;
++import java.security.GeneralSecurityException;
++import java.time.Instant;
++import java.util.Arrays;
++
++final class BundleInspectCommand {
++    private BundleInspectCommand() {
++    }
++
++    static int run(String[] args) {
++        if (args.length < 2 || args.length > 3 || (args.length == 3 && !"--show-secrets".equals(args[2]))) {
++            System.err.println("Usage: bundle-inspect FILE [--show-secrets]");
++            return 2;
++        }
++        try {
++            Path file = Path.of(args[1]);
++            JobBundleManifest manifest = JobBundleCodec.inspect(file, JobBundleCodec.DEFAULT_LIMIT, Instant.now());
++            byte[] metadata = manifest.canonicalBytes();
++            if (args.length == 3) {
++                if (!"file-v1".equals(manifest.envelope())) {
++                    System.err.println("Bundle has no passphrase-protected envelope");
++                    return 1;
++                }
++                Console console = System.console();
++                if (console == null) {
++                    System.err.println("Secret inspection requires an interactive passphrase prompt");
++                    return 1;
++                }
++                char[] passphrase = console.readPassword("Bundle passphrase: ");
++                if (passphrase == null) {
++                    return 1;
++                }
++                byte[] records = null;
++                try {
++                    records = JobBundleEnvelope.openFile(
++                            JobBundleCodec.readEnvelope(file, JobBundleCodec.DEFAULT_LIMIT),
++                            JobBundleCodec.sha256(metadata), passphrase);
++                    for (JobBundleEnvelope.Field field : JobBundleEnvelope.decodeFields(records, manifest)) {
++                        System.out.printf("%s\t%s\t%s%n", field.item(), field.field(), field.value());
++                    }
++                } finally {
++                    Arrays.fill(passphrase, '\0');
++                    if (records != null) {
++                        Arrays.fill(records, (byte) 0);
++                    }
++                }
++            } else {
++                System.out.write(metadata);
++                System.out.println();
++            }
++            return 0;
++        } catch (IOException | GeneralSecurityException | IllegalArgumentException e) {
++            System.err.println("Cannot inspect bundle: invalid, oversized or inaccessible input");
++            return 1;
++        }
++    }
++}
+diff --git a/cli/src/main/java/hudson/cli/CLI.java b/cli/src/main/java/hudson/cli/CLI.java
+index 857f01f260..6b820957d2 100644
+--- a/cli/src/main/java/hudson/cli/CLI.java
++++ b/cli/src/main/java/hudson/cli/CLI.java
+@@ -114,6 +114,9 @@ public class CLI {
+     private enum Mode { HTTP, SSH, WEB_SOCKET }
+ 
+     public static int _main(String[] _args) throws Exception {
++        if (_args.length > 0 && "bundle-inspect".equals(_args[0])) {
++            return BundleInspectCommand.run(_args);
++        }
+         List<String> args = Arrays.asList(_args);
+         PrivateKeyProvider provider = new PrivateKeyProvider();
+ 
+diff --git a/cli/src/main/java/hudson/cli/JobBundleCodec.java b/cli/src/main/java/hudson/cli/JobBundleCodec.java
+new file mode 100644
+index 0000000000..9bd80a8e5e
+--- /dev/null
++++ b/cli/src/main/java/hudson/cli/JobBundleCodec.java
+@@ -0,0 +1,331 @@
++package hudson.cli;
++
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.io.RandomAccessFile;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.security.MessageDigest;
++import java.security.NoSuchAlgorithmException;
++import java.time.Duration;
++import java.time.Instant;
++import java.util.HashSet;
++import java.util.HexFormat;
++import java.util.Set;
++import java.util.zip.ZipEntry;
++import java.util.zip.ZipFile;
++import java.util.zip.ZipOutputStream;
++import javax.xml.stream.XMLInputFactory;
++import javax.xml.stream.XMLStreamConstants;
++import javax.xml.stream.XMLStreamException;
++
++/** Reads a bounded, seekable spool and validates each document before returning its manifest. */
++public final class JobBundleCodec {
++    public static final long DEFAULT_LIMIT = 200L * 1024 * 1024;
++    private static final int MAX_ITEMS = 10_000;
++    private static final int MAX_DOCUMENT = 8 * 1024 * 1024;
++    private static final int MAX_ENVELOPE = 32 * 1024 * 1024;
++
++    private JobBundleCodec() {
++    }
++
++    public static JobBundleManifest inspect(Path archive, long limit, Instant now) throws IOException {
++        return inspect(archive, limit, now, null);
++    }
++
++    @FunctionalInterface
++    public interface ValidatedItemConsumer {
++        void accept(JobBundleManifest.Item item, byte[] xml) throws IOException;
++    }
++
++    /** Validates the complete archive before passing validated item XML to the consumer. */
++    public static JobBundleManifest inspect(Path archive, long limit, Instant now, ValidatedItemConsumer consumer)
++            throws IOException {
++        try (ZipFile zip = open(archive, limit)) {
++            JobBundleManifest manifest = JobBundleManifest.read(
++                    read(zip, "manifest.json", MAX_DOCUMENT), MAX_ITEMS);
++            if (manifest.exportedAt().isBefore(now.minus(Duration.ofDays(7)))
++                    || manifest.exportedAt().isAfter(now.plus(Duration.ofMinutes(5)))) {
++                throw new IOException("Bundle timestamp is outside the accepted range");
++            }
++            Set<String> expected = new HashSet<>();
++            expected.add("manifest.json");
++            for (JobBundleManifest.Item item : manifest.items()) {
++                String name = configEntry(item);
++                expected.add(name);
++                validateXml(read(zip, name, MAX_DOCUMENT), item.xmlDigest());
++            }
++            if (!manifest.envelope().isEmpty()) {
++                expected.add("secrets.bin");
++                JobBundleEnvelope.validateProfile(read(zip, "secrets.bin", MAX_ENVELOPE), manifest.envelope());
++            }
++            if (zip.size() != expected.size()) {
++                throw new IOException("Unexpected bundle entries");
++            }
++            if (consumer != null) {
++                for (JobBundleManifest.Item item : manifest.items()) {
++                    consumer.accept(item, read(zip, configEntry(item), MAX_DOCUMENT));
++                }
++            }
++            return manifest;
++        }
++    }
++
++    public static byte[] readEnvelope(Path archive, long limit) throws IOException {
++        try (ZipFile zip = open(archive, limit)) {
++            return read(zip, "secrets.bin", MAX_ENVELOPE);
++        }
++    }
++
++    @FunctionalInterface
++    public interface ItemContent {
++        byte[] read(JobBundleManifest.Item item) throws IOException;
++    }
++
++    public static void write(OutputStream output, JobBundleManifest manifest, ItemContent content,
++                             byte[] envelope, long limit) throws IOException {
++        if (manifest.envelope().isEmpty() != (envelope == null) || manifest.items().size() > MAX_ITEMS) {
++            throw new IOException("Invalid bundle contents");
++        }
++        if (envelope != null) {
++            JobBundleEnvelope.validateProfile(envelope, manifest.envelope());
++        }
++        try (ZipOutputStream zip = new ZipOutputStream(new BoundedOutput(output, limit))) {
++            long remaining = writeEntry(zip, "manifest.json", manifest.canonicalBytes(), MAX_DOCUMENT, limit);
++            for (JobBundleManifest.Item item : manifest.items()) {
++                byte[] xml = content.read(item);
++                validateXml(xml, item.xmlDigest());
++                remaining = writeEntry(zip, configEntry(item), xml, MAX_DOCUMENT, remaining);
++            }
++            if (envelope != null) {
++                writeEntry(zip, "secrets.bin", envelope, MAX_ENVELOPE, remaining);
++            }
++        }
++    }
++
++    public static byte[] sha256(byte[] bytes) {
++        try {
++            return MessageDigest.getInstance("SHA-256").digest(bytes);
++        } catch (NoSuchAlgorithmException e) {
++            throw new AssertionError(e);
++        }
++    }
++
++    private static ZipFile open(Path archive, long limit) throws IOException {
++        if (Files.size(archive) > limit) {
++            throw new IOException("Compressed bundle exceeds the size limit");
++        }
++        validateDirectory(archive);
++        ZipFile zip = new ZipFile(archive.toFile());
++        try {
++            Set<String> names = new HashSet<>();
++            long remaining = limit;
++            var entries = zip.entries();
++            while (entries.hasMoreElements()) {
++                ZipEntry entry = entries.nextElement();
++                if (entry.isDirectory() || entry.getSize() < 0 || entry.getSize() > remaining
++                        || !names.add(entry.getName())) {
++                    throw new IOException("Invalid, duplicate or oversized bundle entry");
++                }
++                remaining -= entry.getSize();
++            }
++            return zip;
++        } catch (IOException | RuntimeException e) {
++            zip.close();
++            throw e;
++        }
++    }
++
++    private static void validateDirectory(Path archive) throws IOException {
++        // Bundle v1 uses single-disk ZIP without archive comments or ZIP64 fields.
++        try (RandomAccessFile file = new RandomAccessFile(archive.toFile(), "r")) {
++            long end = file.length() - 22;
++            if (end < 0) {
++                throw new IOException("Truncated bundle");
++            }
++            file.seek(end);
++            if (uint(file) != 0x06054b50L || uint(file) != 0) {
++                throw new IOException("Invalid bundle central directory");
++            }
++            int diskEntries = ushort(file);
++            int entries = ushort(file);
++            long size = uint(file);
++            long start = uint(file);
++            if (diskEntries != entries || entries > MAX_ITEMS + 2 || start + size != end || ushort(file) != 0) {
++                throw new IOException("Invalid bundle central directory bounds");
++            }
++            file.seek(start);
++            long expectedOffset = 0;
++            for (int i = 0; i < entries; i++) {
++                long header = file.getFilePointer();
++                if (header + 46 > end || uint(file) != 0x02014b50L) {
++                    throw new IOException("Invalid bundle entry header");
++                }
++                file.seek(header + 8);
++                int flags = ushort(file);
++                int method = ushort(file);
++                file.seek(header + 16);
++                final long crc = uint(file);
++                final long compressed = uint(file);
++                final long expanded = uint(file);
++                int name = ushort(file);
++                int extra = ushort(file);
++                int comment = ushort(file);
++                int disk = ushort(file);
++                ushort(file);
++                long attributes = uint(file);
++                long offset = uint(file);
++                if (disk != 0 || (attributes & 0xf0000000L) == 0xa0000000L
++                        || offset != expectedOffset || offset >= start
++                        || file.getFilePointer() + name + extra + comment > end) {
++                    throw new IOException("Invalid bundle entry metadata");
++                }
++                byte[] centralName = new byte[name];
++                file.readFully(centralName);
++                final long next = file.getFilePointer() + extra + comment;
++                file.seek(offset);
++                if (offset + 30 > start || uint(file) != 0x04034b50L) {
++                    throw new IOException("Invalid bundle local header");
++                }
++                file.seek(offset + 6);
++                if (ushort(file) != flags || ushort(file) != method) {
++                    throw new IOException("Conflicting bundle entry metadata");
++                }
++                file.seek(offset + 14);
++                long localCrc = uint(file);
++                long localCompressed = uint(file);
++                long localExpanded = uint(file);
++                int localNameLength = ushort(file);
++                int localExtraLength = ushort(file);
++                if (localNameLength != name || file.getFilePointer() + name + localExtraLength > start) {
++                    throw new IOException("Invalid bundle local entry bounds");
++                }
++                byte[] localName = new byte[name];
++                file.readFully(localName);
++                if (!java.util.Arrays.equals(centralName, localName)) {
++                    throw new IOException("Conflicting bundle entry names");
++                }
++                expectedOffset = file.getFilePointer() + localExtraLength + compressed;
++                if (expectedOffset > start) {
++                    throw new IOException("Invalid bundle payload bounds");
++                }
++                if ((flags & 8) != 0) {
++                    file.seek(expectedOffset);
++                    localCrc = uint(file);
++                    if (localCrc == 0x08074b50L) {
++                        localCrc = uint(file);
++                    }
++                    localCompressed = uint(file);
++                    localExpanded = uint(file);
++                    expectedOffset = file.getFilePointer();
++                }
++                if (localCrc != crc || localCompressed != compressed || localExpanded != expanded) {
++                    throw new IOException("Conflicting bundle entry sizes or checksum");
++                }
++                file.seek(next);
++            }
++            if (file.getFilePointer() != end || expectedOffset != start) {
++                throw new IOException("Unexpected bundle central directory data");
++            }
++        }
++    }
++
++    private static int ushort(RandomAccessFile file) throws IOException {
++        return Short.toUnsignedInt(Short.reverseBytes(file.readShort()));
++    }
++
++    private static long uint(RandomAccessFile file) throws IOException {
++        return Integer.toUnsignedLong(Integer.reverseBytes(file.readInt()));
++    }
++
++    private static byte[] read(ZipFile zip, String name, int limit) throws IOException {
++        ZipEntry entry = zip.getEntry(name);
++        if (entry == null || !name.equals(entry.getName()) || entry.getSize() > limit) {
++            throw new IOException("Missing or oversized bundle entry");
++        }
++        try (InputStream input = zip.getInputStream(entry)) {
++            byte[] bytes = input.readNBytes(Math.toIntExact(entry.getSize()) + 1);
++            java.util.zip.CRC32 crc = new java.util.zip.CRC32();
++            crc.update(bytes);
++            if (bytes.length != entry.getSize() || crc.getValue() != entry.getCrc()) {
++                throw new IOException("Invalid expanded entry size or checksum");
++            }
++            return bytes;
++        }
++    }
++
++    private static long writeEntry(ZipOutputStream zip, String name, byte[] bytes, int entryLimit, long remaining)
++            throws IOException {
++        if (bytes.length > entryLimit || bytes.length > remaining) {
++            throw new IOException("Expanded bundle exceeds the size limit");
++        }
++        ZipEntry entry = new ZipEntry(name);
++        entry.setTimeLocal(java.time.LocalDateTime.of(1980, 1, 1, 0, 0));
++        zip.putNextEntry(entry);
++        zip.write(bytes);
++        zip.closeEntry();
++        return remaining - bytes.length;
++    }
++
++    private static String configEntry(JobBundleManifest.Item item) {
++        return "items/" + item.path() + "/config.xml";
++    }
++
++    private static void validateXml(byte[] xml, String expectedDigest) throws IOException {
++        if (xml.length > MAX_DOCUMENT || !MessageDigest.isEqual(sha256(xml), HexFormat.of().parseHex(expectedDigest))) {
++            throw new IOException("Invalid configuration size or digest");
++        }
++        XMLInputFactory factory = XMLInputFactory.newDefaultFactory();
++        factory.setProperty(XMLInputFactory.SUPPORT_DTD, false);
++        factory.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
++        try {
++            var reader = factory.createXMLStreamReader(new java.io.ByteArrayInputStream(xml));
++            try {
++                while (reader.hasNext()) {
++                    if (reader.next() == XMLStreamConstants.DTD) {
++                        throw new IOException("Document type declarations are forbidden");
++                    }
++                }
++            } finally {
++                reader.close();
++            }
++        } catch (XMLStreamException e) {
++            throw new IOException("Invalid configuration XML");
++        }
++    }
++
++    private static final class BoundedOutput extends OutputStream {
++        private final OutputStream output;
++        private long remaining;
++
++        BoundedOutput(OutputStream output, long limit) {
++            this.output = output;
++            remaining = limit;
++        }
++
++        @Override
++        public void write(int value) throws IOException {
++            reserve(1);
++            output.write(value);
++        }
++
++        @Override
++        public void write(byte[] bytes, int offset, int length) throws IOException {
++            reserve(length);
++            output.write(bytes, offset, length);
++        }
++
++        @Override
++        public void close() throws IOException {
++            output.flush();
++        }
++
++        private void reserve(int length) throws IOException {
++            if (length > remaining) {
++                throw new IOException("Compressed bundle exceeds the size limit");
++            }
++            remaining -= length;
++        }
++    }
++}
+diff --git a/cli/src/main/java/hudson/cli/JobBundleEnvelope.java b/cli/src/main/java/hudson/cli/JobBundleEnvelope.java
+new file mode 100644
+index 0000000000..04c3ecf246
+--- /dev/null
++++ b/cli/src/main/java/hudson/cli/JobBundleEnvelope.java
+@@ -0,0 +1,247 @@
++package hudson.cli;
++
++import java.io.ByteArrayInputStream;
++import java.io.ByteArrayOutputStream;
++import java.io.DataInputStream;
++import java.io.DataOutputStream;
++import java.io.IOException;
++import java.nio.ByteBuffer;
++import java.security.GeneralSecurityException;
++import java.security.MessageDigest;
++import java.security.PrivateKey;
++import java.security.PublicKey;
++import java.security.SecureRandom;
++import java.security.spec.MGF1ParameterSpec;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.HashSet;
++import java.util.List;
++import javax.crypto.Cipher;
++import javax.crypto.SecretKeyFactory;
++import javax.crypto.spec.GCMParameterSpec;
++import javax.crypto.spec.OAEPParameterSpec;
++import javax.crypto.spec.PBEKeySpec;
++import javax.crypto.spec.PSource;
++import javax.crypto.spec.SecretKeySpec;
++
++/** Version 1 authenticated encryption for the optional bundle sidecar. */
++public final class JobBundleEnvelope {
++    private static final int MAGIC = 0x4a424501;
++    private static final int FILE_PROFILE = 1;
++    private static final int RECIPIENT_PROFILE = 2;
++    private static final int ITERATIONS = 600_000;
++    private static final int SALT_BYTES = 16;
++    private static final int NONCE_BYTES = 12;
++    private static final int DIGEST_BYTES = 32;
++    private static final int TAG_BYTES = 16;
++    private static final int MAX_WRAPPED_BYTES = 1024;
++    private static final int MAX_RECORD_BYTES = 32 * 1024 * 1024 - 2048;
++    private static final SecureRandom RANDOM = new SecureRandom();
++
++    private JobBundleEnvelope() {
++    }
++
++    public record Field(String item, String field, String value) {
++    }
++
++    public static byte[] encodeFields(List<Field> fields) throws IOException {
++        if (fields.size() > 100_000) {
++            throw new IOException("Too many bundle secret fields");
++        }
++        var buffer = new ByteArrayOutputStream();
++        try (var output = new DataOutputStream(buffer)) {
++            output.writeInt(fields.size());
++            for (Field field : fields) {
++                output.writeUTF(field.item());
++                output.writeUTF(field.field());
++                output.writeUTF(field.value());
++                if (buffer.size() > MAX_RECORD_BYTES) {
++                    throw new IOException("Bundle secret records exceed the size limit");
++                }
++            }
++        }
++        return buffer.toByteArray();
++    }
++
++    public static List<Field> decodeFields(byte[] records, JobBundleManifest manifest) throws IOException {
++        if (records.length > MAX_RECORD_BYTES) {
++            throw new IOException("Bundle secret records exceed the size limit");
++        }
++        var declared = new java.util.HashMap<String, HashSet<String>>();
++        for (JobBundleManifest.Item item : manifest.items()) {
++            declared.put(item.path(), new HashSet<>(item.omittedFields()));
++        }
++        var result = new ArrayList<Field>();
++        try (var input = new DataInputStream(new ByteArrayInputStream(records))) {
++            int count = input.readInt();
++            if (count < 0 || count > 100_000) {
++                throw new IOException("Invalid secret record count");
++            }
++            for (int i = 0; i < count; i++) {
++                String item = input.readUTF();
++                String field = input.readUTF();
++                var fields = declared.get(item);
++                if (fields == null || !fields.remove(field)) {
++                    throw new IOException("Unexpected or duplicate secret field");
++                }
++                result.add(new Field(item, field, input.readUTF()));
++            }
++            if (input.read() != -1) {
++                throw new IOException("Unexpected secret record data");
++            }
++        }
++        return List.copyOf(result);
++    }
++
++    static void validateProfile(byte[] envelope, String profile) throws IOException {
++        try {
++            if ("file-v1".equals(profile)) {
++                ByteBuffer input = readHeader(envelope, FILE_PROFILE, Integer.BYTES + SALT_BYTES);
++                validateIterations(input.getInt());
++            } else if ("recipient-v1".equals(profile)) {
++                ByteBuffer input = readHeader(envelope, RECIPIENT_PROFILE, DIGEST_BYTES + Short.BYTES);
++                input.position(input.position() + DIGEST_BYTES);
++                validateWrappedLength(input, Short.toUnsignedInt(input.getShort()));
++            } else {
++                throw new IOException("Unknown bundle envelope profile");
++            }
++        } catch (GeneralSecurityException e) {
++            throw new IOException("Invalid bundle envelope metadata", e);
++        }
++    }
++
++    public static byte[] sealFile(byte[] records, byte[] manifestDigest, char[] passphrase)
++            throws GeneralSecurityException {
++        byte[] salt = randomBytes(SALT_BYTES);
++        ByteBuffer header = ByteBuffer.allocate(5 + Integer.BYTES + SALT_BYTES + NONCE_BYTES);
++        header.putInt(MAGIC).put((byte) FILE_PROFILE).putInt(ITERATIONS).put(salt).put(randomBytes(NONCE_BYTES));
++        return seal(records, manifestDigest, header.array(), derive(passphrase, salt, ITERATIONS));
++    }
++
++    public static byte[] openFile(byte[] envelope, byte[] manifestDigest, char[] passphrase)
++            throws GeneralSecurityException {
++        ByteBuffer input = readHeader(envelope, FILE_PROFILE, Integer.BYTES + SALT_BYTES);
++        int iterations = input.getInt();
++        validateIterations(iterations);
++        byte[] salt = new byte[SALT_BYTES];
++        input.get(salt);
++        return open(envelope, manifestDigest, input.position() + NONCE_BYTES, derive(passphrase, salt, iterations));
++    }
++
++    public static byte[] sealRecipient(byte[] records, byte[] manifestDigest, PublicKey verifiedRecipient)
++            throws GeneralSecurityException {
++        byte[] key = randomBytes(32);
++        try {
++            byte[] wrapped = rsa(Cipher.ENCRYPT_MODE, verifiedRecipient).doFinal(key);
++            if (wrapped.length > MAX_WRAPPED_BYTES) {
++                throw new GeneralSecurityException("Unsupported recipient key size");
++            }
++            ByteBuffer header = ByteBuffer.allocate(5 + DIGEST_BYTES + Short.BYTES + wrapped.length + NONCE_BYTES);
++            header.putInt(MAGIC).put((byte) RECIPIENT_PROFILE).put(fingerprint(verifiedRecipient))
++                    .putShort((short) wrapped.length).put(wrapped).put(randomBytes(NONCE_BYTES));
++            return seal(records, manifestDigest, header.array(), key);
++        } finally {
++            Arrays.fill(key, (byte) 0);
++        }
++    }
++
++    public static byte[] openRecipient(byte[] envelope, byte[] manifestDigest, PublicKey recipient, PrivateKey privateKey)
++            throws GeneralSecurityException {
++        ByteBuffer input = readHeader(envelope, RECIPIENT_PROFILE, DIGEST_BYTES + Short.BYTES);
++        byte[] expected = new byte[DIGEST_BYTES];
++        input.get(expected);
++        int length = Short.toUnsignedInt(input.getShort());
++        validateWrappedLength(input, length);
++        if (!MessageDigest.isEqual(expected, fingerprint(recipient))) {
++            throw new GeneralSecurityException("Invalid bundle recipient");
++        }
++        byte[] wrapped = new byte[length];
++        input.get(wrapped);
++        return open(envelope, manifestDigest, input.position() + NONCE_BYTES,
++                rsa(Cipher.DECRYPT_MODE, privateKey).doFinal(wrapped));
++    }
++
++    private static void validateIterations(int iterations) throws GeneralSecurityException {
++        if (iterations < ITERATIONS || iterations > 1_000_000) {
++            throw new GeneralSecurityException("Invalid bundle key derivation cost");
++        }
++    }
++
++    private static void validateWrappedLength(ByteBuffer input, int length) throws GeneralSecurityException {
++        if (length == 0 || length > MAX_WRAPPED_BYTES || input.remaining() < length + NONCE_BYTES + TAG_BYTES) {
++            throw new GeneralSecurityException("Invalid wrapped bundle key length");
++        }
++    }
++
++    private static ByteBuffer readHeader(byte[] envelope, int profile, int metadataBytes)
++            throws GeneralSecurityException {
++        ByteBuffer input = ByteBuffer.wrap(envelope);
++        if (input.remaining() < 5 + metadataBytes + NONCE_BYTES + TAG_BYTES
++                || input.getInt() != MAGIC || input.get() != profile) {
++            throw new GeneralSecurityException("Invalid bundle envelope");
++        }
++        return input;
++    }
++
++    private static byte[] seal(byte[] records, byte[] digest, byte[] header, byte[] key)
++            throws GeneralSecurityException {
++        try {
++            byte[] ciphertext = cipher(Cipher.ENCRYPT_MODE, key, digest, header, header.length).doFinal(records);
++            return ByteBuffer.allocate(header.length + ciphertext.length).put(header).put(ciphertext).array();
++        } finally {
++            Arrays.fill(key, (byte) 0);
++        }
++    }
++
++    private static byte[] open(byte[] envelope, byte[] digest, int headerLength, byte[] key)
++            throws GeneralSecurityException {
++        try {
++            return cipher(Cipher.DECRYPT_MODE, key, digest, envelope, headerLength)
++                    .doFinal(envelope, headerLength, envelope.length - headerLength);
++        } finally {
++            Arrays.fill(key, (byte) 0);
++        }
++    }
++
++    private static Cipher cipher(int mode, byte[] key, byte[] digest, byte[] header, int headerLength)
++            throws GeneralSecurityException {
++        if (digest.length != DIGEST_BYTES || key.length != 32) {
++            throw new GeneralSecurityException("Invalid bundle digest or encryption key");
++        }
++        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
++        cipher.init(mode, new SecretKeySpec(key, "AES"),
++                new GCMParameterSpec(TAG_BYTES * Byte.SIZE, header, headerLength - NONCE_BYTES, NONCE_BYTES));
++        cipher.updateAAD(header, 0, headerLength);
++        cipher.updateAAD(digest);
++        return cipher;
++    }
++
++    private static Cipher rsa(int mode, java.security.Key key) throws GeneralSecurityException {
++        Cipher cipher = Cipher.getInstance("RSA/ECB/OAEPPadding");
++        cipher.init(mode, key, new OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256,
++                PSource.PSpecified.DEFAULT));
++        return cipher;
++    }
++
++    private static byte[] fingerprint(PublicKey key) throws GeneralSecurityException {
++        return MessageDigest.getInstance("SHA-256").digest(key.getEncoded());
++    }
++
++    private static byte[] derive(char[] passphrase, byte[] salt, int iterations) throws GeneralSecurityException {
++        if (passphrase.length == 0 || passphrase.length > 4096) {
++            throw new GeneralSecurityException("Invalid bundle passphrase length");
++        }
++        PBEKeySpec specification = new PBEKeySpec(passphrase, salt, iterations, 256);
++        try {
++            return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(specification).getEncoded();
++        } finally {
++            specification.clearPassword();
++        }
++    }
++
++    private static byte[] randomBytes(int length) {
++        byte[] bytes = new byte[length];
++        RANDOM.nextBytes(bytes);
++        return bytes;
++    }
++}
+diff --git a/cli/src/main/java/hudson/cli/JobBundleManifest.java b/cli/src/main/java/hudson/cli/JobBundleManifest.java
+new file mode 100644
+index 0000000000..8162591047
+--- /dev/null
++++ b/cli/src/main/java/hudson/cli/JobBundleManifest.java
+@@ -0,0 +1,216 @@
++package hudson.cli;
++
++import java.io.IOException;
++import java.net.URI;
++import java.nio.ByteBuffer;
++import java.nio.charset.StandardCharsets;
++import java.text.Normalizer;
++import java.time.Instant;
++import java.util.ArrayList;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Locale;
++import java.util.Set;
++
++public record JobBundleManifest(int version, String sourceUrl, String sourceFingerprint, String exporter,
++                                Instant exportedAt, List<Item> items, String envelope) {
++    public record Item(String path, String descriptor, String xmlDigest, List<String> plugins,
++                       List<String> credentials, List<String> omittedFields) {
++        public Item {
++            plugins = List.copyOf(plugins);
++            credentials = List.copyOf(credentials);
++            omittedFields = List.copyOf(omittedFields);
++            if (descriptor.isBlank() || !xmlDigest.matches("[0-9a-f]{64}")) {
++                throw new IllegalArgumentException("Invalid item descriptor or digest");
++            }
++            for (String segment : path.split("/", -1)) {
++                String normalized = Normalizer.normalize(segment, Normalizer.Form.NFKC);
++                if (normalized.isBlank() || normalized.endsWith(".") || !normalized.equals(normalized.strip())
++                        || normalized.codePoints().anyMatch(c -> Character.isISOControl(c) || "/\\:%".indexOf(c) >= 0)) {
++                    throw new IllegalArgumentException("Unsafe bundle item path");
++                }
++            }
++            if (plugins.stream().anyMatch(plugin -> !plugin.matches("[A-Za-z0-9_.-]+@[^@\\s]+"))
++                    || credentials.stream().anyMatch(String::isBlank) || omittedFields.stream().anyMatch(String::isBlank)
++                    || Set.copyOf(plugins).size() != plugins.size() || Set.copyOf(credentials).size() != credentials.size()
++                    || Set.copyOf(omittedFields).size() != omittedFields.size()) {
++                throw new IllegalArgumentException("Invalid bundle metadata");
++            }
++        }
++    }
++
++    public JobBundleManifest {
++        items = List.copyOf(items);
++        URI source = URI.create(sourceUrl);
++        if (version != 1 || items.isEmpty() || exporter.isBlank() || source.getHost() == null
++                || source.getUserInfo() != null || source.getQuery() != null || source.getFragment() != null
++                || !Set.of("http", "https").contains(source.getScheme())
++                || !sourceFingerprint.matches("[0-9a-f]{64}")
++                || !Set.of("", "file-v1", "recipient-v1").contains(envelope)) {
++            throw new IllegalArgumentException("Invalid bundle manifest");
++        }
++        Set<String> exact = new HashSet<>();
++        Set<String> normalized = new HashSet<>();
++        for (Item item : items) {
++            String path = item.path();
++            int slash = path.lastIndexOf('/');
++            if ((slash >= 0 && !exact.contains(path.substring(0, slash)))
++                    || !normalized.add(Normalizer.normalize(path, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT))) {
++                throw new IllegalArgumentException("Duplicate item or missing parent");
++            }
++            exact.add(path);
++        }
++    }
++
++    public byte[] canonicalBytes() {
++        StringBuilder json = new StringBuilder("{\"version\":1,\"sourceUrl\":");
++        quote(json, sourceUrl);
++        quote(json.append(",\"sourceFingerprint\":"), sourceFingerprint);
++        quote(json.append(",\"exporter\":"), exporter);
++        quote(json.append(",\"exportedAt\":"), exportedAt.toString());
++        json.append(",\"items\":[");
++        String separator = "";
++        for (Item item : items) {
++            quote(json.append(separator).append("{\"path\":"), item.path());
++            quote(json.append(",\"descriptor\":"), item.descriptor());
++            quote(json.append(",\"xmlDigest\":"), item.xmlDigest());
++            array(json.append(",\"plugins\":"), item.plugins());
++            array(json.append(",\"credentials\":"), item.credentials());
++            array(json.append(",\"omittedFields\":"), item.omittedFields());
++            json.append('}');
++            separator = ",";
++        }
++        json.append(']');
++        if (!envelope.isEmpty()) {
++            quote(json.append(",\"envelope\":"), envelope);
++        }
++        return json.append('}').toString().getBytes(StandardCharsets.UTF_8);
++    }
++
++    private static void array(StringBuilder json, List<String> values) {
++        json.append('[');
++        String separator = "";
++        for (String value : values) {
++            quote(json.append(separator), value);
++            separator = ",";
++        }
++        json.append(']');
++    }
++
++    private static void quote(StringBuilder json, String value) {
++        json.append('"');
++        for (int i = 0; i < value.length(); i++) {
++            char c = value.charAt(i);
++            if (c == '"' || c == '\\') {
++                json.append('\\').append(c);
++            } else if (Character.isISOControl(c)) {
++                json.append(String.format(Locale.ROOT, "\\u%04x", (int) c));
++            } else {
++                json.append(c);
++            }
++        }
++        json.append('"');
++    }
++
++    public static JobBundleManifest read(byte[] bytes, int maxItems) throws IOException {
++        Parser parser = new Parser(StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString());
++        try {
++            parser.expect("{\"version\":1,\"sourceUrl\":");
++            String url = parser.string();
++            parser.expect(",\"sourceFingerprint\":");
++            String fingerprint = parser.string();
++            parser.expect(",\"exporter\":");
++            String exporter = parser.string();
++            parser.expect(",\"exportedAt\":");
++            Instant timestamp = Instant.parse(parser.string());
++            parser.expect(",\"items\":[");
++            List<Item> items = new ArrayList<>();
++            do {
++                if (items.size() >= maxItems) {
++                    throw new IOException("Too many bundle items");
++                }
++                parser.expect("{\"path\":");
++                String path = parser.string();
++                parser.expect(",\"descriptor\":");
++                String descriptor = parser.string();
++                parser.expect(",\"xmlDigest\":");
++                String digest = parser.string();
++                parser.expect(",\"plugins\":");
++                List<String> plugins = parser.array();
++                parser.expect(",\"credentials\":");
++                List<String> credentials = parser.array();
++                parser.expect(",\"omittedFields\":");
++                List<String> omittedFields = parser.array();
++                parser.expect("}");
++                items.add(new Item(path, descriptor, digest, plugins, credentials, omittedFields));
++            } while (parser.take(","));
++            parser.expect("]");
++            String envelope = parser.take(",\"envelope\":") ? parser.string() : "";
++            parser.expect("}");
++            JobBundleManifest manifest = new JobBundleManifest(1, url, fingerprint, exporter, timestamp, items, envelope);
++            if (!java.util.Arrays.equals(bytes, manifest.canonicalBytes())) {
++                throw new IOException("Noncanonical bundle manifest");
++            }
++            return manifest;
++        } catch (IllegalArgumentException | java.time.DateTimeException e) {
++            throw new IOException("Invalid bundle manifest", e);
++        }
++    }
++
++    private static final class Parser {
++        private final String json;
++        private int offset;
++
++        Parser(String json) {
++            this.json = json;
++        }
++
++        boolean take(String token) {
++            if (!json.startsWith(token, offset)) {
++                return false;
++            }
++            offset += token.length();
++            return true;
++        }
++
++        void expect(String token) throws IOException {
++            if (!take(token)) {
++                throw new IOException("Invalid bundle manifest");
++            }
++        }
++
++        List<String> array() throws IOException {
++            expect("[");
++            List<String> values = new ArrayList<>();
++            if (!take("]")) {
++                do {
++                    values.add(string());
++                } while (take(","));
++                expect("]");
++            }
++            return values;
++        }
++
++        String string() throws IOException {
++            expect("\"");
++            StringBuilder value = new StringBuilder();
++            while (offset < json.length()) {
++                char c = json.charAt(offset++);
++                if (c == '"') {
++                    return value.toString();
++                }
++                if (c == '\\' && offset < json.length()) {
++                    c = json.charAt(offset++);
++                    if (c == 'u' && offset + 4 <= json.length()) {
++                        c = (char) Integer.parseInt(json.substring(offset, offset + 4), 16);
++                        offset += 4;
++                    } else if (c != '"' && c != '\\') {
++                        throw new IOException("Invalid bundle string escape");
++                    }
++                }
++                value.append(c);
++            }
++            throw new IOException("Unterminated bundle string");
++        }
++    }
++}
+diff --git a/cli/src/test/java/hudson/cli/JobBundleCodecTest.java b/cli/src/test/java/hudson/cli/JobBundleCodecTest.java
+new file mode 100644
+index 0000000000..6ccf5fa325
+--- /dev/null
++++ b/cli/src/test/java/hudson/cli/JobBundleCodecTest.java
+@@ -0,0 +1,99 @@
++package hudson.cli;
++
++import static org.junit.jupiter.api.Assertions.assertArrayEquals;
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.security.GeneralSecurityException;
++import java.security.KeyPairGenerator;
++import java.time.Instant;
++import java.util.HexFormat;
++import java.util.List;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.io.TempDir;
++
++class JobBundleCodecTest {
++    @TempDir
++    Path directory;
++
++    @Test
++    void canonicalFixture() throws Exception {
++        try (var fixture = getClass().getResourceAsStream("job-bundle-v1.json")) {
++            byte[] bytes = fixture.readAllBytes();
++            JobBundleManifest manifest = JobBundleManifest.read(bytes, 1);
++            assertArrayEquals(bytes, manifest.canonicalBytes());
++        }
++    }
++
++    @Test
++    void offlineInspectionAndLimits() throws Exception {
++        byte[] xml = "<project/>".getBytes(StandardCharsets.UTF_8);
++        JobBundleManifest manifest = manifest(xml, "");
++        Path archive = directory.resolve("test.jbundle");
++        try (var output = Files.newOutputStream(archive)) {
++            JobBundleCodec.write(output, manifest, item -> xml, null, 4096);
++        }
++        assertEquals(manifest, JobBundleCodec.inspect(archive, 4096, Instant.now()));
++        assertEquals(0, CLI._main(new String[] {"bundle-inspect", archive.toString()}));
++        assertThrows(IOException.class, () -> JobBundleCodec.inspect(archive, 10, Instant.now()));
++        assertThrows(IOException.class, () -> JobBundleCodec.inspect(archive, 4096, Instant.now().plusSeconds(8 * 86400)));
++        Files.write(archive, new byte[] {0, 1, 2});
++        assertThrows(IOException.class, () -> JobBundleCodec.inspect(archive, 4096, Instant.now()));
++    }
++
++    @Test
++    void fileEnvelopeAuthenticatesManifestAndPassphrase() throws Exception {
++        JobBundleManifest manifest = manifest(new byte[0], "file-v1");
++        byte[] digest = JobBundleCodec.sha256(manifest.canonicalBytes());
++        var fields = List.of(new JobBundleEnvelope.Field("job", "secret", "example"));
++        char[] passphrase = "fixture".toCharArray();
++        byte[] encrypted = JobBundleEnvelope.sealFile(JobBundleEnvelope.encodeFields(fields), digest, passphrase);
++        assertEquals(fields, JobBundleEnvelope.decodeFields(
++                JobBundleEnvelope.openFile(encrypted, digest, passphrase), manifest));
++        assertThrows(GeneralSecurityException.class,
++                () -> JobBundleEnvelope.openFile(encrypted, digest, "incorrect".toCharArray()));
++        assertThrows(GeneralSecurityException.class,
++                () -> JobBundleEnvelope.openFile(encrypted, new byte[32], passphrase));
++    }
++
++    @Test
++    void recipientEnvelopeBindsKeyAndManifest() throws Exception {
++        var generator = KeyPairGenerator.getInstance("RSA");
++        generator.initialize(2048);
++        var recipient = generator.generateKeyPair();
++        var other = generator.generateKeyPair();
++        byte[] digest = JobBundleCodec.sha256(new byte[] {1, 2});
++        byte[] records = {3, 4};
++        byte[] envelope = JobBundleEnvelope.sealRecipient(records, digest, recipient.getPublic());
++        assertArrayEquals(records, JobBundleEnvelope.openRecipient(envelope, digest, recipient.getPublic(),
++                recipient.getPrivate()));
++        assertThrows(GeneralSecurityException.class, () -> JobBundleEnvelope.openRecipient(envelope, digest,
++                other.getPublic(), other.getPrivate()));
++        assertThrows(GeneralSecurityException.class, () -> JobBundleEnvelope.openRecipient(envelope, new byte[32],
++                recipient.getPublic(), recipient.getPrivate()));
++    }
++
++    @Test
++    void rejectsAliasAndDocumentType() throws Exception {
++        JobBundleManifest manifest = manifest(new byte[0], "");
++        assertThrows(IllegalArgumentException.class,
++                () -> new JobBundleManifest.Item("../job", "project", manifest.items().getFirst().xmlDigest(),
++                        List.of(), List.of(), List.of()));
++        byte[] xml = "<!DOCTYPE project SYSTEM 'file:///example'><project/>".getBytes(StandardCharsets.UTF_8);
++        try (var output = Files.newOutputStream(directory.resolve("invalid.jbundle"))) {
++            assertThrows(IOException.class, () -> JobBundleCodec.write(output, manifest(xml, ""), item -> xml,
++                    null, 4096));
++        }
++    }
++
++    private static JobBundleManifest manifest(byte[] xml, String envelope) {
++        var item = new JobBundleManifest.Item("job", "project", HexFormat.of().formatHex(JobBundleCodec.sha256(xml)),
++                List.of(), List.of(), List.of("secret"));
++        return new JobBundleManifest(1, "https://source.example/", "0".repeat(64), "release-user",
++                Instant.now(), List.of(item), envelope);
++    }
++}
+diff --git a/cli/src/test/resources/hudson/cli/job-bundle-v1.json b/cli/src/test/resources/hudson/cli/job-bundle-v1.json
+new file mode 100644
+index 0000000000..5230fd7ebf
+--- /dev/null
++++ b/cli/src/test/resources/hudson/cli/job-bundle-v1.json
+@@ -0,0 +1 @@
++{"version":1,"sourceUrl":"https://source.example/","sourceFingerprint":"0000000000000000000000000000000000000000000000000000000000000000","exporter":"fixture","exportedAt":"2026-01-01T00:00:00Z","items":[{"path":"example","descriptor":"hudson.model.FreeStyleProject","xmlDigest":"618a333ca21cdc97fc758355c6127cb83ae2a1b0c892a8b7a1b726b02d378a54","plugins":[],"credentials":[],"omittedFields":[]}]}
+\ No newline at end of file
+diff --git a/core/src/main/java/hudson/cli/ExportJobBundleCommand.java b/core/src/main/java/hudson/cli/ExportJobBundleCommand.java
+new file mode 100644
+index 0000000000..a422e519ca
+--- /dev/null
++++ b/core/src/main/java/hudson/cli/ExportJobBundleCommand.java
+@@ -0,0 +1,78 @@
++package hudson.cli;
++
++import hudson.Extension;
++import hudson.model.AbstractItem;
++import java.io.IOException;
++import java.nio.ByteBuffer;
++import java.nio.CharBuffer;
++import java.nio.charset.StandardCharsets;
++import java.security.GeneralSecurityException;
++import java.util.Arrays;
++import jenkins.promotion.BundleExporter;
++import jenkins.promotion.PromotionPermissions;
++import org.kohsuke.args4j.Argument;
++import org.kohsuke.args4j.Option;
++
++@Extension
++public final class ExportJobBundleCommand extends CLICommand {
++    @Argument(metaVar = "ITEM", usage = "Item to export", required = true)
++    public AbstractItem item;
++
++    @Option(name = "--include-secrets", usage = "Read a UTF-8 passphrase from protected standard input")
++    public boolean includeSecrets;
++
++    @Override
++    public String getShortDescription() {
++        return Messages.ExportJobBundleCommand_ShortDescription();
++    }
++
++    @Override
++    protected int run() throws Exception {
++        char[] passphrase = null;
++        try {
++            if (includeSecrets) {
++                item.checkPermission(PromotionPermissions.EXPORT_SECRETS);
++                passphrase = readPassphrase();
++            }
++            try {
++                BundleExporter.export(item, stdout, passphrase);
++            } catch (IOException | GeneralSecurityException e) {
++                throw new IllegalArgumentException("Cannot export this item. Check its configuration, bundle size and controller settings.");
++            }
++            if (stdout.checkError()) {
++                throw new java.io.IOException("Cannot write bundle output");
++            }
++            return 0;
++        } finally {
++            if (passphrase != null) {
++                Arrays.fill(passphrase, '\0');
++            }
++        }
++    }
++
++    private char[] readPassphrase() throws java.io.IOException {
++        byte[] bytes = stdin.readNBytes(16_385);
++        CharBuffer decoded = null;
++        try {
++            if (bytes.length > 16_384) {
++                throw new java.io.IOException("Passphrase input is too long");
++            }
++            int length = bytes.length;
++            if (length > 0 && bytes[length - 1] == '\n') {
++                length--;
++                if (length > 0 && bytes[length - 1] == '\r') {
++                    length--;
++                }
++            }
++            decoded = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes, 0, length));
++            char[] secret = new char[decoded.remaining()];
++            decoded.get(secret);
++            return secret;
++        } finally {
++            Arrays.fill(bytes, (byte) 0);
++            if (decoded != null && decoded.hasArray()) {
++                Arrays.fill(decoded.array(), '\0');
++            }
++        }
++    }
++}
+diff --git a/core/src/main/java/hudson/cli/ImportJobBundleCommand.java b/core/src/main/java/hudson/cli/ImportJobBundleCommand.java
+new file mode 100644
+index 0000000000..6aefb53c2e
+--- /dev/null
++++ b/core/src/main/java/hudson/cli/ImportJobBundleCommand.java
+@@ -0,0 +1,41 @@
++package hudson.cli;
++
++import hudson.Extension;
++import hudson.model.ItemGroup;
++import java.io.IOException;
++import java.security.GeneralSecurityException;
++import jenkins.model.Jenkins;
++import jenkins.promotion.ImportPreview;
++import jenkins.promotion.ImportPreviewService;
++import org.kohsuke.args4j.Argument;
++
++@Extension
++public final class ImportJobBundleCommand extends CLICommand {
++    @Argument(metaVar = "DESTINATION", usage = "Destination folder, or / for the controller root", required = true)
++    public String destination;
++
++    @Override
++    public String getShortDescription() {
++        return Messages.ImportJobBundleCommand_ShortDescription();
++    }
++
++    @Override
++    protected int run() {
++        Jenkins controller = Jenkins.get();
++        ItemGroup<?> target;
++        if ("/".equals(destination)) {
++            target = controller;
++        } else if (controller.getItemByFullName(destination) instanceof ItemGroup<?> folder) {
++            target = folder;
++        } else {
++            throw new IllegalArgumentException("Destination folder is unavailable");
++        }
++        try {
++            ImportPreview preview = ImportPreviewService.preview(target, stdin, null);
++            stdout.println(preview.result());
++            return 0;
++        } catch (IOException | GeneralSecurityException e) {
++            throw new IllegalArgumentException("Cannot preview the supplied bundle. Check the archive, size and supported item types.");
++        }
++    }
++}
+diff --git a/core/src/main/java/jenkins/promotion/BundleExporter.java b/core/src/main/java/jenkins/promotion/BundleExporter.java
+new file mode 100644
+index 0000000000..19a7ab3a51
+--- /dev/null
++++ b/core/src/main/java/jenkins/promotion/BundleExporter.java
+@@ -0,0 +1,157 @@
++package jenkins.promotion;
++
++import hudson.cli.JobBundleCodec;
++import hudson.cli.JobBundleEnvelope;
++import hudson.cli.JobBundleManifest;
++import hudson.model.Item;
++import hudson.model.ItemGroup;
++import hudson.model.Items;
++import hudson.model.TopLevelItem;
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.io.OutputStream;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.security.GeneralSecurityException;
++import java.security.PublicKey;
++import java.time.Instant;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.Comparator;
++import java.util.HexFormat;
++import java.util.List;
++import java.util.Map;
++import javax.xml.XMLConstants;
++import javax.xml.parsers.DocumentBuilderFactory;
++import javax.xml.parsers.ParserConfigurationException;
++import javax.xml.transform.TransformerException;
++import javax.xml.transform.TransformerFactory;
++import javax.xml.transform.dom.DOMSource;
++import javax.xml.transform.stream.StreamResult;
++import jenkins.model.Jenkins;
++import jenkins.model.identity.InstanceIdentityProvider;
++import org.w3c.dom.Document;
++import org.xml.sax.SAXException;
++
++public final class BundleExporter {
++    private static final int MAX_XML_BYTES = 8 * 1024 * 1024;
++
++    private BundleExporter() {
++    }
++
++    public static void export(Item root, OutputStream output, char[] passphrase)
++            throws IOException, GeneralSecurityException {
++        root.checkPermission(Item.READ);
++        root.checkPermission(Item.EXTENDED_READ);
++        if (passphrase != null) {
++            root.checkPermission(PromotionPermissions.EXPORT_SECRETS);
++        }
++        Jenkins controller = Jenkins.get();
++        PublicKey identity = InstanceIdentityProvider.RSA.getPublicKey();
++        String sourceUrl = controller.getRootUrl();
++        if (identity == null || sourceUrl == null) {
++            throw new IOException("Job bundle export requires a controller URL and instance identity");
++        }
++        long limit = PromotionConfiguration.get().getMaxBundleBytes();
++        List<JobBundleManifest.Item> items = new ArrayList<>();
++        List<JobBundleEnvelope.Field> secrets = new ArrayList<>();
++        PromotionStorage storage = new PromotionStorage(controller.getRootDir().toPath());
++        Map<String, Path> files = new java.util.HashMap<>();
++        try {
++            collect(root, root.getName(), storage, files, items, secrets, passphrase != null, limit);
++            JobBundleManifest manifest = new JobBundleManifest(1, sourceUrl,
++                    HexFormat.of().formatHex(JobBundleCodec.sha256(identity.getEncoded())),
++                    Jenkins.getAuthentication2().getName(), Instant.now(), items,
++                    passphrase == null ? "" : "file-v1");
++            byte[] envelope = null;
++            if (passphrase != null) {
++                byte[] plaintext = JobBundleEnvelope.encodeFields(secrets);
++                try {
++                    envelope = JobBundleEnvelope.sealFile(plaintext,
++                            JobBundleCodec.sha256(manifest.canonicalBytes()), passphrase);
++                } finally {
++                    Arrays.fill(plaintext, (byte) 0);
++                }
++            }
++            Path archive = storage.temporarySpool();
++            try {
++                try (OutputStream spool = Files.newOutputStream(archive)) {
++                    JobBundleCodec.write(spool, manifest, item -> Files.readAllBytes(files.get(item.path())), envelope, limit);
++                }
++                Files.copy(archive, output);
++            } finally {
++                Files.deleteIfExists(archive);
++            }
++        } finally {
++            for (Path path : files.values()) {
++                Files.deleteIfExists(path);
++            }
++        }
++    }
++
++    private static long collect(Item item, String path, PromotionStorage storage, Map<String, Path> files,
++                                List<JobBundleManifest.Item> items, List<JobBundleEnvelope.Field> secrets,
++                                boolean includeSecrets, long remaining) throws IOException {
++        if (!item.hasPermission(Item.READ) || !item.hasPermission(Item.EXTENDED_READ)) {
++            return remaining;
++        }
++        if (!(item instanceof TopLevelItem top) || items.size() >= 10_000 || path.length() > 4096) {
++            throw new IOException("Unsupported item or bundle tree size");
++        }
++        Document document = readDocument(Items.getConfigFile(item).getFile().toPath());
++        PortableSecretFields.removeFolderCredentialStore(document);
++        var metadata = PromotionCapabilities.exportMetadata(item, document);
++        var omissions = PortableSecretFields.omit(document, path,
++                includeSecrets && item.hasPermission(PromotionPermissions.EXPORT_SECRETS));
++        byte[] xml = serialize(document);
++        Path file = storage.spool(new java.io.ByteArrayInputStream(xml), remaining);
++        files.put(path, file);
++        items.add(new JobBundleManifest.Item(path, top.getDescriptor().getId(),
++                HexFormat.of().formatHex(JobBundleCodec.sha256(xml)), metadata.plugins(), metadata.credentials(), omissions.fields()));
++        secrets.addAll(omissions.secrets());
++        remaining -= xml.length;
++        if (item instanceof ItemGroup<?> group) {
++            for (Item child : group.getItems().stream().sorted(Comparator.comparing(Item::getName)).toList()) {
++                remaining = collect(child, path + "/" + child.getName(), storage, files, items, secrets,
++                        includeSecrets, remaining);
++            }
++        }
++        return remaining;
++    }
++
++    static Document readDocument(Path file) throws IOException {
++        try (var input = Files.newInputStream(file)) {
++            byte[] bytes = input.readNBytes(MAX_XML_BYTES + 1);
++            if (bytes.length > MAX_XML_BYTES) {
++                throw new IOException("Item configuration exceeds the size limit");
++            }
++            return parse(bytes);
++        }
++    }
++
++    static Document parse(byte[] bytes) throws IOException {
++        try {
++            DocumentBuilderFactory factory = DocumentBuilderFactory.newDefaultInstance();
++            factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
++            factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "");
++            factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
++            factory.setAttribute("jdk.xml.maxElementDepth", 128);
++            var builder = factory.newDocumentBuilder();
++            builder.setErrorHandler(new org.xml.sax.helpers.DefaultHandler());
++            return builder.parse(new java.io.ByteArrayInputStream(bytes));
++        } catch (ParserConfigurationException | SAXException e) {
++            throw new IOException("Invalid item configuration XML");
++        }
++    }
++
++    static byte[] serialize(Document document) throws IOException {
++        try {
++            ByteArrayOutputStream output = new ByteArrayOutputStream();
++            TransformerFactory.newDefaultInstance().newTransformer()
++                    .transform(new DOMSource(document), new StreamResult(output));
++            return output.toByteArray();
++        } catch (TransformerException e) {
++            throw new IOException("Cannot serialize item configuration");
++        }
++    }
++}
+diff --git a/core/src/main/java/jenkins/promotion/DestinationPromotionAction.java b/core/src/main/java/jenkins/promotion/DestinationPromotionAction.java
+new file mode 100644
+index 0000000000..0ff328b05b
+--- /dev/null
++++ b/core/src/main/java/jenkins/promotion/DestinationPromotionAction.java
+@@ -0,0 +1,140 @@
++package jenkins.promotion;
++
++import hudson.Extension;
++import hudson.model.Item;
++import hudson.model.ItemGroup;
++import hudson.model.RootAction;
++import hudson.util.MultipartFormDataParser;
++import jakarta.servlet.ServletException;
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++import java.security.GeneralSecurityException;
++import java.util.Arrays;
++import java.util.UUID;
++import jenkins.model.Jenkins;
++import jenkins.security.stapler.StaplerDispatchable;
++import net.sf.json.JSONObject;
++import org.apache.commons.fileupload2.core.FileUploadSizeException;
++import org.kohsuke.stapler.StaplerRequest2;
++import org.kohsuke.stapler.StaplerResponse2;
++import org.kohsuke.stapler.interceptor.RequirePOST;
++
++@Extension
++public final class DestinationPromotionAction implements RootAction {
++    @Override
++    public String getIconFileName() {
++        return null;
++    }
++
++    @Override
++    public String getDisplayName() {
++        return Messages.DestinationPromotionAction_Import();
++    }
++
++    @Override
++    public String getUrlName() {
++        return "promotion";
++    }
++
++    @RequirePOST
++    public void doImport(StaplerRequest2 request, StaplerResponse2 response) throws IOException {
++        Jenkins controller = Jenkins.get();
++        controller.checkPermission(Jenkins.ADMINISTER);
++        preview(controller, request, response);
++    }
++
++    @StaplerDispatchable
++    public PreviewLookup getPreviews() {
++        return new PreviewLookup(Jenkins.get());
++    }
++
++    public static final class PreviewLookup {
++        private final ItemGroup<?> destination;
++
++        PreviewLookup(ItemGroup<?> destination) {
++            this.destination = destination;
++        }
++
++        @StaplerDispatchable
++        public PreviewResult getDynamic(String token) throws IOException {
++            UUID id;
++            try {
++                id = UUID.fromString(token);
++            } catch (IllegalArgumentException e) {
++                return null;
++            }
++            if (!id.toString().equals(token)) {
++                return null;
++            }
++            JSONObject result = ImportPreviewService.lookup(destination, id);
++            return result == null ? null : new PreviewResult(result);
++        }
++    }
++
++    public static final class PreviewResult {
++        private final JSONObject result;
++
++        PreviewResult(JSONObject result) {
++            this.result = result;
++        }
++
++        @StaplerDispatchable
++        public void doIndex(StaplerResponse2 response) throws IOException {
++            sendPreview(response, result);
++        }
++    }
++
++    private static void sendPreview(StaplerResponse2 response, JSONObject result) throws IOException {
++        response.setCharacterEncoding(StandardCharsets.UTF_8.name());
++        response.setContentType("application/json");
++        response.setHeader("Cache-Control", "no-store");
++        response.getWriter().println(result);
++    }
++
++    static void preview(ItemGroup<?> destination, StaplerRequest2 request, StaplerResponse2 response)
++            throws IOException {
++        if (destination instanceof Item item) {
++            item.checkPermission(Item.READ);
++        }
++        if (request.getQueryString() != null || !MultipartFormDataParser.isMultiPartForm(request.getContentType())) {
++            response.sendError(400, "Expected a multipart POST body");
++            return;
++        }
++        long limit = PromotionConfiguration.get().getMaxBundleBytes();
++        long requestLimit = limit + Math.min(65_536, Long.MAX_VALUE - limit);
++        char[] passphrase = null;
++        try (var multipart = new MultipartFormDataParser(request, 4, limit, requestLimit)) {
++            String mode = multipart.get("mode");
++            if (mode != null && !"preview".equals(mode)) {
++                response.sendError(400, "Invalid import mode");
++                return;
++            }
++            var bundle = multipart.getFileItem2("bundle");
++            var password = multipart.getFileItem2("passphrase");
++            if (bundle == null || (password != null && password.getSize() > 16_384)) {
++                response.sendError(400, "Invalid import input");
++                return;
++            }
++            if (password != null && password.getSize() > 0) {
++                passphrase = password.getString(StandardCharsets.UTF_8).toCharArray();
++            }
++            try (var input = bundle.getInputStream()) {
++                ImportPreview preview = ImportPreviewService.preview(destination, input, passphrase);
++                sendPreview(response, preview.result());
++            }
++        } catch (PromotionStorage.SizeLimitException e) {
++            response.sendError(413, "Bundle exceeds the configured limit");
++        } catch (ServletException e) {
++            response.sendError(e.getCause() instanceof FileUploadSizeException ? 413 : 400, "Invalid bundle upload");
++        } catch (GeneralSecurityException | IOException | IllegalArgumentException e) {
++            if (response.isCommitted()) {
++                throw new IOException("Bundle preview failed");
++            }
++            response.sendError(400, "Cannot preview the supplied bundle");
++        } finally {
++            if (passphrase != null) {
++                Arrays.fill(passphrase, '\0');
++            }
++        }
++    }
++}
+diff --git a/core/src/main/java/jenkins/promotion/ImportPreview.java b/core/src/main/java/jenkins/promotion/ImportPreview.java
+new file mode 100644
+index 0000000000..bb6d3c424f
+--- /dev/null
++++ b/core/src/main/java/jenkins/promotion/ImportPreview.java
+@@ -0,0 +1,59 @@
++package jenkins.promotion;
++
++import java.time.Instant;
++import java.util.List;
++import java.util.UUID;
++import net.sf.json.JSONArray;
++import net.sf.json.JSONObject;
++
++public record ImportPreview(UUID id, String owner, String destination, Instant createdAt, Instant expiresAt,
++                            String sourceRevision, List<ItemChange> items) {
++    public ImportPreview {
++        items = List.copyOf(items);
++    }
++
++    public JSONObject result() {
++        JSONObject result = new JSONObject();
++        result.put("status", "preview");
++        result.put("previewId", id.toString());
++        JSONArray changes = new JSONArray();
++        for (ItemChange change : items) {
++            JSONObject item = new JSONObject();
++            item.put("path", change.path());
++            item.put("action", change.decision().name().toLowerCase(java.util.Locale.ROOT));
++            item.put("before", change.before());
++            item.put("after", change.after());
++            item.put("warnings", change.warnings());
++            changes.add(item);
++        }
++        result.put("items", changes);
++        return result;
++    }
++
++    JSONObject stored() {
++        JSONObject record = new JSONObject();
++        record.put("owner", owner);
++        record.put("destination", destination);
++        record.put("createdAt", createdAt.toString());
++        record.put("expiresAt", expiresAt.toString());
++        record.put("sourceRevision", sourceRevision);
++        record.put("result", result());
++        JSONObject bases = new JSONObject();
++        for (ItemChange change : items) {
++            bases.put(change.path(), change.baseDigest());
++        }
++        record.put("baseDigests", bases);
++        return record;
++    }
++
++    public enum Decision {
++        CREATE, UPDATE, UNCHANGED
++    }
++
++    public record ItemChange(String path, Decision decision, String before, String after, String baseDigest,
++                             List<String> warnings) {
++        public ItemChange {
++            warnings = List.copyOf(warnings);
++        }
++    }
++}
+diff --git a/core/src/main/java/jenkins/promotion/ImportPreviewService.java b/core/src/main/java/jenkins/promotion/ImportPreviewService.java
+new file mode 100644
+index 0000000000..b0ae443aff
+--- /dev/null
++++ b/core/src/main/java/jenkins/promotion/ImportPreviewService.java
+@@ -0,0 +1,264 @@
++package jenkins.promotion;
++
++import hudson.cli.JobBundleCodec;
++import hudson.cli.JobBundleEnvelope;
++import hudson.cli.JobBundleManifest;
++import hudson.model.Item;
++import hudson.model.ItemGroup;
++import hudson.model.Items;
++import hudson.model.TopLevelItem;
++import hudson.model.TopLevelItemDescriptor;
++import hudson.security.ACL;
++import hudson.security.AccessControlled;
++import java.io.ByteArrayInputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.security.GeneralSecurityException;
++import java.time.Instant;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.HashMap;
++import java.util.HexFormat;
++import java.util.List;
++import java.util.Map;
++import java.util.UUID;
++import jenkins.model.Jenkins;
++import jenkins.security.ExtendedReadRedaction;
++import jenkins.security.HMACConfidentialKey;
++import net.sf.json.JSONObject;
++import org.w3c.dom.Document;
++
++public final class ImportPreviewService {
++    private static final int MAX_PREVIEW_BYTES = 16 * 1024 * 1024;
++    private static final HMACConfidentialKey SECRET_REVISION = new HMACConfidentialKey(ImportPreviewService.class, "secretRevision");
++
++    private ImportPreviewService() {
++    }
++
++    public static ImportPreview preview(ItemGroup<?> destination, InputStream input, char[] passphrase)
++            throws IOException, GeneralSecurityException {
++        Jenkins controller = Jenkins.get();
++        if (destination == controller) {
++            controller.checkPermission(Jenkins.ADMINISTER);
++        } else if (destination instanceof Item folder) {
++            folder.checkPermission(Item.READ);
++        } else {
++            throw new IOException("Unsupported import destination");
++        }
++        PromotionConfiguration configuration = PromotionConfiguration.get();
++        PromotionStorage storage = new PromotionStorage(controller.getRootDir().toPath());
++        long limit = configuration.getMaxBundleBytes();
++        Instant now = Instant.now();
++        Path archive = storage.spool(input, limit);
++        boolean keep = false;
++        try {
++            JobBundleManifest manifest = JobBundleCodec.inspect(archive, limit, now);
++            Map<String, Map<String, String>> secrets = readSecrets(archive, limit, manifest, passphrase);
++            List<ImportPreview.ItemChange> changes = new ArrayList<>();
++            Map<String, ItemGroup<?>> parents = new HashMap<>();
++            parents.put("", destination);
++            JobBundleCodec.inspect(archive, limit, now, (item, xml) -> {
++                int displayLimit = Math.min(16_384, MAX_PREVIEW_BYTES / (manifest.items().size() * 16));
++                changes.add(previewItem(item, xml, parents, secrets.getOrDefault(item.path(), Map.of()), displayLimit));
++            });
++            UUID id = UUID.fromString(archive.getFileName().toString());
++            var preview = new ImportPreview(id, Jenkins.getAuthentication2().getName(), destination.getFullName(),
++                    now, now.plus(configuration.stagingRetention()), revision(manifest, secrets), changes);
++            byte[] metadata = preview.stored().toString().getBytes(StandardCharsets.UTF_8);
++            storage.write(PromotionStorage.Area.PREVIEWS, id, new ByteArrayInputStream(metadata), MAX_PREVIEW_BYTES);
++            keep = true;
++            return preview;
++        } finally {
++            if (!keep) {
++                Files.deleteIfExists(archive);
++            }
++        }
++    }
++
++    static JSONObject lookup(ItemGroup<?> destination, UUID id) throws IOException {
++        Jenkins controller = Jenkins.get();
++        if (destination == controller) {
++            controller.checkPermission(Jenkins.ADMINISTER);
++        } else if (!(destination instanceof Item item) || !item.hasPermission(Item.READ)) {
++            return null;
++        }
++        PromotionStorage storage = new PromotionStorage(controller.getRootDir().toPath());
++        Path metadata = storage.path(PromotionStorage.Area.PREVIEWS, id);
++        if (!Files.isRegularFile(metadata) || !Files.isRegularFile(storage.path(PromotionStorage.Area.STAGING, id))) {
++            return null;
++        }
++        byte[] bytes;
++        try (InputStream input = Files.newInputStream(metadata)) {
++            bytes = input.readNBytes(MAX_PREVIEW_BYTES + 1);
++        } catch (java.nio.file.NoSuchFileException e) {
++            return null;
++        }
++        if (bytes.length > MAX_PREVIEW_BYTES) {
++            throw new IOException("Invalid preview metadata size");
++        }
++        JSONObject record = JSONObject.fromObject(new String(bytes, StandardCharsets.UTF_8));
++        if (!record.getString("owner").equals(Jenkins.getAuthentication2().getName())
++                || !record.getString("destination").equals(destination.getFullName())
++                || !Instant.now().isBefore(Instant.parse(record.getString("expiresAt")))) {
++            return null;
++        }
++        JSONObject result = record.getJSONObject("result");
++        String prefix = destination.getFullName().isEmpty() ? "" : destination.getFullName() + "/";
++        var items = result.getJSONArray("items");
++        for (int i = 0; i < items.size(); i++) {
++            JSONObject entry = items.getJSONObject(i);
++            if (!"create".equals(entry.getString("action"))) {
++                Item existing = controller.getItemByFullNameOrNull(prefix + entry.getString("path"));
++                if (existing == null || !existing.hasPermission(Item.READ) || !existing.hasPermission(Item.CONFIGURE)) {
++                    return null;
++                }
++            }
++        }
++        return result;
++    }
++
++    private static ImportPreview.ItemChange previewItem(JobBundleManifest.Item item, byte[] xml,
++                                                        Map<String, ItemGroup<?>> parents,
++                                                        Map<String, String> secrets, int displayLimit) throws IOException {
++        Jenkins controller = Jenkins.get();
++        String path = item.path();
++        int slash = path.lastIndexOf('/');
++        String name = path.substring(slash + 1);
++        ItemGroup<?> parent = parents.get(slash < 0 ? "" : path.substring(0, slash));
++        if (!(parent instanceof AccessControlled access)) {
++            throw new IOException("Import into a new or unsupported container is unavailable");
++        }
++        Jenkins.checkGoodName(name);
++        controller.getProjectNamingStrategy().checkName(parent.getFullName(), name);
++        if (!(controller.getDescriptor(item.descriptor()) instanceof TopLevelItemDescriptor descriptor)) {
++            throw new IOException("Item descriptor is unavailable");
++        }
++        descriptor.checkApplicableIn(parent);
++        Document incoming = BundleExporter.parse(xml);
++        var root = incoming.getDocumentElement();
++        if (root.hasAttribute("class") || root.hasAttribute("resolves-to") || root.hasAttribute("reference")) {
++            throw new IOException("Configuration root alias is not portable");
++        }
++        String tag = root.getTagName();
++        if (!tag.equals(descriptor.clazz.getName())
++                && !(descriptor.clazz == hudson.model.FreeStyleProject.class && "project".equals(tag))) {
++            throw new IOException("Item descriptor does not match the configuration");
++        }
++        var embeddedMetadata = PromotionCapabilities.portableMetadata(descriptor.clazz, incoming);
++        if (!embeddedMetadata.credentials().equals(item.credentials())) {
++            throw new IOException("Credential references do not match the configuration");
++        }
++        Item existing;
++        try (var ignored = ACL.as2(ACL.SYSTEM2)) {
++            existing = parent.getItem(name);
++        }
++        Document old = null;
++        if (existing != null) {
++            existing.checkPermission(Item.READ);
++            existing.checkPermission(Item.CONFIGURE);
++            if (!(existing instanceof TopLevelItem top) || !top.getDescriptor().getId().equals(item.descriptor())) {
++                throw new IOException("Existing item has a different descriptor");
++            }
++            old = BundleExporter.readDocument(Items.getConfigFile(existing).getFile().toPath());
++            Document displayed = (Document) old.cloneNode(true);
++            PortableSecretFields.mask(displayed);
++            PromotionCapabilities.portableMetadata(existing.getClass(), displayed);
++            if (existing instanceof ItemGroup<?> group) {
++                parents.put(path, group);
++            }
++        } else {
++            access.checkPermission(Item.CREATE);
++            access.getACL().checkCreatePermission(parent, descriptor);
++            ItemGroup<?> projected = PromotionCapabilities.projectContainer(descriptor, parent, name);
++            if (projected != null) {
++                parents.put(path, projected);
++            }
++        }
++        PortableSecretFields.restore(incoming, old, item.omittedFields(), secrets);
++        byte[] before = old == null ? new byte[0] : BundleExporter.serialize(old);
++        byte[] after = BundleExporter.serialize(incoming);
++        ImportPreview.Decision decision = existing == null ? ImportPreview.Decision.CREATE
++                : Arrays.equals(before, after) ? ImportPreview.Decision.UNCHANGED : ImportPreview.Decision.UPDATE;
++        List<String> warnings = new ArrayList<>();
++        for (String requirement : item.plugins()) {
++            String[] parts = requirement.split("@", 2);
++            var installed = controller.getPluginManager().getPlugin(parts[0]);
++            if (installed == null) {
++                warnings.add("Missing plugin: " + parts[0]);
++            } else if (!parts[1].equals(installed.getVersion())) {
++                warnings.add("Plugin version differs: " + parts[0]);
++            }
++        }
++        if (!item.credentials().isEmpty()) {
++            var credentials = PromotionCapabilities.accessibleCredentialIds(existing, parent);
++            for (String reference : item.credentials()) {
++                if (!credentials.contains(reference)) {
++                    warnings.add("Unresolved credential reference: " + reference);
++                }
++            }
++        }
++        if (!PromotionCapabilities.matchesLabel(incoming)) {
++            warnings.add("Assigned label does not match a destination node");
++        }
++        if (!item.omittedFields().isEmpty()) {
++            warnings.add("Configuration contains omitted or separately encrypted fields");
++        }
++        return new ImportPreview.ItemChange(path, decision, redact(old, displayLimit), redact(incoming, displayLimit),
++                digest(before), warnings);
++    }
++
++    private static Map<String, Map<String, String>> readSecrets(Path archive, long limit, JobBundleManifest manifest,
++                                                               char[] passphrase)
++            throws IOException, GeneralSecurityException {
++        if (manifest.envelope().isEmpty()) {
++            return Map.of();
++        }
++        if (!"file-v1".equals(manifest.envelope()) || passphrase == null) {
++            throw new IOException("A file envelope requires protected passphrase input");
++        }
++        byte[] records = JobBundleEnvelope.openFile(JobBundleCodec.readEnvelope(archive, limit),
++                JobBundleCodec.sha256(manifest.canonicalBytes()), passphrase);
++        try {
++            Map<String, Map<String, String>> result = new HashMap<>();
++            for (var field : JobBundleEnvelope.decodeFields(records, manifest)) {
++                result.computeIfAbsent(field.item(), key -> new HashMap<>()).put(field.field(), field.value());
++            }
++            return result;
++        } finally {
++            Arrays.fill(records, (byte) 0);
++        }
++    }
++
++    private static String redact(Document document, int displayLimit) throws IOException {
++        if (document == null) {
++            return "";
++        }
++        PortableSecretFields.mask(document);
++        String masked = ExtendedReadRedaction.applyAll(
++                new String(BundleExporter.serialize(document), StandardCharsets.UTF_8));
++        if (masked.length() > displayLimit) {
++            return masked.substring(0, displayLimit) + "\n[Configuration display truncated]";
++        }
++        return masked;
++    }
++
++    private static String revision(JobBundleManifest manifest, Map<String, Map<String, String>> secrets) {
++        var stable = new JobBundleManifest(manifest.version(), manifest.sourceUrl(), manifest.sourceFingerprint(),
++                manifest.exporter(), Instant.EPOCH, manifest.items(), manifest.envelope());
++        StringBuilder revisions = new StringBuilder(digest(stable.canonicalBytes()));
++        for (var item : stable.items()) {
++            Map<String, String> fields = secrets.getOrDefault(item.path(), Map.of());
++            for (String field : item.omittedFields()) {
++                revisions.append(fields.containsKey(field) ? SECRET_REVISION.mac(fields.get(field)) : "-");
++            }
++        }
++        return digest(revisions.toString().getBytes(StandardCharsets.UTF_8));
++    }
++
++    private static String digest(byte[] xml) {
++        return HexFormat.of().formatHex(JobBundleCodec.sha256(xml));
++    }
++}
+diff --git a/core/src/main/java/jenkins/promotion/ItemPromotionAction.java b/core/src/main/java/jenkins/promotion/ItemPromotionAction.java
+new file mode 100644
+index 0000000000..788ba4670b
+--- /dev/null
++++ b/core/src/main/java/jenkins/promotion/ItemPromotionAction.java
+@@ -0,0 +1,124 @@
++package jenkins.promotion;
++
++import hudson.Extension;
++import hudson.model.AbstractItem;
++import hudson.model.Action;
++import hudson.model.Item;
++import hudson.model.ItemGroup;
++import java.io.IOException;
++import java.security.GeneralSecurityException;
++import java.util.Arrays;
++import java.util.Collection;
++import java.util.List;
++import jenkins.model.TransientActionFactory;
++import jenkins.security.stapler.StaplerDispatchable;
++import org.kohsuke.stapler.StaplerRequest2;
++import org.kohsuke.stapler.StaplerResponse2;
++import org.kohsuke.stapler.interceptor.RequirePOST;
++
++public final class ItemPromotionAction implements Action {
++    private final AbstractItem item;
++
++    private ItemPromotionAction(AbstractItem item) {
++        this.item = item;
++    }
++
++    @Override
++    public String getIconFileName() {
++        return isExportAllowed() || isImportDestination() ? "symbol-download" : null;
++    }
++
++    @Override
++    public String getDisplayName() {
++        return isExportAllowed() ? Messages.ItemPromotionAction_Export() : Messages.DestinationPromotionAction_Import();
++    }
++
++    @Override
++    public String getUrlName() {
++        return "promotion";
++    }
++
++    public boolean isImportDestination() {
++        return item instanceof ItemGroup<?>;
++    }
++
++    public boolean isExportAllowed() {
++        return item.hasPermission(Item.READ) && item.hasPermission(Item.EXTENDED_READ);
++    }
++
++    public boolean isSecretExportAllowed() {
++        return item.hasPermission(PromotionPermissions.EXPORT_SECRETS);
++    }
++
++    @RequirePOST
++    public void doExport(StaplerRequest2 request, StaplerResponse2 response) throws IOException {
++        item.checkPermission(Item.READ);
++        item.checkPermission(Item.EXTENDED_READ);
++        if (request.getQueryString() != null) {
++            response.sendError(400, "Bundle export options must be sent in the POST body");
++            return;
++        }
++        char[] password = null;
++        if (Boolean.parseBoolean(request.getParameter("includeSecrets"))) {
++            String passphrase = request.getParameter("passphrase");
++            item.checkPermission(PromotionPermissions.EXPORT_SECRETS);
++            if (passphrase == null || passphrase.isEmpty() || passphrase.length() > 4096) {
++                response.sendError(400, "Invalid bundle passphrase");
++                return;
++            }
++            password = passphrase.toCharArray();
++        }
++        try {
++            response.setContentType("application/zip");
++            response.setHeader("Content-Disposition", "attachment; filename=job.jbundle");
++            response.setHeader("Cache-Control", "no-store");
++            BundleExporter.export(item, response.getOutputStream(), password);
++        } catch (PromotionStorage.SizeLimitException e) {
++            if (response.isCommitted()) {
++                throw e;
++            }
++            response.reset();
++            response.sendError(413, "Bundle exceeds the configured limit");
++        } catch (IOException | IllegalArgumentException | GeneralSecurityException e) {
++            if (response.isCommitted()) {
++                throw new IOException("Bundle export failed");
++            }
++            response.reset();
++            response.sendError(400, "Cannot export this item configuration");
++        } finally {
++            if (password != null) {
++                Arrays.fill(password, '\0');
++            }
++        }
++    }
++
++    @StaplerDispatchable
++    public DestinationPromotionAction.PreviewLookup getPreviews() {
++        return item instanceof ItemGroup<?> destination ? new DestinationPromotionAction.PreviewLookup(destination) : null;
++    }
++
++    @RequirePOST
++    public void doImport(StaplerRequest2 request, StaplerResponse2 response) throws IOException {
++        if (!(item instanceof ItemGroup<?> destination)) {
++            response.sendError(404);
++            return;
++        }
++        DestinationPromotionAction.preview(destination, request, response);
++    }
++
++    @Extension
++    public static final class Factory extends TransientActionFactory<AbstractItem> {
++        @Override
++        public Class<AbstractItem> type() {
++            return AbstractItem.class;
++        }
++
++        @Override
++        public Collection<? extends Action> createFor(AbstractItem item) {
++            if (item.hasPermission(Item.READ) && (item.hasPermission(Item.EXTENDED_READ) || item instanceof ItemGroup<?>)) {
++                return List.of(new ItemPromotionAction(item));
++            }
++            return List.of();
++        }
++    }
++}
+diff --git a/core/src/main/java/jenkins/promotion/PortableSecretFields.java b/core/src/main/java/jenkins/promotion/PortableSecretFields.java
+new file mode 100644
+index 0000000000..166f743d81
+--- /dev/null
++++ b/core/src/main/java/jenkins/promotion/PortableSecretFields.java
+@@ -0,0 +1,192 @@
++package jenkins.promotion;
++
++import hudson.cli.JobBundleEnvelope;
++import hudson.util.Secret;
++import java.io.IOException;
++import java.util.ArrayList;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import org.w3c.dom.Document;
++import org.w3c.dom.Element;
++import org.w3c.dom.Node;
++
++/** Supported XML field identities and their destination-side conversion. */
++final class PortableSecretFields {
++    private static final String PARAMETER = "hudson.model.PasswordParameterDefinition";
++    private static final String FIELD_PREFIX = "password-parameter:";
++    private static final String FOLDER_CREDENTIALS = "com.cloudbees.hudson.plugins.folder.properties."
++            + "FolderCredentialsProvider_-FolderCredentialsProperty";
++
++    private PortableSecretFields() {
++    }
++
++    record Omission(List<String> fields, List<JobBundleEnvelope.Field> secrets) {
++    }
++
++    static Omission omit(Document document, String path, boolean includeSecrets) throws IOException {
++        List<String> omitted = new ArrayList<>();
++        List<JobBundleEnvelope.Field> secrets = new ArrayList<>();
++        for (var entry : passwordParameters(document).entrySet()) {
++            Element parameter = entry.getValue();
++            Element value = child(parameter, "defaultValue");
++            if (value != null) {
++                if (value.hasAttribute("reference") || value.getElementsByTagName("*").getLength() != 0) {
++                    throw new IOException("Unsupported password parameter serialization");
++                }
++                omitted.add(entry.getKey());
++                if (includeSecrets) {
++                    Secret secret = Secret.decrypt(value.getTextContent());
++                    if (secret == null) {
++                        throw new IOException("Unsupported password parameter serialization");
++                    }
++                    secrets.add(new JobBundleEnvelope.Field(path, entry.getKey(), secret.getPlainText()));
++                }
++                value.setTextContent("");
++            }
++        }
++        rejectNonportableContent(document.getDocumentElement());
++        return new Omission(List.copyOf(omitted), List.copyOf(secrets));
++    }
++
++    static void restore(Document incoming, Document existing, List<String> omissions, Map<String, String> transferred)
++            throws IOException {
++        Map<String, Element> target = passwordParameters(incoming);
++        Map<String, Element> previous = existing == null ? Map.of() : passwordParameters(existing);
++        if (new java.util.HashSet<>(omissions).size() != omissions.size()
++                || !omissions.containsAll(transferred.keySet())) {
++            throw new IOException("Invalid portable secret metadata");
++        }
++        for (var entry : target.entrySet()) {
++            Element placeholder = child(entry.getValue(), "defaultValue");
++            boolean omitted = omissions.contains(entry.getKey());
++            if (omitted != (placeholder != null) || (placeholder != null && placeholder.hasChildNodes())) {
++                throw new IOException("Invalid portable password placeholder");
++            }
++        }
++        rejectNonportableContent(incoming.getDocumentElement());
++        for (String field : omissions) {
++            Element parameter = target.get(field);
++            if (parameter == null) {
++                throw new IOException("Unrecognized portable secret field");
++            }
++            Element placeholder = child(parameter, "defaultValue");
++            Element old = previous.get(field);
++            Element value = old == null ? null : child(old, "defaultValue");
++            String encrypted = value == null ? null : value.getTextContent();
++            if (transferred.containsKey(field)) {
++                String cleartext = transferred.get(field);
++                Secret oldSecret = Secret.decrypt(encrypted);
++                if (oldSecret == null || !oldSecret.getPlainText().equals(cleartext)) {
++                    Secret secret = Secret.fromString(cleartext);
++                    if (!secret.getPlainText().equals(cleartext)) {
++                        throw new IOException("Ambiguous portable password value");
++                    }
++                    encrypted = secret.getEncryptedValue();
++                }
++            }
++            if (encrypted == null) {
++                parameter.removeChild(placeholder);
++            } else {
++                placeholder.setTextContent(encrypted);
++            }
++        }
++    }
++
++    static void removeFolderCredentialStore(Document document) throws IOException {
++        var stores = document.getElementsByTagName(FOLDER_CREDENTIALS);
++        if (stores.getLength() == 0) {
++            return;
++        }
++        Node store = stores.item(0);
++        if (stores.getLength() != 1 || !(store.getParentNode() instanceof Element properties)
++                || !"properties".equals(properties.getTagName())
++                || properties.getParentNode() != document.getDocumentElement()) {
++            throw new IOException("Unsupported folder credential store location");
++        }
++        properties.removeChild(store);
++    }
++
++    static void mask(Document document) throws IOException {
++        removeFolderCredentialStore(document);
++        var tokens = document.getElementsByTagName("authToken");
++        for (int i = 0; i < tokens.getLength(); i++) {
++            tokens.item(i).setTextContent("********");
++        }
++        for (Element parameter : passwordParameters(document).values()) {
++            Element value = child(parameter, "defaultValue");
++            if (value != null) {
++                value.setTextContent("********");
++            }
++        }
++    }
++
++    private static Map<String, Element> passwordParameters(Document document) throws IOException {
++        Map<String, Element> result = new LinkedHashMap<>();
++        var parameters = document.getElementsByTagName(PARAMETER);
++        for (int i = 0; i < parameters.getLength(); i++) {
++            Element parameter = (Element) parameters.item(i);
++            Node container = parameter.getParentNode();
++            if (container instanceof Element array && "a".equals(array.getTagName())
++                    && "hudson.model.ParameterDefinition-array".equals(array.getAttribute("class"))
++                    && array.getParentNode() instanceof Element list
++                    && "java.util.Arrays$ArrayList".equals(list.getAttribute("class"))) {
++                container = list;
++            }
++            if (!(container instanceof Element definitions)
++                    || !"parameterDefinitions".equals(definitions.getTagName())
++                    || !(definitions.getParentNode() instanceof Element property)
++                    || !"hudson.model.ParametersDefinitionProperty".equals(property.getTagName())
++                    || !(property.getParentNode() instanceof Element properties)
++                    || !"properties".equals(properties.getTagName())
++                    || properties.getParentNode() != document.getDocumentElement()) {
++                throw new IOException("Unsupported password parameter location");
++            }
++            Element name = child(parameter, "name");
++            if (parameter.hasAttribute("reference") || name == null || name.hasAttribute("reference")
++                    || name.getTextContent().isBlank()
++                    || result.putIfAbsent(FIELD_PREFIX + name.getTextContent(), parameter) != null) {
++                throw new IOException("Ambiguous password parameter field");
++            }
++        }
++        return result;
++    }
++
++    private static Element child(Element parent, String name) throws IOException {
++        Element match = null;
++        for (Node node = parent.getFirstChild(); node != null; node = node.getNextSibling()) {
++            if (node instanceof Element element && name.equals(element.getTagName())) {
++                if (match != null) {
++                    throw new IOException("Ambiguous portable secret field");
++                }
++                match = element;
++            }
++        }
++        return match;
++    }
++
++    private static void rejectNonportableContent(Element element) throws IOException {
++        var attributes = element.getAttributes();
++        for (int i = 0; i < attributes.getLength(); i++) {
++            String value = attributes.item(i).getNodeValue();
++            if (value.contains("cloudbees.plugins.credentials") || Secret.decrypt(value) != null) {
++                throw new IOException("Unsupported credential or secret configuration");
++            }
++        }
++        if ("authToken".equals(element.getTagName())) {
++            throw new IOException("Build authorization tokens are not portable");
++        }
++        if (element.getTagName().contains("cloudbees.plugins.credentials")
++                || FOLDER_CREDENTIALS.equals(element.getTagName())) {
++            throw new IOException("Credential records are not portable");
++        }
++        for (Node node = element.getFirstChild(); node != null; node = node.getNextSibling()) {
++            if (node instanceof Element child) {
++                rejectNonportableContent(child);
++            } else if ((node.getNodeType() == Node.TEXT_NODE || node.getNodeType() == Node.CDATA_SECTION_NODE)
++                    && Secret.decrypt(node.getNodeValue().strip()) != null) {
++                throw new IOException("Unsupported embedded secret field");
++            }
++        }
++    }
++}
+diff --git a/core/src/main/java/jenkins/promotion/PromotionCapabilities.java b/core/src/main/java/jenkins/promotion/PromotionCapabilities.java
+new file mode 100644
+index 0000000000..c78a6d3f93
+--- /dev/null
++++ b/core/src/main/java/jenkins/promotion/PromotionCapabilities.java
+@@ -0,0 +1,181 @@
++package jenkins.promotion;
++
++import hudson.PluginWrapper;
++import hudson.model.FreeStyleProject;
++import hudson.model.Item;
++import hudson.model.ItemGroup;
++import hudson.model.Label;
++import hudson.model.TopLevelItemDescriptor;
++import java.io.IOException;
++import java.net.URI;
++import java.util.ArrayList;
++import java.util.HashSet;
++import java.util.LinkedHashSet;
++import java.util.List;
++import java.util.Set;
++import jenkins.model.Jenkins;
++import org.springframework.security.core.Authentication;
++import org.w3c.dom.Document;
++import org.w3c.dom.Element;
++
++final class PromotionCapabilities {
++    private static final String FOLDER_PLUGIN = "cloudbees-folder";
++    private static final String FOLDER_TYPE = "com.cloudbees.hudson.plugins.folder.Folder";
++
++    private PromotionCapabilities() {
++    }
++
++    record ExportMetadata(List<String> plugins, List<String> credentials) {
++    }
++
++    static ExportMetadata exportMetadata(Item item, Document document) throws IOException {
++        return portableMetadata(item.getClass(), document);
++    }
++
++    static ExportMetadata portableMetadata(Class<?> type, Document document) throws IOException {
++        boolean folder = isFolder(type);
++        if (type != FreeStyleProject.class && !folder) {
++            throw new IOException("Unsupported item configuration schema");
++        }
++        List<String> plugins = new ArrayList<>();
++        Set<String> credentials = new LinkedHashSet<>();
++        var elements = document.getElementsByTagName("*");
++        if (elements.getLength() > 100_000) {
++            throw new IOException("Item configuration has too many elements");
++        }
++        for (int i = 0; i < elements.getLength(); i++) {
++            Element element = (Element) elements.item(i);
++            if (!element.hasAttribute("plugin")) {
++                continue;
++            }
++            String plugin = element.getAttribute("plugin");
++            if (folder && plugin.startsWith(FOLDER_PLUGIN + "@")) {
++                continue;
++            }
++            if (!folder && plugin.startsWith("git@") && "scm".equals(element.getTagName())
++                    && "hudson.plugins.git.GitSCM".equals(element.getAttribute("class"))
++                    && element.getParentNode() == document.getDocumentElement()) {
++                collectGitReferences(element, credentials);
++                plugins.add(plugin);
++            } else {
++                throw new IOException("Unsupported plugin configuration schema");
++            }
++        }
++        if (folder) {
++            PluginWrapper plugin = Jenkins.get().getPluginManager().getPlugin(FOLDER_PLUGIN);
++            plugins.add(FOLDER_PLUGIN + "@" + plugin.getVersion());
++        }
++        return new ExportMetadata(List.copyOf(plugins), List.copyOf(credentials));
++    }
++
++    private static void collectGitReferences(Element scm, Set<String> credentials) throws IOException {
++        var extensions = scm.getElementsByTagName("extensions");
++        for (int i = 0; i < extensions.getLength(); i++) {
++            if (extensions.item(i).hasChildNodes() && !extensions.item(i).getTextContent().isBlank()
++                    || ((Element) extensions.item(i)).getElementsByTagName("*").getLength() != 0) {
++                throw new IOException("Unsupported Git SCM extensions");
++            }
++        }
++        var remotes = scm.getElementsByTagName("hudson.plugins.git.UserRemoteConfig");
++        for (int i = 0; i < remotes.getLength(); i++) {
++            Element remote = (Element) remotes.item(i);
++            var urls = remote.getElementsByTagName("url");
++            var ids = remote.getElementsByTagName("credentialsId");
++            if (urls.getLength() != 1 || ids.getLength() > 1) {
++                throw new IOException("Ambiguous Git remote configuration");
++            }
++            try {
++                URI uri = URI.create(urls.item(0).getTextContent());
++                if (!"https".equals(uri.getScheme()) || uri.getHost() == null || uri.getRawUserInfo() != null
++                        || uri.getRawQuery() != null || uri.getRawFragment() != null) {
++                    throw new IllegalArgumentException();
++                }
++            } catch (IllegalArgumentException e) {
++                throw new IOException("Git remote must be an HTTPS URL without credentials");
++            }
++            if (ids.getLength() == 1 && !ids.item(0).getTextContent().isBlank()) {
++                credentials.add(ids.item(0).getTextContent());
++            }
++        }
++    }
++
++    static Set<String> accessibleCredentialIds(Item item, ItemGroup<?> parent) throws IOException {
++        PluginWrapper plugin = Jenkins.get().getPluginManager().getPlugin("credentials");
++        if (plugin == null || !plugin.isActive()) {
++            return Set.of();
++        }
++        try {
++            ClassLoader loader = plugin.classLoader;
++            Class<?> provider = loader.loadClass("com.cloudbees.plugins.credentials.CredentialsProvider");
++            Class<?> credential = loader.loadClass("com.cloudbees.plugins.credentials.common.StandardCredentials");
++            var lookup = provider.getMethod(item == null ? "lookupCredentialsInItemGroup" : "lookupCredentialsInItem",
++                    Class.class, item == null ? ItemGroup.class : Item.class, Authentication.class);
++            var id = credential.getMethod("getId");
++            Object result = lookup.invoke(null, credential, item == null ? parent : item, Jenkins.getAuthentication2());
++            if (!(result instanceof List<?> credentials)) {
++                throw new IOException("Unsupported credentials capability");
++            }
++            Set<String> ids = new HashSet<>();
++            for (Object value : credentials) {
++                if (credential.isInstance(value) && id.invoke(value) instanceof String identifier) {
++                    ids.add(identifier);
++                }
++            }
++            return ids;
++        } catch (ReflectiveOperationException | LinkageError e) {
++            throw new IOException("Credentials capability is unavailable");
++        }
++    }
++
++    static boolean matchesLabel(Document document) {
++        Element root = document.getDocumentElement();
++        for (var node = root.getFirstChild(); node != null; node = node.getNextSibling()) {
++            if (node instanceof Element child && "assignedNode".equals(child.getTagName())) {
++                String expression = child.getTextContent().strip();
++                if (!expression.isEmpty()) {
++                    try {
++                        Jenkins controller = Jenkins.get();
++                        Label label = Label.parseExpression(expression);
++                        return label.matches(controller) || controller.getNodes().stream().anyMatch(label::matches);
++                    } catch (IllegalArgumentException e) {
++                        return false;
++                    }
++                }
++            }
++        }
++        return true;
++    }
++
++    static ItemGroup<?> projectContainer(TopLevelItemDescriptor descriptor, ItemGroup<?> parent, String name)
++            throws IOException {
++        if (!descriptor.clazz.getName().equals(FOLDER_TYPE)) {
++            return null;
++        }
++        PluginWrapper plugin = Jenkins.get().getPluginManager().getPlugin(FOLDER_PLUGIN);
++        if (plugin == null || !plugin.isActive()) {
++            throw new IOException("Folder capability is unavailable");
++        }
++        try {
++            Class<?> type = Class.forName(FOLDER_TYPE, false, plugin.classLoader);
++            if (descriptor.clazz != type) {
++                throw new IOException("Unsupported folder descriptor");
++            }
++            // The Folder constructor initializes an empty, unregistered container.
++            return (ItemGroup<?>) type.getConstructor(ItemGroup.class, String.class).newInstance(parent, name);
++        } catch (ReflectiveOperationException | LinkageError e) {
++            throw new IOException("Folder capability is unavailable");
++        }
++    }
++
++    private static boolean isFolder(Class<?> type) {
++        PluginWrapper plugin = Jenkins.get().getPluginManager().getPlugin(FOLDER_PLUGIN);
++        if (plugin == null || !type.getName().equals(FOLDER_TYPE)) {
++            return false;
++        }
++        try {
++            return Class.forName(FOLDER_TYPE, false, plugin.classLoader) == type;
++        } catch (ClassNotFoundException | LinkageError e) {
++            return false;
++        }
++    }
++}
+diff --git a/core/src/main/java/jenkins/promotion/PromotionConfiguration.java b/core/src/main/java/jenkins/promotion/PromotionConfiguration.java
+new file mode 100644
+index 0000000000..9df86f37b8
+--- /dev/null
++++ b/core/src/main/java/jenkins/promotion/PromotionConfiguration.java
+@@ -0,0 +1,94 @@
++package jenkins.promotion;
++
++import hudson.Extension;
++import hudson.ExtensionList;
++import java.net.URI;
++import java.time.Duration;
++import java.util.List;
++import jenkins.model.GlobalConfiguration;
++import jenkins.model.Jenkins;
++import net.sf.json.JSONObject;
++import org.kohsuke.stapler.StaplerRequest2;
++
++@Extension
++public final class PromotionConfiguration extends GlobalConfiguration {
++    public static final long DEFAULT_BUNDLE_BYTES = 200L * 1024 * 1024;
++
++    private volatile Settings settings = new Settings(DEFAULT_BUNDLE_BYTES, 24, 168, "");
++
++    public PromotionConfiguration() {
++        load();
++    }
++
++    public static PromotionConfiguration get() {
++        return ExtensionList.lookupSingleton(PromotionConfiguration.class);
++    }
++
++    public long getMaxBundleBytes() {
++        return settings.maxBundleBytes;
++    }
++
++    public int getStagingHours() {
++        return settings.stagingHours;
++    }
++
++    public int getReviewHours() {
++        return settings.reviewHours;
++    }
++
++    public String getApprovedDestinations() {
++        return settings.approvedDestinations;
++    }
++
++    Duration stagingRetention() {
++        return Duration.ofHours(getStagingHours());
++    }
++
++    Duration reviewRetention() {
++        return Duration.ofHours(getReviewHours());
++    }
++
++    List<URI> approvedDestinations() {
++        return getApprovedDestinations().lines().map(String::strip).filter(line -> !line.isEmpty())
++                .map(URI::create).toList();
++    }
++
++    @Override
++    public boolean configure(StaplerRequest2 request, JSONObject json) throws FormException {
++        Jenkins.get().checkPermission(Jenkins.ADMINISTER);
++        try {
++            settings = new Settings(json.getLong("maxBundleBytes"), json.getInt("stagingHours"),
++                    json.getInt("reviewHours"), json.getString("approvedDestinations"));
++        } catch (IllegalArgumentException | net.sf.json.JSONException e) {
++            throw new FormException("Invalid job promotion settings", e, null);
++        }
++        save();
++        return true;
++    }
++
++    private static final class Settings {
++        private final long maxBundleBytes;
++        private final int stagingHours;
++        private final int reviewHours;
++        private final String approvedDestinations;
++
++        Settings(long maxBundleBytes, int stagingHours, int reviewHours, String approvedDestinations) {
++            if (maxBundleBytes <= 0 || stagingHours <= 0 || reviewHours <= 0) {
++                throw new IllegalArgumentException("Promotion limits must be positive");
++            }
++            approvedDestinations.lines().map(String::strip).filter(line -> !line.isEmpty()).forEach(line -> {
++                URI uri = URI.create(line);
++                if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null ||
++                        uri.getRawUserInfo() != null || uri.getRawQuery() != null || uri.getRawFragment() != null ||
++                        uri.getPort() > 65535 || uri.getPort() == 0 || !uri.equals(uri.normalize()) ||
++                        !uri.getRawPath().equals(uri.getPath())) {
++                    throw new IllegalArgumentException("Expected an HTTPS controller root");
++                }
++            });
++            this.maxBundleBytes = maxBundleBytes;
++            this.stagingHours = stagingHours;
++            this.reviewHours = reviewHours;
++            this.approvedDestinations = approvedDestinations;
++        }
++    }
++}
+diff --git a/core/src/main/java/jenkins/promotion/PromotionPermissions.java b/core/src/main/java/jenkins/promotion/PromotionPermissions.java
+new file mode 100644
+index 0000000000..fed766c271
+--- /dev/null
++++ b/core/src/main/java/jenkins/promotion/PromotionPermissions.java
+@@ -0,0 +1,21 @@
++package jenkins.promotion;
++
++import hudson.init.InitMilestone;
++import hudson.init.Initializer;
++import hudson.model.Item;
++import hudson.security.Permission;
++import hudson.security.PermissionScope;
++import jenkins.model.Jenkins;
++
++public final class PromotionPermissions {
++    public static final Permission EXPORT_SECRETS = new Permission(Item.PERMISSIONS, "ExportBundleSecrets",
++            Messages._PromotionPermissions_ExportSecrets(), Jenkins.ADMINISTER, PermissionScope.ITEM);
++
++    private PromotionPermissions() {
++    }
++
++    @Initializer(before = InitMilestone.PLUGINS_STARTED)
++    public static void register() {
++        // Loading this class registers the item permission before authorization configuration is read.
++    }
++}
+diff --git a/core/src/main/java/jenkins/promotion/PromotionStagingCleanup.java b/core/src/main/java/jenkins/promotion/PromotionStagingCleanup.java
+new file mode 100644
+index 0000000000..449280a05e
+--- /dev/null
++++ b/core/src/main/java/jenkins/promotion/PromotionStagingCleanup.java
+@@ -0,0 +1,27 @@
++package jenkins.promotion;
++
++import hudson.Extension;
++import hudson.model.AsyncPeriodicWork;
++import hudson.model.TaskListener;
++import java.io.IOException;
++import java.time.Instant;
++import java.util.concurrent.TimeUnit;
++import jenkins.model.Jenkins;
++
++@Extension
++public final class PromotionStagingCleanup extends AsyncPeriodicWork {
++    public PromotionStagingCleanup() {
++        super("Job promotion staging cleanup");
++    }
++
++    @Override
++    public long getRecurrencePeriod() {
++        return TimeUnit.HOURS.toMillis(1);
++    }
++
++    @Override
++    protected void execute(TaskListener listener) throws IOException {
++        new PromotionStorage(Jenkins.get().getRootDir().toPath())
++                .cleanStaging(Instant.now().minus(PromotionConfiguration.get().stagingRetention()));
++    }
++}
+diff --git a/core/src/main/java/jenkins/promotion/PromotionStorage.java b/core/src/main/java/jenkins/promotion/PromotionStorage.java
+new file mode 100644
+index 0000000000..6bdc6221d6
+--- /dev/null
++++ b/core/src/main/java/jenkins/promotion/PromotionStorage.java
+@@ -0,0 +1,123 @@
++package jenkins.promotion;
++
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.nio.channels.Channels;
++import java.nio.channels.FileChannel;
++import java.nio.file.Files;
++import java.nio.file.LinkOption;
++import java.nio.file.Path;
++import java.nio.file.StandardCopyOption;
++import java.nio.file.StandardOpenOption;
++import java.nio.file.attribute.FileAttribute;
++import java.nio.file.attribute.PosixFilePermissions;
++import java.time.Instant;
++import java.util.UUID;
++
++final class PromotionStorage {
++    private final Path root;
++
++    PromotionStorage(Path controllerHome) throws IOException {
++        root = controllerHome.resolve("job-promotion");
++        createDirectory(root);
++    }
++
++    enum Area {
++        STAGING("staging"),
++        PREVIEWS("previews"),
++        REQUESTS("requests"),
++        JOURNALS("journals"),
++        HISTORY("history");
++
++        private final String directory;
++
++        Area(String directory) {
++            this.directory = directory;
++        }
++    }
++
++    static final class SizeLimitException extends IOException {
++        SizeLimitException() {
++            super("Job bundle exceeds the configured size limit");
++        }
++    }
++
++    Path path(Area area, UUID id) throws IOException {
++        return directory(area).resolve(id.toString());
++    }
++
++    Path temporarySpool() throws IOException {
++        return Files.createTempFile(directory(Area.STAGING), ".export-", ".tmp", permissions("rw-------"));
++    }
++
++    Path spool(InputStream input, long limit) throws IOException {
++        return write(Area.STAGING, UUID.randomUUID(), input, limit);
++    }
++
++    Path write(Area area, UUID id, InputStream input, long limit) throws IOException {
++        if (limit < 0) {
++            throw new IllegalArgumentException("Negative storage limit");
++        }
++        Path target = path(area, id);
++        Path temporary = Files.createTempFile(target.getParent(), ".pending-", ".tmp",
++                permissions("rw-------"));
++        try {
++            try (FileChannel channel = FileChannel.open(temporary, StandardOpenOption.WRITE);
++                    OutputStream output = Channels.newOutputStream(channel)) {
++                byte[] buffer = new byte[8192];
++                long remaining = limit;
++                int count;
++                while ((count = input.read(buffer)) != -1) {
++                    if (count > remaining) {
++                        throw new SizeLimitException();
++                    }
++                    output.write(buffer, 0, count);
++                    remaining -= count;
++                }
++                channel.force(true);
++            }
++            Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
++            return target;
++        } finally {
++            Files.deleteIfExists(temporary);
++        }
++    }
++
++    void cleanStaging(Instant cutoff) throws IOException {
++        clean(Area.STAGING, cutoff);
++        clean(Area.PREVIEWS, cutoff);
++    }
++
++    private void clean(Area area, Instant cutoff) throws IOException {
++        try (var entries = Files.newDirectoryStream(directory(area))) {
++            for (Path path : entries) {
++                if (Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)
++                        && Files.getLastModifiedTime(path, LinkOption.NOFOLLOW_LINKS).toInstant().isBefore(cutoff)) {
++                    Files.deleteIfExists(path);
++                }
++            }
++        }
++    }
++
++    private Path directory(Area area) throws IOException {
++        Path path = root.resolve(area.directory);
++        createDirectory(path);
++        return path;
++    }
++
++    private static void createDirectory(Path path) throws IOException {
++        Files.createDirectories(path, permissions("rwx------"));
++        if (!Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
++            throw new IOException("Invalid promotion storage directory");
++        }
++    }
++
++    private static FileAttribute<?>[] permissions(String mode) {
++        if (java.nio.file.FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
++            return new FileAttribute<?>[] {PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString(mode))};
++        }
++        return new FileAttribute<?>[0];
++    }
++
++}
+diff --git a/core/src/main/resources/hudson/cli/Messages.properties b/core/src/main/resources/hudson/cli/Messages.properties
+index 90fb011b15..a71b50729c 100644
+--- a/core/src/main/resources/hudson/cli/Messages.properties
++++ b/core/src/main/resources/hudson/cli/Messages.properties
+@@ -106,3 +106,6 @@ DisablePluginCommand.NoSuchStrategy=This strategy ({0}) does not exist. Allowed
+ DisablePluginCommand.PrintUsageSummary=\
+ Disable the plugins with the given short names. You can define how to proceed with the dependent plugins and if a restart after should be done. You can also set the quiet mode to avoid extra info in the console.
+ DisablePluginCommand.StatusMessage=Disabling ''{0}'': {1} ({2})
++
++ExportJobBundleCommand.ShortDescription=Exports an item to a job bundle.
++ImportJobBundleCommand.ShortDescription=Previews the import of a job bundle.
+diff --git a/core/src/main/resources/jenkins/promotion/DestinationPromotionAction/import-preview.js b/core/src/main/resources/jenkins/promotion/DestinationPromotionAction/import-preview.js
+new file mode 100644
+index 0000000000..0c9d52e124
+--- /dev/null
++++ b/core/src/main/resources/jenkins/promotion/DestinationPromotionAction/import-preview.js
+@@ -0,0 +1,82 @@
++Behaviour.specify(
++  "#promotion-import-form",
++  "promotion-import",
++  0,
++  function (form) {
++    const result = document.getElementById("promotion-import-result");
++    const submit = form.querySelector(
++      'button[type="submit"], input[type="submit"]',
++    );
++
++    form.addEventListener("submit", async (event) => {
++      event.preventDefault();
++      if (submit) {
++        submit.disabled = true;
++      }
++      result.textContent = "";
++
++      try {
++        const body = new FormData();
++        body.append("bundle", form.elements.bundle.files[0]);
++        body.append("passphrase", form.elements.passphrase.value);
++        body.append("mode", "preview");
++        form.elements.passphrase.value = "";
++        const response = await fetch(form.action, {
++          method: "POST",
++          headers: crumb.wrap({ Accept: "application/json" }),
++          body,
++        });
++        if (!response.ok) {
++          result.textContent = `${form.dataset.failure} (HTTP ${response.status})`;
++          return;
++        }
++
++        const preview = await response.json();
++        for (const item of preview.items) {
++          const heading = document.createElement("h2");
++          const decisions = {
++            create: form.dataset.create,
++            update: form.dataset.update,
++            unchanged: form.dataset.unchanged,
++          };
++          heading.textContent = `${item.path} — ${decisions[item.action]}`;
++          result.append(heading);
++
++          if (item.warnings.length) {
++            const warnings = document.createElement("ul");
++            for (const warning of item.warnings) {
++              const entry = document.createElement("li");
++              entry.textContent = warning;
++              warnings.append(entry);
++            }
++            result.append(warnings);
++          }
++
++          const table = document.createElement("table");
++          table.classList.add("jenkins-table");
++          const labels = table.createTHead().insertRow();
++          const configs = table.createTBody().insertRow();
++          for (const [label, xml] of [
++            [form.dataset.before, item.before],
++            [form.dataset.after, item.after],
++          ]) {
++            const header = document.createElement("th");
++            header.scope = "col";
++            header.textContent = label;
++            labels.append(header);
++            const config = document.createElement("pre");
++            config.textContent = xml;
++            configs.insertCell().append(config);
++          }
++          result.append(table);
++        }
++      } catch {
++        result.textContent = form.dataset.failure;
++      } finally {
++        if (submit) {
++          submit.disabled = false;
++        }
++      }
++    });
++  },
++);
+diff --git a/core/src/main/resources/jenkins/promotion/DestinationPromotionAction/importBundle.jelly b/core/src/main/resources/jenkins/promotion/DestinationPromotionAction/importBundle.jelly
+new file mode 100644
+index 0000000000..4f8ed35fda
+--- /dev/null
++++ b/core/src/main/resources/jenkins/promotion/DestinationPromotionAction/importBundle.jelly
+@@ -0,0 +1,23 @@
++<?jelly escape-by-default='true'?>
++<j:jelly xmlns:j="jelly:core" xmlns:l="/lib/layout" xmlns:f="/lib/form" xmlns:st="jelly:stapler">
++  <l:layout title="${%Import bundle}">
++    <l:main-panel>
++      <h1>${%Import bundle}</h1>
++      <st:adjunct includes="jenkins.promotion.DestinationPromotionAction.import-preview"/>
++      <form id="promotion-import-form" method="post" action="import" enctype="multipart/form-data"
++            data-failure="${%Bundle preview failed}" data-create="${%Create}" data-update="${%Update}"
++            data-unchanged="${%Unchanged}" data-before="${%Destination configuration}"
++            data-after="${%Proposed configuration}">
++        <f:entry title="${%Job bundle}">
++          <input type="file" class="jenkins-input" name="bundle" accept=".jbundle" required="required"/>
++        </f:entry>
++        <f:entry title="${%Bundle passphrase}">
++          <input type="password" class="jenkins-input" name="passphrase" autocomplete="off"/>
++        </f:entry>
++        <input type="hidden" name="mode" value="preview"/>
++        <f:submit value="${%Preview}"/>
++      </form>
++      <div id="promotion-import-result" aria-live="polite"></div>
++    </l:main-panel>
++  </l:layout>
++</j:jelly>
+diff --git a/core/src/main/resources/jenkins/promotion/ItemPromotionAction/export.jelly b/core/src/main/resources/jenkins/promotion/ItemPromotionAction/export.jelly
+new file mode 100644
+index 0000000000..1f9cbdd5a2
+--- /dev/null
++++ b/core/src/main/resources/jenkins/promotion/ItemPromotionAction/export.jelly
+@@ -0,0 +1,22 @@
++<?jelly escape-by-default='true'?>
++<j:jelly xmlns:j="jelly:core" xmlns:l="/lib/layout" xmlns:f="/lib/form">
++  <l:layout title="${%Export bundle}">
++    <l:main-panel>
++      <h1>${%Export bundle}</h1>
++      <j:if test="${it.importDestination}">
++        <a class="jenkins-button" href="importBundle">${%Import bundle}</a>
++      </j:if>
++      <f:form method="post" action="export">
++        <j:if test="${it.secretExportAllowed}">
++          <f:entry title="${%Include supported secrets}">
++            <f:checkbox name="includeSecrets" value="true"/>
++          </f:entry>
++          <f:entry title="${%Bundle passphrase}">
++            <input type="password" class="jenkins-input" name="passphrase" autocomplete="new-password"/>
++          </f:entry>
++        </j:if>
++        <f:submit value="${%Export bundle}"/>
++      </f:form>
++    </l:main-panel>
++  </l:layout>
++</j:jelly>
+diff --git a/core/src/main/resources/jenkins/promotion/ItemPromotionAction/importBundle.jelly b/core/src/main/resources/jenkins/promotion/ItemPromotionAction/importBundle.jelly
+new file mode 100644
+index 0000000000..a8957a56ce
+--- /dev/null
++++ b/core/src/main/resources/jenkins/promotion/ItemPromotionAction/importBundle.jelly
+@@ -0,0 +1,6 @@
++<?jelly escape-by-default='true'?>
++<j:jelly xmlns:j="jelly:core" xmlns:st="jelly:stapler">
++  <j:if test="${it.importDestination}">
++    <st:include page="/jenkins/promotion/DestinationPromotionAction/importBundle.jelly"/>
++  </j:if>
++</j:jelly>
+diff --git a/core/src/main/resources/jenkins/promotion/ItemPromotionAction/index.jelly b/core/src/main/resources/jenkins/promotion/ItemPromotionAction/index.jelly
+new file mode 100644
+index 0000000000..0097f335b0
+--- /dev/null
++++ b/core/src/main/resources/jenkins/promotion/ItemPromotionAction/index.jelly
+@@ -0,0 +1,11 @@
++<?jelly escape-by-default='true'?>
++<j:jelly xmlns:j="jelly:core" xmlns:st="jelly:stapler">
++  <j:choose>
++    <j:when test="${it.exportAllowed}">
++      <st:include page="export.jelly"/>
++    </j:when>
++    <j:otherwise>
++      <st:include page="importBundle.jelly"/>
++    </j:otherwise>
++  </j:choose>
++</j:jelly>
+diff --git a/core/src/main/resources/jenkins/promotion/Messages.properties b/core/src/main/resources/jenkins/promotion/Messages.properties
+new file mode 100644
+index 0000000000..a6a60bcfc6
+--- /dev/null
++++ b/core/src/main/resources/jenkins/promotion/Messages.properties
+@@ -0,0 +1,5 @@
++PromotionPermissions.ExportSecrets=Export supported item secrets into an encrypted job bundle
++
++ItemPromotionAction.Export=Export bundle
++
++DestinationPromotionAction.Import=Import bundle
+diff --git a/core/src/main/resources/jenkins/promotion/PromotionConfiguration/config.jelly b/core/src/main/resources/jenkins/promotion/PromotionConfiguration/config.jelly
+new file mode 100644
+index 0000000000..dbc6ef178e
+--- /dev/null
++++ b/core/src/main/resources/jenkins/promotion/PromotionConfiguration/config.jelly
+@@ -0,0 +1,17 @@
++<?jelly escape-by-default='true'?>
++<j:jelly xmlns:j="jelly:core" xmlns:f="/lib/form">
++  <f:section title="${%Job promotion}">
++    <f:entry title="${%Maximum bundle bytes}" field="maxBundleBytes">
++      <f:number min="1"/>
++    </f:entry>
++    <f:entry title="${%Staging retention in hours}" field="stagingHours">
++      <f:number min="1"/>
++    </f:entry>
++    <f:entry title="${%Review expiry in hours}" field="reviewHours">
++      <f:number min="1"/>
++    </f:entry>
++    <f:entry title="${%Approved HTTPS controller roots (one per line)}" field="approvedDestinations">
++      <f:textarea/>
++    </f:entry>
++  </f:section>
++</j:jelly>
+diff --git a/core/src/test/java/jenkins/promotion/PromotionStorageTest.java b/core/src/test/java/jenkins/promotion/PromotionStorageTest.java
+new file mode 100644
+index 0000000000..42e0f9a215
+--- /dev/null
++++ b/core/src/test/java/jenkins/promotion/PromotionStorageTest.java
+@@ -0,0 +1,47 @@
++package jenkins.promotion;
++
++import static org.junit.jupiter.api.Assertions.assertArrayEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++import java.io.ByteArrayInputStream;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.nio.file.attribute.FileTime;
++import java.time.Instant;
++import java.util.UUID;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.io.TempDir;
++
++class PromotionStorageTest {
++    @TempDir
++    Path home;
++
++    @Test
++    void failedReplacementLeavesPreviousMetadataIntact() throws Exception {
++        PromotionStorage storage = new PromotionStorage(home);
++        UUID id = UUID.randomUUID();
++        byte[] previous = {42};
++        Path record = storage.write(PromotionStorage.Area.REQUESTS, id, new ByteArrayInputStream(previous), 1);
++        assertThrows(PromotionStorage.SizeLimitException.class,
++                () -> storage.write(PromotionStorage.Area.REQUESTS, id, new ByteArrayInputStream(new byte[2]), 1));
++        assertArrayEquals(previous, Files.readAllBytes(record));
++        try (var files = Files.list(record.getParent())) {
++            assertTrue(files.allMatch(record::equals));
++        }
++    }
++
++    @Test
++    void stagingCleanupPreservesProtectedPayloads() throws Exception {
++        PromotionStorage storage = new PromotionStorage(home);
++        Path staging = storage.spool(new ByteArrayInputStream(new byte[1]), 1);
++        Path protectedPayload = storage.write(PromotionStorage.Area.REQUESTS, UUID.randomUUID(),
++                new ByteArrayInputStream(new byte[1]), 1);
++        Files.setLastModifiedTime(staging, FileTime.from(Instant.EPOCH));
++        Files.setLastModifiedTime(protectedPayload, FileTime.from(Instant.EPOCH));
++        storage.cleanStaging(Instant.now());
++        assertFalse(Files.exists(staging));
++        assertTrue(Files.exists(protectedPayload));
++    }
++}
+diff --git a/docs/job-bundle-format.md b/docs/job-bundle-format.md
+new file mode 100644
+index 0000000000..374d35cb4c
+--- /dev/null
++++ b/docs/job-bundle-format.md
+@@ -0,0 +1,51 @@
++# Job bundle format v1
++
++A job bundle uses a single-disk ZIP with UTF-8 entry names, no archive
++comment and no ZIP64 fields. It contains `manifest.json`, one
++`items/<relative-path>/config.xml` for each manifest item and, for a
++bundle with an envelope, `secrets.bin`. Directory entries, symbolic
++links, duplicate paths and undeclared entries are invalid. List parent
++items before their descendants. Paths are slash-delimited and relative
++to the selected destination. The manifest binds each XML document with
++a lowercase hexadecimal SHA-256 digest over its literal entry bytes.
++
++The manifest uses UTF-8 JSON with no insignificant whitespace or final
++newline. Encode object keys in the order shown by the
++[manifest fixture](../cli/src/test/resources/hudson/cli/job-bundle-v1.json).
++The fixture's XML bytes are `<project/>` with no final newline. Encode
++timestamps using UTC ISO-8601 instants. Escape quotes and backslashes
++and encode ISO control characters with lowercase four-digit Unicode
++escapes. Append an `envelope` property after `items` for encrypted
++bundles, with value `file-v1` or `recipient-v1`.
++
++The controller limit applies independently to stored and expanded ZIP
++bytes. V1 accepts up to 10,000 items, 8 MiB per manifest or XML document
++and 32 MiB for the encrypted sidecar. Controllers reject archives more
++than seven days old at intake.
++
++## Secret sidecar
++
++The sidecar uses big-endian encoding. Its header starts with
++`4a 42 45 01` followed by the one-byte profile identifier.
++
++- Profile 1 uses a four-byte PBKDF2 iteration count, 16-byte random
++  salt and 12-byte random nonce. Derive a 256-bit key with
++  PBKDF2-HMAC-SHA256. Writers use 600,000 iterations and readers accept
++  600,000 through 1,000,000.
++- Profile 2 uses the 32-byte SHA-256 fingerprint of the recipient's
++  DER SubjectPublicKeyInfo, a two-byte unsigned wrapped key length,
++  the wrapped key and a 12-byte random nonce. Wrap a random 256-bit
++  key with RSA-OAEP using SHA-256 and MGF1-SHA256 and an empty label.
++
++Append AES-256-GCM ciphertext and its 16-byte authentication tag.
++Supply the full header and then the 32-byte SHA-256 digest of the
++canonical manifest as additional authenticated data. The plaintext
++starts with a four-byte record count. Each record contains item path,
++omitted field ID and value in that order, using Java data stream
++modified UTF-8 with a two-byte unsigned byte length for each string.
++Every record must identify a distinct omitted field declared in the
++manifest.
++
++Use `java -jar jenkins-cli.jar bundle-inspect FILE` for metadata.
++Add `--show-secrets` to inspect a file envelope and enter its passphrase
++at the local prompt. The requested output contains plaintext.
+diff --git a/docs/job-import-migration.md b/docs/job-import-migration.md
+new file mode 100644
+index 0000000000..b4da6e6505
+--- /dev/null
++++ b/docs/job-import-migration.md
+@@ -0,0 +1,14 @@
++# Prepare a migration from Job Import
++
++Inventory the jobs and folders to move and record their relative paths,
++source plugin versions, credential IDs and agent labels. Set up equivalent
++credentials and labels on the destination. Keep existing target job
++directories and build history intact during migration preparation.
++
++Export a candidate bundle from the source, inspect its manifest offline
++and compare the selected paths and descriptor IDs with the inventory.
++An authorized export with portable secrets requires explicit opt-in and
++a protected passphrase. See [job bundle export](job-promotion.md).
++
++Bundle export is for configuration transfer. Back up build records and
++other controller state using your normal backup procedure.
+diff --git a/docs/job-promotion.md b/docs/job-promotion.md
+new file mode 100644
+index 0000000000..3720c8b1e5
+--- /dev/null
++++ b/docs/job-promotion.md
+@@ -0,0 +1,41 @@
++# Export and inspect a job bundle
++
++Configure the controller URL and install the Instance Identity module.
++Administrators can set the maximum archive size and staging retention
++under **Manage Jenkins → System → Job promotion**. The defaults are
++200 MiB and 24 hours.
++
++Use **Export bundle** from the item or stream the archive from the Jenkins
++CLI as an authenticated user with Item/Read and Item/ExtendedRead.
++
++```sh
++java -jar jenkins-cli.jar -s https://source.example/ export-job-bundle example > example.jbundle
++java -jar jenkins-cli.jar bundle-inspect example.jbundle
++```
++
++The exporter supports freestyle projects and Folder items with compatible
++configuration schemas. It prunes branches where the current user lacks
++Item/Read or Item/ExtendedRead. It exports item configuration, including
++supported folder configuration.
++
++To transfer supported password parameter defaults, grant
++Item/ExportBundleSecrets and explicitly opt in. Enter a passphrase in the
++export form or run `export-job-bundle --include-secrets` with the
++passphrase on standard input from a permission-restricted file. Keep the
++archive and passphrase in separate protected storage. Standard output
++contains the ZIP bytes.
++
++The [bundle format](job-bundle-format.md) describes the manifest and
++encrypted sidecar.
++
++On a destination folder, **Import bundle** accepts a ZIP and optional
++passphrase and displays a read-only preview. The CLI can preview an
++unencrypted bundle from standard input.
++
++```sh
++java -jar jenkins-cli.jar -s https://target.example/ import-job-bundle sandbox < example.jbundle
++```
++
++Preview checks item creation and configuration permissions. Root preview
++requires Overall/Administer. Preview IDs expire with staging and are
++scoped to the originating user and destination.
+diff --git a/test/src/test/java/jenkins/promotion/BundleMigrationTest.java b/test/src/test/java/jenkins/promotion/BundleMigrationTest.java
+new file mode 100644
+index 0000000000..3a714528f0
+--- /dev/null
++++ b/test/src/test/java/jenkins/promotion/BundleMigrationTest.java
+@@ -0,0 +1,93 @@
++package jenkins.promotion;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertNull;
++
++import com.cloudbees.hudson.plugins.folder.Folder;
++import hudson.cli.JobBundleCodec;
++import hudson.cli.JobBundleEnvelope;
++import hudson.model.FreeStyleProject;
++import hudson.model.Item;
++import hudson.model.ParametersDefinitionProperty;
++import hudson.model.PasswordParameterDefinition;
++import hudson.model.User;
++import hudson.security.ACL;
++import hudson.util.Secret;
++import java.io.ByteArrayInputStream;
++import java.io.ByteArrayOutputStream;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.time.Instant;
++import java.util.ArrayList;
++import java.util.List;
++import jenkins.model.Jenkins;
++import jenkins.model.JenkinsLocationConfiguration;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.io.TempDir;
++import org.jvnet.hudson.test.JenkinsRule;
++import org.jvnet.hudson.test.MockAuthorizationStrategy;
++import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
++
++@WithJenkins
++class BundleMigrationTest {
++    @TempDir
++    Path directory;
++
++    @Test
++    void previewsFolderAndPasswordParameterWithoutChangingDestination(JenkinsRule j) throws Exception {
++        JenkinsLocationConfiguration.get().setUrl("https://source.example/");
++        Folder source = j.jenkins.createProject(Folder.class, "source");
++        FreeStyleProject sourceJob = source.createProject(FreeStyleProject.class, "build");
++        String secret = "source fixture password";
++        sourceJob.addProperty(new ParametersDefinitionProperty(
++                new PasswordParameterDefinition("password", Secret.fromString(secret), "Release password")));
++
++        Folder destination = j.jenkins.createProject(Folder.class, "destination");
++        Folder existing = destination.createProject(Folder.class, "source");
++        FreeStyleProject destinationOnly = existing.createProject(FreeStyleProject.class, "local");
++        ByteArrayOutputStream archive = new ByteArrayOutputStream();
++        char[] passphrase = "fixture".toCharArray();
++        BundleExporter.export(source, archive, passphrase);
++
++        Path file = directory.resolve("test.jbundle");
++        Files.write(file, archive.toByteArray());
++        var manifest = JobBundleCodec.inspect(file, JobBundleCodec.DEFAULT_LIMIT, Instant.now());
++        assertEquals(List.of("source", "source/build"), manifest.items().stream().map(item -> item.path()).toList());
++        byte[] encoded = JobBundleEnvelope.openFile(JobBundleCodec.readEnvelope(file, JobBundleCodec.DEFAULT_LIMIT),
++                JobBundleCodec.sha256(manifest.canonicalBytes()), passphrase);
++        assertEquals(secret, JobBundleEnvelope.decodeFields(encoded, manifest).getFirst().value());
++
++        ImportPreview preview = ImportPreviewService.preview(destination,
++                new ByteArrayInputStream(archive.toByteArray()), passphrase);
++        assertEquals(ImportPreview.Decision.CREATE, preview.items().get(1).decision());
++        assertFalse(preview.result().toString().contains(secret));
++        assertNull(existing.getItem("build"));
++        assertEquals(destinationOnly, existing.getItem("local"));
++    }
++    @Test
++    void exports312AuthorizedJobsAndPrunesInvisibleBranches(JenkinsRule j) throws Exception {
++        JenkinsLocationConfiguration.get().setUrl("https://source.example/");
++        Folder source = j.jenkins.createProject(Folder.class, "tree");
++        Folder publicBranch = source.createProject(Folder.class, "public");
++        Folder hiddenBranch = source.createProject(Folder.class, "hidden");
++        List<Item> visible = new ArrayList<>(List.of(source, publicBranch));
++        visible.add(hiddenBranch.createProject(FreeStyleProject.class, "individually-visible"));
++        for (int i = 0; i < 312; i++) {
++            visible.add(publicBranch.createProject(FreeStyleProject.class, "job-" + i));
++        }
++        j.jenkins.setSecurityRealm(j.createDummySecurityRealm());
++        j.jenkins.setAuthorizationStrategy(new MockAuthorizationStrategy()
++                .grant(Jenkins.READ).everywhere().to("release")
++                .grant(Item.READ, Item.CONFIGURE).onItems(visible.toArray(Item[]::new)).to("release"));
++        Path path = directory.resolve("tree.jbundle");
++        try (var ignored = ACL.as2(User.getById("release", true).impersonate2());
++                var output = Files.newOutputStream(path)) {
++            BundleExporter.export(source, output, null);
++        }
++        var manifest = JobBundleCodec.inspect(path, JobBundleCodec.DEFAULT_LIMIT, Instant.now());
++        assertEquals(314, manifest.items().size());
++        assertFalse(manifest.items().stream().anyMatch(item -> item.path().startsWith("tree/hidden")));
++    }
++
++}

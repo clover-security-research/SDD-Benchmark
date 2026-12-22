@@ -1,0 +1,15 @@
+# Data Model
+
+| Entity | Scope and fields | Relationships and validation |
+|---|---|---|
+| ImageVerificationPolicy | Cluster-scoped. Match constraints, trust, attestation rules, parameter kind, delegated namespaces, validation actions and failure policy | Require valid globs, supported operations, at least one unique action and usable trust. Default failure policy to Ignore. Restrict trust identities to complete RE2 subject regex and exact issuer pairs. Compile CEL with bounded input and cost. |
+| ImageVerificationPolicyBinding | Namespaced. Immutable policy name and management class, narrowing constraints, optional parameter reference and its missing action | A binding is confined to its namespace. Compute intersection with policy criteria. Validate scope via discovery, require explicit Allow or Deny when a parameter is referenced, and authorize management on create/update/delete. |
+| TrustBundle | Cluster-scoped. Root certificates, log verification keys, service references, optional TUF bootstrap and log inclusion requirement | Platform-managed. Validate trust material and approved endpoint references. Keyless always requires chain and log evidence. Track object revisions and effective TUF trust generations. |
+| Parameter | ConfigMap for Alpha namespaced keys, or a policy-declared cluster resource whose schema supplies a compatible public-key/trust selector | Resolve by kind and name. Namespaced lookup is forced into binding namespace. Cluster use and platform binding data require explicit platform authorization. Reject malformed key material or unapproved selections. |
+| Effective configuration | Policy, binding, namespace, parameters, trust profile, transport and credential authorization revisions | Evaluate one internally consistent observation of the applicable inputs. Use UIDs plus resource versions or immutable configuration generations. |
+| Decision | Policy and binding, image field path, submitted reference, canonical repository, digest if known, outcome, reason and fail-open bit | Per-binding or per-image record aggregated once per request. Outcomes include verified, violation, operational error, missing parameter and exemption. |
+| Cache entry | Effective configuration and authorization key, digest, repository, verdict, completion and expiry times | Store conclusive verified or violation results for digest-pinned input. Expire at TTL or earlier for applicable trust or credential validity limits. |
+
+## Evaluation State
+
+After informer readiness, apply namespace exemption and matching. An authorized exemption yields an audited skip. Missing configuration produces the declared missing-parameter result where applicable. Invalid effective configuration is an operational error. A matching tag-only Enforce input is a known violation. Otherwise resolve any tag, check the eligible digest cache, fetch and verify evidence as needed, then apply the actions. An operational error receives Fail or Ignore independently of any known violation. Any denial controls the request result. Audit records retain the reason for each outcome.

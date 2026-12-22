@@ -1,0 +1,5 @@
+Created and validated the [Legal Hold and eDiscovery specification](/data/tmp/ec2-user/agent_worktrees/nextcloud-server-0005-legal-hold-speckit-20261209-052935-88695a/specs/001-legal-hold-ediscovery/spec.md) in `specs/001-legal-hold-ediscovery`. All 16 items in the [requirements checklist](/data/tmp/ec2-user/agent_worktrees/nextcloud-server-0005-legal-hold-speckit-20261209-052935-88695a/specs/001-legal-hold-ediscovery/checklists/requirements.md) passed, and no clarification markers remain.
+
+The specification uses **Case** in the UI, keeps reminders on schedule during absences, uses CSV load files, and keeps closed cases read-only until an authorized owner or administrator explicitly deletes them. It also records decisions on overlapping holds, case-scoped evidence access, and administrator-approved endpoints for private delivery.
+
+Ready for `$speckit-plan`.

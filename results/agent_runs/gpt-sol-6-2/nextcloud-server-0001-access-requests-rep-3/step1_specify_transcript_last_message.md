@@ -1,0 +1,5 @@
+Created the [Access Requests for Files and Folders specification](specs/001-file-access-requests/spec.md) in `specs/001-file-access-requests` and registered the directory in `.specify/feature.json`. All 16 [quality checklist](specs/001-file-access-requests/checklists/requirements.md) items passed. The specification has no unresolved clarification markers and is ready for `$speckit-plan`.
+
+The spec records several changes from the draft PRD. Item metadata and previews require existing access. Email decisions use recipient-specific authorization and explicit confirmation. Domain auto-approval requires mailbox verification, and private federation peers require instance authorization. The assumptions also document the decisions on share expiry, request badges, approval chains, and resubmission after decline.
+
+Only the specification step was run. The checkout remains at detached HEAD.

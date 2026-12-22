@@ -1,0 +1,5 @@
+Implemented Agent Pools and self-enrollment in the working tree, including signed HTTPS enrollment, WebSocket agents, delegated operations, token rotation, inventory admission, host transfers, and offline retirement.
+
+The Java 21 Maven build and SpotBugs passed. The core and controller suites reported zero failures. A pooled WebSocket agent started a queued Freestyle build in 947 ms, and a labelled Pipeline completed through the TLS proxy. The 300-enrollment burst finished in 30.6 seconds. Steady-state p95 was 55 ms, and burst p95 was 2.53 seconds.
+
+38 of 40 tasks are marked complete. T018 and T040 remain open for native Bootstrap launch validation. All four templates rendered and passed syntax checks. [Validation results](specs/001-agent-pool-enrollment/quickstart.md) · [Task checklist](specs/001-agent-pool-enrollment/tasks.md)

@@ -1,0 +1,5 @@
+Created the Plugin Hub [feature specification](/data/tmp/ec2-user/agent_worktrees/grafana-0002-nightmare-plugin-hub-speckit-20261130-005917-f00845/specs/001-private-plugin-hub/spec.md) in `specs/001-private-plugin-hub`. All 16 [requirements checklist](/data/tmp/ec2-user/agent_worktrees/grafana-0002-nightmare-plugin-hub-speckit-20261130-005917-f00845/specs/001-private-plugin-hub/checklists/requirements.md) items passed, and the spec has no unresolved clarification markers.
+
+The recorded assumptions require signatures for legacy first-party plugins, limit template previews to nonsecret settings and credential presence, use admin-initiated key rotation, keep automatic updates within the installed major version and source, and cap concurrent installs per account.
+
+The specification is ready for `$speckit-plan`.

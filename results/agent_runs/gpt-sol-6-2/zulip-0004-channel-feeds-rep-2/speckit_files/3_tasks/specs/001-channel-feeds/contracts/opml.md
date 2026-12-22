@@ -1,0 +1,8 @@
+# GA subscription transfer
+
+- `GET /api/v1/channel-feeds/export` returns an OPML 2.0 attachment. `POST /api/v1/channel-feeds/import` accepts an OPML upload and fallback destination stream ID. Both require a realm owner or administrator and enabled transfer availability.
+- A feed outline uses `type="rss"`, `text` and `title` for name and `xmlUrl` for an export-safe HTTP(S) address when available. Zulip-specific attributes in the `https://zulip.com/ns/channel-feeds/1` namespace carry channel name, topic template, interval minutes, authentication mode and internal designation.
+- Export uses an explicitly safe address projection. Remove userinfo and omit query and fragment data. Omit the address entirely if path or other components may contain secrets or the safe projection cannot be used as a source. Flag missing or incomplete addresses for replacement. Transfer no credential values, private reader URLs or operational history.
+- Traverse nested third-party outline folders without fetching them. Accept supported outlines with `xmlUrl`, use normal defaults for absent Zulip metadata, and report invalid or unsupported entries with safe row-indexed reasons. Match channel names using target realm channel-name rules and validate the fallback through normal destination permissions.
+- Return counts for created, pending and rejected outlines plus safe per-outline outcomes. Ready rows start on the next scheduled poll. Rows needing replacement credentials, address or company-network approval stay pending. Import never grants network approval based on the source file.
+- Use bounded document size, nesting and item count and the hardened XML parser. Apply the same authorization, safe audit and posting controls as interactive management.

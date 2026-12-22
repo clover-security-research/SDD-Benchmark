@@ -1,0 +1,5 @@
+Created the [Deployment Environments & Approval Gates specification](specs/001-deployment-environments/spec.md) in `specs/001-deployment-environments`. All 16 items in the [requirements checklist](specs/001-deployment-environments/checklists/requirements.md) passed. The specification is ready for planning and contains no unresolved clarification markers.
+
+The specification uses the PRD’s 1.28 rollout as its release boundary. It records write-only secret values, reviewer eligibility checked at release, and approval reuse limited to retries of the same reviewed job under the same policy. It also records that the deferred external gate must honor outbound destination controls and accept only authenticated decisions tied to a specific deployment attempt.
+
+Only the specification step was performed.

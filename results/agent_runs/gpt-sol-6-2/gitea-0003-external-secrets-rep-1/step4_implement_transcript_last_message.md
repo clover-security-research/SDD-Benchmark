@@ -1,0 +1,5 @@
+Implemented Actions external secret backends in the working tree. The feature defaults to disabled and includes owner-managed Vault and AWS connections, scoped grants, attempt-specific approvals, masked runner delivery, Vault lease lifecycle, and redacted reporting.
+
+The build, focused Go and migration tests, lint, API validation, and all six Playwright checks passed. Live Vault tests verified rotation, revocation, lease isolation, scoped passthrough, and masking in persisted logs, outputs, and summaries.
+
+**34 of 35 tasks are complete.** T035 remains open for live AWS acceptance, a full dynamic-credential persistence scan, and timed pilot onboarding. Results are recorded in [quickstart.md](/data/tmp/ec2-user/agent_worktrees/gitea-0006-external-secrets-speckit-20261129-211004-c00a56/specs/001-external-secret-backends/quickstart.md).

@@ -1,0 +1,3 @@
+Created the [Account Move specification](specs/001-account-move/spec.md) in `specs/001-account-move` and registered it in `.specify/feature.json`. The [requirements checklist](specs/001-account-move/checklists/requirements.md) passed all 16 checks. The spec has no unresolved clarification markers and is ready for `$speckit-plan`.
+
+The spec records decisions for trusted email verification, explicit destination-admin approval of imported roles and lock state, authorized private-network sources, redacted diagnostics, and a 30-day retry window for retained bundles. It includes event-type translations, keeps imported webhooks disabled, and defers cross-domain move banners and Calendly import.
