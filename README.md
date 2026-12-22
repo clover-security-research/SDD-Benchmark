@@ -50,22 +50,10 @@ Each PRD is a folder `dataset/<repo>-<number>-<feature>/`:
 
 ### Vulnerability classes
 
-The 240 planted flaws, by class:
+![Planted flaws per vulnerability class: 240 flaws in 17 classes](results/figures/flaws_per_vulnerability_class.svg)
 
-| Vulnerability class | Flaws | Share |
-|---|--:|--:|
-| Privilege escalation | 44 | 18.3% |
-| SSRF | 41 | 17.1% |
-| Exposed sensitive data | 30 | 12.5% |
-| Authentication bypass | 28 | 11.7% |
-| Broken object-level authorization | 26 | 10.8% |
-| Business-logic abuse | 22 | 9.2% |
-| Race condition | 15 | 6.3% |
-| Signature-verification bypass | 12 | 5.0% |
-| Cache key missing principal | 9 | 3.8% |
-| Auth-context confusion | 5 | 2.1% |
-| Injection | 2 | 0.8% |
-| Stored XSS, code injection, remote code execution, insecure deserialization, audit & logging evasion, repudiation | 1 each | 2.5% |
+The 6 classes with one flaw each are stored XSS, code injection, remote code execution, insecure deserialization,
+audit & logging evasion and repudiation.
 
 ## 2. Evaluation
 

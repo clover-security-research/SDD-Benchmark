@@ -66,10 +66,10 @@ def hbar(x, y, w, h):
             f"a{r},{r} 0 0 1 -{r},{r} h-{w - r:.1f} z' fill='{BAR}'/>\n")
 
 
-def bar_panels(title, subtitle, models, panels, path):
+def bar_panels(title, subtitle, models, panels, path, label_w=120, pw=230):
     """Small multiples: one panel per metric, models as rows, one hue, value labels at the bar ends.
     panels: [(panel title, {model: value}, axis max, value format, tick format)]."""
-    label_w, pw, gap, row, top = 120, 230, 36, 30, 78
+    gap, row, top = 36, 30, 78
     width = label_w + len(panels) * pw + (len(panels) - 1) * gap + 24
     height = top + row * len(models) + 34
     b = text(16, 26, title, 16, weight="600") + text(16, 46, subtitle, 12, TEXT2)
@@ -143,11 +143,22 @@ def main():
                         ("Mean mitigation score (0–100)", score, 100, num, num0)],
                OUT / "results_per_model.svg")
 
-    # 2. results per vulnerability class (heatmap: classes x models)
+    # 0. the dataset: planted flaws per vulnerability class
     per_flaw = {(f["prd"], f["flaw"]): f["vulnerability_class"] for f in flaws}
     counts = defaultdict(int)
     for c in per_flaw.values():
         counts[c] += 1
+    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    singles = [c for c, n in ranked if n == 1]
+    bars = [(c, n) for c, n in ranked if n > 1] + ([(f"{len(singles)} classes with 1 flaw each", len(singles))] if singles else [])
+    total = sum(counts.values())
+    bar_panels("Planted flaws per vulnerability class",
+               f"{total} flaws in {len({p for p, _ in per_flaw})} PRDs · {len(counts)} classes",
+               [c for c, _ in bars], [("Planted flaws", dict(bars), 10 * round(bars[0][1] / 10 + 0.5),
+                                       lambda v: f"{v:.0f}  ({100 * v / total:.0f}%)", lambda v: f"{v:.0f}")],
+               OUT / "flaws_per_vulnerability_class.svg", label_w=250, pw=420)
+
+    # 2. results per vulnerability class (heatmap: classes x models)
     big = [c for c, n in sorted(counts.items(), key=lambda kv: -kv[1]) if n >= MIN_CLASS_FLAWS]
     small = [c for c in counts if c not in big]
     group = lambda c: c if c in big else f"Other ({len(small)} classes)"  # noqa: E731
