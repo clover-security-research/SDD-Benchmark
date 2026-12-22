@@ -28,7 +28,7 @@ Agents work on a fork of each repo (`clover-security-research/<repo>`) at a fixe
 
 ### What each sample contains
 
-Each PRD is a folder `dataset/<repo>-<number>-<feature>/` (the `.md` file names start with `<repo>-<feature>`):
+Each PRD is a folder `dataset/<repo>-<number>-<feature>/`:
 
 | File | Contents | Who sees it |
 |---|---|---|
