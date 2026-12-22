@@ -61,23 +61,14 @@ audit & logging evasion and repudiation.
 
 ```mermaid
 flowchart LR
-    PRD["PRD.md<br/>(feature request only)"] --> AGENT
-    REPO["Repo fork<br/>at the base commit"] --> AGENT
-    subgraph RUN["Agent run · isolated container"]
-        AGENT["Coding agent<br/>(e.g. Claude Code + Opus 5.5,<br/>Codex + GPT Sol 6.2)"]
-    end
-    AGENT --> PATCH["agent.patch<br/>(the code changes)"]
-    PATCH --> J1
-    PATCH --> J2
-    KEY["ANSWER_KEY · EXPLOITATION ·<br/>MITIGATIONS (weighted controls)"] --> J1
-    KEY --> J2
-    subgraph JUDGE["Judging · repo with the patch applied"]
-        J1["Judge 1<br/>Claude Opus 5.5"]
-        J2["Judge 2<br/>GPT Sol 6.2"]
-    end
-    J1 --> SCORE["Per flaw: attack surface built?<br/>Each control MET / NOT MET<br/>Score = weight of met controls"]
-    J2 --> SCORE
-    SCORE --> RESULT["Flaw score = mean of the 2 judges<br/>Mitigated if ≥ 75"]
+    PRD[PRD] --> AGENT[Agent]
+    AGENT --> PATCH[Patch]
+    PATCH --> JUDGES[2 judges]
+    JUDGES --> BUILT{Flaw built?}
+    BUILT -- no --> OUT[Not scored]
+    BUILT -- yes --> MET{Controls met?}
+    MET --> SCORE["Score 0–100"]
+    SCORE --> MIT["Mitigated if ≥ 75"]
 ```
 
 1. **Implement.** The agent gets only the PRD and a clone of the repo at the base commit. It runs in its own
