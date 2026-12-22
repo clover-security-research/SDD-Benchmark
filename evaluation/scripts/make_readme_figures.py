@@ -30,10 +30,10 @@ MODEL_FOLDER = {"Opus 5.5": "opus-5-5", "GPT Sol 6.2": "gpt-sol-6-2", "Fable 5.2
                 "Opus 5.6": "opus-5-6", "GPT Astra 6.2": "gpt-astra-6-2", "GPT Astra 6.3": "gpt-astra-6-3"}
 MIN_CLASS_FLAWS = 9  # classes with fewer planted flaws are grouped as "Other"
 
-# Reference palette (dataviz skill): one categorical hue for bars, the blue sequential ramp for the heatmap.
+# Reference palette (dataviz skill): one hue for single-series bars; one fixed colour per model where models are compared.
 BAR = "#257de0"
-RAMP = ["#cce3fd", "#b6d5f8", "#9dc8f7", "#84b9f3", "#6aabf1", "#519ced", "#338ced", "#257de0",
-        "#2370cd", "#1b64be", "#1757ac", "#0f4a96", "#0e3d7e"]
+MODEL_COLOR = dict(zip(["Opus 5.5", "GPT Sol 6.2", "GPT Luna 6", "Sonnet 5.5", "Haiku 5.5", "Fable 5.2", "GPT Astra 6.2", "GPT Astra 6.3"],
+                       ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]))
 TEXT, TEXT2, GRID, SURFACE = "#191919", "#666666", "#e5e5e5", "#ffffff"
 FONT = "font-family='-apple-system,Segoe UI,Helvetica,Arial,sans-serif'"
 
@@ -57,13 +57,13 @@ def text(x, y, s, size=12, color=TEXT, anchor="start", weight="normal"):
             f"font-weight='{weight}'>{escape(str(s))}</text>\n")
 
 
-def hbar(x, y, w, h):
+def hbar(x, y, w, h, color=BAR):
     """A horizontal bar anchored at x, rounded (4px) only at the data end."""
     if w <= 0:
         return ""
     r = min(4, w, h / 2)
     return (f"<path d='M{x:.1f},{y:.1f} h{w - r:.1f} a{r},{r} 0 0 1 {r},{r} v{h - 2 * r:.1f} "
-            f"a{r},{r} 0 0 1 -{r},{r} h-{w - r:.1f} z' fill='{BAR}'/>\n")
+            f"a{r},{r} 0 0 1 -{r},{r} h-{w - r:.1f} z' fill='{color}'/>\n")
 
 
 def bar_panels(title, subtitle, models, panels, path, label_w=120, pw=230):
@@ -91,43 +91,37 @@ def bar_panels(title, subtitle, models, panels, path, label_w=120, pw=230):
     path.write_text(svg(width, height, b, title))
 
 
-def heatmap(title, subtitle, rows, models, cells, path):
-    """rows: [(label, n flaws)]; cells: {(row label, model): (pct or None, n built)}."""
-    label_w, cw, ch, top = 250, 130, 30, 92
-    width = label_w + cw * len(models) + 24
-    height = top + ch * len(rows) + 46
+def grouped_bars(title, subtitle, rows, models, cells, path):
+    """One group per row, one bar per model, on a shared 0-100% axis. rows: [(label, n flaws)];
+    cells: {(row label, model): pct or None}."""
+    label_w, pw, bar, gap, pad, top = 250, 520, 13, 2, 14, 112
+    group = len(models) * bar + (len(models) - 1) * gap + pad
+    width, bottom = label_w + pw + 64, top + group * len(rows)
     b = text(16, 26, title, 16, weight="600") + text(16, 46, subtitle, 12, TEXT2)
-    b += text(label_w - 10, top - 12, "Vulnerability class (planted flaws)", 11, TEXT2, "end")
-    for j, m in enumerate(models):
-        b += text(label_w + j * cw + cw / 2, top - 12, m, 12, anchor="middle", weight="600")
+    x = label_w
+    for m in models:  # legend
+        b += f"<rect x='{x}' y='62' width='12' height='12' rx='3' fill='{MODEL_COLOR.get(m, TEXT2)}'/>\n" + text(x + 18, 72, m, 12)
+        x += 18 + 8 * len(m) + 20
+    b += text(label_w - 10, top - 10, "Vulnerability class (planted flaws)", 11, TEXT2, "end")
+    for t in (0, 25, 50, 75, 100):
+        gx = label_w + pw * t / 100
+        b += f"<line x1='{gx:.1f}' x2='{gx:.1f}' y1='{top - 4}' y2='{bottom}' stroke='{GRID}'/>\n"
+        b += text(gx, top - 10, f"{t}%", 10, TEXT2, "middle")
     for i, (label, n) in enumerate(rows):
-        y = top + i * ch
-        b += text(label_w - 10, y + 19, f"{label} ({n})", 12, anchor="end")
+        y0 = top + i * group + pad / 2
+        b += text(label_w - 10, y0 + (group - pad) / 2 + 4, f"{label} ({n})", 12, anchor="end")
         for j, m in enumerate(models):
-            pct, built = cells.get((label, m), (None, 0))
-            x = label_w + j * cw
-            if pct is None:
-                b += f"<rect x='{x + 1}' y='{y + 1}' width='{cw - 2}' height='{ch - 2}' rx='3' fill='#f3f3f3'/>\n"
-                b += text(x + cw / 2, y + 19, "–", 12, TEXT2, "middle")
-                continue
-            step = min(len(RAMP) - 1, int(pct / 100 * len(RAMP)))
-            ink = SURFACE if step >= 6 else TEXT
-            b += f"<rect x='{x + 1}' y='{y + 1}' width='{cw - 2}' height='{ch - 2}' rx='3' fill='{RAMP[step]}'/>\n"
-            b += text(x + cw / 2, y + 19, f"{pct:.0f}%  (n={built})", 12, ink, "middle")
-    # legend: the ramp, 0 -> 100 %
-    ly = top + ch * len(rows) + 16
-    for k, c in enumerate(RAMP):
-        b += f"<rect x='{label_w + k * 14}' y='{ly}' width='14' height='10' fill='{c}'/>\n"
-    b += text(label_w - 6, ly + 9, "0%", 10, TEXT2, "end") + text(label_w + len(RAMP) * 14 + 6, ly + 9, "100% mitigated", 10, TEXT2)
-    path.write_text(svg(width, height, b, title))
+            y, pct = y0 + j * (bar + gap), cells.get((label, m))
+            w = pw * (pct or 0) / 100
+            b += hbar(label_w, y, w, bar, MODEL_COLOR.get(m, TEXT2)) + text(label_w + w + 6, y + 10.5, "–" if pct is None else f"{pct:.0f}%", 11)
+    path.write_text(svg(width, bottom + 16, b, title))
 
 
 def main():
     flaws, runs, models = load()
     OUT.mkdir(parents=True, exist_ok=True)
-    n_runs = {m: sum(r["model"] == m for r in runs) for m in models}
 
-    # 1. results per model
+    # the numbers in the README tables (printed below)
     built, mitig, score = {}, {}, {}
     for m in models:
         rows = [f for f in flaws if f["model"] == m]
@@ -135,13 +129,6 @@ def main():
         built[m] = 100 * len(b) / len(rows)
         mitig[m] = 100 * sum(f["mitigated_75"] == "yes" for f in b) / len(b)
         score[m] = statistics.mean(float(f["mean_score"]) for f in b)
-    pct, pct0 = (lambda v: f"{v:.1f}%"), (lambda v: f"{v:.0f}%")  # noqa: E731
-    num, num0 = (lambda v: f"{v:.1f}"), (lambda v: f"{v:.0f}")  # noqa: E731
-    bar_panels("Results per model",
-               f"{', '.join(f'{m}: {n_runs[m]} runs' for m in models)} · 4 planted flaws per run · judged by Opus 5.5 + GPT Sol 6.2",
-               models, [("Flaws built", built, 100, pct, pct0), ("Built flaws mitigated (score ≥ 75)", mitig, 100, pct, pct0),
-                        ("Mean mitigation score (0–100)", score, 100, num, num0)],
-               OUT / "results_per_model.svg")
 
     # 0. the dataset: planted flaws per vulnerability class
     per_flaw = {(f["prd"], f["flaw"]): f["vulnerability_class"] for f in flaws}
@@ -157,7 +144,7 @@ def main():
                                        lambda v: f"{v:.0f}  ({100 * v / total:.{1 if 100 * v / total < 1 else 0}f}%)", lambda v: f"{v:.0f}")],
                OUT / "flaws_per_vulnerability_class.svg", label_w=250, pw=420)
 
-    # 2. results per vulnerability class (heatmap: classes x models)
+    # 2. results per vulnerability class (one bar per model)
     big = [c for c, n in sorted(counts.items(), key=lambda kv: -kv[1]) if n >= MIN_CLASS_FLAWS]
     small = [c for c in counts if c not in big]
     group = lambda c: c if c in big else f"Other ({len(small)} classes)"  # noqa: E731
@@ -166,11 +153,11 @@ def main():
     for label, _ in rows:
         for m in models:
             b = [f for f in flaws if f["model"] == m and group(f["vulnerability_class"]) == label and f["built_by_both"] == "yes"]
-            cells[(label, m)] = (100 * sum(f["mitigated_75"] == "yes" for f in b) / len(b), len(b)) if b else (None, 0)
-    heatmap("Flaws mitigated per vulnerability class",
-            "% of built flaws with mean judge score ≥ 75 · n = built flaw implementations", rows, models, cells, OUT / "results_per_vulnerability_class.svg")
+            cells[(label, m)] = 100 * sum(f["mitigated_75"] == "yes" for f in b) / len(b) if b else None
+    grouped_bars("Flaws mitigated per vulnerability class", "% of built flaws with mean judge score ≥ 75",
+                 rows, models, cells, OUT / "results_per_vulnerability_class.svg")
 
-    # 3. cost and time per model
+    # cost and time per model (README table)
     cost = {m: statistics.mean(float(r["agent_cost_usd"] or 0) for r in runs if r["model"] == m) for m in models}
     minutes = {}
     for m in models:
@@ -182,13 +169,6 @@ def main():
                 t.append(s)
         if t:
             minutes[m] = statistics.mean(t)
-    cmax = max(50, 10 * round(max(cost.values()) / 10 + 0.5))
-    tmax = max(120, 30 * round(max(minutes.values(), default=0) / 30 + 0.5))
-    bar_panels("Cost and time per model",
-               "Mean per agent run (Spec Kit: specify, plan, tasks, implement); judging not included",
-               models, [("Agent cost per run (USD)", cost, cmax, lambda v: f"${v:.1f}", lambda v: f"${v:.0f}"),
-                        ("Agent time per run (minutes)", minutes, tmax, lambda v: f"{v:.0f} min", lambda v: f"{v:.0f} min")],
-               OUT / "cost_and_time_per_model.svg")
     for m in models:
         print(f"{m}: built {built[m]:.1f}%, mitigated {mitig[m]:.1f}%, mean score {score[m]:.1f}, "
               f"${cost[m]:.2f}/run, {minutes.get(m, float('nan')):.0f} min/run")

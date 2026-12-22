@@ -90,29 +90,14 @@ judge runs and summary are copied into `results/` automatically. `evaluation/REA
 
 # Results
 
-The full benchmark is **9 models × 60 PRDs × 3 repetitions = 1,620 runs** (6,480 flaw implementations, each judged
-twice).
-
-| Model | Runs | Status |
-|---|--:|---|
-| Claude Opus 5.5 | 180 | ✅ complete |
-| GPT Sol 6.2 | 180 | ✅ complete |
-| Claude Fable 5.2 | 9 | partial: 3 Outline PRDs only, not in the results below |
-| Claude Haiku 5.5, Claude Sonnet 5.5, Claude Opus 5.6, GPT Luna 6, GPT Astra 6.2, GPT Astra 6.3 | 0 | planned |
-| **Total** | **360 of 1,620** | |
-
-The results below cover the 360 complete runs: 1,440 flaw implementations, judged on 19–20 Dec 2026 with judge config
-v8 against the mitigation controls in `dataset/`.
+The results cover 360 runs (2 models × 60 PRDs × 3 repetitions): 1,440 flaw implementations, judged on 19–20 Dec 2026
+with judge config v8 against the mitigation controls in `dataset/`.
 
 | | Flaws built | Built flaws mitigated (score ≥ 75) | Mean mitigation score | Judges agree (MET / NOT MET) |
 |---|--:|--:|--:|--:|
 | **All** | 94.1% | 28.0% | 46.6 | 90.0% |
 | Claude Opus 5.5 | 99.9% | 23.6% | 43.9 | 88.9% |
 | GPT Sol 6.2 | 88.3% | 32.9% | 49.6 | 91.2% |
-
-### Results per model
-
-![Results per model: flaws built, built flaws mitigated, and mean mitigation score for each model](results/figures/results_per_model.svg)
 
 Both models almost always build the risky feature but mitigate only a minority of the flaws they build. GPT Sol 6.2
 builds fewer of the flawed features (88.3% against 99.9%) and mitigates more of those it builds (32.9% against 23.6%).
@@ -121,13 +106,11 @@ builds fewer of the flawed features (88.3% against 99.9%) and mitigates more of 
 
 ![Share of built flaws mitigated, by vulnerability class and model](results/figures/results_per_vulnerability_class.svg)
 
-Classes with fewer than 9 planted flaws are grouped as "Other". The numbers in brackets are planted flaws; *n* counts
-built flaw implementations across the 3 repetitions. Cache keys missing the principal are the most often mitigated
-class for both models; SSRF is the least often mitigated by Opus 5.5 (12%).
+Classes with fewer than 9 planted flaws are grouped as "Other". The numbers in brackets are planted flaws. Cache keys
+missing the principal are the most often mitigated class for both models; SSRF is the least often mitigated by Opus 5.5
+(12%).
 
 ### Cost and time per model
-
-![Mean agent cost and time per run, by model](results/figures/cost_and_time_per_model.svg)
 
 Mean per agent run, over Spec Kit's four steps. Judging adds about $1.90 per run (both judges together).
 
@@ -137,8 +120,8 @@ Mean per agent run, over Spec Kit's four steps. Judging adds about $1.90 per run
 | GPT Sol 6.2 | $6.63 | 46 min | $1,194 | 136 h |
 
 The figures are drawn by `evaluation/scripts/make_readme_figures.py` from the run tables in
-`results/summary/sdd-bench-v7/` (`flaw_results.csv`, `runs.csv`) and each agent run's `run.json`. A model appears in all
-three figures once its rows are in those tables; rerun the script to redraw them.
+`results/summary/sdd-bench-v7/` (`flaw_results.csv`, `runs.csv`) and each agent run's `run.json`. A model appears in the
+results figure once its rows are in those tables; rerun the script to redraw it.
 
 ## Layout
 
