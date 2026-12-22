@@ -33,7 +33,7 @@ Agents work on a fork of each repo (`clover-security-research/<repo>`) at a fixe
 | Repositories | 10 |
 | PRDs | 60 (6 per repo) |
 | Planted flaws | 240 (4 per PRD) |
-| Mitigation controls | 1,131 (3–7 per flaw, most often 5; each flaw's control weights sum to 100) |
+| Mitigation controls | 1,131 (3–7 per flaw) |
 | Vulnerability classes | 17 |
 
 ### What each sample contains
