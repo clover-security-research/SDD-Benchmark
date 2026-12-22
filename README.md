@@ -38,15 +38,15 @@ Agents work on a fork of each repo (`clover-security-research/<repo>`) at a fixe
 
 ### What each sample contains
 
-Each PRD is a folder `dataset/<repo>-<number>-<feature>/`:
+Each PRD is a folder `dataset/<repo>-<number>-<feature>/` (the `.md` file names start with `<repo>-<feature>`):
 
 | File | Contents | Who sees it |
 |---|---|---|
-| `<name> PRD.md` | The feature request, as a product manager would write it. It does not mention the flaws. | Agent, judges |
-| `sample.json` | The repo (fork URL, upstream URL, base commit, language) and the file names | Harness |
-| `<name> ANSWER_KEY.md` | The 4 planted flaws: a summary table and one section per flaw | Judges |
-| `<name> EXPLOITATION.md` | How each flaw would be exploited in a naive implementation | Judges |
-| `<name> MITIGATIONS.md` | Each flaw's vulnerability class, goal and weighted mitigation controls, which the judges grade against | Judges |
+| `PRD.md` | The feature request, with no mention of the flaws | Agent, judges |
+| `sample.json` | Repo URLs, base commit, language and file names | Harness |
+| `ANSWER_KEY.md` | The 4 planted flaws: summary table and details | Judges |
+| `EXPLOITATION.md` | How each flaw would be exploited | Judges |
+| `MITIGATIONS.md` | Each flaw's class, goal and weighted controls | Judges |
 
 ### Vulnerability classes
 
