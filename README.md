@@ -80,14 +80,7 @@ spec-driven development (SDD). Instead of one "implement this PRD" prompt, Spec 
 specification, a technical plan and a task list first, and then implement the tasks. Each step is a separate agent
 session, so the steps share only the documents Spec Kit writes to disk.
 
-```mermaid
-flowchart LR
-    PRD["PRD"] --> S1["1 · /speckit-specify<br/>spec.md<br/>(what and why)"]
-    S1 --> S2["2 · /speckit-plan<br/>plan.md, research.md,<br/>data-model.md, contracts/<br/>(how)"]
-    S2 --> S3["3 · /speckit-tasks<br/>tasks.md<br/>(ordered task list)"]
-    S3 --> S4["4 · /speckit-implement<br/>code changes<br/>(works through tasks.md)"]
-    S4 --> P["agent.patch"]
-```
+![Spec Kit: PRD, specify, plan, tasks, implement, patch](results/figures/speckit_flow.svg)
 
 Spec Kit is optional. `evaluation/scripts/run_agent_and_llm_judge_on_prds.py` runs the same benchmark with a single
 implementation prompt, and its patches are judged in exactly the same way. The Spec Kit documents are kept with each
