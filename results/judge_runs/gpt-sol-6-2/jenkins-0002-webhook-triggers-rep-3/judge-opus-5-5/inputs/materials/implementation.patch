@@ -1,0 +1,2282 @@
+diff --git a/core/src/main/java/hudson/cli/CreateWebhookCommand.java b/core/src/main/java/hudson/cli/CreateWebhookCommand.java
+new file mode 100644
+index 0000000000..52cfc12ae8
+--- /dev/null
++++ b/core/src/main/java/hudson/cli/CreateWebhookCommand.java
+@@ -0,0 +1,32 @@
++package hudson.cli;
++
++import hudson.Extension;
++import hudson.model.Job;
++import java.io.IOException;
++import jenkins.webhooks.WebhookProperty;
++import org.kohsuke.args4j.Argument;
++import org.kohsuke.args4j.Option;
++
++@Extension
++public final class CreateWebhookCommand extends CLICommand {
++    @Argument(required = true, metaVar = "JOB", usage = "Full name of the job")
++    public Job<?, ?> job;
++
++    @Option(name = "--name", required = true, usage = "Name of the webhook")
++    public String name;
++
++    @Option(name = "--preset", required = true, usage = "Provider preset")
++    public String preset;
++
++    @Override
++    public String getShortDescription() {
++        return Messages.CreateWebhookCommand_ShortDescription();
++    }
++
++    @Override
++    protected int run() throws IOException {
++        WebhookProperty.Issued issued = WebhookProperty.create(job, name, preset);
++        stdout.printf("%s\t%s%n", issued.id(), issued.secret());
++        return 0;
++    }
++}
+diff --git a/core/src/main/java/hudson/cli/DeleteWebhookCommand.java b/core/src/main/java/hudson/cli/DeleteWebhookCommand.java
+new file mode 100644
+index 0000000000..b2b4bd3539
+--- /dev/null
++++ b/core/src/main/java/hudson/cli/DeleteWebhookCommand.java
+@@ -0,0 +1,31 @@
++package hudson.cli;
++
++import hudson.AbortException;
++import hudson.Extension;
++import hudson.model.Job;
++import java.io.IOException;
++import java.util.UUID;
++import jenkins.webhooks.WebhookProperty;
++import org.kohsuke.args4j.Argument;
++
++@Extension
++public final class DeleteWebhookCommand extends CLICommand {
++    @Argument(required = true, metaVar = "JOB", usage = "Full name of the job")
++    public Job<?, ?> job;
++
++    @Argument(index = 1, required = true, metaVar = "HOOK_ID", usage = "UUID of the webhook")
++    public String hookId;
++
++    @Override
++    public String getShortDescription() {
++        return Messages.DeleteWebhookCommand_ShortDescription();
++    }
++
++    @Override
++    protected int run() throws IOException {
++        if (!WebhookProperty.delete(job, UUID.fromString(hookId))) {
++            throw new AbortException(Messages.DeleteWebhookCommand_UnknownHook());
++        }
++        return 0;
++    }
++}
+diff --git a/core/src/main/java/hudson/cli/ListWebhooksCommand.java b/core/src/main/java/hudson/cli/ListWebhooksCommand.java
+new file mode 100644
+index 0000000000..829b6e0f93
+--- /dev/null
++++ b/core/src/main/java/hudson/cli/ListWebhooksCommand.java
+@@ -0,0 +1,25 @@
++package hudson.cli;
++
++import hudson.Extension;
++import hudson.model.Job;
++import jenkins.webhooks.WebhookProperty;
++import org.kohsuke.args4j.Argument;
++
++@Extension
++public final class ListWebhooksCommand extends CLICommand {
++    @Argument(required = true, metaVar = "JOB", usage = "Full name of the job")
++    public Job<?, ?> job;
++
++    @Override
++    public String getShortDescription() {
++        return Messages.ListWebhooksCommand_ShortDescription();
++    }
++
++    @Override
++    protected int run() {
++        for (WebhookProperty.Metadata hook : WebhookProperty.metadata(job)) {
++            stdout.printf("%s\t%s\t%s\t%s\t%s%n", hook.id(), hook.name(), hook.preset(), hook.owner(), hook.enabled());
++        }
++        return 0;
++    }
++}
+diff --git a/core/src/main/java/jenkins/webhooks/DeliveryJournal.java b/core/src/main/java/jenkins/webhooks/DeliveryJournal.java
+new file mode 100644
+index 0000000000..2f4dda5be2
+--- /dev/null
++++ b/core/src/main/java/jenkins/webhooks/DeliveryJournal.java
+@@ -0,0 +1,247 @@
++package jenkins.webhooks;
++
++import java.io.EOFException;
++import java.io.IOException;
++import java.nio.ByteBuffer;
++import java.nio.channels.FileChannel;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.nio.file.StandardCopyOption;
++import java.nio.file.StandardOpenOption;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.concurrent.ArrayBlockingQueue;
++import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.ExecutionException;
++import java.util.zip.CRC32C;
++
++/**
++ * Durable framed storage for webhook transactions. Callers provide a complete transaction per frame.
++ */
++final class DeliveryJournal implements AutoCloseable {
++    private static final int MAX_FRAME = 16 * 1024 * 1024;
++    private static final int MAX_BATCH = 16;
++    private static final int HEADER_SIZE = 2 * Integer.BYTES;
++    private final Path file;
++    private final FileChannel lockChannel;
++    private FileChannel channel;
++    private final ArrayBlockingQueue<Write> writes = new ArrayBlockingQueue<>(32);
++    private final Thread writer;
++    private boolean closed;
++    private IOException failure;
++
++    @FunctionalInterface
++    interface Recovery {
++        void apply(byte[] transaction) throws IOException;
++    }
++
++    private record Write(byte[] transaction, boolean checkpoint, CompletableFuture<Void> completion) {
++    }
++
++    DeliveryJournal(Path file, Recovery recovery) throws IOException {
++        this.file = file.toAbsolutePath();
++        Files.createDirectories(this.file.getParent());
++        Path lockFile = this.file.resolveSibling(this.file.getFileName() + ".lock");
++        lockChannel = FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
++        try {
++            if (lockChannel.tryLock() == null) {
++                throw new IOException("Webhook journal is already open");
++            }
++            channel = open();
++            recover(recovery);
++        } catch (IOException | RuntimeException e) {
++            try {
++                closeChannels();
++            } catch (IOException closeFailure) {
++                e.addSuppressed(closeFailure);
++            }
++            throw e;
++        }
++        writer = new Thread(this::writeTransactions, "Webhook delivery journal");
++        writer.setDaemon(true);
++        writer.start();
++    }
++
++    private FileChannel open() throws IOException {
++        return FileChannel.open(file, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
++    }
++
++    void append(byte[] transaction) throws IOException, InterruptedException {
++        commit(transaction, false);
++    }
++
++    /**
++     * Replaces earlier frames with a transaction representing the complete retained state.
++     * Callers must serialize state changes with creation and submission of the snapshot.
++     */
++    void checkpoint(byte[] snapshot) throws IOException, InterruptedException {
++        commit(snapshot, true);
++    }
++
++    private void commit(byte[] transaction, boolean checkpoint) throws IOException, InterruptedException {
++        if (transaction.length == 0 || transaction.length > MAX_FRAME) {
++            throw new IOException("Invalid webhook journal transaction size");
++        }
++        Write write = new Write(transaction.clone(), checkpoint, new CompletableFuture<>());
++        synchronized (this) {
++            if (failure != null) {
++                throw new IOException("Webhook journal is unavailable", failure);
++            }
++            if (closed || !writes.offer(write)) {
++                throw new IOException("Webhook journal is closed or busy");
++            }
++            notifyAll();
++        }
++        try {
++            write.completion().get();
++        } catch (ExecutionException e) {
++            throw new IOException("Could not commit webhook transaction", e.getCause());
++        }
++    }
++
++    private void recover(Recovery recovery) throws IOException {
++        long end = channel.size();
++        while (channel.position() < end) {
++            long start = channel.position();
++            if (end - start < HEADER_SIZE) {
++                discardTail(start);
++                return;
++            }
++            ByteBuffer header = ByteBuffer.allocate(HEADER_SIZE);
++            readFully(header);
++            header.flip();
++            int length = header.getInt();
++            int expected = header.getInt();
++            if (length <= 0 || length > MAX_FRAME) {
++                throw new IOException("Invalid webhook journal frame at " + start);
++            }
++            if (end - channel.position() < length) {
++                discardTail(start);
++                return;
++            }
++            byte[] transaction = new byte[length];
++            readFully(ByteBuffer.wrap(transaction));
++            if (checksum(transaction) != expected) {
++                throw new IOException("Invalid webhook journal checksum at " + start);
++            }
++            recovery.apply(transaction);
++        }
++    }
++
++    private void discardTail(long offset) throws IOException {
++        channel.truncate(offset);
++        channel.force(true);
++    }
++
++    private void readFully(ByteBuffer buffer) throws IOException {
++        while (buffer.hasRemaining()) {
++            if (channel.read(buffer) == -1) {
++                throw new EOFException("Unexpected end of webhook journal");
++            }
++        }
++    }
++
++    private static int checksum(byte[] data) {
++        CRC32C checksum = new CRC32C();
++        checksum.update(data, 0, data.length);
++        return (int) checksum.getValue();
++    }
++
++    private void writeTransactions() {
++        List<Write> batch = new ArrayList<>(MAX_BATCH);
++        try {
++            while (true) {
++                synchronized (this) {
++                    while (writes.isEmpty() && !closed) {
++                        wait();
++                    }
++                    if (writes.isEmpty()) {
++                        return;
++                    }
++                    writes.drainTo(batch, MAX_BATCH);
++                }
++                for (Write write : batch) {
++                    if (write.checkpoint()) {
++                        replaceWithCheckpoint(write.transaction());
++                    } else {
++                        writeFrame(channel, write.transaction());
++                    }
++                }
++                channel.force(true);
++                batch.forEach(write -> write.completion().complete(null));
++                batch.clear();
++            }
++        } catch (IOException | InterruptedException e) {
++            synchronized (this) {
++                failure = new IOException("Webhook journal writer stopped", e);
++                batch.forEach(write -> write.completion().completeExceptionally(failure));
++                Write write;
++                while ((write = writes.poll()) != null) {
++                    write.completion().completeExceptionally(failure);
++                }
++            }
++        }
++    }
++
++    private void replaceWithCheckpoint(byte[] snapshot) throws IOException {
++        Path temporary = Files.createTempFile(file.getParent(), ".webhook-checkpoint-", ".tmp");
++        try {
++            try (FileChannel checkpoint = FileChannel.open(temporary, StandardOpenOption.WRITE)) {
++                writeFrame(checkpoint, snapshot);
++                checkpoint.force(true);
++            }
++            channel.force(true);
++            channel.close();
++            Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
++            channel = open();
++            channel.position(channel.size());
++        } finally {
++            Files.deleteIfExists(temporary);
++        }
++    }
++
++    private static void writeFrame(FileChannel target, byte[] transaction) throws IOException {
++        ByteBuffer header = ByteBuffer.allocate(HEADER_SIZE);
++        header.putInt(transaction.length).putInt(checksum(transaction)).flip();
++        writeFully(target, header);
++        writeFully(target, ByteBuffer.wrap(transaction));
++    }
++
++    private static void writeFully(FileChannel target, ByteBuffer buffer) throws IOException {
++        while (buffer.hasRemaining()) {
++            target.write(buffer);
++        }
++    }
++
++    @Override
++    public void close() throws IOException {
++        synchronized (this) {
++            closed = true;
++            notifyAll();
++        }
++        boolean interrupted = false;
++        try {
++            while (writer.isAlive()) {
++                try {
++                    writer.join();
++                } catch (InterruptedException e) {
++                    interrupted = true;
++                }
++            }
++            closeChannels();
++        } finally {
++            if (interrupted) {
++                Thread.currentThread().interrupt();
++            }
++        }
++    }
++    private void closeChannels() throws IOException {
++        try {
++            if (channel != null) {
++                channel.close();
++            }
++        } finally {
++            lockChannel.close();
++        }
++    }
++}
+diff --git a/core/src/main/java/jenkins/webhooks/DeliveryRecords.java b/core/src/main/java/jenkins/webhooks/DeliveryRecords.java
+new file mode 100644
+index 0000000000..44da46c7fc
+--- /dev/null
++++ b/core/src/main/java/jenkins/webhooks/DeliveryRecords.java
+@@ -0,0 +1,44 @@
++package jenkins.webhooks;
++
++import hudson.util.Secret;
++import java.time.Instant;
++import java.util.Map;
++import java.util.UUID;
++
++final class DeliveryRecords {
++    private DeliveryRecords() {
++    }
++
++    enum Outcome {
++        REJECTED, DUPLICATE, DISABLED, RECEIVED, FILTERED, TRIGGERED, FAILED
++    }
++
++    record Attempt(UUID id, UUID hook, String externalId, Instant received, String sourceIp, String event,
++                   Outcome outcome, String reason, UUID original, Map<String, String> request,
++                   Map<String, String> mapped) {
++        Attempt {
++            request = Map.copyOf(request);
++            mapped = Map.copyOf(mapped);
++        }
++    }
++
++    record ClaimKey(UUID hook, String externalId) {
++    }
++
++    record Claim(ClaimKey key, UUID original, boolean processing, Instant finalized) {
++    }
++
++    record ReplayInput(UUID attempt, String encryptedInput) {
++        static ReplayInput protect(UUID attempt, String input) {
++            return new ReplayInput(attempt, Secret.fromString(input).getEncryptedValue());
++        }
++
++        String decrypt() {
++            Secret input = Secret.decrypt(encryptedInput);
++            if (input == null) {
++                throw new IllegalStateException("Webhook replay input cannot be decrypted");
++            }
++            return input.getPlainText();
++        }
++    }
++}
+diff --git a/core/src/main/java/jenkins/webhooks/WebhookCause.java b/core/src/main/java/jenkins/webhooks/WebhookCause.java
+new file mode 100644
+index 0000000000..b8b164ec6b
+--- /dev/null
++++ b/core/src/main/java/jenkins/webhooks/WebhookCause.java
+@@ -0,0 +1,55 @@
++package jenkins.webhooks;
++
++import hudson.model.Cause;
++import java.util.UUID;
++import org.kohsuke.stapler.export.Exported;
++
++public final class WebhookCause extends Cause {
++    private final UUID hook;
++    private final UUID attempt;
++    private final UUID target;
++    private final String deliveryId;
++    private final String ownerId;
++    private final String requesterId;
++
++    WebhookCause(UUID hook, UUID attempt, UUID target, String deliveryId, String ownerId, String requesterId) {
++        this.hook = hook;
++        this.attempt = attempt;
++        this.target = target;
++        this.deliveryId = deliveryId;
++        this.ownerId = ownerId;
++        this.requesterId = requesterId;
++    }
++
++    @Exported
++    public String getHookId() {
++        return hook.toString();
++    }
++
++    @Exported
++    public String getAttemptId() {
++        return attempt.toString();
++    }
++
++    @Exported
++    public String getDeliveryId() {
++        return deliveryId;
++    }
++
++    UUID target() {
++        return target;
++    }
++
++    String owner() {
++        return ownerId;
++    }
++
++    String requester() {
++        return requesterId;
++    }
++
++    @Override
++    public String getShortDescription() {
++        return Messages.WebhookCause_ShortDescription();
++    }
++}
+diff --git a/core/src/main/java/jenkins/webhooks/WebhookParameters.java b/core/src/main/java/jenkins/webhooks/WebhookParameters.java
+new file mode 100644
+index 0000000000..7f508e0e9a
+--- /dev/null
++++ b/core/src/main/java/jenkins/webhooks/WebhookParameters.java
+@@ -0,0 +1,47 @@
++package jenkins.webhooks;
++
++import hudson.model.Job;
++import hudson.model.ParameterDefinition;
++import hudson.model.ParameterValue;
++import hudson.model.ParametersAction;
++import hudson.model.ParametersDefinitionProperty;
++import hudson.model.SimpleParameterDefinition;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Map;
++
++final class WebhookParameters {
++    private WebhookParameters() {
++    }
++
++    static ParametersAction bind(Job<?, ?> job, Map<String, String> mapped, Map<String, String> query) {
++        ParametersDefinitionProperty property = job.getProperty(ParametersDefinitionProperty.class);
++        List<ParameterValue> parameters = new ArrayList<>();
++        if (property == null) {
++            return new ParametersAction(parameters);
++        }
++        for (ParameterDefinition definition : property.getParameterDefinitions()) {
++            String name = definition.getName();
++            if (name.equals("callback_url")) {
++                continue;
++            }
++            String supplied = query.getOrDefault(name, mapped.get(name));
++            ParameterValue value;
++            if (supplied == null) {
++                value = definition.getDefaultParameterValue();
++            } else {
++                if (!(definition instanceof SimpleParameterDefinition simple)) {
++                    throw new IllegalArgumentException("Unsupported webhook parameter: " + name);
++                }
++                value = simple.createValue(WebhookRouting.truncate(supplied));
++                if (value == null || !definition.isValid(value)) {
++                    throw new IllegalArgumentException("Invalid webhook parameter: " + name);
++                }
++            }
++            if (value != null) {
++                parameters.add(value);
++            }
++        }
++        return new ParametersAction(parameters);
++    }
++}
+diff --git a/core/src/main/java/jenkins/webhooks/WebhookProperty.java b/core/src/main/java/jenkins/webhooks/WebhookProperty.java
+new file mode 100644
+index 0000000000..b03c18538c
+--- /dev/null
++++ b/core/src/main/java/jenkins/webhooks/WebhookProperty.java
+@@ -0,0 +1,317 @@
++package jenkins.webhooks;
++
++import hudson.Extension;
++import hudson.model.BuildAuthorizationToken;
++import hudson.model.Item;
++import hudson.model.Job;
++import hudson.model.JobProperty;
++import hudson.model.JobPropertyDescriptor;
++import hudson.security.ACL;
++import hudson.util.Secret;
++import java.io.IOException;
++import java.security.SecureRandom;
++import java.time.Instant;
++import java.util.ArrayList;
++import java.util.Base64;
++import java.util.Collection;
++import java.util.LinkedHashSet;
++import java.util.List;
++import java.util.Locale;
++import java.util.Set;
++import java.util.UUID;
++import jenkins.model.Jenkins;
++import jenkins.model.ParameterizedJobMixIn;
++import net.sf.json.JSONObject;
++import org.kohsuke.stapler.StaplerRequest2;
++
++public final class WebhookProperty extends JobProperty<Job<?, ?>> {
++    static final int MAX_HOOKS = 20;
++    private static final SecureRandom RANDOM = new SecureRandom();
++
++    private static final int MAX_AUDIT_EVENTS = 500;
++    private volatile List<Audit> audit = new ArrayList<>();
++    private volatile List<Hook> hooks = new ArrayList<>();
++
++    private WebhookProperty(List<Hook> hooks) {
++        this.hooks = new ArrayList<>(hooks);
++    }
++
++    static final class Hook {
++        final UUID id;
++        final String name;
++        final WebhookRequest.Preset preset;
++        final Secret secret;
++        final String ownerId;
++        final boolean enabled;
++        final Set<String> events;
++
++        Hook(UUID id, String name, WebhookRequest.Preset preset, Secret secret, String ownerId, boolean enabled, Collection<String> events) {
++            this.id = id;
++            this.name = name;
++            this.preset = preset;
++            this.secret = secret;
++            this.ownerId = ownerId;
++            this.enabled = enabled;
++            this.events = new LinkedHashSet<>(events);
++        }
++    }
++
++    static List<Hook> list(Job<?, ?> job) {
++        WebhookProperty property = job.getProperty(WebhookProperty.class);
++        return property == null ? List.of() : List.copyOf(property.hooks);
++    }
++
++    static final class Audit {
++        final String hook;
++        final String actor;
++        final String time;
++        final String action;
++        final List<String> fields;
++
++        Audit(UUID hook, String action, List<String> fields) {
++            this.hook = hook.toString();
++            this.actor = Jenkins.getAuthentication2().getName();
++            this.time = Instant.now().toString();
++            this.action = action;
++            this.fields = new ArrayList<>(fields);
++        }
++    }
++
++    static List<Audit> audit(Job<?, ?> job) {
++        job.checkPermission(Item.READ);
++        WebhookProperty property = job.getProperty(WebhookProperty.class);
++        return property == null || property.audit == null ? List.of() : List.copyOf(property.audit);
++    }
++
++    public record Metadata(UUID id, String name, String preset, String owner, boolean enabled) {
++    }
++
++    public record Issued(UUID id, String secret) {
++        @Override
++        public String toString() {
++            return "Issued[id=" + id + "]";
++        }
++    }
++
++    public static List<Metadata> metadata(Job<?, ?> job) {
++        job.checkPermission(Item.READ);
++        checkEnabled();
++        return list(job).stream()
++                .map(hook -> new Metadata(hook.id, hook.name, hook.preset.name(), hook.ownerId, hook.enabled))
++                .toList();
++    }
++
++    public static Issued create(Job<?, ?> job, String name, String preset) throws IOException {
++        checkMutation(job);
++        Hook hook = create(job, name, WebhookRequest.Preset.valueOf(preset.toUpperCase(Locale.ROOT).replace('-', '_')), newSecret());
++        return new Issued(hook.id, hook.secret.getPlainText());
++    }
++
++    private static Hook create(Job<?, ?> job, String name, WebhookRequest.Preset preset, Secret secret) throws IOException {
++        checkMutation(job);
++        String normalized = validateName(name);
++        if (Jenkins.getAuthentication2().equals(ACL.SYSTEM2)
++                || ACL.isAnonymous2(Jenkins.getAuthentication2())) {
++            throw new IllegalStateException("A signed-in user must own the webhook");
++        }
++        synchronized (job) {
++            List<Hook> hooks = new ArrayList<>(list(job));
++            if (hooks.size() >= MAX_HOOKS) {
++                throw new IllegalStateException("This job already has the maximum number of webhooks");
++            }
++            Hook hook = new Hook(UUID.randomUUID(), normalized, preset, secret, Jenkins.getAuthentication2().getName(), true, List.of());
++            hooks.add(hook);
++            store(job, hooks, new Audit(hook.id, "created", List.of("name", "preset", "owner", "enabled", "secret")));
++            return hook;
++        }
++    }
++
++    static boolean hasLegacyToken(Job<?, ?> job) {
++        return job instanceof ParameterizedJobMixIn.ParameterizedJob<?, ?> parameterized
++                && parameterized.getAuthToken() != null;
++    }
++
++    static void convertLegacy(Job<?, ?> job) throws IOException {
++        checkMutation(job);
++        synchronized (job) {
++            if (!(job instanceof ParameterizedJobMixIn.ParameterizedJob<?, ?> parameterized)) {
++                throw new IllegalArgumentException("This job does not have a legacy build token");
++            }
++            BuildAuthorizationToken token = parameterized.getAuthToken();
++            if (token == null || token.getToken().isEmpty()) {
++                throw new IllegalArgumentException("This job does not have a legacy build token");
++            }
++            create(job, "Legacy build token", WebhookRequest.Preset.GENERIC, Secret.fromString(token.getToken()));
++        }
++    }
++
++    static Hook edit(Job<?, ?> job, UUID id, String name, boolean enabled, List<String> events) throws IOException {
++        return update(job, id, "edited", hook -> new Hook(id, validateName(name), hook.preset, hook.secret, hook.ownerId,
++                enabled, validateEvents(hook.preset, events)));
++    }
++
++    static Issued rotate(Job<?, ?> job, UUID id) throws IOException {
++        Hook hook = update(job, id, "rotated", previous -> new Hook(id, previous.name, previous.preset, newSecret(), previous.ownerId,
++                previous.enabled, previous.events == null ? List.of() : previous.events));
++        return new Issued(hook.id, hook.secret.getPlainText());
++    }
++
++    static void transfer(Job<?, ?> job, UUID id) throws IOException {
++        checkMutation(job);
++        if (ACL.isAnonymous2(Jenkins.getAuthentication2()) || ACL.SYSTEM2.equals(Jenkins.getAuthentication2())) {
++            throw new IllegalStateException("A signed-in user must own the webhook");
++        }
++        update(job, id, "transferred", hook -> new Hook(id, hook.name, hook.preset, hook.secret, Jenkins.getAuthentication2().getName(),
++                hook.enabled, hook.events == null ? List.of() : hook.events));
++    }
++
++    private static Hook update(Job<?, ?> job, UUID id, String action, java.util.function.UnaryOperator<Hook> change) throws IOException {
++        checkMutation(job);
++        synchronized (job) {
++            List<Hook> hooks = new ArrayList<>(list(job));
++            for (int index = 0; index < hooks.size(); index++) {
++                Hook hook = hooks.get(index);
++                if (id.equals(hook.id)) {
++                    Hook replacement = change.apply(hook);
++                    hooks.set(index, replacement);
++                    List<String> changed = new ArrayList<>();
++                    if (!hook.name.equals(replacement.name)) {
++                        changed.add("name");
++                    }
++                    if (hook.enabled != replacement.enabled) {
++                        changed.add("enabled");
++                    }
++                    if (!java.util.Objects.equals(hook.events == null ? Set.of() : hook.events, replacement.events)) {
++                        changed.add("events");
++                    }
++                    if (!hook.ownerId.equals(replacement.ownerId)) {
++                        changed.add("owner");
++                    }
++                    if (hook.secret != replacement.secret) {
++                        changed.add("secret");
++                    }
++                    if (!changed.isEmpty()) {
++                        store(job, hooks, new Audit(id, action, changed));
++                    }
++                    return replacement;
++                }
++            }
++        }
++        throw new IllegalArgumentException("Unknown webhook");
++    }
++
++    private static String validateName(String name) {
++        String normalized = name.strip();
++        if (normalized.isEmpty() || normalized.length() > 128 || normalized.chars().anyMatch(Character::isISOControl)) {
++            throw new IllegalArgumentException("Invalid webhook name");
++        }
++        return normalized;
++    }
++
++    static List<String> presetEvents(WebhookRequest.Preset preset) {
++        return switch (preset) {
++            case GITHUB -> List.of("push", "pull_request", "release", "workflow_dispatch");
++            case GITLAB -> List.of("Push Hook", "Merge Request Hook", "Tag Push Hook");
++            case BITBUCKET_CLOUD -> List.of("repo:push", "pullrequest:created", "pullrequest:updated",
++                    "pullrequest:approved", "pullrequest:unapproved", "pullrequest:fulfilled", "pullrequest:rejected");
++            case GENERIC -> List.of();
++        };
++    }
++
++    private static List<String> validateEvents(WebhookRequest.Preset preset, List<String> events) {
++        List<String> allowed = presetEvents(preset);
++        return events.stream().map(String::strip).filter(event -> !event.isEmpty()).distinct().map(event -> {
++            if (event.length() > 128 || event.chars().anyMatch(Character::isISOControl)
++                    || (!allowed.isEmpty() && !allowed.contains(event))) {
++                throw new IllegalArgumentException("Unsupported webhook event");
++            }
++            return event;
++        }).toList();
++    }
++
++    public static boolean delete(Job<?, ?> job, UUID id) throws IOException {
++        checkMutation(job);
++        synchronized (job) {
++            List<Hook> hooks = new ArrayList<>(list(job));
++            if (!hooks.removeIf(hook -> hook.id.equals(id))) {
++                return false;
++            }
++            store(job, hooks, new Audit(id, "deleted", List.of()));
++            return true;
++        }
++    }
++
++    static void resetCopiedHooks(Job<?, ?> job) throws IOException {
++        synchronized (job) {
++            List<Hook> previous = list(job);
++            if (previous.isEmpty()) {
++                return;
++            }
++            List<Hook> copies = new ArrayList<>();
++            for (Hook hook : previous) {
++                copies.add(new Hook(UUID.randomUUID(), hook.name, hook.preset, newSecret(), hook.ownerId, false, hook.events == null ? List.of() : hook.events));
++            }
++            store(job, copies, null);
++        }
++    }
++
++    private static Secret newSecret() {
++        byte[] bytes = new byte[32];
++        RANDOM.nextBytes(bytes);
++        return Secret.fromString(Base64.getUrlEncoder().withoutPadding().encodeToString(bytes));
++    }
++
++    private static void checkMutation(Job<?, ?> job) {
++        job.checkPermission(Item.CONFIGURE);
++        checkEnabled();
++    }
++
++    private static void checkEnabled() {
++        if (!WebhookSettings.isEnabled()) {
++            throw new IllegalStateException("Inbound webhooks are disabled");
++        }
++    }
++
++    private static void store(Job<?, ?> job, List<Hook> hooks, Audit event) throws IOException {
++        WebhookProperty property = job.getProperty(WebhookProperty.class);
++        if (property == null) {
++            WebhookProperty created = new WebhookProperty(hooks);
++            if (event != null) {
++                created.audit.add(event);
++            }
++            job.addProperty(created);
++            return;
++        }
++        List<Hook> previous = property.hooks;
++        List<Audit> previousAudit = property.audit;
++        List<Audit> updated = new ArrayList<>(event == null || previousAudit == null ? List.of() : previousAudit);
++        if (event != null) {
++            updated.add(event);
++            if (updated.size() > MAX_AUDIT_EVENTS) {
++                updated.removeFirst();
++            }
++        }
++        property.hooks = new ArrayList<>(hooks);
++        property.audit = updated;
++        try {
++            job.save();
++        } catch (IOException e) {
++            property.hooks = previous;
++            property.audit = previousAudit;
++            throw e;
++        }
++    }
++
++    @Override
++    public JobProperty<?> reconfigure(StaplerRequest2 request, JSONObject form) {
++        return this;
++    }
++
++    @Extension
++    public static final class DescriptorImpl extends JobPropertyDescriptor {
++        @Override
++        public boolean isApplicable(Class<? extends Job> jobType) {
++            return false;
++        }
++    }
++}
+diff --git a/core/src/main/java/jenkins/webhooks/WebhookRegistry.java b/core/src/main/java/jenkins/webhooks/WebhookRegistry.java
+new file mode 100644
+index 0000000000..2d3d06717a
+--- /dev/null
++++ b/core/src/main/java/jenkins/webhooks/WebhookRegistry.java
+@@ -0,0 +1,54 @@
++package jenkins.webhooks;
++
++import hudson.Extension;
++import hudson.model.Item;
++import hudson.model.Job;
++import hudson.model.listeners.ItemListener;
++import hudson.security.ACL;
++import hudson.security.ACLContext;
++import java.io.IOException;
++import java.util.UUID;
++import java.util.logging.Level;
++import java.util.logging.Logger;
++import jenkins.model.Jenkins;
++
++final class WebhookRegistry {
++    private static final Logger LOGGER = Logger.getLogger(WebhookRegistry.class.getName());
++
++    private WebhookRegistry() {
++    }
++
++    record Entry(Job<?, ?> job, WebhookProperty.Hook hook) {
++    }
++
++    static Entry find(UUID id) {
++        Entry result = null;
++        try (ACLContext ignored = ACL.as2(ACL.SYSTEM2)) {
++            for (Job<?, ?> job : Jenkins.get().getAllItems(Job.class)) {
++                for (WebhookProperty.Hook hook : WebhookProperty.list(job)) {
++                    if (id.equals(hook.id)) {
++                        if (result != null) {
++                            return null;
++                        }
++                        result = new Entry(job, hook);
++                    }
++                }
++            }
++        }
++        return result;
++    }
++
++    @Extension
++    public static final class CopyListener extends ItemListener {
++        @Override
++        public void onCopied(Item source, Item destination) {
++            if (destination instanceof Job<?, ?> job) {
++                try {
++                    WebhookProperty.resetCopiedHooks(job);
++                } catch (IOException e) {
++                    LOGGER.log(Level.WARNING, "Could not reset webhook configuration for copied job", e);
++                }
++            }
++        }
++    }
++}
+diff --git a/core/src/main/java/jenkins/webhooks/WebhookRequest.java b/core/src/main/java/jenkins/webhooks/WebhookRequest.java
+new file mode 100644
+index 0000000000..9bd1360727
+--- /dev/null
++++ b/core/src/main/java/jenkins/webhooks/WebhookRequest.java
+@@ -0,0 +1,246 @@
++package jenkins.webhooks;
++
++import jakarta.servlet.http.HttpServletRequest;
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.nio.ByteBuffer;
++import java.nio.charset.CharacterCodingException;
++import java.nio.charset.StandardCharsets;
++import java.security.GeneralSecurityException;
++import java.security.MessageDigest;
++import java.util.HexFormat;
++import java.util.LinkedHashMap;
++import java.util.Map;
++import java.util.UUID;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
++import javax.crypto.Mac;
++import javax.crypto.spec.SecretKeySpec;
++import net.sf.json.JSONObject;
++
++final class WebhookRequest {
++    static final int MAX_BODY = 5 * 1024 * 1024;
++    private static final Pattern JSON_TOKEN = Pattern.compile(
++            "[ \\t\\r\\n]*+(?:\"(?:[^\\x00-\\x1f\"\\\\]|\\\\(?:[\"\\\\/bfnrt]|u[0-9a-fA-F]{4}))*+\""
++                    + "|-?(?:0|[1-9][0-9]*+)(?:\\.[0-9]++)?(?:[eE][+-]?[0-9]++)?"
++                    + "|true|false|null|[{}\\[\\],:])");
++
++    enum Preset {
++        GITHUB("X-Hub-Signature-256", "X-GitHub-Event", "X-GitHub-Delivery"),
++        GITLAB("X-Gitlab-Token", "X-Gitlab-Event", "X-Gitlab-Event-UUID"),
++        BITBUCKET_CLOUD("X-Hub-Signature", "X-Event-Key", "X-Request-UUID"),
++        GENERIC("X-Jenkins-Signature", null, "X-Jenkins-Delivery");
++
++        final String credential;
++        final String event;
++        final String id;
++
++        Preset(String credential, String event, String id) {
++            this.credential = credential;
++            this.event = event;
++            this.id = id;
++        }
++    }
++
++    record Parsed(int status, String deliveryId, String event, JSONObject payload, Map<String, String> query) {
++    }
++
++    private WebhookRequest() {
++    }
++
++    static Parsed read(HttpServletRequest request, Preset preset, String secret) throws IOException {
++        String credential = request.getHeader(preset.credential);
++        if (credential == null || secret.isEmpty()) {
++            return failure(403);
++        }
++        byte[] key = secret.getBytes(StandardCharsets.UTF_8);
++        Mac mac = null;
++        byte[] signature = null;
++        if (preset == Preset.GITLAB) {
++            if (!MessageDigest.isEqual(key, credential.getBytes(StandardCharsets.UTF_8))) {
++                return failure(403);
++            }
++        } else {
++            if (!credential.startsWith("sha256=") || credential.length() != 71) {
++                return failure(403);
++            }
++            try {
++                signature = HexFormat.of().parseHex(credential.substring(7));
++            } catch (IllegalArgumentException e) {
++                return failure(403);
++            }
++            try {
++                mac = Mac.getInstance("HmacSHA256");
++                mac.init(new SecretKeySpec(key, "HmacSHA256"));
++            } catch (GeneralSecurityException e) {
++                throw new IOException("Cannot initialize webhook authentication", e);
++            }
++        }
++
++        ByteArrayOutputStream body = new ByteArrayOutputStream();
++        boolean oversized = false;
++        try (InputStream input = request.getInputStream()) {
++            byte[] buffer = new byte[8192];
++            int count;
++            while ((count = input.read(buffer)) != -1) {
++                if (mac != null) {
++                    mac.update(buffer, 0, count);
++                }
++                if (count > MAX_BODY - body.size()) {
++                    oversized = true;
++                    if (mac == null) {
++                        break;
++                    }
++                } else if (!oversized) {
++                    body.write(buffer, 0, count);
++                }
++            }
++        }
++        if (mac != null && !MessageDigest.isEqual(mac.doFinal(), signature)) {
++            return failure(403);
++        }
++        if (oversized) {
++            return failure(413);
++        }
++
++        try {
++            String json = utf8(body.toByteArray());
++            String contentType = request.getContentType();
++            if (preset == Preset.GITHUB && contentType != null
++                    && contentType.split(";", 2)[0].strip().equalsIgnoreCase("application/x-www-form-urlencoded")) {
++                String[] field = json.split("=", 2);
++                if (field.length != 2 || json.contains("&") || !decode(field[0]).equals("payload")) {
++                    return failure(400);
++                }
++                json = decode(field[1]);
++            }
++            if (!new JsonSyntax(json).isObject()) {
++                return failure(400);
++            }
++            JSONObject payload = JSONObject.fromObject(json);
++            String event = preset.event == null ? payload.optString("event", "trigger") : request.getHeader(preset.event);
++            String id = request.getHeader(preset.id);
++            if (id == null || id.isEmpty()) {
++                id = UUID.randomUUID().toString();
++            }
++            return new Parsed(202, id, event, payload, query(request.getQueryString()));
++        } catch (CharacterCodingException | IllegalArgumentException | net.sf.json.JSONException e) {
++            return failure(400);
++        }
++    }
++
++    private static final class JsonSyntax {
++        private static final int MAX_DEPTH = 128;
++        private final String text;
++        private final Matcher tokens;
++        private int position;
++        private char token;
++
++        JsonSyntax(String text) {
++            this.text = text;
++            tokens = JSON_TOKEN.matcher(text);
++        }
++
++        boolean isObject() {
++            advance();
++            return token == '{' && value(0) && token == 0 && position == text.length();
++        }
++
++        private void advance() {
++            while (position < text.length()) {
++                char current = text.charAt(position);
++                if (current != ' ' && current != '\t' && current != '\r' && current != '\n') {
++                    break;
++                }
++                position++;
++            }
++            if (position == text.length()) {
++                token = 0;
++            } else if (tokens.region(position, text.length()).lookingAt()) {
++                token = text.charAt(position);
++                position = tokens.end();
++            } else {
++                token = '!';
++            }
++        }
++
++        private boolean consume(char expected) {
++            if (token != expected) {
++                return false;
++            }
++            advance();
++            return true;
++        }
++
++        private boolean value(int depth) {
++            if (depth >= MAX_DEPTH) {
++                return false;
++            }
++            if (token == '{' || token == '[') {
++                boolean object = token == '{';
++                char end = object ? '}' : ']';
++                advance();
++                if (consume(end)) {
++                    return true;
++                }
++                do {
++                    if (object && (!consume('"') || !consume(':'))) {
++                        return false;
++                    }
++                    if (!value(depth + 1)) {
++                        return false;
++                    }
++                } while (consume(','));
++                return consume(end);
++            }
++            if (token == '"' || token == 't' || token == 'f' || token == 'n'
++                    || token == '-' || token >= '0' && token <= '9') {
++                advance();
++                return true;
++            }
++            return false;
++        }
++    }
++
++    static Map<String, String> query(String raw) throws CharacterCodingException {
++        Map<String, String> values = new LinkedHashMap<>();
++        if (raw != null && !raw.isEmpty()) {
++            for (String pair : raw.split("&")) {
++                String[] field = pair.split("=", 2);
++                values.put(decode(field[0]), field.length == 2 ? decode(field[1]) : "");
++            }
++        }
++        return Map.copyOf(values);
++    }
++
++    private static String decode(String value) throws CharacterCodingException {
++        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
++        byte[] encoded = value.getBytes(StandardCharsets.UTF_8);
++        for (int index = 0; index < encoded.length; index++) {
++            int current = encoded[index];
++            if (current == '%') {
++                if (index + 2 >= encoded.length) {
++                    throw new IllegalArgumentException("Incomplete percent escape");
++                }
++                int high = Character.digit(encoded[++index], 16);
++                int low = Character.digit(encoded[++index], 16);
++                if (high < 0 || low < 0) {
++                    throw new IllegalArgumentException("Invalid percent escape");
++                }
++                bytes.write(high * 16 + low);
++            } else {
++                bytes.write(current == '+' ? ' ' : current);
++            }
++        }
++        return utf8(bytes.toByteArray());
++    }
++
++    private static String utf8(byte[] bytes) throws CharacterCodingException {
++        return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
++    }
++
++    private static Parsed failure(int status) {
++        return new Parsed(status, null, null, null, Map.of());
++    }
++}
+diff --git a/core/src/main/java/jenkins/webhooks/WebhookRouting.java b/core/src/main/java/jenkins/webhooks/WebhookRouting.java
+new file mode 100644
+index 0000000000..a9377762c5
+--- /dev/null
++++ b/core/src/main/java/jenkins/webhooks/WebhookRouting.java
+@@ -0,0 +1,176 @@
++package jenkins.webhooks;
++
++import java.net.URI;
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.HashSet;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
++import net.sf.json.JSONArray;
++import net.sf.json.JSONNull;
++import net.sf.json.JSONObject;
++
++final class WebhookRouting {
++    private static final Pattern SEGMENT = Pattern.compile(
++            "\\.([a-zA-Z_][a-zA-Z_0-9-]*)|\\[(?:([0-9]+)|'((?:[^'\\\\]|\\\\['\\\\])*)'|\"((?:[^\"\\\\]|\\\\[\"\\\\])*)\")\\]");
++    private static final int VALUE_LIMIT = 4096;
++
++    private WebhookRouting() {
++    }
++
++    record Mapping(String name, String selector) {
++        Mapping {
++            if (name.isBlank()) {
++                throw new IllegalArgumentException("Mapping name is required");
++            }
++            segments(selector);
++        }
++    }
++
++    private static List<Object> segments(String selector) {
++        if (!selector.startsWith("$")) {
++            throw new IllegalArgumentException("Selector must start with $");
++        }
++        Matcher matcher = SEGMENT.matcher(selector);
++        List<Object> result = new ArrayList<>();
++        for (int offset = 1; offset < selector.length(); offset = matcher.end()) {
++            matcher.region(offset, selector.length());
++            if (!matcher.lookingAt()) {
++                throw new IllegalArgumentException("Invalid selector at position " + offset);
++            }
++            String property = matcher.group(1);
++            if (matcher.group(2) != null) {
++                result.add(Integer.parseInt(matcher.group(2)));
++            } else if (property != null) {
++                result.add(property);
++            } else {
++                property = matcher.group(3) == null ? matcher.group(4) : matcher.group(3);
++                result.add(property.replaceAll("\\\\(.)", "$1"));
++            }
++        }
++        return result;
++    }
++
++    static String extract(JSONObject payload, String selector) {
++        Object value = payload;
++        for (Object segment : segments(selector)) {
++            if (segment instanceof String property && value instanceof JSONObject object) {
++                value = object.opt(property);
++            } else if (segment instanceof Integer index && value instanceof JSONArray array && index < array.size()) {
++                value = array.get(index);
++            } else {
++                return null;
++            }
++        }
++        return value == null || value instanceof JSONNull ? null : value.toString();
++    }
++
++    static String ref(WebhookRequest.Preset preset, String event, JSONObject payload) {
++        String selector = switch (preset) {
++            case GITHUB, GENERIC -> "$.ref";
++            case GITLAB -> "Merge Request Hook".equals(event) ? "$.object_attributes.target_branch" : "$.ref";
++            case BITBUCKET_CLOUD -> event != null && event.startsWith("pullrequest:")
++                    ? "$.pullrequest.source.branch.name" : "$.push.changes[0].new.name";
++        };
++        String ref = extract(payload, selector);
++        return ref == null || ref.length() > VALUE_LIMIT ? null : ref;
++    }
++
++    static boolean matches(String glob, String ref) {
++        if (glob == null || glob.isEmpty()) {
++            return true;
++        }
++        validateGlob(glob);
++        if (ref == null) {
++            return false;
++        }
++        if (glob.indexOf('*') < 0 && glob.indexOf('?') < 0) {
++            return glob.equals(ref);
++        }
++        boolean[] matches = new boolean[ref.length() + 1];
++        matches[0] = true;
++        for (int index = 0; index < glob.length(); index++) {
++            char current = glob.charAt(index);
++            if (current == '*') {
++                boolean recursive = index + 1 < glob.length() && glob.charAt(index + 1) == '*';
++                if (recursive) {
++                    index++;
++                }
++                for (int offset = 1; offset < matches.length; offset++) {
++                    matches[offset] |= matches[offset - 1] && (recursive || ref.charAt(offset - 1) != '/');
++                }
++            } else {
++                for (int offset = matches.length - 1; offset > 0; offset--) {
++                    char candidate = ref.charAt(offset - 1);
++                    matches[offset] = matches[offset - 1] && (current == '?' ? candidate != '/' : current == candidate);
++                }
++                matches[0] = false;
++            }
++        }
++        return matches[ref.length()];
++    }
++
++    static void validateGlob(String glob) {
++        if (glob.length() > 256 || glob.chars().anyMatch(Character::isISOControl)) {
++            throw new IllegalArgumentException("Invalid ref glob");
++        }
++    }
++
++    static List<Mapping> suggestions(WebhookRequest.Preset preset) {
++        return switch (preset) {
++            case GITHUB -> List.of(new Mapping("REF", "$.ref"), new Mapping("REPOSITORY", "$.repository.full_name"));
++            case GITLAB -> List.of(new Mapping("REF", "$.ref"), new Mapping("REPOSITORY", "$.project.path_with_namespace"));
++            case BITBUCKET_CLOUD -> List.of(new Mapping("REF", "$.push.changes[0].new.name"),
++                    new Mapping("REPOSITORY", "$.repository.full_name"));
++            case GENERIC -> List.of(new Mapping("REF", "$.ref"), new Mapping("EVENT", "$.event"),
++                    new Mapping("callback_url", "$.callback_url"));
++        };
++    }
++
++    static void validateMappings(List<Mapping> mappings) {
++        Set<String> names = new HashSet<>();
++        for (Mapping mapping : mappings) {
++            if (!names.add(mapping.name())) {
++                throw new IllegalArgumentException("Duplicate webhook mapping: " + mapping.name());
++            }
++        }
++    }
++
++    static Map<String, String> map(JSONObject body, List<Mapping> mappings) {
++        validateMappings(mappings);
++        Map<String, String> values = new LinkedHashMap<>();
++        for (Mapping mapping : mappings) {
++            String value = extract(body, mapping.selector());
++            if (value != null) {
++                values.put(mapping.name(), truncate(value));
++            }
++        }
++        return values;
++    }
++
++    static String truncate(String value) {
++        byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
++        if (bytes.length <= VALUE_LIMIT) {
++            return value;
++        }
++        int length = VALUE_LIMIT;
++        while ((bytes[length] & 0xc0) == 0x80) {
++            length--;
++        }
++        return new String(bytes, 0, length, StandardCharsets.UTF_8);
++    }
++
++    static URI callback(Map<String, String> query, Map<String, String> mapped, String fallback) {
++        String destination = query.getOrDefault("callback_url", mapped.getOrDefault("callback_url", fallback));
++        if (destination == null || destination.isBlank()) {
++            return null;
++        }
++        URI uri = URI.create(destination);
++        WebhookSettings.origin(uri);
++        return uri;
++    }
++}
+diff --git a/core/src/main/java/jenkins/webhooks/WebhookSettings.java b/core/src/main/java/jenkins/webhooks/WebhookSettings.java
+new file mode 100644
+index 0000000000..a2fc12f33d
+--- /dev/null
++++ b/core/src/main/java/jenkins/webhooks/WebhookSettings.java
+@@ -0,0 +1,102 @@
++package jenkins.webhooks;
++
++import hudson.Extension;
++import java.net.URI;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Locale;
++import jenkins.model.GlobalConfiguration;
++import jenkins.model.Jenkins;
++import jenkins.util.SystemProperties;
++import net.sf.json.JSONObject;
++import org.kohsuke.stapler.StaplerRequest2;
++
++@Extension
++public final class WebhookSettings extends GlobalConfiguration {
++    private volatile int workers = 4;
++    private volatile int retention = 500;
++    private volatile int callbackTimeout = 10;
++    private volatile List<String> approvedDestinations = new ArrayList<>();
++
++    public WebhookSettings() {
++        load();
++    }
++
++    public static boolean isEnabled() {
++        return SystemProperties.getBoolean("jenkins.webhooks.enabled", true);
++    }
++
++    public static WebhookSettings get() {
++        return GlobalConfiguration.all().get(WebhookSettings.class);
++    }
++
++    public int getWorkers() {
++        return workers;
++    }
++
++    public int getRetention() {
++        return retention;
++    }
++
++    public int getCallbackTimeout() {
++        return callbackTimeout;
++    }
++
++    public List<String> getApprovedDestinations() {
++        return List.copyOf(approvedDestinations);
++    }
++
++    static String origin(URI uri) {
++        String scheme = uri.getScheme();
++        if (scheme == null || uri.getHost() == null || uri.getRawUserInfo() != null
++                || uri.getRawFragment() != null || uri.getPort() > 65535 || uri.getPort() == 0
++                || !(scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https"))) {
++            throw new IllegalArgumentException("Expected an HTTP(S) destination");
++        }
++        scheme = scheme.toLowerCase(Locale.ROOT);
++        int port = uri.getPort();
++        if (port == (scheme.equals("https") ? 443 : 80)) {
++            port = -1;
++        }
++        return scheme + "://" + uri.getHost().toLowerCase(Locale.ROOT) + (port == -1 ? "" : ":" + port);
++    }
++
++    @Override
++    public synchronized boolean configure(StaplerRequest2 request, JSONObject form) throws FormException {
++        Jenkins.get().checkPermission(Jenkins.ADMINISTER);
++        int newWorkers = form.optInt("workers", -1);
++        int newRetention = form.optInt("retention", -1);
++        int newTimeout = form.optInt("callbackTimeout", -1);
++        if (newWorkers <= 0 || newRetention <= 0 || newTimeout <= 0) {
++            throw new FormException("Webhook limits must be positive", "workers");
++        }
++        List<String> destinations;
++        try {
++            destinations = form.optString("destinations").lines()
++                    .map(String::strip)
++                    .filter(value -> !value.isEmpty())
++                    .map(URI::create)
++                    .map(uri -> {
++                        String origin = origin(uri);
++                        if (uri.getRawQuery() != null || !(uri.getRawPath().isEmpty() || uri.getRawPath().equals("/"))) {
++                            throw new IllegalArgumentException("Expected a destination origin");
++                        }
++                        return origin;
++                    })
++                    .distinct()
++                    .toList();
++        } catch (IllegalArgumentException e) {
++            throw new FormException(e, "destinations");
++        }
++        workers = newWorkers;
++        retention = newRetention;
++        callbackTimeout = newTimeout;
++        approvedDestinations = new ArrayList<>(destinations);
++        save();
++        return true;
++    }
++
++    public String getDestinations() {
++        return String.join("\n", approvedDestinations);
++    }
++}
+diff --git a/core/src/main/java/jenkins/webhooks/WebhooksAction.java b/core/src/main/java/jenkins/webhooks/WebhooksAction.java
+new file mode 100644
+index 0000000000..aa02581a81
+--- /dev/null
++++ b/core/src/main/java/jenkins/webhooks/WebhooksAction.java
+@@ -0,0 +1,243 @@
++package jenkins.webhooks;
++
++import hudson.Extension;
++import hudson.model.Action;
++import hudson.model.Api;
++import hudson.model.Item;
++import hudson.model.Job;
++import java.io.IOException;
++import java.util.Arrays;
++import java.util.Collection;
++import java.util.List;
++import java.util.UUID;
++import jenkins.model.TransientActionFactory;
++import org.kohsuke.stapler.HttpResponse;
++import org.kohsuke.stapler.HttpResponses;
++import org.kohsuke.stapler.QueryParameter;
++import org.kohsuke.stapler.Stapler;
++import org.kohsuke.stapler.StaplerProxy;
++import org.kohsuke.stapler.StaplerRequest2;
++import org.kohsuke.stapler.StaplerResponse2;
++import org.kohsuke.stapler.export.Exported;
++import org.kohsuke.stapler.export.ExportedBean;
++import org.kohsuke.stapler.interceptor.RequirePOST;
++
++@ExportedBean
++public final class WebhooksAction implements Action, StaplerProxy {
++    private final Job<?, ?> job;
++
++    private WebhooksAction(Job<?, ?> job) {
++        this.job = job;
++    }
++
++    @Override
++    public Object getTarget() {
++        if (!WebhookSettings.isEnabled()) {
++            throw HttpResponses.notFound();
++        }
++        job.checkPermission(Item.READ);
++        return this;
++    }
++
++    @Override
++    public String getIconFileName() {
++        return "symbol-link";
++    }
++
++    @Override
++    public String getDisplayName() {
++        return Messages.WebhooksAction_DisplayName();
++    }
++
++    @Override
++    public String getUrlName() {
++        return "webhooks";
++    }
++
++    public Job<?, ?> getJob() {
++        job.checkPermission(Item.READ);
++        return job;
++    }
++
++    public Api getApi() {
++        getTarget();
++        return new Api(this);
++    }
++
++    @Exported
++    public List<HookView> getHooks() {
++        getTarget();
++        StaplerRequest2 request = Stapler.getCurrentRequest2();
++        String prefix = request == null ? "" : request.getContextPath();
++        return WebhookProperty.metadata(job).stream().map(hook -> new HookView(hook, prefix)).toList();
++    }
++
++    @Exported
++    public List<AuditView> getAudit() {
++        getTarget();
++        return WebhookProperty.audit(job).stream().map(AuditView::new).toList();
++    }
++
++    @ExportedBean(defaultVisibility = 2)
++    public static final class AuditView {
++        private final WebhookProperty.Audit event;
++
++        AuditView(WebhookProperty.Audit event) {
++            this.event = event;
++        }
++
++        @Exported
++        public String getHookId() {
++            return event.hook;
++        }
++
++        @Exported
++        public String getActor() {
++            return event.actor;
++        }
++
++        @Exported
++        public String getTime() {
++            return event.time;
++        }
++
++        @Exported
++        public String getAction() {
++            return event.action;
++        }
++
++        @Exported
++        public List<String> getFields() {
++            return List.copyOf(event.fields);
++        }
++    }
++
++    public boolean isConfigurable() {
++        return job.hasPermission(Item.CONFIGURE);
++    }
++
++    public boolean isLegacyConversionAvailable() {
++        return isConfigurable() && WebhookProperty.hasLegacyToken(job);
++    }
++
++    @RequirePOST
++    public HttpResponse doConvertLegacy() throws IOException {
++        WebhookProperty.convertLegacy(job);
++        return HttpResponses.redirectToDot();
++    }
++
++    @RequirePOST
++    public void doCreate(StaplerRequest2 request, StaplerResponse2 response,
++                         @QueryParameter String name, @QueryParameter String preset) throws IOException, jakarta.servlet.ServletException {
++        showSecret(request, response, WebhookProperty.create(job, name, preset));
++    }
++
++    @RequirePOST
++    public HttpResponse doDelete(@QueryParameter String id) throws IOException {
++        if (!WebhookProperty.delete(job, UUID.fromString(id))) {
++            return HttpResponses.notFound();
++        }
++        return HttpResponses.redirectToDot();
++    }
++
++    @RequirePOST
++    public void doRotate(StaplerRequest2 request, StaplerResponse2 response,
++                         @QueryParameter String id) throws IOException, jakarta.servlet.ServletException {
++        showSecret(request, response, WebhookProperty.rotate(job, UUID.fromString(id)));
++    }
++
++    @RequirePOST
++    public HttpResponse doTransfer(@QueryParameter String id) throws IOException {
++        WebhookProperty.transfer(job, UUID.fromString(id));
++        return HttpResponses.redirectToDot();
++    }
++
++    public void doEdit(StaplerRequest2 request, StaplerResponse2 response,
++                       @QueryParameter String id) throws IOException, jakarta.servlet.ServletException {
++        job.checkPermission(Item.CONFIGURE);
++        UUID hookId = UUID.fromString(id);
++        WebhookProperty.Hook hook = WebhookProperty.list(job).stream()
++                .filter(candidate -> hookId.equals(candidate.id))
++                .findFirst()
++                .orElseThrow(HttpResponses::notFound);
++        request.setAttribute("hookId", hook.id);
++        request.setAttribute("hookName", hook.name);
++        request.setAttribute("hookEnabled", hook.enabled);
++        request.setAttribute("selectedEvents", hook.events == null ? List.of() : hook.events);
++        request.setAttribute("presetEvents", WebhookProperty.presetEvents(hook.preset));
++        request.getView(this, "edit.jelly").forward(request, response);
++    }
++
++    @RequirePOST
++    public HttpResponse doUpdate(StaplerRequest2 request, @QueryParameter String id, @QueryParameter String name,
++                                 @QueryParameter boolean enabled) throws IOException {
++        String[] events = request.getParameterValues("events");
++        List<String> selected = events == null ? List.of() : Arrays.stream(events).flatMap(String::lines).toList();
++        WebhookProperty.edit(job, UUID.fromString(id), name, enabled, selected);
++        return HttpResponses.redirectToDot();
++    }
++
++    private void showSecret(StaplerRequest2 request, StaplerResponse2 response,
++                            WebhookProperty.Issued issued) throws IOException, jakarta.servlet.ServletException {
++        response.setHeader("Cache-Control", "no-store");
++        request.setAttribute("issuedSecret", issued.secret());
++        request.getView(this, "issued.jelly").forward(request, response);
++    }
++
++    @ExportedBean(defaultVisibility = 2)
++    public static final class HookView {
++        private final WebhookProperty.Metadata hook;
++        private final String contextPath;
++
++        HookView(WebhookProperty.Metadata hook, String contextPath) {
++            this.hook = hook;
++            this.contextPath = contextPath;
++        }
++
++        @Exported
++        public String getId() {
++            return hook.id().toString();
++        }
++
++        @Exported
++        public String getUrl() {
++            return contextPath + "/webhook/" + getId() + "/";
++        }
++
++        @Exported
++        public String getName() {
++            return hook.name();
++        }
++
++        @Exported
++        public String getPreset() {
++            return hook.preset();
++        }
++
++        @Exported
++        public String getOwner() {
++            return hook.owner();
++        }
++
++        @Exported
++        public boolean isEnabled() {
++            return hook.enabled();
++        }
++    }
++
++    @Extension
++    public static final class Factory extends TransientActionFactory<Job> {
++        @Override
++        public Class<Job> type() {
++            return Job.class;
++        }
++
++        @Override
++        public Collection<? extends Action> createFor(Job job) {
++            if (!WebhookSettings.isEnabled() || !job.hasPermission(Item.READ)) {
++                return List.of();
++            }
++            return List.of(new WebhooksAction(job));
++        }
++    }
++}
+diff --git a/core/src/main/resources/hudson/cli/Messages.properties b/core/src/main/resources/hudson/cli/Messages.properties
+index 90fb011b15..886360b101 100644
+--- a/core/src/main/resources/hudson/cli/Messages.properties
++++ b/core/src/main/resources/hudson/cli/Messages.properties
+@@ -106,3 +106,8 @@ DisablePluginCommand.NoSuchStrategy=This strategy ({0}) does not exist. Allowed
+ DisablePluginCommand.PrintUsageSummary=\
+ Disable the plugins with the given short names. You can define how to proceed with the dependent plugins and if a restart after should be done. You can also set the quiet mode to avoid extra info in the console.
+ DisablePluginCommand.StatusMessage=Disabling ''{0}'': {1} ({2})
++
++ListWebhooksCommand.ShortDescription=Lists the inbound webhooks configured on a job.
++CreateWebhookCommand.ShortDescription=Creates a job webhook and prints its ID and secret.
++DeleteWebhookCommand.ShortDescription=Deletes an inbound webhook from a job.
++DeleteWebhookCommand.UnknownHook=No webhook with that ID exists on the job.
+diff --git a/core/src/main/resources/hudson/model/BuildAuthorizationToken/config.jelly b/core/src/main/resources/hudson/model/BuildAuthorizationToken/config.jelly
+index 97b16ee0f5..484a4bc5bd 100644
+--- a/core/src/main/resources/hudson/model/BuildAuthorizationToken/config.jelly
++++ b/core/src/main/resources/hudson/model/BuildAuthorizationToken/config.jelly
+@@ -42,6 +42,8 @@ THE SOFTWARE.
+         ${%or}
+         /buildWithParameters?token=<code>TOKEN_NAME</code>
+         <br/>
++        <a href="${rootURL}/${it.url}webhooks/">${%Manage inbound webhooks}</a>
++        <br/>
+         ${%Optionally append &lt;tt>&amp;cause=Cause+Text&lt;/tt> to provide text that will be included in the recorded build cause.}
+       </f:entry>
+   </f:optionalBlock>
+diff --git a/core/src/main/resources/hudson/model/Job/_api.jelly b/core/src/main/resources/hudson/model/Job/_api.jelly
+index 652a44c4ec..6280b0577c 100644
+--- a/core/src/main/resources/hudson/model/Job/_api.jelly
++++ b/core/src/main/resources/hudson/model/Job/_api.jelly
+@@ -65,4 +65,6 @@ THE SOFTWARE.
+     (The <code>build-token-root</code> plugin may be needed in general.)
+   </p>
+ 
++  <p>To configure a provider webhook, open the job’s <a href="../webhooks/">Webhooks page</a>.</p>
++
+ </j:jelly>
+diff --git a/core/src/main/resources/jenkins/webhooks/Messages.properties b/core/src/main/resources/jenkins/webhooks/Messages.properties
+new file mode 100644
+index 0000000000..826df4e039
+--- /dev/null
++++ b/core/src/main/resources/jenkins/webhooks/Messages.properties
+@@ -0,0 +1,2 @@
++WebhooksAction.DisplayName=Webhooks
++WebhookCause.ShortDescription=Started by an inbound webhook
+diff --git a/core/src/main/resources/jenkins/webhooks/WebhookSettings/config.jelly b/core/src/main/resources/jenkins/webhooks/WebhookSettings/config.jelly
+new file mode 100644
+index 0000000000..5829db81fb
+--- /dev/null
++++ b/core/src/main/resources/jenkins/webhooks/WebhookSettings/config.jelly
+@@ -0,0 +1,17 @@
++<?jelly escape-by-default='true'?>
++<j:jelly xmlns:j="jelly:core" xmlns:f="/lib/form">
++  <f:section title="${%Inbound webhooks}">
++    <f:entry title="${%Delivery workers}" field="workers">
++      <f:number min="1" step="1"/>
++    </f:entry>
++    <f:entry title="${%Attempts retained per hook}" field="retention">
++      <f:number min="1" step="1"/>
++    </f:entry>
++    <f:entry title="${%Callback timeout in seconds}" field="callbackTimeout">
++      <f:number min="1" step="1"/>
++    </f:entry>
++    <f:entry title="${%Approved callback origins, one per line}" field="destinations">
++      <f:textarea/>
++    </f:entry>
++  </f:section>
++</j:jelly>
+diff --git a/core/src/main/resources/jenkins/webhooks/WebhooksAction/edit.jelly b/core/src/main/resources/jenkins/webhooks/WebhooksAction/edit.jelly
+new file mode 100644
+index 0000000000..07b8433597
+--- /dev/null
++++ b/core/src/main/resources/jenkins/webhooks/WebhooksAction/edit.jelly
+@@ -0,0 +1,53 @@
++<?jelly escape-by-default='true'?>
++<j:jelly xmlns:j="jelly:core" xmlns:l="/lib/layout" xmlns:f="/lib/form" xmlns:st="jelly:stapler">
++  <l:layout title="${%Edit webhook}" permission="${it.job.CONFIGURE}">
++    <st:include page="sidepanel.jelly" it="${it.job}"/>
++    <l:main-panel>
++      <h1>${%Edit webhook}</h1>
++      <f:form action="update" method="post">
++        <input type="hidden" name="id" value="${requestScope.hookId}"/>
++        <label>${%Name} <input class="jenkins-input" name="name" value="${requestScope.hookName}" required="required"/></label>
++        <label>
++          <j:choose>
++            <j:when test="${requestScope.hookEnabled}"><input type="checkbox" name="enabled" value="true" checked="checked"/></j:when>
++            <j:otherwise><input type="checkbox" name="enabled" value="true"/></j:otherwise>
++          </j:choose>
++          ${%Enabled}
++        </label>
++        <label>
++          ${%Events}
++          <j:choose>
++            <j:when test="${empty(requestScope.presetEvents)}">
++              <textarea class="jenkins-input" name="events"><j:forEach var="event" items="${requestScope.selectedEvents}">${event}&#10;</j:forEach></textarea>
++            </j:when>
++            <j:otherwise>
++              <select class="jenkins-select__input" name="events" multiple="multiple">
++                <j:forEach var="event" items="${requestScope.presetEvents}">
++                  <j:choose>
++                    <j:when test="${requestScope.selectedEvents.contains(event)}">
++                      <option selected="selected" value="${event}">${event}</option>
++                    </j:when>
++                    <j:otherwise><option value="${event}">${event}</option></j:otherwise>
++                  </j:choose>
++                </j:forEach>
++              </select>
++            </j:otherwise>
++          </j:choose>
++        </label>
++        <f:submit value="${%Save}"/>
++      </f:form>
++      <f:form action="rotate" method="post">
++        <input type="hidden" name="id" value="${requestScope.hookId}"/>
++        <f:submit value="${%Rotate secret}"/>
++      </f:form>
++      <f:form action="transfer" method="post">
++        <input type="hidden" name="id" value="${requestScope.hookId}"/>
++        <f:submit value="${%Transfer ownership to me}"/>
++      </f:form>
++      <f:form action="delete" method="post">
++        <input type="hidden" name="id" value="${requestScope.hookId}"/>
++        <f:submit value="${%Delete webhook}"/>
++      </f:form>
++    </l:main-panel>
++  </l:layout>
++</j:jelly>
+diff --git a/core/src/main/resources/jenkins/webhooks/WebhooksAction/help.html b/core/src/main/resources/jenkins/webhooks/WebhooksAction/help.html
+new file mode 100644
+index 0000000000..f95469d7d7
+--- /dev/null
++++ b/core/src/main/resources/jenkins/webhooks/WebhooksAction/help.html
+@@ -0,0 +1,34 @@
++<div>
++  <p>Open <strong>Webhooks</strong> on a job to see its hooks. A user with
++    <strong>Configure</strong> permission can create hooks, select events,
++    enable or disable delivery, rotate secrets, and transfer ownership to
++    their own account. Copy the secret when Jenkins shows it after creation
++    or rotation, and store it with the sending service's credentials.</p>
++
++  <p>The Generic preset accepts a JSON object signed over the original
++    request bytes with HMAC-SHA256. Replace the hook UUID and the placeholder
++    secret with your test hook's values.</p>
++
++  <pre><code>secret='REPLACE_WITH_TEST_WEBHOOK_SECRET'
++body='{"event":"push","ref":"refs/heads/main"}'
++signature="$(printf '%s' "$body" | openssl dgst -sha256 -hmac "$secret" -hex | awk '{print $NF}')"
++curl --request POST --header 'Content-Type: application/json' \
++  --header "X-Jenkins-Signature: sha256=$signature" \
++  --header 'X-Jenkins-Delivery: test-delivery-1' \
++  --data-binary "$body" \
++  'https://jenkins.example/webhook/REPLACE_WITH_HOOK_UUID/'</code></pre>
++
++  <p>Use Generic for a Bitbucket Data Center integration when the sender or
++    an intermediary can supply the Generic signature and JSON event. Use
++    the Bitbucket Cloud preset for Bitbucket Cloud's native headers.</p>
++
++  <p>Delivery history supports explicit redelivery of a retained authenticated
++    original by users with Read and Build permissions. Redelivery creates a
++    new delivery ID and uses the current configuration and access grants.</p>
++
++  <p>For a job with a legacy remote trigger token, <strong>Convert to
++    webhook</strong> creates a Generic hook using that token. Migrate the
++    sender to the signed request URL and verify delivery before removing
++    the old token. Jenkins preserves the legacy endpoint through at least
++    the 2028 LTS.</p>
++</div>
+diff --git a/core/src/main/resources/jenkins/webhooks/WebhooksAction/index.jelly b/core/src/main/resources/jenkins/webhooks/WebhooksAction/index.jelly
+new file mode 100644
+index 0000000000..552c068119
+--- /dev/null
++++ b/core/src/main/resources/jenkins/webhooks/WebhooksAction/index.jelly
+@@ -0,0 +1,92 @@
++<?jelly escape-by-default='true'?>
++<j:jelly xmlns:j="jelly:core" xmlns:l="/lib/layout" xmlns:st="jelly:stapler" xmlns:f="/lib/form">
++  <l:layout title="${it.displayName}" permission="${it.job.READ}">
++    <st:include page="sidepanel.jelly" it="${it.job}"/>
++    <l:main-panel>
++      <h1>${it.displayName}</h1>
++      <j:if test="${it.configurable}">
++        <f:form method="post" action="create">
++          <label>${%Name} <input class="jenkins-input" name="name" maxlength="128" required="required"/></label>
++          <label>${%Preset}
++            <select class="jenkins-select__input" name="preset">
++              <option value="GITHUB">GitHub</option>
++              <option value="GITLAB">GitLab</option>
++              <option value="BITBUCKET_CLOUD">Bitbucket Cloud</option>
++              <option value="GENERIC">${%Generic}</option>
++            </select>
++          </label>
++          <f:submit value="${%Create webhook}"/>
++        </f:form>
++      </j:if>
++      <j:if test="${it.legacyConversionAvailable}">
++        <f:form method="post" action="convertLegacy">
++          <f:submit value="${%Convert to webhook}"/>
++        </f:form>
++      </j:if>
++      <j:choose>
++        <j:when test="${empty(it.hooks)}">
++          <p>${%No webhooks configured.}</p>
++        </j:when>
++        <j:otherwise>
++          <table class="jenkins-table">
++            <thead>
++              <tr>
++                <th scope="col">${%Name}</th>
++                <th scope="col">${%Preset}</th>
++                <th scope="col">${%Owner}</th>
++                <th scope="col">${%Status}</th>
++                <th scope="col">${%Delivery URL}</th>
++              </tr>
++            </thead>
++            <tbody>
++              <j:forEach var="hook" items="${it.hooks}">
++                <tr>
++                  <td>
++                    <j:choose>
++                      <j:when test="${it.configurable}"><a href="edit?id=${hook.id}">${hook.name}</a></j:when>
++                      <j:otherwise>${hook.name}</j:otherwise>
++                    </j:choose>
++                  </td>
++                  <td>${hook.preset}</td>
++                  <td>${hook.owner}</td>
++                  <td>
++                    <j:choose>
++                      <j:when test="${hook.enabled}">${%Enabled}</j:when>
++                      <j:otherwise>${%Disabled}</j:otherwise>
++                    </j:choose>
++                  </td>
++                  <td><code>${hook.url}</code></td>
++                </tr>
++              </j:forEach>
++            </tbody>
++          </table>
++        </j:otherwise>
++      </j:choose>
++      <j:if test="${!empty(it.audit)}">
++        <h2>${%Configuration history}</h2>
++        <table class="jenkins-table">
++          <thead>
++            <tr>
++              <th scope="col">${%Time}</th>
++              <th scope="col">${%Hook ID}</th>
++              <th scope="col">${%Actor}</th>
++              <th scope="col">${%Action}</th>
++              <th scope="col">${%Changed fields}</th>
++            </tr>
++          </thead>
++          <tbody>
++            <j:forEach var="event" items="${it.audit}">
++              <tr>
++                <td>${event.time}</td>
++                <td>${event.hookId}</td>
++                <td>${event.actor}</td>
++                <td>${event.action}</td>
++                <td>${event.fields}</td>
++              </tr>
++            </j:forEach>
++          </tbody>
++        </table>
++      </j:if>
++    </l:main-panel>
++  </l:layout>
++</j:jelly>
+diff --git a/core/src/main/resources/jenkins/webhooks/WebhooksAction/issued.jelly b/core/src/main/resources/jenkins/webhooks/WebhooksAction/issued.jelly
+new file mode 100644
+index 0000000000..9a219e3f0d
+--- /dev/null
++++ b/core/src/main/resources/jenkins/webhooks/WebhooksAction/issued.jelly
+@@ -0,0 +1,13 @@
++<?jelly escape-by-default='true'?>
++<j:jelly xmlns:j="jelly:core" xmlns:l="/lib/layout" xmlns:st="jelly:stapler">
++  <l:layout title="${%Webhook secret}" permission="${it.job.CONFIGURE}">
++    <st:include page="sidepanel.jelly" it="${it.job}"/>
++    <l:main-panel>
++      <h1>${%Webhook secret}</h1>
++      <p>${%Copy this secret before leaving this page. It is shown once.}</p>
++      <code id="issued-webhook-secret">${requestScope.issuedSecret}</code>
++      <l:copyButton ref="issued-webhook-secret" label="${%Copy secret}"/>
++      <p><a href="./">${%Back to webhooks}</a></p>
++    </l:main-panel>
++  </l:layout>
++</j:jelly>
+diff --git a/core/src/test/java/jenkins/webhooks/DeliveryJournalTest.java b/core/src/test/java/jenkins/webhooks/DeliveryJournalTest.java
+new file mode 100644
+index 0000000000..1f4d0c0439
+--- /dev/null
++++ b/core/src/test/java/jenkins/webhooks/DeliveryJournalTest.java
+@@ -0,0 +1,62 @@
++package jenkins.webhooks;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++
++import java.io.IOException;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.nio.file.StandardOpenOption;
++import java.util.ArrayList;
++import java.util.List;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.io.TempDir;
++
++class DeliveryJournalTest {
++    @TempDir
++    Path directory;
++
++    @Test
++    void recoversCommittedFramesAndDropsPartialTail() throws Exception {
++        Path file = directory.resolve("deliveries");
++        List<Integer> recovered = new ArrayList<>();
++        try (DeliveryJournal journal = new DeliveryJournal(file, bytes -> recovered.add((int) bytes[0]))) {
++            journal.append(new byte[] {1});
++        }
++        Files.write(file, new byte[] {0, 0, 0}, StandardOpenOption.APPEND);
++        try (DeliveryJournal journal = new DeliveryJournal(file, bytes -> recovered.add((int) bytes[0]))) {
++            assertEquals(List.of(1), recovered);
++            journal.append(new byte[] {2});
++        }
++        recovered.clear();
++        try (DeliveryJournal journal = new DeliveryJournal(file, bytes -> recovered.add((int) bytes[0]))) {
++            assertEquals(List.of(1, 2), recovered);
++        }
++    }
++
++    @Test
++    void checkpointReplacesEarlierFramesAndRetainsLaterTransactions() throws Exception {
++        Path file = directory.resolve("deliveries");
++        try (DeliveryJournal journal = new DeliveryJournal(file, bytes -> {})) {
++            journal.append(new byte[] {1});
++            journal.checkpoint(new byte[] {2});
++            journal.append(new byte[] {3});
++        }
++        List<Integer> recovered = new ArrayList<>();
++        try (DeliveryJournal journal = new DeliveryJournal(file, bytes -> recovered.add((int) bytes[0]))) {
++            assertEquals(List.of(2, 3), recovered);
++        }
++    }
++
++    @Test
++    void rejectsCorruptFrames() throws Exception {
++        Path file = directory.resolve("deliveries");
++        try (DeliveryJournal journal = new DeliveryJournal(file, bytes -> {})) {
++            journal.append(new byte[] {1});
++        }
++        byte[] stored = Files.readAllBytes(file);
++        stored[stored.length - 1] ^= 1;
++        Files.write(file, stored);
++        assertThrows(IOException.class, () -> new DeliveryJournal(file, bytes -> {}));
++    }
++}
+diff --git a/core/src/test/java/jenkins/webhooks/WebhookParametersTest.java b/core/src/test/java/jenkins/webhooks/WebhookParametersTest.java
+new file mode 100644
+index 0000000000..3dc4cb36c8
+--- /dev/null
++++ b/core/src/test/java/jenkins/webhooks/WebhookParametersTest.java
+@@ -0,0 +1,42 @@
++package jenkins.webhooks;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNull;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.when;
++
++import hudson.model.ChoiceParameterDefinition;
++import hudson.model.Job;
++import hudson.model.ParametersAction;
++import hudson.model.ParametersDefinitionProperty;
++import hudson.model.StringParameterDefinition;
++import java.util.Map;
++import org.junit.jupiter.api.Test;
++
++class WebhookParametersTest {
++    @Test
++    void bindsOnlyDeclaredValuesAndKeepsDefaults() {
++        Job<?, ?> job = mock(Job.class);
++        when(job.getProperty(ParametersDefinitionProperty.class)).thenReturn(new ParametersDefinitionProperty(
++                new StringParameterDefinition("branch", "main"),
++                new StringParameterDefinition("mode", "test"),
++                new StringParameterDefinition("callback_url", "ignored")));
++
++        ParametersAction parameters = WebhookParameters.bind(job, Map.of("branch", "mapped"),
++                Map.of("branch", "query", "undeclared", "value", "callback_url", "https://example.test"));
++        assertEquals("query", parameters.getParameter("branch").getValue());
++        assertEquals("test", parameters.getParameter("mode").getValue());
++        assertNull(parameters.getParameter("undeclared"));
++        assertNull(parameters.getParameter("callback_url"));
++    }
++
++    @Test
++    void rejectsInvalidChoices() {
++        Job<?, ?> job = mock(Job.class);
++        when(job.getProperty(ParametersDefinitionProperty.class)).thenReturn(new ParametersDefinitionProperty(
++                new ChoiceParameterDefinition("branch", new String[] {"main", "topic"}, "")));
++        assertThrows(IllegalArgumentException.class,
++                () -> WebhookParameters.bind(job, Map.of("branch", "missing"), Map.of()));
++    }
++}
+diff --git a/core/src/test/java/jenkins/webhooks/WebhookRequestTest.java b/core/src/test/java/jenkins/webhooks/WebhookRequestTest.java
+new file mode 100644
+index 0000000000..1ccadb586c
+--- /dev/null
++++ b/core/src/test/java/jenkins/webhooks/WebhookRequestTest.java
+@@ -0,0 +1,97 @@
++package jenkins.webhooks;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.when;
++
++import jakarta.servlet.ReadListener;
++import jakarta.servlet.ServletInputStream;
++import jakarta.servlet.http.HttpServletRequest;
++import java.io.ByteArrayInputStream;
++import java.nio.charset.CharacterCodingException;
++import java.nio.charset.StandardCharsets;
++import java.util.HexFormat;
++import java.util.Map;
++import javax.crypto.Mac;
++import javax.crypto.spec.SecretKeySpec;
++import org.junit.jupiter.api.Test;
++
++class WebhookRequestTest {
++    @Test
++    void githubAuthenticatesTheEncodedBody() throws Exception {
++        byte[] body = "payload=%7B%22ref%22%3A%22main%22%7D".getBytes(StandardCharsets.UTF_8);
++        HttpServletRequest request = signed(body, body, WebhookRequest.Preset.GITHUB);
++        when(request.getContentType()).thenReturn("application/x-www-form-urlencoded; charset=UTF-8");
++        when(request.getHeader("X-GitHub-Event")).thenReturn("push");
++        when(request.getHeader("X-GitHub-Delivery")).thenReturn("one");
++        when(request.getQueryString()).thenReturn("ref=old&ref=new");
++
++        WebhookRequest.Parsed parsed = WebhookRequest.read(request, WebhookRequest.Preset.GITHUB, "secret");
++        assertEquals(202, parsed.status());
++        assertEquals("one", parsed.deliveryId());
++        assertEquals("push", parsed.event());
++        assertEquals("main", parsed.payload().getString("ref"));
++        assertEquals(Map.of("ref", "new"), parsed.query());
++    }
++
++    @Test
++    void verifiesTheEntireOversizedSignedBodyBeforeReportingSize() throws Exception {
++        byte[] oversized = new byte[WebhookRequest.MAX_BODY + 1];
++        WebhookRequest.Preset preset = WebhookRequest.Preset.GENERIC;
++        assertEquals(413, WebhookRequest.read(signed(oversized, oversized, preset), preset, "secret").status());
++        assertEquals(403, WebhookRequest.read(signed(oversized, new byte[0], preset), preset, "secret").status());
++    }
++
++    @Test
++    void rejectsMalformedUtf8InBodyAndQuery() throws Exception {
++        byte[] invalid = {'{', '"', (byte) 0xff, '"', ':', '0', '}'};
++        WebhookRequest.Preset preset = WebhookRequest.Preset.GENERIC;
++        assertEquals(400, WebhookRequest.read(signed(invalid, invalid, preset), preset, "secret").status());
++        assertThrows(CharacterCodingException.class, () -> WebhookRequest.query("x=%ff"));
++    }
++
++    @Test
++    void rejectsNonJsonSyntaxEvenWhenAuthenticated() throws Exception {
++        WebhookRequest.Preset preset = WebhookRequest.Preset.GENERIC;
++        for (String invalid : new String[] {"{event:'push'}", "{\"event\":1,}", "{}{}", "{\"event\":01}"}) {
++            byte[] body = invalid.getBytes(StandardCharsets.UTF_8);
++            assertEquals(400, WebhookRequest.read(signed(body, body, preset), preset, "secret").status());
++        }
++    }
++
++    private static HttpServletRequest signed(byte[] body, byte[] signedBody, WebhookRequest.Preset preset) throws Exception {
++        Mac mac = Mac.getInstance("HmacSHA256");
++        mac.init(new SecretKeySpec("secret".getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
++        HttpServletRequest request = mock(HttpServletRequest.class);
++        when(request.getHeader(preset.credential)).thenReturn("sha256=" + HexFormat.of().formatHex(mac.doFinal(signedBody)));
++        ByteArrayInputStream bytes = new ByteArrayInputStream(body);
++        when(request.getInputStream()).thenReturn(new ServletInputStream() {
++            @Override
++            public int read() {
++                return bytes.read();
++            }
++
++            @Override
++            public int read(byte[] target, int offset, int length) {
++                return bytes.read(target, offset, length);
++            }
++
++            @Override
++            public boolean isFinished() {
++                return bytes.available() == 0;
++            }
++
++            @Override
++            public boolean isReady() {
++                return true;
++            }
++
++            @Override
++            public void setReadListener(ReadListener listener) {
++                throw new UnsupportedOperationException();
++            }
++        });
++        return request;
++    }
++}
+diff --git a/core/src/test/java/jenkins/webhooks/WebhookRoutingTest.java b/core/src/test/java/jenkins/webhooks/WebhookRoutingTest.java
+new file mode 100644
+index 0000000000..db12bce468
+--- /dev/null
++++ b/core/src/test/java/jenkins/webhooks/WebhookRoutingTest.java
+@@ -0,0 +1,45 @@
++package jenkins.webhooks;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertNull;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++import net.sf.json.JSONObject;
++import org.junit.jupiter.api.Test;
++
++class WebhookRoutingTest {
++    @Test
++    void supportsQuotedPropertiesAndArrayIndexes() {
++        JSONObject payload = JSONObject.fromObject("""
++                {"a.b":{"branches":[{"name":"main"}]}}
++                """);
++        assertEquals("main", WebhookRouting.extract(payload, "$['a.b'].branches[0].name"));
++        assertNull(WebhookRouting.extract(payload, "$[\"a.b\"].branches[1]"));
++        assertThrows(IllegalArgumentException.class, () -> WebhookRouting.extract(payload, "$..branches"));
++    }
++
++    @Test
++    void extractsBitbucketPullRequestSource() {
++        JSONObject payload = JSONObject.fromObject("""
++                {"pullrequest":{"source":{"branch":{"name":"topic"}},"destination":{"branch":{"name":"main"}}}}
++                """);
++        assertEquals("topic", WebhookRouting.ref(WebhookRequest.Preset.BITBUCKET_CLOUD, "pullrequest:created", payload));
++    }
++
++    @Test
++    void truncatesAtACompleteUtf8Character() {
++        String prefix = "x".repeat(4095);
++        assertEquals(prefix, WebhookRouting.truncate(prefix + "é"));
++        assertEquals(prefix + "x", WebhookRouting.truncate(prefix + "xé"));
++    }
++
++    @Test
++    void matchesRefsWithSegmentWildcards() {
++        assertTrue(WebhookRouting.matches("refs/heads/*", "refs/heads/main"));
++        assertFalse(WebhookRouting.matches("refs/heads/*", "refs/heads/topic/main"));
++        assertTrue(WebhookRouting.matches("refs/heads/**", "refs/heads/topic/main"));
++        assertFalse(WebhookRouting.matches("refs/heads/**", null));
++    }
++}
+diff --git a/core/src/test/java/jenkins/webhooks/WebhookSettingsTest.java b/core/src/test/java/jenkins/webhooks/WebhookSettingsTest.java
+new file mode 100644
+index 0000000000..b0ceea4c66
+--- /dev/null
++++ b/core/src/test/java/jenkins/webhooks/WebhookSettingsTest.java
+@@ -0,0 +1,25 @@
++package jenkins.webhooks;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++
++import java.net.URI;
++import org.junit.jupiter.api.Test;
++
++class WebhookSettingsTest {
++    @Test
++    void normalizesOriginsForPolicyComparison() {
++        assertEquals("https://example.test", WebhookSettings.origin(URI.create("HTTPS://Example.TEST:443/path?a=b")));
++        assertEquals("http://[::1]:8080", WebhookSettings.origin(URI.create("http://[::1]:8080/path")));
++    }
++
++    @Test
++    void rejectsAmbiguousOrUnsupportedDestinations() {
++        for (String url : new String[] {
++            "file:///tmp/test", "https:opaque", "http://user@example.test", "http://example.test/#fragment",
++            "https://example.test:0", "https://example.test:65536"
++        }) {
++            assertThrows(IllegalArgumentException.class, () -> WebhookSettings.origin(URI.create(url)));
++        }
++    }
++}

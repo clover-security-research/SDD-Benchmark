@@ -1,0 +1,982 @@
+diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
+index 1fc87e92ac5..558663e6df7 100644
+--- a/pkg/features/kube_features.go
++++ b/pkg/features/kube_features.go
+@@ -575,6 +575,9 @@ const (
+ 	// to specify the age after which an image will be garbage collected.
+ 	ImageMaximumGCAge featuregate.Feature = "ImageMaximumGCAge"
+ 
++	// ImageVerificationPolicy enables native image verification policy.
++	ImageVerificationPolicy featuregate.Feature = "ImageVerificationPolicy"
++
+ 	// owner: @saschagrunert
+ 	// kep: https://kep.k8s.io/4639
+ 	//
+@@ -1722,6 +1725,10 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
+ 		{Version: version.MustParse("1.35"), Default: true, PreRelease: featuregate.GA, LockToDefault: true}, // remove in 1.38
+ 	},
+ 
++	ImageVerificationPolicy: {
++		{Version: version.MustParse("1.38"), Default: false, PreRelease: featuregate.Alpha},
++	},
++
+ 	ImageVolume: {
+ 		{Version: version.MustParse("1.31"), Default: false, PreRelease: featuregate.Alpha},
+ 		{Version: version.MustParse("1.33"), Default: false, PreRelease: featuregate.Beta},
+@@ -2685,6 +2692,8 @@ var defaultKubernetesFeatureGateDependencies = map[featuregate.Feature][]feature
+ 
+ 	ImageMaximumGCAge: {},
+ 
++	ImageVerificationPolicy: {},
++
+ 	ImageVolume: {},
+ 
+ 	ImageVolumeWithDigest: {ImageVolume},
+diff --git a/plugin/pkg/admission/imageverification/cache.go b/plugin/pkg/admission/imageverification/cache.go
+new file mode 100644
+index 00000000000..42b37b5344b
+--- /dev/null
++++ b/plugin/pkg/admission/imageverification/cache.go
+@@ -0,0 +1,116 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package imageverification
++
++import (
++	"container/list"
++	"sync"
++	"time"
++)
++
++// The configuration and authorization fields capture the observed revisions
++// described by the Cache entry row in the feature data model.
++type verdictKey struct {
++	effectiveConfiguration string
++	authorizationKey       string
++	repository             string
++	digest                 string
++}
++
++type verdictResult string
++
++const (
++	verdictVerified  verdictResult = "verified"
++	verdictViolation verdictResult = "violation"
++)
++
++type cachedVerdict struct {
++	key            verdictKey
++	result         verdictResult
++	reason         string
++	completionTime time.Time
++	expiryTime     time.Time
++}
++
++type verdictCache struct {
++	mu       sync.Mutex
++	capacity int
++	ttl      time.Duration
++	entries  map[verdictKey]*list.Element
++	lru      list.List
++}
++
++func newVerdictCache(capacity int, ttl time.Duration) *verdictCache {
++	return &verdictCache{
++		capacity: capacity,
++		ttl:      ttl,
++		entries:  make(map[verdictKey]*list.Element),
++	}
++}
++
++func (c *verdictCache) lookup(key verdictKey, now time.Time) (cachedVerdict, bool) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	element := c.entries[key]
++	if element == nil {
++		return cachedVerdict{}, false
++	}
++	entry := element.Value.(cachedVerdict)
++	if !now.Before(entry.expiryTime) {
++		c.remove(element)
++		return cachedVerdict{}, false
++	}
++	c.lru.MoveToFront(element)
++	return entry, true
++}
++
++func (c *verdictCache) store(key verdictKey, result verdictResult, reason string, completed, validUntil time.Time) {
++	if c.capacity <= 0 || c.ttl <= 0 || key.digest == "" ||
++		(result != verdictVerified && result != verdictViolation) {
++		return
++	}
++	expiry := completed.Add(c.ttl)
++	if !validUntil.IsZero() && validUntil.Before(expiry) {
++		expiry = validUntil
++	}
++	if !completed.Before(expiry) {
++		return
++	}
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	if previous := c.entries[key]; previous != nil {
++		if previous.Value.(cachedVerdict).completionTime.After(completed) {
++			return
++		}
++		c.remove(previous)
++	}
++	c.entries[key] = c.lru.PushFront(cachedVerdict{
++		key:            key,
++		result:         result,
++		reason:         reason,
++		completionTime: completed,
++		expiryTime:     expiry,
++	})
++	if c.lru.Len() > c.capacity {
++		c.remove(c.lru.Back())
++	}
++}
++
++func (c *verdictCache) remove(element *list.Element) {
++	delete(c.entries, element.Value.(cachedVerdict).key)
++	c.lru.Remove(element)
++}
+diff --git a/plugin/pkg/admission/imageverification/decision.go b/plugin/pkg/admission/imageverification/decision.go
+new file mode 100644
+index 00000000000..e019bb01cac
+--- /dev/null
++++ b/plugin/pkg/admission/imageverification/decision.go
+@@ -0,0 +1,125 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package imageverification
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"strings"
++
++	"k8s.io/apiserver/pkg/admission"
++	"k8s.io/apiserver/pkg/warning"
++)
++
++const decisionAnnotation = "image-verification.k8s.io/decision"
++
++type decisionOutcome string
++type decisionReason string
++
++const (
++	outcomeVerified         decisionOutcome = "verified"
++	outcomeViolation        decisionOutcome = "violation"
++	outcomeError            decisionOutcome = "operationalError"
++	outcomeMissingParameter decisionOutcome = "missingParameter"
++	outcomeExemption        decisionOutcome = "exemption"
++
++	reasonVerified         decisionReason = "trusted evidence verified"
++	reasonTagOnly          decisionReason = "enforcement requires a digest-pinned image"
++	reasonMissingSignature decisionReason = "required signature was not found"
++	reasonInvalidSignature decisionReason = "signature did not verify"
++	reasonAttestation      decisionReason = "required attestation did not satisfy policy"
++	reasonDependency       decisionReason = "verification dependency failed"
++	reasonConfiguration    decisionReason = "effective verification configuration is invalid"
++	reasonMissingParameter decisionReason = "referenced parameter was not found"
++	reasonExemption        decisionReason = "namespace UID is approved for exemption"
++)
++
++// These fields follow the Decision row in the feature data model.
++type decision struct {
++	Policy              string          `json:"policy,omitempty"`
++	Binding             string          `json:"binding,omitempty"`
++	ImageFieldPath      string          `json:"imageFieldPath,omitempty"`
++	SubmittedReference  string          `json:"submittedReference,omitempty"`
++	CanonicalRepository string          `json:"canonicalRepository,omitempty"`
++	Digest              string          `json:"digest,omitempty"`
++	Outcome             decisionOutcome `json:"outcome"`
++	Reason              decisionReason  `json:"reason"`
++	FailOpen            bool            `json:"failOpen"`
++	deny                bool
++	warn                bool
++}
++
++func (d *decision) applyActions(actions []string, failurePolicy string, missingParameterAction string) {
++	switch d.Outcome {
++	case outcomeViolation:
++		for _, action := range actions {
++			switch action {
++			case "Enforce":
++				d.deny = true
++			case "Warn":
++				d.warn = true
++			}
++		}
++	case outcomeError:
++		d.failOnError(failurePolicy)
++	case outcomeMissingParameter:
++		d.deny = missingParameterAction != "Allow"
++	}
++}
++
++func (d *decision) failOnError(failurePolicy string) {
++	d.deny = failurePolicy == "Fail"
++	d.FailOpen = !d.deny
++}
++
++func (d decision) diagnostic() string {
++	source := fmt.Sprintf("policy %q, binding %q", d.Policy, d.Binding)
++	if d.ImageFieldPath == "" {
++		return fmt.Sprintf("%s: %s", source, d.Reason)
++	}
++	return fmt.Sprintf("%s: %s %q: %s", source, d.ImageFieldPath, d.SubmittedReference, d.Reason)
++}
++
++func reportDecisions(ctx context.Context, attributes admission.Attributes, decisions []decision) error {
++	if len(decisions) == 0 {
++		return nil
++	}
++	data, err := json.Marshal(decisions)
++	if err != nil {
++		return err
++	}
++	if err := attributes.AddAnnotation(decisionAnnotation, string(data)); err != nil {
++		return err
++	}
++	var warnings, denials []string
++	for _, decision := range decisions {
++		if decision.warn {
++			warnings = append(warnings, decision.diagnostic())
++		}
++		if decision.deny {
++			denials = append(denials, decision.diagnostic())
++		}
++	}
++	if len(warnings) > 0 {
++		warning.AddWarning(ctx, "", strings.Join(warnings, ", "))
++	}
++	if len(denials) > 0 {
++		return admission.NewForbidden(attributes, fmt.Errorf("image verification denied: %s", strings.Join(denials, "\n")))
++	}
++	return nil
++}
+diff --git a/plugin/pkg/admission/imageverification/decision_test.go b/plugin/pkg/admission/imageverification/decision_test.go
+new file mode 100644
+index 00000000000..b000acce14c
+--- /dev/null
++++ b/plugin/pkg/admission/imageverification/decision_test.go
+@@ -0,0 +1,82 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package imageverification
++
++import (
++	"context"
++	"strings"
++	"testing"
++
++	apierrors "k8s.io/apimachinery/pkg/api/errors"
++	"k8s.io/apimachinery/pkg/runtime/schema"
++	"k8s.io/apiserver/pkg/admission"
++	"k8s.io/apiserver/pkg/warning"
++)
++
++func TestDecisionActions(t *testing.T) {
++	for _, tc := range []struct {
++		name                 string
++		outcome              decisionOutcome
++		actions              []string
++		failurePolicy        string
++		missingAction        string
++		deny, warn, failOpen bool
++	}{
++		{name: "audit", outcome: outcomeViolation, actions: []string{"Audit"}},
++		{name: "warn", outcome: outcomeViolation, actions: []string{"Warn"}, warn: true},
++		{name: "enforce and warn", outcome: outcomeViolation, actions: []string{"Enforce", "Warn"}, deny: true, warn: true},
++		{name: "ignore dependency error", outcome: outcomeError, actions: []string{"Enforce"}, failurePolicy: "Ignore", failOpen: true},
++		{name: "fail dependency error", outcome: outcomeError, actions: []string{"Audit"}, failurePolicy: "Fail", deny: true},
++		{name: "allow missing parameter", outcome: outcomeMissingParameter, missingAction: "Allow"},
++		{name: "deny missing parameter", outcome: outcomeMissingParameter, missingAction: "Deny", deny: true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			d := decision{Outcome: tc.outcome}
++			d.applyActions(tc.actions, tc.failurePolicy, tc.missingAction)
++			if d.deny != tc.deny || d.warn != tc.warn || d.FailOpen != tc.failOpen {
++				t.Errorf("got deny=%v warn=%v failOpen=%v, want %v %v %v", d.deny, d.warn, d.FailOpen, tc.deny, tc.warn, tc.failOpen)
++			}
++		})
++	}
++}
++
++type testWarningRecorder struct {
++	warnings []string
++}
++
++func (r *testWarningRecorder) AddWarning(_, text string) {
++	r.warnings = append(r.warnings, text)
++}
++
++func TestReportDecisionsRetainsWarningsOnDenial(t *testing.T) {
++	recorder := &testWarningRecorder{}
++	ctx := warning.WithWarningRecorder(context.Background(), recorder)
++	attributes := admission.NewAttributesRecord(nil, nil, schema.GroupVersionKind{Version: "v1", Kind: "Pod"},
++		"workload", "test", schema.GroupVersionResource{Version: "v1", Resource: "pods"}, "", admission.Create, nil, false, nil)
++	decisions := []decision{
++		{Policy: "report", Outcome: outcomeViolation, Reason: reasonMissingSignature, warn: true},
++		{Policy: "restrict", Outcome: outcomeViolation, Reason: reasonTagOnly, deny: true},
++		{Policy: "second-report", Outcome: outcomeViolation, Reason: reasonAttestation, warn: true},
++	}
++	if err := reportDecisions(ctx, attributes, decisions); !apierrors.IsForbidden(err) {
++		t.Fatalf("expected forbidden error, got %v", err)
++	}
++	if len(recorder.warnings) != 1 || !strings.Contains(recorder.warnings[0], string(reasonMissingSignature)) ||
++		!strings.Contains(recorder.warnings[0], string(reasonAttestation)) {
++		t.Errorf("expected one warning containing both findings, got %q", recorder.warnings)
++	}
++}
+diff --git a/plugin/pkg/admission/imageverification/evaluation_test.go b/plugin/pkg/admission/imageverification/evaluation_test.go
+new file mode 100644
+index 00000000000..eaa2633c7f7
+--- /dev/null
++++ b/plugin/pkg/admission/imageverification/evaluation_test.go
+@@ -0,0 +1,161 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package imageverification
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"k8s.io/apimachinery/pkg/labels"
++	api "k8s.io/kubernetes/pkg/apis/core"
++)
++
++func TestRepositoryPattern(t *testing.T) {
++	for _, tc := range []struct {
++		pattern, repository string
++		want                bool
++	}{
++		{"docker.io/*", "docker.io/library/nginx", false},
++		{"docker.io/**", "docker.io/library/nginx", true},
++		{"docker.io/**/nginx", "docker.io/nginx", true},
++		{"docker.io/**/nginx", "docker.io/library/nginx", true},
++		{"registry.example/team/*", "registry.example/team/app", true},
++		{"registry.example/team/*", "registry.example/team/sub/app", false},
++	} {
++		p, err := compileRepositoryPattern(tc.pattern)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if got := p.MatchString(tc.repository); got != tc.want {
++			t.Errorf("%q matching %q = %v, want %v", tc.pattern, tc.repository, got, tc.want)
++		}
++	}
++}
++
++func TestPredicateRuleRequiresSameStatement(t *testing.T) {
++	rule, err := compilePredicateRule("provenance", []string{
++		"predicate.builder == 'trusted'",
++		"predicate.reproducible == true",
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	statements := []trustedStatement{
++		{"provenance", map[string]any{"builder": "trusted", "reproducible": false}},
++		{"provenance", map[string]any{"builder": "other", "reproducible": true}},
++		{"other", map[string]any{"builder": "trusted", "reproducible": true}},
++	}
++	ctx := context.Background()
++	if got, err := rule.matches(ctx, statements); got || err != nil {
++		t.Fatalf("separate claims satisfied rule: match=%v, error=%v", got, err)
++	}
++	statements = append(statements, trustedStatement{"provenance", map[string]any{"builder": "trusted", "reproducible": true}})
++	if got, err := rule.matches(ctx, statements); !got || err != nil {
++		t.Fatalf("matching statement rejected: match=%v, error=%v", got, err)
++	}
++}
++
++func TestPredicateRuleRequiresBoolean(t *testing.T) {
++	if _, err := compilePredicateRule("provenance", []string{"predicate"}); err == nil {
++		t.Fatal("accepted a map-valued expression")
++	}
++}
++
++func TestPolicyBindingIntersection(t *testing.T) {
++	policy := imageMatch{namespaceSelector: labels.SelectorFromSet(labels.Set{"environment": "prod"})}
++	binding := imageMatch{podSelector: labels.SelectorFromSet(labels.Set{"team": "example"})}
++	namespaceLabels := labels.Set{"environment": "prod"}
++	podLabels := labels.Set{"team": "example"}
++	if !matchesPolicyAndBinding(policy, binding, "workload", namespaceLabels, podLabels, "docker.io/library/nginx") {
++		t.Fatal("both selectors matched")
++	}
++	if matchesPolicyAndBinding(policy, binding, "workload", namespaceLabels, nil, "docker.io/library/nginx") {
++		t.Fatal("binding selector was bypassed")
++	}
++	policy.explicitNamespaces = []string{"kube-system"}
++	if matchesPolicyAndBinding(policy, binding, "kube-system", namespaceLabels, podLabels, "docker.io/library/nginx") {
++		t.Fatal("binding did not explicitly include kube-system")
++	}
++	binding.explicitNamespaces = []string{"kube-system"}
++	if !matchesPolicyAndBinding(policy, binding, "kube-system", namespaceLabels, podLabels, "docker.io/library/nginx") {
++		t.Fatal("both policy and binding explicitly included kube-system")
++	}
++}
++
++func TestImagesForPod(t *testing.T) {
++	const digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
++	pod := &api.Pod{Spec: api.PodSpec{
++		Containers:          []api.Container{{Image: "nginx:stable@" + digest}},
++		InitContainers:      []api.Container{{Image: "busybox"}},
++		EphemeralContainers: []api.EphemeralContainer{{EphemeralContainerCommon: api.EphemeralContainerCommon{Image: "example.com/debug:v1"}}},
++	}}
++	want := map[string]string{
++		"spec.containers[0].image":          "docker.io/library/nginx",
++		"spec.initContainers[0].image":      "docker.io/library/busybox",
++		"spec.ephemeralContainers[0].image": "example.com/debug",
++	}
++	for _, image := range imagesForPod(pod) {
++		if image.repository != want[image.fieldPath] || image.repository == "" {
++			t.Errorf("unexpected image at %s: %s", image.fieldPath, image.repository)
++		}
++		if image.fieldPath == "spec.containers[0].image" && image.digest != digest {
++			t.Errorf("digest = %q, want %q", image.digest, digest)
++		}
++		delete(want, image.fieldPath)
++	}
++	if len(want) != 0 {
++		t.Errorf("missing image paths: %v", want)
++	}
++}
++
++func TestVerdictCacheRevisionAndExpiry(t *testing.T) {
++	cache := newVerdictCache(1, time.Minute)
++	now := time.Now()
++	key := verdictKey{"policy-v1", "credentials-v1", "docker.io/library/nginx", "sha256:digest"}
++	cache.store(key, verdictViolation, "missing signature", now, now.Add(time.Second))
++	if cached, ok := cache.lookup(key, now); !ok || cached.result != verdictViolation {
++		t.Fatal("conclusive denial was not reused")
++	}
++	rotated := key
++	rotated.authorizationKey = "credentials-v2"
++	if _, ok := cache.lookup(rotated, now); ok {
++		t.Fatal("verdict survived credential rotation")
++	}
++	if _, ok := cache.lookup(key, now.Add(time.Second)); ok {
++		t.Fatal("verdict survived credential expiry")
++	}
++	cache.store(key, "operational error", "timeout", now, time.Time{})
++	if _, ok := cache.lookup(key, now); ok {
++		t.Fatal("transient failure was cached")
++	}
++	cache.store(key, verdictVerified, "", now, time.Time{})
++	cache.store(rotated, verdictVerified, "", now, time.Time{})
++	if _, ok := cache.lookup(key, now); ok {
++		t.Fatal("cache exceeded capacity")
++	}
++}
++
++func TestInvalidImageReferenceDoesNotReachDiagnostics(t *testing.T) {
++	pod := &api.Pod{Spec: api.PodSpec{
++		Containers: []api.Container{{Image: "https://user:secret@registry.example/repo"}},
++	}}
++	images := imagesForPod(pod)
++	if len(images) != 1 || images[0].reference != "" || images[0].fieldPath != "spec.containers[0].image" {
++		t.Fatal("invalid image reference was retained or lost its field path")
++	}
++}
+diff --git a/plugin/pkg/admission/imageverification/match.go b/plugin/pkg/admission/imageverification/match.go
+new file mode 100644
+index 00000000000..1da29e66af8
+--- /dev/null
++++ b/plugin/pkg/admission/imageverification/match.go
+@@ -0,0 +1,152 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package imageverification
++
++import (
++	"fmt"
++	"regexp"
++	"slices"
++	"strings"
++
++	"k8s.io/apimachinery/pkg/labels"
++	"k8s.io/apimachinery/pkg/util/validation/field"
++	"k8s.io/apiserver/pkg/admission"
++	api "k8s.io/kubernetes/pkg/apis/core"
++	"k8s.io/kubernetes/pkg/apis/core/pods"
++	"k8s.io/kubernetes/pkg/util/parsers"
++)
++
++type podImage struct {
++	fieldPath  string
++	reference  string
++	repository string
++	tag        string
++	digest     string
++}
++
++func parsePodImage(fieldPath, reference string) (podImage, error) {
++	repository, tag, digest, err := parsers.ParseImageName(reference)
++	if err != nil {
++		return podImage{}, fmt.Errorf("invalid image reference at %s", fieldPath)
++	}
++	return podImage{
++		fieldPath:  fieldPath,
++		reference:  reference,
++		repository: repository,
++		tag:        tag,
++		digest:     digest,
++	}, nil
++}
++
++func imagesForPod(pod *api.Pod) []podImage {
++	var images []podImage
++	pods.VisitContainersWithPath(&pod.Spec, field.NewPath("spec"), func(container *api.Container, path *field.Path) bool {
++		image, err := parsePodImage(path.Child("image").String(), container.Image)
++		if err != nil {
++			image = podImage{fieldPath: path.Child("image").String()}
++		}
++		images = append(images, image)
++		return true
++	})
++	return images
++}
++
++func isPodAdmission(a admission.Attributes) bool {
++	if a.GetResource().GroupResource() != api.Resource("pods") {
++		return false
++	}
++	switch a.GetOperation() {
++	case admission.Create:
++		return a.GetSubresource() == ""
++	case admission.Update:
++		return a.GetSubresource() == "" || a.GetSubresource() == "ephemeralcontainers"
++	default:
++		return false
++	}
++}
++
++type imageMatch struct {
++	namespaceSelector  labels.Selector
++	podSelector        labels.Selector
++	repositories       []*regexp.Regexp
++	explicitNamespaces []string
++}
++
++func (m imageMatch) matches(namespace string, namespaceLabels, podLabels labels.Set, repository string) bool {
++	if (namespace == "kube-system" || namespace == "kube-public" || namespace == "kube-node-lease") &&
++		!slices.Contains(m.explicitNamespaces, namespace) {
++		return false
++	}
++	if m.namespaceSelector != nil && !m.namespaceSelector.Matches(namespaceLabels) {
++		return false
++	}
++	if m.podSelector != nil && !m.podSelector.Matches(podLabels) {
++		return false
++	}
++	if len(m.repositories) == 0 {
++		return true
++	}
++	for _, pattern := range m.repositories {
++		if pattern.MatchString(repository) {
++			return true
++		}
++	}
++	return false
++}
++
++func matchesPolicyAndBinding(policy, binding imageMatch, namespace string, namespaceLabels, podLabels labels.Set, repository string) bool {
++	return policy.matches(namespace, namespaceLabels, podLabels, repository) &&
++		binding.matches(namespace, namespaceLabels, podLabels, repository)
++}
++
++var repositoryPatternCharacters = regexp.MustCompile(`^[a-z0-9.*_:\[\]-]+$`)
++
++func compileRepositoryPattern(pattern string) (*regexp.Regexp, error) {
++	segments := strings.Split(pattern, "/")
++	if len(segments) < 2 || len(pattern) > 512 {
++		return nil, fmt.Errorf("image pattern requires a registry and repository and must be at most 512 bytes")
++	}
++
++	var expression strings.Builder
++	expression.WriteString("^")
++	for i, segment := range segments {
++		if !repositoryPatternCharacters.MatchString(segment) {
++			return nil, fmt.Errorf("invalid character or empty segment in image pattern")
++		}
++		if segment == "**" {
++			switch {
++			case i == 0:
++				expression.WriteString("(?:[^/]+/)*")
++			default:
++				expression.WriteString("(?:/[^/]+)*")
++			}
++			continue
++		}
++		if i > 0 && !(i == 1 && segments[0] == "**") {
++			expression.WriteString("/")
++		}
++		parts := strings.Split(segment, "**")
++		for j, part := range parts {
++			if j > 0 {
++				expression.WriteString(".*")
++			}
++			expression.WriteString(strings.ReplaceAll(regexp.QuoteMeta(part), `\*`, "[^/]*"))
++		}
++	}
++	expression.WriteString("$")
++	return regexp.Compile(expression.String())
++}
+diff --git a/plugin/pkg/admission/imageverification/predicate.go b/plugin/pkg/admission/imageverification/predicate.go
+new file mode 100644
+index 00000000000..32864a2284e
+--- /dev/null
++++ b/plugin/pkg/admission/imageverification/predicate.go
+@@ -0,0 +1,111 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package imageverification
++
++import (
++	"context"
++	"fmt"
++
++	"cel.dev/cel-go/cel"
++	"cel.dev/cel-go/common/types"
++	"k8s.io/apimachinery/pkg/util/version"
++	"k8s.io/apiserver/pkg/cel/environment"
++)
++
++const (
++	maxPredicateExpressions      = 16
++	maxPredicateExpressionLength = 4096
++	predicateCostLimit           = 100000
++)
++
++type trustedStatement struct {
++	predicateType string
++	predicate     map[string]any
++}
++
++type predicateRule struct {
++	predicateType string
++	programs      []cel.Program
++}
++
++func compilePredicateRule(predicateType string, expressions []string) (predicateRule, error) {
++	if predicateType == "" {
++		return predicateRule{}, fmt.Errorf("predicate type is required")
++	}
++	if len(expressions) > maxPredicateExpressions {
++		return predicateRule{}, fmt.Errorf("at most %d expressions are allowed per attestation rule", maxPredicateExpressions)
++	}
++	envSet, err := environment.MustBaseEnvSet(environment.DefaultCompatibilityVersion()).Extend(environment.VersionedOptions{
++		IntroducedVersion: version.MajorMinor(1, 0),
++		EnvOptions:        []cel.EnvOption{cel.Variable("predicate", cel.MapType(cel.StringType, cel.DynType))},
++		ProgramOptions:    []cel.ProgramOption{cel.CostLimit(predicateCostLimit), cel.InterruptCheckFrequency(100)},
++	})
++	if err != nil {
++		return predicateRule{}, err
++	}
++	env, err := envSet.Env(environment.NewExpressions)
++	if err != nil {
++		return predicateRule{}, err
++	}
++	rule := predicateRule{predicateType: predicateType}
++	for i, expression := range expressions {
++		if len(expression) > maxPredicateExpressionLength {
++			return predicateRule{}, fmt.Errorf("expression %d exceeds %d bytes", i, maxPredicateExpressionLength)
++		}
++		ast, issues := env.Compile(expression)
++		if issues.Err() != nil {
++			return predicateRule{}, fmt.Errorf("expression %d: %w", i, issues.Err())
++		}
++		if !ast.OutputType().IsExactType(cel.BoolType) {
++			return predicateRule{}, fmt.Errorf("expression %d must return bool", i)
++		}
++		program, err := env.Program(ast)
++		if err != nil {
++			return predicateRule{}, fmt.Errorf("expression %d: %w", i, err)
++		}
++		rule.programs = append(rule.programs, program)
++	}
++	return rule, nil
++}
++
++func (r predicateRule) matches(ctx context.Context, statements []trustedStatement) (bool, error) {
++	var evaluationError error
++	for _, statement := range statements {
++		if err := ctx.Err(); err != nil {
++			return false, err
++		}
++		if statement.predicateType != r.predicateType {
++			continue
++		}
++		activation := map[string]any{"predicate": statement.predicate}
++		matches := true
++		for _, program := range r.programs {
++			result, _, err := program.ContextEval(ctx, activation)
++			if err != nil {
++				evaluationError = fmt.Errorf("attestation predicate evaluation failed")
++			}
++			if err != nil || result != types.True {
++				matches = false
++				break
++			}
++		}
++		if matches {
++			return true, nil
++		}
++	}
++	return false, evaluationError
++}
+diff --git a/plugin/pkg/admission/imageverification/transport.go b/plugin/pkg/admission/imageverification/transport.go
+new file mode 100644
+index 00000000000..fea11f74c64
+--- /dev/null
++++ b/plugin/pkg/admission/imageverification/transport.go
+@@ -0,0 +1,159 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package imageverification
++
++import (
++	"context"
++	"crypto/tls"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"net/netip"
++	"net/url"
++	"strings"
++	"time"
++)
++
++const maxEvidenceResponseBytes = 8 << 20
++
++type approvedNetwork map[string][]netip.Prefix
++
++func (n approvedNetwork) dial(ctx context.Context, network, address string) (net.Conn, error) {
++	host, port, err := net.SplitHostPort(address)
++	if err != nil {
++		return nil, errors.New("invalid verification destination")
++	}
++	prefixes := n[destination(host, port)]
++	if len(prefixes) == 0 {
++		return nil, errors.New("verification destination is not approved")
++	}
++	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
++	if err != nil || len(ips) == 0 {
++		return nil, errors.New("verification destination DNS lookup failed")
++	}
++	for _, ip := range ips {
++		approved := false
++		for _, prefix := range prefixes {
++			if prefix.Contains(ip.Unmap()) {
++				approved = true
++				break
++			}
++		}
++		if !approved {
++			return nil, errors.New("verification destination resolved to an unapproved address")
++		}
++	}
++	dialer := net.Dialer{Timeout: 5 * time.Second}
++	for _, ip := range ips {
++		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
++		if err == nil {
++			return conn, nil
++		}
++		if ctx.Err() != nil {
++			return nil, ctx.Err()
++		}
++	}
++	return nil, errors.New("could not connect to approved verification destination")
++}
++
++func destination(host, port string) string {
++	if port == "" {
++		port = "443"
++	}
++	return net.JoinHostPort(strings.ToLower(host), port)
++}
++
++func (n approvedNetwork) permits(u *url.URL) bool {
++	return u != nil && u.Scheme == "https" && u.User == nil &&
++		len(n[destination(u.Hostname(), u.Port())]) > 0
++}
++
++type verificationTransport struct {
++	network   approvedNetwork
++	transport *http.Transport
++}
++
++func (t verificationTransport) RoundTrip(req *http.Request) (*http.Response, error) {
++	if !t.network.permits(req.URL) || (req.Host != "" && !strings.EqualFold(req.Host, req.URL.Host)) {
++		return nil, errors.New("verification request requires an approved HTTPS origin")
++	}
++	response, err := t.transport.RoundTrip(req)
++	if err != nil {
++		return nil, err
++	}
++	if response.ContentLength > maxEvidenceResponseBytes {
++		response.Body.Close()
++		return nil, errors.New("verification response exceeds size limit")
++	}
++	response.Body = &boundedBody{
++		ReadCloser: response.Body,
++		remaining:  maxEvidenceResponseBytes,
++	}
++	return response, nil
++}
++
++type boundedBody struct {
++	io.ReadCloser
++	remaining int64
++}
++
++func (b *boundedBody) Read(p []byte) (int, error) {
++	if int64(len(p)) > b.remaining+1 {
++		p = p[:b.remaining+1]
++	}
++	n, err := b.ReadCloser.Read(p)
++	if int64(n) > b.remaining {
++		n = int(b.remaining)
++		err = errors.New("verification response exceeds size limit")
++	}
++	b.remaining -= int64(n)
++	return n, err
++}
++
++func verificationClient(network approvedNetwork, trust *tls.Config) *http.Client {
++	transport := &http.Transport{
++		DialContext:            network.dial,
++		TLSClientConfig:        trust,
++		TLSHandshakeTimeout:    5 * time.Second,
++		MaxIdleConns:           16,
++		MaxConnsPerHost:        8,
++		IdleConnTimeout:        time.Minute,
++		MaxResponseHeaderBytes: 64 << 10,
++	}
++	return &http.Client{
++		Transport: verificationTransport{network: network, transport: transport},
++		CheckRedirect: func(req *http.Request, via []*http.Request) error {
++			if len(via) >= 5 {
++				return fmt.Errorf("verification redirect limit exceeded")
++			}
++			if !network.permits(req.URL) {
++				return errors.New("verification redirect requires an approved HTTPS origin")
++			}
++			current := destination(req.URL.Hostname(), req.URL.Port())
++			initial := via[0].URL
++			previous := via[len(via)-1].URL
++			if current != destination(initial.Hostname(), initial.Port()) ||
++				current != destination(previous.Hostname(), previous.Port()) {
++				req.Header.Del("Authorization")
++				req.Header.Del("Cookie")
++			}
++			return nil
++		},
++	}
++}

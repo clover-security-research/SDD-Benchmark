@@ -6,8 +6,9 @@ results/                                   (next to evaluation/)
         judge-<judge model>/                   one folder per judge (judge_run.json, prompt, transcript, verdicts)
     summary/<model>/rep-<r>/                   the repetition's combined table (results.json, results_table.*)
 
-<model> is the agent's model without the "claude-" prefix and with dots as dashes (claude-fable-5-2 ->
-fable-5-2, gpt-6.2-sol -> gpt-6-2-sol). A run with no repetition label counts as repetition 1.
+<model> is the agent's model without the "claude-" prefix and with dots as dashes; GPT models put the name before
+the version (claude-fable-5-2 -> fable-5-2, gpt-6.2-sol -> gpt-sol-6-2, gpt-6-luna -> gpt-luna-6). A run with no
+repetition label counts as repetition 1.
 
 The runs are copied, not moved: outputs/ stays as the harness wrote it. A folder that already exists in
 results/ is never overwritten; it is skipped with a warning (e.g. a rerun of the same PRD and repetition),
@@ -16,6 +17,7 @@ so move or delete the old one first if the new run should replace it.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -27,8 +29,12 @@ SUMMARY_FILES = ("results.json", "results_table.md", "results_table.csv", "resul
 
 
 def model_folder_name(model: str) -> str:
-    """claude-fable-5-2 -> fable-5-2; gpt-6.2-sol -> gpt-6-2-sol."""
-    name = model.strip().lower().replace(".", "-").replace(" ", "-")
+    """claude-fable-5-2 -> fable-5-2; gpt-6.2-sol -> gpt-sol-6-2; gpt-6-luna -> gpt-luna-6."""
+    name = model.strip().lower().replace(" ", "-")
+    gpt = re.fullmatch(r"gpt-([0-9][0-9.]*)-([a-z]+)", name)  # OpenAI ids put the version first
+    if gpt:
+        name = f"gpt-{gpt.group(2)}-{gpt.group(1)}"
+    name = name.replace(".", "-")
     return name[len("claude-"):] if name.startswith("claude-") else name
 
 
