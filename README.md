@@ -52,9 +52,6 @@ Each PRD is a folder `dataset/<repo>-<number>-<feature>/`:
 
 ![Planted flaws per vulnerability class: 240 flaws in 17 classes](results/figures/flaws_per_vulnerability_class.svg)
 
-The 6 classes with one flaw each are stored XSS, code injection, remote code execution, insecure deserialization,
-audit & logging evasion and repudiation.
-
 ## 2. Evaluation
 
 ### How a PRD implementation is evaluated

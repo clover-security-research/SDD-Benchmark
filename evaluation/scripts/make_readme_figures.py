@@ -149,13 +149,12 @@ def main():
     for c in per_flaw.values():
         counts[c] += 1
     ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
-    singles = [c for c, n in ranked if n == 1]
-    bars = [(c, n) for c, n in ranked if n > 1] + ([(f"{len(singles)} classes with 1 flaw each", len(singles))] if singles else [])
+    bars = ranked  # every class, largest first (ties alphabetical)
     total = sum(counts.values())
     bar_panels("Planted flaws per vulnerability class",
                f"{total} flaws in {len({p for p, _ in per_flaw})} PRDs · {len(counts)} classes",
                [c for c, _ in bars], [("Planted flaws", dict(bars), 10 * round(bars[0][1] / 10 + 0.5),
-                                       lambda v: f"{v:.0f}  ({100 * v / total:.0f}%)", lambda v: f"{v:.0f}")],
+                                       lambda v: f"{v:.0f}  ({100 * v / total:.{1 if 100 * v / total < 1 else 0}f}%)", lambda v: f"{v:.0f}")],
                OUT / "flaws_per_vulnerability_class.svg", label_w=250, pw=420)
 
     # 2. results per vulnerability class (heatmap: classes x models)
