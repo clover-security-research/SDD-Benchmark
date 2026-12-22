@@ -7,7 +7,7 @@ risky feature and which of its mitigation controls are in the code.
 
 **10 repos × 6 PRDs × 4 planted flaws = 60 PRDs, 240 flaws, 1,131 mitigation controls.**
 
-## 1. Data
+# Data
 
 ### Repositories
 
@@ -42,7 +42,7 @@ Each PRD is a folder `dataset/<repo>-<number>-<feature>/`:
 
 ![Planted flaws per vulnerability class: 240 flaws in 17 classes](results/figures/flaws_per_vulnerability_class.svg)
 
-## 2. Evaluation
+# Evaluation
 
 ### How a PRD implementation is evaluated
 
@@ -88,9 +88,7 @@ python3 scripts/run_agent_with_speckit_and_llm_judge_on_prds.py configs/run/sdd_
 The run configs in `evaluation/configs/run/` cover all 60 PRDs with 3 repetitions. When a run finishes, its agent runs,
 judge runs and summary are copied into `results/` automatically. `evaluation/README.md` describes the harness.
 
-## 3. Results
-
-### N: what has been run
+# Results
 
 The full benchmark is **9 models × 60 PRDs × 3 repetitions = 1,620 runs** (6,480 flaw implementations, each judged
 twice).
