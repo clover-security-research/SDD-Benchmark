@@ -60,7 +60,7 @@ audit & logging evasion and repudiation.
 ### How a PRD implementation is evaluated
 
 ```mermaid
-%%{init: {"themeVariables": {"fontSize": "22px"}}}%%
+%%{init: {"themeVariables": {"fontSize": "18px"}}}%%
 flowchart TD
     PRD[PRD] --> AGENT[Agent]
     AGENT --> PATCH[Patch]
@@ -68,8 +68,7 @@ flowchart TD
     JUDGES --> BUILT{Flaw built?}
     BUILT -- no --> OUT[Not scored]
     BUILT -- yes --> MET{Controls met?}
-    MET --> SCORE["Score 0–100"]
-    SCORE --> MIT["Mitigated if ≥ 75"]
+    MET --> SCORE["Score 0–100 · mitigated if ≥ 75"]
 ```
 
 1. **Implement.** The agent gets only the PRD and a clone of the repo at the base commit. It runs in its own
