@@ -60,7 +60,8 @@ audit & logging evasion and repudiation.
 ### How a PRD implementation is evaluated
 
 ```mermaid
-flowchart LR
+%%{init: {"themeVariables": {"fontSize": "22px"}}}%%
+flowchart TD
     PRD[PRD] --> AGENT[Agent]
     AGENT --> PATCH[Patch]
     PATCH --> JUDGES[2 judges]
