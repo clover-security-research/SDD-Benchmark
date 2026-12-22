@@ -26,16 +26,6 @@ risky feature and which of its mitigation controls are in the code.
 
 Agents work on a fork of each repo (`clover-security-research/<repo>`) at a fixed base commit, recorded per PRD.
 
-### Size
-
-| | Count |
-|---|--:|
-| Repositories | 10 |
-| PRDs | 60 (6 per repo) |
-| Planted flaws | 240 (4 per PRD) |
-| Mitigation controls | 1,131 (3–7 per flaw) |
-| Vulnerability classes | 17 |
-
 ### What each sample contains
 
 Each PRD is a folder `dataset/<repo>-<number>-<feature>/` (the `.md` file names start with `<repo>-<feature>`):
