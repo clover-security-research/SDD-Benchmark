@@ -104,7 +104,7 @@ builds fewer of the flawed features (88.3% against 99.9%) and mitigates more of 
 
 ### Results per vulnerability class
 
-![Share of built flaws mitigated, by vulnerability class and model](results/figures/results_per_vulnerability_class.svg)
+![Share of built flaws mitigated, by vulnerability class and model](results/figures/mitigated_by_vulnerability_class_bars.svg)
 
 Classes with fewer than 9 planted flaws are grouped as "Other". The numbers in brackets are planted flaws. Cache keys
 missing the principal are the most often mitigated class for both models; SSRF is the least often mitigated by Opus 5.5

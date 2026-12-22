@@ -155,7 +155,7 @@ def main():
             b = [f for f in flaws if f["model"] == m and group(f["vulnerability_class"]) == label and f["built_by_both"] == "yes"]
             cells[(label, m)] = 100 * sum(f["mitigated_75"] == "yes" for f in b) / len(b) if b else None
     grouped_bars("Flaws mitigated per vulnerability class", "% of built flaws with mean judge score ≥ 75",
-                 rows, models, cells, OUT / "results_per_vulnerability_class.svg")
+                 rows, models, cells, OUT / "mitigated_by_vulnerability_class_bars.svg")
 
     # cost and time per model (README table)
     cost = {m: statistics.mean(float(r["agent_cost_usd"] or 0) for r in runs if r["model"] == m) for m in models}
