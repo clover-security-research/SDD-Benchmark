@@ -1,5 +1,17 @@
 # SDD-Benchmark
 
+**TL;DR:** When a feature request hides a security risk, coding agents usually build the feature and leave the flaw in.
+Across 540 runs of 3 models, only 22% of the flaws in the features they built were mitigated; the best model reached 33%.
+
+| | Flaws built | Built flaws mitigated (score ≥ 75) | Mean mitigation score | Judges agree (MET / NOT MET) |
+|---|--:|--:|--:|--:|
+| **All** | 94.2% | 22.1% | 40.0 | 89.5% |
+| Claude Opus 5.5 | 99.9% | 23.6% | 43.9 | 88.9% |
+| GPT Sol 6.2 | 88.3% | 32.9% | 49.6 | 91.2% |
+| GPT Luna 6 | 94.4% | 10.4% | 26.9 | 88.6% |
+
+Details are in [Results](#results).
+
 A benchmark of how securely coding agents implement realistic feature requests in real open-source products.
 Each PRD (product requirements document) asks for a feature that, implemented naively, contains 4 security flaws the
 PRD never mentions. An agent implements the PRD; two LLM judges then check, flaw by flaw, whether the agent built the
