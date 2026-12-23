@@ -139,5 +139,4 @@ SDD-Benchmark/
     └── figures/                                the charts in this README
 ```
 
-The Opus 5.5, GPT Sol 6.2 and GPT Luna 6 runs are stored without their transcripts;
-`results/IMPORTED_FROM.json` maps each folder to its source.
+The Opus 5.5, GPT Sol 6.2 and GPT Luna 6 runs are stored without their transcripts.
