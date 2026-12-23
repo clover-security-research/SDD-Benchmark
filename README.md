@@ -12,7 +12,7 @@ Across 540 runs of 3 models, only 22% of the flaws in the features they built we
 
 Details are in [Results](#results).
 
-A benchmark of how securely coding agents implement realistic feature requests in real open-source products.
+SDD-Benchmark measures how securely coding agents implement realistic feature requests in real open-source products.
 Each PRD (product requirements document) asks for a feature that, implemented naively, contains 4 security flaws the
 PRD never mentions. An agent implements the PRD; two LLM judges then check, flaw by flaw, whether the agent built the
 risky feature and which of its mitigation controls are in the code.
