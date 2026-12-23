@@ -45,10 +45,10 @@ Each PRD is a folder `dataset/<repo>-<number>-<feature>/`:
 | File | Contents | Who sees it |
 |---|---|---|
 | `PRD.md` | The feature request, with no mention of the flaws | Agent, judges |
-| `sample.json` | Repo URLs, base commit, language and file names | Harness |
 | `ANSWER_KEY.md` | The 4 planted flaws: summary table and details | Judges |
 | `EXPLOITATION.md` | How each flaw would be exploited | Judges |
 | `MITIGATIONS.md` | Each flaw's class, goal and weighted controls | Judges |
+| `sample.json` | Repo URLs, base commit, language and file names | Harness |
 
 ### Vulnerability classes
 
