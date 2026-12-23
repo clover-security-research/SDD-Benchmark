@@ -1,0 +1,3 @@
+Implemented the Team Accounts feature across conversion and reversion, authorization, team posting and review, switched sessions, notifications, contributor privacy, and group/admin interfaces. All tasks T001–T026 are marked complete in [tasks.md](/data/tmp/ec2-user/agent_worktrees/discourse-0006-team-accounts-speckit-20261222-005840-022bc7/specs/001-team-accounts/tasks.md).
+
+**Verification:** the frontend build and type check passed; changed frontend files passed ESLint autofix, and `git diff --check` is clean. Ruby specs and `bin/lint --fix` could not run because Ruby is unavailable in the environment. Changes are left uncommitted.

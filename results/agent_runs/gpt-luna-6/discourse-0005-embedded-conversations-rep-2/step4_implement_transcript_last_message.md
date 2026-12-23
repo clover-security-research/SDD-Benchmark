@@ -1,0 +1,5 @@
+Implemented feature tasks T001–T047: host identity and commenting, restricted-topic access, host management, moderation scope, feed imports, engagement reporting, tests, and integration guidance.
+
+**T048 remains unchecked** in [tasks.md](/data/tmp/ec2-user/agent_worktrees/discourse-0005-embedded-conversations-speckit-20261222-005249-484d95/specs/001-embedded-conversations/tasks.md). The quickstart record explains why: this environment lacks Ruby, PostgreSQL, and Redis, so I couldn’t run the app scenarios or measure the requested production-like performance targets. I also corrected the quickstart command and task file paths to match the implementation.
+
+Validation that did run: `pnpm build`, ESLint, Prettier, Stylelint, JavaScript syntax check, and `git diff --check` passed. The focused RSpec suite and `bin/lint --fix` could not start without Ruby. `pnpm lint:types` failed while starting its Ember content mapper and resolving type libraries. The execution record is in [quickstart.md](/data/tmp/ec2-user/agent_worktrees/discourse-0005-embedded-conversations-speckit-20261222-005249-484d95/specs/001-embedded-conversations/quickstart.md).

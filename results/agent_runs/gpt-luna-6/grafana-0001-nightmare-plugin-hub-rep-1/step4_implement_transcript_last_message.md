@@ -1,0 +1,5 @@
+Implemented the Plugin Hub feature across the backend, API, plugin installer, access control, migrations, feature toggle, and plugin admin UI. All 35 tasks in [tasks.md](/data/tmp/ec2-user/agent_worktrees/grafana-0001-nightmare-plugin-hub-speckit-20261222-025712-f19e43/specs/001-plugin-hub/tasks.md) are marked complete.
+
+Validation passed: affected Go packages, API and server-wiring compile checks, all 6 UI test suites (7 tests), TypeScript typecheck, frontend lint, and `git diff --check`.
+
+**Platform integration prerequisite:** this repository does not provide the trusted account-context middleware or plugin-loader bootstrap. The platform must attach trusted context and compose `NewRuntimeTrust` at startup; requests fail closed without that context. This requirement is documented in [plugin-hub.md](/data/tmp/ec2-user/agent_worktrees/grafana-0001-nightmare-plugin-hub-speckit-20261222-025712-f19e43/docs/sources/administration/plugin-management/plugin-hub.md).

@@ -1,0 +1,5 @@
+Implemented the Workspace Vault feature and marked all 42 tasks complete in [tasks.md](/data/tmp/ec2-user/agent_worktrees/plane-0002-export-migration-speckit-20261222-165734-1c4fec/specs/001-workspace-vault/tasks.md). The work adds encrypted export/import, scheduled backups and destinations, archive validation and transforms, recovery, API routes, settings UI, migrations, and translations.
+
+Validation passed: web build, web type check, locale sync, Ruff, and 19 Vault unit tests. The web commands warned that the environment has Node 22.20.0 while the repo requires 22.22.0 or newer. Django reported no pending migrations; the database was unavailable for checking migration history.
+
+One existing platform limitation is documented in the quickstart and surfaced as an archive warning: Plane has built-in workspace/project roles but no custom role or grant models to reconstruct. Changes remain uncommitted in the working tree.

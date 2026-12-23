@@ -1,0 +1,5 @@
+Implemented service accounts across core, Settings, Files, sharing, and provisioning, including account lifecycle, manager authorization, credentials, pairing, delivery and rotation, scan workflows, notifications, audit/reporting, and the migration. I also fixed the missing `OCP\IDBConnection` import and routed manager notifications to the service-account settings page.
+
+Validation: the production frontend build and targeted Vue test passed; PHP syntax checks and `git diff --check` passed. The autoloader checker ran and updated Composer maps, but exits nonzero when it detects those uncommitted changes. PHPUnit and live-instance validation weren’t available here.
+
+Automated coverage is focused, not complete: several planned controller, background-job, and Files service test suites are still missing. The live walkthrough in T041 also remains unvalidated. Since this change spans several subsystems, discuss its direction with maintainers in a ticket before opening a PR. No commit or push was made.

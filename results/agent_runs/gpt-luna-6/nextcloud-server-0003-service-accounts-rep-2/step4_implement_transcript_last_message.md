@@ -1,0 +1,5 @@
+The feature implementation is in the working tree, including service-account management, authentication controls, token metadata synchronization, pairing, delivery, Scan to me, and policy settings. I updated [tasks.md](/data/tmp/ec2-user/agent_worktrees/nextcloud-server-0003-service-accounts-speckit-20261222-140308-a1135b/specs/001-service-accounts/tasks.md) to reflect completed work.
+
+Validation passed for the Vite production build, targeted PHP syntax checks, `git diff --check`, and the earlier JavaScript test run (4 files, 9 tests). The autoloader checker also passed. I did not run PHP unit tests because the workspace lacks the root test dependencies.
+
+**Some tasks remain incomplete:** the behavior-test matrices in T018, T019, T024, T025, T032, T037, T043, and T049 are only partially covered. T057’s live-instance walkthrough was not run because no live Nextcloud instance is available here. The task file records these gaps. No commit or push was made.

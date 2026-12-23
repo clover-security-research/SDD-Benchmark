@@ -1,0 +1,5 @@
+Implemented the Change Events feature code and marked T001–T050 complete in [tasks.md](/data/tmp/ec2-user/agent_worktrees/grafana-0005-change-events-speckit-20261222-053738-ea85d9/specs/001-change-events/tasks.md). The work includes the app schemas and generated clients, provider ingestion and lifecycle services, projections and quieting, provisioning, frontend surfaces, tests, and [documentation](/data/tmp/ec2-user/agent_worktrees/grafana-0005-change-events-speckit-20261222-053738-ea85d9/docs/sources/change-events.md).
+
+Validation passed: Go package tests, the race-enabled integration test, seven focused Jest suites, TypeScript typecheck, ESLint, Prettier, and `git diff --check`. Changes remain uncommitted.
+
+**Runtime limitation:** The root app installer still supplies an empty custom-route configuration, and the unauthenticated ingest handler is not registered with Grafana’s HTTP router. The 50-delivery check uses in-memory stores, so it does not verify live app-platform persistence or sustained instance throughput.

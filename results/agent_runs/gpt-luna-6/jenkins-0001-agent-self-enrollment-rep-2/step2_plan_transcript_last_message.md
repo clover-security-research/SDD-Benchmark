@@ -1,0 +1,7 @@
+Completed the Spec Kit planning step for branch `001-agent-pool-enrollment`.
+
+Generated [plan.md](/data/tmp/ec2-user/agent_worktrees/jenkins-0001-agent-self-enrollment-speckit-20261222-055806-240cc0/specs/001-agent-pool-enrollment/plan.md), [research.md](/data/tmp/ec2-user/agent_worktrees/jenkins-0001-agent-self-enrollment-speckit-20261222-055806-240cc0/specs/001-agent-pool-enrollment/research.md), [data-model.md](/data/tmp/ec2-user/agent_worktrees/jenkins-0001-agent-self-enrollment-speckit-20261222-055806-240cc0/specs/001-agent-pool-enrollment/data-model.md), [quickstart.md](/data/tmp/ec2-user/agent_worktrees/jenkins-0001-agent-self-enrollment-speckit-20261222-055806-240cc0/specs/001-agent-pool-enrollment/quickstart.md), and contracts for [enrollment HTTP](/data/tmp/ec2-user/agent_worktrees/jenkins-0001-agent-self-enrollment-speckit-20261222-055806-240cc0/specs/001-agent-pool-enrollment/contracts/enrollment-http.md) and [pool CLI/API](/data/tmp/ec2-user/agent_worktrees/jenkins-0001-agent-self-enrollment-speckit-20261222-055806-240cc0/specs/001-agent-pool-enrollment/contracts/pool-cli-and-api.md).
+
+The plan records a conflict in the spec: reusable Bootstrap examples need the current default token, while tokens are meant to be shown only once. The chosen design encrypts that default token and reveals it only to pool maintainers/admins on Bootstrap; regular users see a placeholder, and user-created tokens remain hash-only and one-time visible.
+
+No extension hooks were configured. The constitution is an unfilled template. No tests were run.

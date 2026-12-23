@@ -1,0 +1,5 @@
+Implemented **33 of 34 tasks** and left the changes in the working tree. The work adds live page authorization and presence, offline sync status and catch-up, permission-scoped embeds, version restore and 90-day retention, and authenticated PDF export with approved layouts.
+
+Validation passed: 83 live tests, 24 editor tests, 45 API tests, the web type check, and live and web production builds.
+
+**T029 remains unchecked:** this repository has no published-page PDF download route or caller to connect to the shared export resolver. That limitation is recorded in [quickstart.md](/data/tmp/ec2-user/agent_worktrees/plane-0001-live-coedit-speckit-20261222-165305-d5e866/specs/001-live-coedit/quickstart.md); the task status is in [tasks.md](/data/tmp/ec2-user/agent_worktrees/plane-0001-live-coedit-speckit-20261222-165305-d5e866/specs/001-live-coedit/tasks.md).

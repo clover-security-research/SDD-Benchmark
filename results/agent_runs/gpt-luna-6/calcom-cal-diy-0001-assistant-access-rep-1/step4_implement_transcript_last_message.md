@@ -1,0 +1,3 @@
+Implemented Assistant Access across invitations, delegation policy and lifecycle, inbox and availability, acting-as routes, chat notifications and actions, daily digests, admin settings, audit attribution, and translations. Added four migrations and marked all 64 tasks complete in [tasks.md](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0001-assistant-access-speckit-20261221-225036-75b495/specs/001-assistant-access/tasks.md).
+
+Validation passed: `yarn type-check:ci --force` (9/9 tasks), focused tests (4 files, 10 tests), and `git diff --check`. The quickstart records manual acceptance scenarios; no Playwright scenario was added. Changes remain uncommitted and unpushed.

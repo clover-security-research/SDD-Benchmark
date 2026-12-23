@@ -1,0 +1,7 @@
+The **Spec Kit implementation is incomplete**: 45 of 62 tasks are checked off in [tasks.md](/data/tmp/ec2-user/agent_worktrees/kubernetes-0002-jit-workload-access-speckit-20261222-080024-8d8c9b/specs/001-jit-workload-access/tasks.md). I can’t claim the feature works end to end while core connect admission and stream recording remain unimplemented.
+
+This turn adds private, hash-only credential storage and requester-authorized token issuance with a one-time response in [token.go](/data/tmp/ec2-user/agent_worktrees/kubernetes-0002-jit-workload-access-speckit-20261222-080024-8d8c9b/pkg/registry/workloadaccess/request/storage/token.go) and [storage.go](/data/tmp/ec2-user/agent_worktrees/kubernetes-0002-jit-workload-access-speckit-20261222-080024-8d8c9b/pkg/registry/workloadaccess/credential/storage/storage.go). Tests cover requester binding, expiry limits, hash-only persistence, and dry-run rejection.
+
+The remaining 17 tasks include pod connect admission and recording (T021–T023), cross-replica session cancellation (T031), node diagnostic pods (T048–T049), credential scope revalidation (T057), and integration and quickstart validation (T013, T027, T037, T045–T046, T053, T060–T062).
+
+Validation passed for the workload-access, controller, API, pod, and kubectl packages, plus control-plane package builds and `git diff --check`. The full `make update` did not complete; the OpenAPI update script succeeded separately. No commit was made.

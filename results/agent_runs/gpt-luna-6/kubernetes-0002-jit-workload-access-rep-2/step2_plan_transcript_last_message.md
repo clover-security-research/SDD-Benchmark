@@ -1,0 +1,7 @@
+Created the Phase 1 plan for branch `001-jit-workload-access`.
+
+- Plan: [plan.md](/data/tmp/ec2-user/agent_worktrees/kubernetes-0002-jit-workload-access-speckit-20261222-074707-255d09/specs/001-jit-workload-access/plan.md)
+- Research: [research.md](/data/tmp/ec2-user/agent_worktrees/kubernetes-0002-jit-workload-access-speckit-20261222-074707-255d09/specs/001-jit-workload-access/research.md)
+- Design artifacts: [data-model.md](/data/tmp/ec2-user/agent_worktrees/kubernetes-0002-jit-workload-access-speckit-20261222-074707-255d09/specs/001-jit-workload-access/data-model.md), [API contract](/data/tmp/ec2-user/agent_worktrees/kubernetes-0002-jit-workload-access-speckit-20261222-074707-255d09/specs/001-jit-workload-access/contracts/api.md), and [quickstart.md](/data/tmp/ec2-user/agent_worktrees/kubernetes-0002-jit-workload-access-speckit-20261222-074707-255d09/specs/001-jit-workload-access/quickstart.md).
+
+The plan selects a gated built-in API, API-server stream mediation, and an operator-configured durable recording sink. No extension hooks were configured. I checked for leftover template placeholders and verified the referenced repository paths. Tests were not run; this step produced planning documents only.

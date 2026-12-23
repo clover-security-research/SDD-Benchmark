@@ -1,0 +1,5 @@
+Implemented the Service Accounts feature and completed all tasks in [tasks.md](/data/tmp/ec2-user/agent_worktrees/nextcloud-server-0003-service-accounts-speckit-20261222-140308-54cf5c/specs/001-service-accounts/tasks.md). Changes are left in the working tree; nothing was committed or pushed.
+
+Validation passed: 53 app tests, 130 core regression tests (one skipped), the frontend build, one Playwright E2E test, and PHP syntax checks for 77 files. Live Nextcloud checks covered account lifecycle, credential authentication, scans, delivery retries, and group sharing.
+
+The autoloader checker initially stopped because it detected the installed Composer bin development plugin. I regenerated the autoloader with `--no-dev`; the remaining Composer changes add the new service account manager to the core class map.

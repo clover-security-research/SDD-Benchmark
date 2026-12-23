@@ -1,0 +1,6 @@
+Plan complete for feature branch `001-namespaced-admission-webhooks`. The checkout is currently detached; the plan records the feature branch name from setup.
+
+- Plan: [plan.md](/data/tmp/ec2-user/agent_worktrees/kubernetes-0005-namespaced-admission-webhooks-speckit-20261222-092258-a0ab3e/specs/001-namespaced-admission-webhooks/plan.md)
+- Artifacts: [research.md](/data/tmp/ec2-user/agent_worktrees/kubernetes-0005-namespaced-admission-webhooks-speckit-20261222-092258-a0ab3e/specs/001-namespaced-admission-webhooks/research.md), [data-model.md](/data/tmp/ec2-user/agent_worktrees/kubernetes-0005-namespaced-admission-webhooks-speckit-20261222-092258-a0ab3e/specs/001-namespaced-admission-webhooks/data-model.md), [API contract](/data/tmp/ec2-user/agent_worktrees/kubernetes-0005-namespaced-admission-webhooks-speckit-20261222-092258-a0ab3e/specs/001-namespaced-admission-webhooks/contracts/namespaced-admission-webhooks.md), and [quickstart.md](/data/tmp/ec2-user/agent_worktrees/kubernetes-0005-namespaced-admission-webhooks-speckit-20261222-092258-a0ab3e/specs/001-namespaced-admission-webhooks/quickstart.md).
+
+The plan records an owner-controlled grant for shared cross-namespace credentials, bound to the configuration namespace and destination host. No extension hooks were configured. No tests were run.

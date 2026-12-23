@@ -1,0 +1,3 @@
+Implemented the External Secret Backends feature across configuration, persistence, Vault and AWS providers, job resolution, organization settings, leases, and value-free history. All 36 tasks are marked complete in [tasks.md](/data/tmp/ec2-user/agent_worktrees/gitea-0003-external-secrets-speckit-20261222-013735-5683ab/specs/001-external-secret-backends/tasks.md).
+
+Verification passed: focused Go tests, the settings integration target, template/Go/JS lint, `make build`, and `git diff --check`. Changes remain in the working tree; nothing was committed or pushed.

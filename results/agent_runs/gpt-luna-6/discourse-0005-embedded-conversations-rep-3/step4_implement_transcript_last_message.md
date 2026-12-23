@@ -1,0 +1,3 @@
+Implemented the Embedded Conversations feature across reader authentication, comments and continuation, restricted-content handling, host-team management, scoped moderation, feed imports, reporting, and the admin interface. Added focused request, service, job, Guardian, system, and frontend specs; updated the operator guide and API contract. All 42 tasks are checked in [tasks.md](/data/tmp/ec2-user/agent_worktrees/discourse-0005-embedded-conversations-speckit-20261222-005545-e09831/specs/001-embedded-conversations/tasks.md).
+
+`git diff --check` and the available JavaScript syntax checks pass. I couldn’t run lint or Ruby specs because Ruby is missing. The frontend build is blocked because Node 22.20 is below the repo’s required version, and `rolldown` is unavailable.

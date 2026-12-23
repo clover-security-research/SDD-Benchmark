@@ -1,0 +1,3 @@
+Implemented the Meeting Polls feature across persistence, booking flows, API, UI, email, calendar checks, sharing, and admin settings. All 38 tasks are checked off in [tasks.md](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0002-meeting-polls-speckit-20261221-225036-c7f642/specs/001-meeting-polls/tasks.md).
+
+Validation passed: full type-check (9 tasks), focused tests (4 files, 7 tests), Prisma validation, and `git diff --check`. Changes are left uncommitted in the working tree.

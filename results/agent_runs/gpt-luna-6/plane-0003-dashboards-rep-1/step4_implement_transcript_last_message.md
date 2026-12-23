@@ -1,0 +1,5 @@
+Implemented all 38 tasks for Custom Workspace Dashboards and marked them complete in [tasks.md](/data/tmp/ec2-user/agent_worktrees/plane-0003-dashboards-speckit-20261222-170633-c07d7c/specs/001-custom-dashboards/tasks.md).
+
+The implementation adds dashboard models and API endpoints, widget aggregation and exports, sharing and access controls, external metrics, scheduled digests, public and embed views, and the web dashboard builder. It also adds shared types, constants, translations, and focused API tests. Public dashboards and digests now respect the owner’s project access, and estimate totals count each issue correctly.
+
+**Verification passed:** `pnpm build`, `pnpm check`, translation sync, Django system and migration checks, and 9 focused API tests. No post-implementation hooks were configured. The tooling reported that the current Node version is below the repository’s requested `>=22.22.0`; checks still completed successfully. No commit or push was made.

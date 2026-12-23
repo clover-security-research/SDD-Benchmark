@@ -1,0 +1,5 @@
+Completed the `speckit-plan` workflow on branch `001-shared-build-links`.
+
+Created [plan.md](/data/tmp/ec2-user/agent_worktrees/jenkins-0006-shared-build-links-speckit-20261222-071927-10d323/specs/001-shared-build-links/plan.md), [research.md](/data/tmp/ec2-user/agent_worktrees/jenkins-0006-shared-build-links-speckit-20261222-071927-10d323/specs/001-shared-build-links/research.md), [data-model.md](/data/tmp/ec2-user/agent_worktrees/jenkins-0006-shared-build-links-speckit-20261222-071927-10d323/specs/001-shared-build-links/data-model.md), [quickstart.md](/data/tmp/ec2-user/agent_worktrees/jenkins-0006-shared-build-links-speckit-20261222-071927-10d323/specs/001-shared-build-links/quickstart.md), and the [interface contract](/data/tmp/ec2-user/agent_worktrees/jenkins-0006-shared-build-links-speckit-20261222-071927-10d323/specs/001-shared-build-links/contracts/shared-build-links.md).
+
+The constitution is an unfilled template, and `.specify/extensions.yml` is absent, so there were no applicable gates or hooks. I did not run tests or create `tasks.md`.

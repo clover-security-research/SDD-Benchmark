@@ -1,0 +1,5 @@
+Created the specification at [spec.md](/data/tmp/ec2-user/agent_worktrees/kubernetes-0006-workload-identity-federation-speckit-20261222-140308-db2498/specs/001-workload-identity-federation/spec.md) and recorded the feature directory in [.specify/feature.json](/data/tmp/ec2-user/agent_worktrees/kubernetes-0006-workload-identity-federation-speckit-20261222-140308-db2498/.specify/feature.json).
+
+The requirements checklist at [requirements.md](/data/tmp/ec2-user/agent_worktrees/kubernetes-0006-workload-identity-federation-speckit-20261222-140308-db2498/specs/001-workload-identity-federation/checklists/requirements.md) passes all 16 criteria. No clarification markers remain. The spec records decisions on cross-namespace consent, ServiceAccount revocation, audience defaults, and CLI shortcuts. No extension hooks were registered.
+
+**Ready for `$speckit-plan`.**

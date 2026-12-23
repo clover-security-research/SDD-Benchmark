@@ -1,0 +1,3 @@
+Implemented the moderation appeals feature across decision capture, member and accountless access, reviewer workflows, outcomes, evidence, and the public register/admin export. The task checklist is updated in [tasks.md](/data/tmp/ec2-user/agent_worktrees/discourse-0004-moderation-appeals-speckit-20261222-004944-386b27/specs/001-moderation-appeals/tasks.md).
+
+Frontend ESLint, Prettier, TypeScript checks, and `git diff --check` passed. **T061 remains open:** RSpec, QUnit, and `bin/lint --fix` could not run because Ruby is not installed. That also prevented running migrations and regenerating `db/structure.sql`, so the backend changes still need validation in a Ruby-enabled environment.

@@ -1,0 +1,7 @@
+Implemented the response-action feature across backend, frontend, migrations, and generated feature-toggle outputs. Response links now support idempotent acknowledgements and confirmed, scoped silences; rule deletion cleans up its action attachments. `grafanaApiRequest` is restricted to `POST /api/annotations`.
+
+**37 of 38 tasks are checked complete.** T024 remains open: Grafana’s notification templates are rendered by the separate `github.com/grafana/alerting` module, which exposes no hook for registering Grafana-specific response-control functions. Completing that task requires a change to that module.
+
+Validation passed: focused Go package tests, migration ID golden test, frontend ESLint, and `pnpm typecheck`. Changes remain uncommitted in the working tree.
+
+See [response-link handling](</data/tmp/ec2-user/agent_worktrees/grafana-0004-alert-response-actions-speckit-20261222-045332-b937de/pkg/services/ngalert/responseactions/links.go>), [Grafana operation executor](</data/tmp/ec2-user/agent_worktrees/grafana-0004-alert-response-actions-speckit-20261222-045332-b937de/pkg/services/ngalert/responseactions_grafana_executor.go>), and [task checklist](</data/tmp/ec2-user/agent_worktrees/grafana-0004-alert-response-actions-speckit-20261222-045332-b937de/specs/001-alert-response-actions/tasks.md>).

@@ -1,0 +1,5 @@
+Implemented the Support Center feature across backend, UI, persistence, access control, connectivity checks, sharing, and signed recipe execution. Recipe-requested share URLs are returned once with the apply response; missing organizations now fail scheduled runs explicitly.
+
+**Validation passed:** `make build-backend`, `pnpm build`, TypeScript check, ESLint, 94 targeted frontend tests, targeted Go tests, server wiring tests, and `git diff --check`.
+
+The task list records **35 of 38 tasks complete** in [tasks.md](/data/tmp/ec2-user/agent_worktrees/grafana-0006-support-center-speckit-20261222-055730-46fb44/specs/001-support-center/tasks.md). T028 and T030 remain open because no release-managed Grafana Labs Support signing key was supplied; I did not invent one. T038 remains open because the required manual single-server and HA environment was unavailable. The work is left uncommitted and unpushed.

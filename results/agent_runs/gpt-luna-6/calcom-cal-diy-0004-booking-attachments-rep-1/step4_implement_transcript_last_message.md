@@ -1,0 +1,3 @@
+Completed all 33 tasks in [tasks.md](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0004-booking-attachments-speckit-20261221-225036-f1e4cb/specs/001-booking-attachments/tasks.md). The implementation includes private S3 storage, booking uploads and file management, event resources, emails and webhooks, admin reporting, retention cleanup, and deployment documentation.
+
+Verification passed: full type check, 4 focused policy tests, and `git diff --check`. Biome completed with advisory diagnostics and no errors. Changes remain uncommitted in the working tree.

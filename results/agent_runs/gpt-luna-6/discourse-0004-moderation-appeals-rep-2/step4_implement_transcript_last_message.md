@@ -1,0 +1,3 @@
+Implemented the Moderation Appeals feature across configuration, persistence, decision capture, member and reviewer workflows, suspended access, accountless verification, evidence, notifications, and the public register. Added backend and acceptance coverage, updated the quickstart, and marked all 49 tasks complete in [tasks.md](/data/tmp/ec2-user/agent_worktrees/discourse-0004-moderation-appeals-speckit-20261222-004359-28298b/specs/001-moderation-appeals/tasks.md).
+
+**Validation:** The frontend production build, ESLint, Stylelint, Prettier, Ruby syntax checks, YAML parsing, and `git diff --check` passed. RSpec, QUnit, and `bin/lint --fix` could not run because Ruby is unavailable on the host. The changes remain uncommitted.

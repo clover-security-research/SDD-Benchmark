@@ -1,0 +1,4623 @@
+diff --git a/pkg/services/accessrequests/api/api.go b/pkg/services/accessrequests/api/api.go
+new file mode 100644
+index 00000000000..773deb6b312
+--- /dev/null
++++ b/pkg/services/accessrequests/api/api.go
+@@ -0,0 +1,361 @@
++package api
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"io"
++	"net/http"
++	"net/url"
++	"strings"
++	"time"
++
++	"github.com/grafana/grafana/pkg/api/response"
++	"github.com/grafana/grafana/pkg/api/routing"
++	"github.com/grafana/grafana/pkg/middleware"
++	"github.com/grafana/grafana/pkg/services/accessrequests"
++	contextmodel "github.com/grafana/grafana/pkg/services/contexthandler/model"
++	"github.com/grafana/grafana/pkg/web"
++)
++
++type API struct {
++	RouteRegister routing.RouteRegister
++	Service       *accessrequests.Service
++	SlackSecret   string
++	SlackActors   SlackActorResolver
++	SlackBindings SlackBindingValidator
++}
++
++type SlackActorResolver interface {
++	GrafanaUserID(context.Context, string) (int64, string, error)
++}
++
++type SlackBindingValidator interface {
++	ValidateMessage(context.Context, string, string, string) (int64, error)
++}
++
++func (api *API) RegisterRoutes() {
++	api.RouteRegister.Group("/api/access-requests", func(r routing.RouteRegister) {
++		r.Get("/target-context", middleware.ReqSignedIn, routing.Wrap(api.getTargetContext))
++		r.Get("/requests", middleware.ReqSignedIn, routing.Wrap(api.listRequests))
++		r.Post("/requests", middleware.ReqSignedIn, routing.Wrap(api.createRequest))
++		r.Get("/requests/:requestId", middleware.ReqSignedIn, routing.Wrap(api.getRequest))
++		r.Post("/requests/:requestId/decisions", middleware.ReqSignedIn, routing.Wrap(api.decide))
++		r.Get("/policies/:homeKind", middleware.ReqSignedIn, routing.Wrap(api.getPolicy))
++		r.Put("/policies/:homeKind", middleware.ReqSignedIn, routing.Wrap(api.putPolicy))
++		r.Post("/policies/:homeKind/on-call-test", middleware.ReqSignedIn, routing.Wrap(api.testOnCall))
++		r.Get("/settings/organization", middleware.ReqSignedIn, routing.Wrap(api.getOrganizationSettings))
++		r.Put("/settings/organization", middleware.ReqSignedIn, routing.Wrap(api.putOrganizationSettings))
++		r.Post("/grants/:grantId/extensions", middleware.ReqSignedIn, routing.Wrap(api.requestExtension))
++		r.Post("/grants/:grantId/revoke", middleware.ReqSignedIn, routing.Wrap(api.revokeGrant))
++	})
++	api.RouteRegister.Post("/api/access-requests/integrations/slack/actions", routing.Wrap(api.slackAction))
++}
++
++type policyPayload struct {
++	RequiredApprovals            int                          `json:"requiredApprovals"`
++	AllowedKinds                 []accessrequests.RequestKind `json:"allowedKinds"`
++	DefaultDurationSeconds       int64                        `json:"defaultDurationSeconds"`
++	MaximumDurationSeconds       int64                        `json:"maximumDurationSeconds"`
++	ApproverUserIDs              []int64                      `json:"approverUserIds"`
++	ApproverTeamIDs              []int64                      `json:"approverTeamIds"`
++	AllowPermanentTeamMembership bool                         `json:"allowPermanentTeamMembership"`
++	SlackContactPointUID         string                       `json:"slackContactPointUid,omitempty"`
++	OnCallSource                 map[string]any               `json:"onCallSource,omitempty"`
++}
++
++func policyToPayload(policy accessrequests.ApprovalPolicy) policyPayload {
++	return policyPayload{
++		RequiredApprovals: policy.RequiredApprovals, AllowedKinds: policy.AllowedKinds,
++		DefaultDurationSeconds: int64(policy.DefaultDuration.Seconds()), MaximumDurationSeconds: int64(policy.MaximumDuration.Seconds()),
++		ApproverUserIDs: policy.ApproverUserIDs, ApproverTeamIDs: policy.ApproverTeamIDs,
++		AllowPermanentTeamMembership: policy.AllowPermanentTeamMembership, SlackContactPointUID: policy.SlackContactPointUID,
++		OnCallSource: accessrequests.SanitizeSummary(policy.OnCallSource),
++	}
++}
++
++func (p policyPayload) toPolicy(kind, uid string) accessrequests.ApprovalPolicy {
++	return accessrequests.ApprovalPolicy{
++		HomeKind: kind, HomeUID: uid, RequiredApprovals: p.RequiredApprovals, AllowedKinds: p.AllowedKinds,
++		DefaultDuration: time.Duration(p.DefaultDurationSeconds) * time.Second, MaximumDuration: time.Duration(p.MaximumDurationSeconds) * time.Second,
++		ApproverUserIDs: p.ApproverUserIDs, ApproverTeamIDs: p.ApproverTeamIDs,
++		AllowPermanentTeamMembership: p.AllowPermanentTeamMembership, SlackContactPointUID: p.SlackContactPointUID, OnCallSource: p.OnCallSource,
++	}
++}
++
++func (api *API) getTargetContext(c *contextmodel.ReqContext) response.Response {
++	query := c.Req.URL.Query()
++	kind := accessrequests.RequestKind(query.Get("kind"))
++	context, err := api.Service.TargetContext(c.Req.Context(), c.SignedInUser.GetOrgID(), kind, query.Get("targetUid"), query.Get("sourceDashboardUid"))
++	if err != nil {
++		return mapError(err)
++	}
++	return response.JSON(http.StatusOK, context)
++}
++
++func (api *API) listRequests(c *contextmodel.ReqContext) response.Response {
++	userID, err := c.SignedInUser.GetInternalID()
++	if err != nil {
++		return response.Error(http.StatusUnauthorized, "Invalid user identity", err)
++	}
++	var items []accessrequests.AccessRequest
++	if c.Req.URL.Query().Get("view") == "review" {
++		items, err = api.Service.ListReviewRequests(c.Req.Context(), c.SignedInUser.GetOrgID(), userID)
++	} else {
++		items, err = api.Service.ListRequests(c.Req.Context(), c.SignedInUser.GetOrgID(), userID)
++	}
++	if err != nil {
++		return mapError(err)
++	}
++	return response.JSON(http.StatusOK, map[string]any{"items": items})
++}
++
++func (api *API) createRequest(c *contextmodel.ReqContext) response.Response {
++	userID, err := c.SignedInUser.GetInternalID()
++	if err != nil {
++		return response.Error(http.StatusUnauthorized, "Invalid user identity", err)
++	}
++	var input accessrequests.CreateRequestInput
++	if err := json.NewDecoder(c.Req.Body).Decode(&input); err != nil {
++		return response.Error(http.StatusBadRequest, "Invalid request body", err)
++	}
++	request, err := api.Service.CreateRequest(c.Req.Context(), c.SignedInUser.GetOrgID(), userID, input)
++	if err != nil {
++		return mapError(err)
++	}
++	return response.JSON(http.StatusCreated, request)
++}
++
++func (api *API) getRequest(c *contextmodel.ReqContext) response.Response {
++	userID, err := c.SignedInUser.GetInternalID()
++	if err != nil {
++		return response.Error(http.StatusUnauthorized, "Invalid user identity", err)
++	}
++	id := web.Params(c.Req)[":requestId"]
++	request, err := api.Service.GetRequest(c.Req.Context(), c.SignedInUser.GetOrgID(), userID, id, true)
++	if err != nil {
++		return mapError(err)
++	}
++	return response.JSON(http.StatusOK, request)
++}
++
++func (api *API) decide(c *contextmodel.ReqContext) response.Response {
++	userID, err := c.SignedInUser.GetInternalID()
++	if err != nil {
++		return response.Error(http.StatusUnauthorized, "Invalid user identity", err)
++	}
++	var input struct {
++		Outcome accessrequests.DecisionOutcome `json:"outcome"`
++	}
++	if err := json.NewDecoder(c.Req.Body).Decode(&input); err != nil {
++		return response.Error(http.StatusBadRequest, "Invalid decision body", err)
++	}
++	request, err := api.Service.Decide(c.Req.Context(), c.SignedInUser.GetOrgID(), userID, web.Params(c.Req)[":requestId"], input.Outcome, accessrequests.ChannelGrafana, c.SignedInUser.GetLogin())
++	if err != nil {
++		return mapError(err)
++	}
++	return response.JSON(http.StatusOK, request)
++}
++
++func (api *API) slackAction(c *contextmodel.ReqContext) response.Response {
++	body, err := io.ReadAll(io.LimitReader(c.Req.Body, 1<<20+1))
++	if err != nil || len(body) > 1<<20 {
++		return response.Error(http.StatusBadRequest, "Invalid Slack action payload", err)
++	}
++	if err := accessrequests.VerifySlackRequest(api.SlackSecret, c.Req.Header.Get("X-Slack-Request-Timestamp"), c.Req.Header.Get("X-Slack-Signature"), body, time.Now().UTC()); err != nil {
++		return response.Error(http.StatusUnauthorized, "Invalid Slack action signature", err)
++	}
++	form, err := url.ParseQuery(string(body))
++	if err != nil {
++		return response.Error(http.StatusBadRequest, "Invalid Slack action form", err)
++	}
++	var payload struct {
++		User struct {
++			ID string `json:"id"`
++		} `json:"user"`
++		Channel struct {
++			ID string `json:"id"`
++		} `json:"channel"`
++		Message struct {
++			Timestamp string `json:"ts"`
++		} `json:"message"`
++		Actions []struct {
++			Value string `json:"value"`
++		} `json:"actions"`
++	}
++	if err := json.Unmarshal([]byte(form.Get("payload")), &payload); err != nil || len(payload.Actions) == 0 {
++		return response.Error(http.StatusBadRequest, "Invalid Slack action payload", err)
++	}
++	parts := strings.Split(payload.Actions[0].Value, ":")
++	if len(parts) != 2 || (parts[1] != string(accessrequests.DecisionApprove) && parts[1] != string(accessrequests.DecisionDeny)) {
++		return response.Error(http.StatusBadRequest, "Invalid Slack action", nil)
++	}
++	requestID := parts[0]
++	if api.SlackActors == nil || api.SlackBindings == nil {
++		return response.Error(http.StatusUnauthorized, "Slack actor could not be verified", nil)
++	}
++	orgID, err := api.SlackBindings.ValidateMessage(c.Req.Context(), requestID, payload.Channel.ID, payload.Message.Timestamp)
++	if err != nil {
++		return response.Error(http.StatusUnauthorized, "Slack message does not match the request", err)
++	}
++	userID, label, err := api.SlackActors.GrafanaUserID(c.Req.Context(), payload.User.ID)
++	if err != nil {
++		return response.Error(http.StatusUnauthorized, "Slack actor could not be verified", err)
++	}
++	current, err := api.Service.ReviewableRequest(c.Req.Context(), orgID, userID, requestID)
++	if err != nil {
++		return mapError(err)
++	}
++	if current.Status != accessrequests.RequestPending {
++		return response.JSON(http.StatusOK, map[string]any{"ok": true, "requestId": requestID})
++	}
++	request, err := api.Service.Decide(c.Req.Context(), orgID, userID, requestID, accessrequests.DecisionOutcome(parts[1]), accessrequests.ChannelSlack, label)
++	if err != nil {
++		return mapError(err)
++	}
++	return response.JSON(http.StatusOK, request)
++}
++
++func (api *API) getPolicy(c *contextmodel.ReqContext) response.Response {
++	userID, err := c.SignedInUser.GetInternalID()
++	if err != nil {
++		return response.Error(http.StatusUnauthorized, "Invalid user identity", err)
++	}
++	kind := web.Params(c.Req)[":homeKind"]
++	policy, err := api.Service.GetHomePolicy(c.Req.Context(), c.SignedInUser.GetOrgID(), userID, kind, c.Req.URL.Query().Get("homeUid"))
++	if err != nil {
++		return mapError(err)
++	}
++	return response.JSON(http.StatusOK, map[string]any{"policy": policyToPayload(policy), "revision": policy.Revision, "inherited": false})
++}
++
++func (api *API) putPolicy(c *contextmodel.ReqContext) response.Response {
++	userID, err := c.SignedInUser.GetInternalID()
++	if err != nil {
++		return response.Error(http.StatusUnauthorized, "Invalid user identity", err)
++	}
++	var payload policyPayload
++	if err := json.NewDecoder(c.Req.Body).Decode(&payload); err != nil {
++		return response.Error(http.StatusBadRequest, "Invalid policy body", err)
++	}
++	policy, err := api.Service.PutHomePolicy(c.Req.Context(), c.SignedInUser.GetOrgID(), userID, payload.toPolicy(web.Params(c.Req)[":homeKind"], c.Req.URL.Query().Get("homeUid")))
++	if err != nil {
++		return mapError(err)
++	}
++	return response.JSON(http.StatusOK, map[string]any{"policy": policyToPayload(policy), "revision": policy.Revision, "inherited": false})
++}
++
++func (api *API) testOnCall(c *contextmodel.ReqContext) response.Response {
++	userID, err := c.SignedInUser.GetInternalID()
++	if err != nil {
++		return response.Error(http.StatusUnauthorized, "Invalid user identity", err)
++	}
++	result, err := api.Service.TestOnCallSource(c.Req.Context(), c.SignedInUser.GetOrgID(), userID, web.Params(c.Req)[":homeKind"], c.Req.URL.Query().Get("homeUid"))
++	if err != nil {
++		return mapError(err)
++	}
++	message := "On-call source requires human review"
++	if result.Confirmed {
++		message = "Current on-call assignment confirmed"
++	} else if result.Health == "unavailable" {
++		message = "On-call source unavailable; requests will use human review"
++	}
++	return response.JSON(http.StatusOK, map[string]any{
++		"status":   result.Health,
++		"message":  message,
++		"response": map[string]any{"provider": result.Provider, "schedule": result.Schedule, "confirmed": result.Confirmed},
++	})
++}
++
++func (api *API) getOrganizationSettings(c *contextmodel.ReqContext) response.Response {
++	userID, err := c.SignedInUser.GetInternalID()
++	if err != nil {
++		return response.Error(http.StatusUnauthorized, "Invalid user identity", err)
++	}
++	settings, err := api.Service.OrganizationSettings(c.Req.Context(), c.SignedInUser.GetOrgID(), userID)
++	if err != nil {
++		return mapError(err)
++	}
++	return response.JSON(http.StatusOK, organizationSettingsToPayload(settings))
++}
++
++func (api *API) putOrganizationSettings(c *contextmodel.ReqContext) response.Response {
++	userID, err := c.SignedInUser.GetInternalID()
++	if err != nil {
++		return response.Error(http.StatusUnauthorized, "Invalid user identity", err)
++	}
++	var payload struct {
++		Enabled              bool           `json:"enabled"`
++		RoleElevationEnabled bool           `json:"roleElevationEnabled"`
++		DefaultPolicy        *policyPayload `json:"defaultPolicy,omitempty"`
++	}
++	if err := json.NewDecoder(c.Req.Body).Decode(&payload); err != nil {
++		return response.Error(http.StatusBadRequest, "Invalid organization settings body", err)
++	}
++	settings := accessrequests.OrganizationSettings{Enabled: payload.Enabled, RoleElevationEnabled: payload.RoleElevationEnabled}
++	if payload.DefaultPolicy != nil {
++		policy := payload.DefaultPolicy.toPolicy("organization", "")
++		settings.DefaultPolicy = &policy
++	}
++	updated, err := api.Service.PutOrganizationSettings(c.Req.Context(), c.SignedInUser.GetOrgID(), userID, settings)
++	if err != nil {
++		return mapError(err)
++	}
++	return response.JSON(http.StatusOK, organizationSettingsToPayload(updated))
++}
++
++func organizationSettingsToPayload(settings accessrequests.OrganizationSettings) map[string]any {
++	payload := map[string]any{"enabled": settings.Enabled, "roleElevationEnabled": settings.RoleElevationEnabled}
++	if settings.DefaultPolicy != nil {
++		payload["defaultPolicy"] = policyToPayload(*settings.DefaultPolicy)
++	}
++	return payload
++}
++
++func (api *API) requestExtension(c *contextmodel.ReqContext) response.Response {
++	userID, err := c.SignedInUser.GetInternalID()
++	if err != nil {
++		return response.Error(http.StatusUnauthorized, "Invalid user identity", err)
++	}
++	var input struct {
++		RequestedDurationSeconds int64  `json:"requestedDurationSeconds"`
++		Justification            string `json:"justification"`
++	}
++	if err := json.NewDecoder(c.Req.Body).Decode(&input); err != nil {
++		return response.Error(http.StatusBadRequest, "Invalid extension body", err)
++	}
++	request, err := api.Service.CreateExtensionRequest(c.Req.Context(), c.SignedInUser.GetOrgID(), userID, web.Params(c.Req)[":grantId"], input.RequestedDurationSeconds, input.Justification)
++	if err != nil {
++		return mapError(err)
++	}
++	return response.JSON(http.StatusCreated, request)
++}
++
++func (api *API) revokeGrant(c *contextmodel.ReqContext) response.Response {
++	userID, err := c.SignedInUser.GetInternalID()
++	if err != nil {
++		return response.Error(http.StatusUnauthorized, "Invalid user identity", err)
++	}
++	grant, err := api.Service.RevokeGrant(c.Req.Context(), c.SignedInUser.GetOrgID(), userID, web.Params(c.Req)[":grantId"])
++	if err != nil {
++		return mapError(err)
++	}
++	return response.JSON(http.StatusOK, grant)
++}
++
++func mapError(err error) response.Response {
++	switch {
++	case errors.Is(err, accessrequests.ErrNotFound):
++		return response.Error(http.StatusNotFound, "Access request not found", err)
++	case errors.Is(err, accessrequests.ErrForbidden):
++		return response.Error(http.StatusForbidden, "Caller is not authorized", err)
++	case errors.Is(err, accessrequests.ErrRequestResolved), errors.Is(err, accessrequests.ErrConcurrentUpdate):
++		return response.Error(http.StatusConflict, "Request state changed", err)
++	case errors.Is(err, accessrequests.ErrDisabled):
++		return response.Error(http.StatusForbidden, "Access Requests are disabled", err)
++	case errors.Is(err, accessrequests.ErrInvalidRequest):
++		return response.Error(http.StatusBadRequest, "Invalid access request", err)
++	default:
++		return response.Error(http.StatusInternalServerError, "Access request operation failed", err)
++	}
++}
+diff --git a/pkg/services/accessrequests/api/api_test.go b/pkg/services/accessrequests/api/api_test.go
+new file mode 100644
+index 00000000000..0d23427d255
+--- /dev/null
++++ b/pkg/services/accessrequests/api/api_test.go
+@@ -0,0 +1,33 @@
++package api
++
++import (
++	"crypto/hmac"
++	"crypto/sha256"
++	"encoding/hex"
++	"fmt"
++	"testing"
++	"time"
++
++	"github.com/grafana/grafana/pkg/services/accessrequests"
++)
++
++func TestVerifySlackRequest(t *testing.T) {
++	secret := "test-signing-secret"
++	now := time.Unix(1_700_000_000, 0).UTC()
++	timestamp := fmt.Sprintf("%d", now.Unix())
++	body := []byte("payload=example")
++	mac := hmac.New(sha256.New, []byte(secret))
++	_, _ = mac.Write([]byte("v0:" + timestamp + ":"))
++	_, _ = mac.Write(body)
++	signature := "v0=" + hex.EncodeToString(mac.Sum(nil))
++
++	if err := accessrequests.VerifySlackRequest(secret, timestamp, signature, body, now); err != nil {
++		t.Fatalf("valid Slack signature rejected: %v", err)
++	}
++	if err := accessrequests.VerifySlackRequest(secret, timestamp, signature, []byte("tampered"), now); err == nil {
++		t.Fatal("tampered body passed signature verification")
++	}
++	if err := accessrequests.VerifySlackRequest(secret, fmt.Sprintf("%d", now.Add(-6*time.Minute).Unix()), signature, body, now); err == nil {
++		t.Fatal("stale callback timestamp was accepted")
++	}
++}
+diff --git a/pkg/services/accessrequests/config.go b/pkg/services/accessrequests/config.go
+new file mode 100644
+index 00000000000..13ba1c8f67a
+--- /dev/null
++++ b/pkg/services/accessrequests/config.go
+@@ -0,0 +1,33 @@
++package accessrequests
++
++import (
++	"errors"
++	"time"
++)
++
++const (
++	DefaultMaximumGrantDuration  = 8 * time.Hour
++	AbsoluteMaximumGrantDuration = 24 * time.Hour
++)
++
++type Config struct {
++	Enabled                  bool
++	RoleElevationEnabled     bool
++	CrossOrganizationEnabled bool
++	DefaultGrantDuration     time.Duration
++	MaximumGrantDuration     time.Duration
++	SlackSigningSecret       string
++}
++
++func (c Config) Validate() error {
++	if c.DefaultGrantDuration <= 0 || c.DefaultGrantDuration > AbsoluteMaximumGrantDuration {
++		return errors.New("default grant duration must be between zero and 24 hours")
++	}
++	if c.MaximumGrantDuration <= 0 || c.MaximumGrantDuration > AbsoluteMaximumGrantDuration {
++		return errors.New("maximum grant duration must be between zero and 24 hours")
++	}
++	if c.DefaultGrantDuration > c.MaximumGrantDuration {
++		return errors.New("default grant duration cannot exceed maximum grant duration")
++	}
++	return nil
++}
+diff --git a/pkg/services/accessrequests/grant.go b/pkg/services/accessrequests/grant.go
+new file mode 100644
+index 00000000000..0a377e4d6ab
+--- /dev/null
++++ b/pkg/services/accessrequests/grant.go
+@@ -0,0 +1,44 @@
++package accessrequests
++
++import (
++	"context"
++	"errors"
++)
++
++type ResourceAccessMutator interface {
++	ApplyRequestAccess(context.Context, AccessRequest) (map[string]any, error)
++	RevertRequestAccess(context.Context, AccessGrant) error
++}
++
++type MutationGrantManager struct {
++	mutator ResourceAccessMutator
++}
++
++func NewMutationGrantManager(mutator ResourceAccessMutator) *MutationGrantManager {
++	return &MutationGrantManager{mutator: mutator}
++}
++
++func (m *MutationGrantManager) ApplyGrant(ctx context.Context, request AccessRequest) (map[string]any, error) {
++	return m.mutator.ApplyRequestAccess(ctx, request)
++}
++
++func (m *MutationGrantManager) RevertGrant(ctx context.Context, grant AccessGrant) error {
++	return m.mutator.RevertRequestAccess(ctx, grant)
++}
++
++func (m *MutationGrantManager) SendExpiryReminder(context.Context, AccessGrant) error {
++	return errors.New("grant expiry reminder delivery is not configured")
++}
++
++// RoleAfterGrantExpiry only restores a role when the grant's applied role is still current.
++func RoleAfterGrantExpiry(priorRole, appliedRole, currentRole string) (string, bool) {
++	if currentRole != appliedRole {
++		return currentRole, false
++	}
++	return priorRole, true
++}
++
++// ShouldRemoveGrantMembership reports whether expiry can remove a membership added by this grant.
++func ShouldRemoveGrantMembership(addedByGrant, membershipStillPresent, independentlyAssigned bool) bool {
++	return addedByGrant && membershipStillPresent && !independentlyAssigned
++}
+diff --git a/pkg/services/accessrequests/grant_test.go b/pkg/services/accessrequests/grant_test.go
+new file mode 100644
+index 00000000000..386d73d2dd2
+--- /dev/null
++++ b/pkg/services/accessrequests/grant_test.go
+@@ -0,0 +1,23 @@
++package accessrequests
++
++import "testing"
++
++func TestRoleAfterGrantExpiryPreservesIndependentRoleChange(t *testing.T) {
++	got, restored := RoleAfterGrantExpiry("Viewer", "Admin", "Editor")
++	if restored || got != "Editor" {
++		t.Fatalf("expected newer role to be preserved; got %q restored=%v", got, restored)
++	}
++	got, restored = RoleAfterGrantExpiry("Viewer", "Admin", "Admin")
++	if !restored || got != "Viewer" {
++		t.Fatalf("expected prior role restored; got %q restored=%v", got, restored)
++	}
++}
++
++func TestShouldRemoveGrantMembershipPreservesIndependentMembership(t *testing.T) {
++	if ShouldRemoveGrantMembership(true, true, true) {
++		t.Fatal("grant expiry removed independently assigned membership")
++	}
++	if !ShouldRemoveGrantMembership(true, true, false) {
++		t.Fatal("grant-attributed membership should be removed")
++	}
++}
+diff --git a/pkg/services/accessrequests/model.go b/pkg/services/accessrequests/model.go
+new file mode 100644
+index 00000000000..647667d9faf
+--- /dev/null
++++ b/pkg/services/accessrequests/model.go
+@@ -0,0 +1,155 @@
++package accessrequests
++
++import "time"
++
++type RequestKind string
++
++const (
++	KindDashboard        RequestKind = "dashboard"
++	KindFolder           RequestKind = "folder"
++	KindDatasource       RequestKind = "datasource"
++	KindTeamMembership   RequestKind = "team_membership"
++	KindOrganizationRole RequestKind = "org_role"
++)
++
++type RequestStatus string
++
++const (
++	RequestPending  RequestStatus = "pending"
++	RequestApproved RequestStatus = "approved"
++	RequestDenied   RequestStatus = "denied"
++)
++
++type DecisionOutcome string
++
++const (
++	DecisionApprove DecisionOutcome = "approve"
++	DecisionDeny    DecisionOutcome = "deny"
++)
++
++type DecisionChannel string
++
++const (
++	ChannelGrafana DecisionChannel = "grafana"
++	ChannelSlack   DecisionChannel = "slack"
++	ChannelOnCall  DecisionChannel = "on_call"
++)
++
++type GrantStatus string
++
++const (
++	GrantActive  GrantStatus = "active"
++	GrantExpired GrantStatus = "expired"
++	GrantRevoked GrantStatus = "revoked"
++)
++
++type DeliveryStatus string
++
++const (
++	DeliveryPending   DeliveryStatus = "pending"
++	DeliveryDelivered DeliveryStatus = "delivered"
++	DeliveryFailed    DeliveryStatus = "failed"
++)
++
++type AccessRequest struct {
++	ID                       string         `json:"id"`
++	OrgID                    int64          `json:"orgId"`
++	RequesterUserID          int64          `json:"requesterUserId"`
++	Kind                     RequestKind    `json:"kind"`
++	TargetUID                string         `json:"targetUid,omitempty"`
++	RequestedAccess          string         `json:"requestedAccess"`
++	HomeKind                 string         `json:"homeKind"`
++	HomeUID                  string         `json:"homeUid,omitempty"`
++	Justification            string         `json:"justification"`
++	RequestedDurationSeconds *int64         `json:"requestedDurationSeconds,omitempty"`
++	Summary                  map[string]any `json:"summary"`
++	PolicyRevision           int64          `json:"policyRevision"`
++	Status                   RequestStatus  `json:"status"`
++	ExtensionOfGrantID       string         `json:"extensionOfGrantId,omitempty"`
++	CreatedAt                time.Time      `json:"createdAt"`
++	UpdatedAt                time.Time      `json:"updatedAt"`
++	ResolvedAt               *time.Time     `json:"resolvedAt,omitempty"`
++	Decisions                []Decision     `json:"decisions,omitempty"`
++	Grant                    *AccessGrant   `json:"grant,omitempty"`
++	ApproverUserIDs          []int64        `json:"-"`
++	Version                  int            `json:"-"`
++}
++
++type ApprovalPolicy struct {
++	OrgID                        int64          `json:"orgId"`
++	HomeKind                     string         `json:"homeKind"`
++	HomeUID                      string         `json:"homeUid,omitempty"`
++	ApproverUserIDs              []int64        `json:"approverUserIds,omitempty"`
++	ApproverTeamIDs              []int64        `json:"approverTeamIds,omitempty"`
++	RequiredApprovals            int            `json:"requiredApprovals"`
++	AllowedKinds                 []RequestKind  `json:"allowedKinds"`
++	DefaultDuration              time.Duration  `json:"defaultDuration"`
++	MaximumDuration              time.Duration  `json:"maximumDuration"`
++	AllowPermanentTeamMembership bool           `json:"allowPermanentTeamMembership"`
++	SlackContactPointUID         string         `json:"slackContactPointUid,omitempty"`
++	OnCallSource                 map[string]any `json:"onCallSource,omitempty"`
++	Revision                     int64          `json:"revision"`
++}
++
++type OrganizationSettings struct {
++	OrgID                int64           `json:"orgId"`
++	Enabled              bool            `json:"enabled"`
++	RoleElevationEnabled bool            `json:"roleElevationEnabled"`
++	DefaultPolicy        *ApprovalPolicy `json:"defaultPolicy,omitempty"`
++}
++
++type Decision struct {
++	ID                string          `json:"id"`
++	RequestID         string          `json:"requestId"`
++	ActorUserID       *int64          `json:"actorUserId,omitempty"`
++	Outcome           DecisionOutcome `json:"outcome"`
++	Channel           DecisionChannel `json:"channel"`
++	ActorLabel        string          `json:"actorLabel"`
++	ProviderReference string          `json:"providerReference,omitempty"`
++	CreatedAt         time.Time       `json:"createdAt"`
++}
++
++type AccessGrant struct {
++	ID             string         `json:"id"`
++	RequestID      string         `json:"requestId"`
++	OrgID          int64          `json:"orgId"`
++	UserID         int64          `json:"userId"`
++	TargetKind     RequestKind    `json:"targetKind"`
++	TargetUID      string         `json:"targetUid,omitempty"`
++	AccessLevel    string         `json:"accessLevel"`
++	StartsAt       time.Time      `json:"startsAt"`
++	EndsAt         *time.Time     `json:"endsAt,omitempty"`
++	Status         GrantStatus    `json:"status"`
++	AppliedEffect  map[string]any `json:"appliedEffect,omitempty"`
++	LastReminderAt *time.Time     `json:"lastReminderAt,omitempty"`
++	RevokedBy      *int64         `json:"revokedBy,omitempty"`
++	CreatedAt      time.Time      `json:"createdAt"`
++	UpdatedAt      time.Time      `json:"updatedAt"`
++	Version        int            `json:"-"`
++}
++
++type RequestEvent struct {
++	ID          string         `json:"id"`
++	RequestID   string         `json:"requestId,omitempty"`
++	GrantID     string         `json:"grantId,omitempty"`
++	OrgID       int64          `json:"orgId"`
++	ActorUserID *int64         `json:"actorUserId,omitempty"`
++	EventType   string         `json:"eventType"`
++	Payload     map[string]any `json:"payload"`
++	CreatedAt   time.Time      `json:"createdAt"`
++}
++
++type NotificationOutbox struct {
++	ID              string         `json:"id"`
++	RequestID       string         `json:"requestId,omitempty"`
++	OrgID           int64          `json:"orgId"`
++	Channel         string         `json:"channel"`
++	RecipientUserID *int64         `json:"recipientUserId,omitempty"`
++	EventType       string         `json:"eventType"`
++	Payload         map[string]any `json:"payload"`
++	DeliveryStatus  DeliveryStatus `json:"deliveryStatus"`
++	AttemptCount    int            `json:"attemptCount"`
++	NextAttemptAt   time.Time      `json:"nextAttemptAt"`
++	CreatedAt       time.Time      `json:"createdAt"`
++	DeliveredAt     *time.Time     `json:"deliveredAt,omitempty"`
++}
+diff --git a/pkg/services/accessrequests/notifier.go b/pkg/services/accessrequests/notifier.go
+new file mode 100644
+index 00000000000..72c34a6c80c
+--- /dev/null
++++ b/pkg/services/accessrequests/notifier.go
+@@ -0,0 +1,118 @@
++package accessrequests
++
++import (
++	"context"
++	"crypto/hmac"
++	"crypto/sha256"
++	"encoding/hex"
++	"errors"
++	"fmt"
++	"net/url"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/grafana/grafana/pkg/services/notifications"
++	"github.com/grafana/grafana/pkg/services/user"
++)
++
++type SafeNotification struct {
++	OrgID           int64
++	RecipientUserID int64
++	EventType       string
++	Title           string
++	RequestURL      string
++}
++
++type NotificationDelivery interface {
++	DeliverInApp(context.Context, SafeNotification) error
++	DeliverEmail(context.Context, SafeNotification) error
++}
++
++type OutboxNotifier struct {
++	delivery NotificationDelivery
++}
++
++type EmailDelivery struct {
++	users  user.Service
++	sender notifications.EmailSender
++}
++
++func NewEmailDelivery(users user.Service, sender notifications.EmailSender) *EmailDelivery {
++	return &EmailDelivery{users: users, sender: sender}
++}
++
++func (d *EmailDelivery) DeliverEmail(ctx context.Context, notification SafeNotification) error {
++	if d == nil || d.users == nil || d.sender == nil {
++		return errors.New("access request email delivery is unavailable")
++	}
++	account, err := d.users.GetByID(ctx, &user.GetUserByIDQuery{ID: notification.RecipientUserID})
++	if err != nil {
++		return fmt.Errorf("load access request notification recipient: %w", err)
++	}
++	if account.Email == "" {
++		return errors.New("access request notification recipient has no email address")
++	}
++	return d.sender.SendEmailCommandHandlerSync(ctx, &notifications.SendEmailCommandSync{SendEmailCommand: notifications.SendEmailCommand{
++		To: []string{account.Email}, SingleEmail: true, Template: "access_request_notification",
++		Subject: notification.Title, Data: map[string]any{"Title": notification.Title, "RequestURL": notification.RequestURL},
++	}})
++}
++
++func NewOutboxNotifier(delivery NotificationDelivery) *OutboxNotifier {
++	return &OutboxNotifier{delivery: delivery}
++}
++
++func (n *OutboxNotifier) SendAccessRequestNotification(ctx context.Context, item NotificationOutbox) error {
++	if n == nil || n.delivery == nil || item.RecipientUserID == nil || *item.RecipientUserID <= 0 || item.RequestID == "" {
++		return errors.New("access request notification recipient is unavailable")
++	}
++	var title string
++	switch item.EventType {
++	case "request_created":
++		title = "An access request needs review"
++	case "decision_recorded":
++		title = "Your access request was updated"
++	default:
++		return fmt.Errorf("unsupported access request notification event %q", item.EventType)
++	}
++	message := SafeNotification{
++		OrgID: item.OrgID, RecipientUserID: *item.RecipientUserID, EventType: item.EventType,
++		Title: title, RequestURL: "/access-requests/requests/" + url.PathEscape(item.RequestID),
++	}
++	switch item.Channel {
++	case "in_app":
++		return n.delivery.DeliverInApp(ctx, message)
++	case "email":
++		return n.delivery.DeliverEmail(ctx, message)
++	default:
++		return fmt.Errorf("unsupported access request notification channel %q", item.Channel)
++	}
++}
++
++const SlackSignatureVersion = "v0"
++
++func VerifySlackRequest(secret, timestamp, signature string, body []byte, now time.Time) error {
++	if secret == "" || timestamp == "" || signature == "" {
++		return errors.New("missing Slack signing configuration")
++	}
++	seconds, err := strconv.ParseInt(timestamp, 10, 64)
++	if err != nil {
++		return errors.New("invalid Slack request timestamp")
++	}
++	if delta := now.Sub(time.Unix(seconds, 0)); delta > 5*time.Minute || delta < -5*time.Minute {
++		return errors.New("stale Slack request timestamp")
++	}
++	provided := strings.TrimPrefix(signature, SlackSignatureVersion+"=")
++	providedBytes, err := hex.DecodeString(provided)
++	if err != nil {
++		return errors.New("invalid Slack signature encoding")
++	}
++	mac := hmac.New(sha256.New, []byte(secret))
++	_, _ = mac.Write([]byte(SlackSignatureVersion + ":" + timestamp + ":"))
++	_, _ = mac.Write(body)
++	if !hmac.Equal(providedBytes, mac.Sum(nil)) {
++		return errors.New("invalid Slack request signature")
++	}
++	return nil
++}
+diff --git a/pkg/services/accessrequests/notifier_test.go b/pkg/services/accessrequests/notifier_test.go
+new file mode 100644
+index 00000000000..3fe6d27f464
+--- /dev/null
++++ b/pkg/services/accessrequests/notifier_test.go
+@@ -0,0 +1,51 @@
++package accessrequests
++
++import (
++	"context"
++	"testing"
++)
++
++type fakeNotificationDelivery struct {
++	inApp  []SafeNotification
++	emails []SafeNotification
++}
++
++func (d *fakeNotificationDelivery) DeliverInApp(_ context.Context, notification SafeNotification) error {
++	d.inApp = append(d.inApp, notification)
++	return nil
++}
++
++func (d *fakeNotificationDelivery) DeliverEmail(_ context.Context, notification SafeNotification) error {
++	d.emails = append(d.emails, notification)
++	return nil
++}
++
++func TestOutboxNotifierBuildsSafeRecipientNotification(t *testing.T) {
++	delivery := &fakeNotificationDelivery{}
++	notifier := NewOutboxNotifier(delivery)
++	recipient := int64(42)
++	item := NotificationOutbox{
++		OrgID: 3, RequestID: "request-1", RecipientUserID: &recipient, EventType: "request_created", Channel: "email",
++		Payload: map[string]any{"justification": "private incident details", "secret": "must not be forwarded"},
++	}
++	if err := notifier.SendAccessRequestNotification(context.Background(), item); err != nil {
++		t.Fatal(err)
++	}
++	if len(delivery.emails) != 1 || delivery.emails[0].RecipientUserID != recipient || delivery.emails[0].OrgID != 3 {
++		t.Fatalf("expected notification to be scoped to the selected recipient: %#v", delivery.emails)
++	}
++	if delivery.emails[0].Title != "An access request needs review" || delivery.emails[0].RequestURL != "/access-requests/requests/request-1" {
++		t.Fatalf("unexpected safe notification content: %#v", delivery.emails[0])
++	}
++}
++
++func TestOutboxNotifierRejectsUnknownEventsAndMissingRecipients(t *testing.T) {
++	notifier := NewOutboxNotifier(&fakeNotificationDelivery{})
++	if err := notifier.SendAccessRequestNotification(context.Background(), NotificationOutbox{RequestID: "r", EventType: "request_created", Channel: "email"}); err == nil {
++		t.Fatal("expected notification without a recipient to fail")
++	}
++	recipient := int64(7)
++	if err := notifier.SendAccessRequestNotification(context.Background(), NotificationOutbox{RequestID: "r", RecipientUserID: &recipient, EventType: "unknown", Channel: "email"}); err == nil {
++		t.Fatal("expected unknown notification event to fail")
++	}
++}
+diff --git a/pkg/services/accessrequests/oncall/custom.go b/pkg/services/accessrequests/oncall/custom.go
+new file mode 100644
+index 00000000000..07d609d6e90
+--- /dev/null
++++ b/pkg/services/accessrequests/oncall/custom.go
+@@ -0,0 +1,142 @@
++package oncall
++
++import (
++	"context"
++	"crypto/tls"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"net/url"
++	"strconv"
++	"strings"
++	"time"
++)
++
++const maxCustomResponseBytes = 32 * 1024
++
++type CustomEndpointAdapter struct {
++	client      *http.Client
++	credentials CredentialProvider
++}
++
++type CredentialProvider interface {
++	ResolveCredential(context.Context, string) (string, error)
++}
++
++func NewCustomEndpointAdapter(credentials CredentialProvider) *CustomEndpointAdapter {
++	dialer := &net.Dialer{Timeout: 2 * time.Second, KeepAlive: 30 * time.Second}
++	transport := &http.Transport{
++		Proxy:                 nil,
++		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
++		TLSHandshakeTimeout:   2 * time.Second,
++		ResponseHeaderTimeout: 2 * time.Second,
++		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
++			host, port, err := net.SplitHostPort(address)
++			if err != nil {
++				return nil, err
++			}
++			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
++			if err != nil {
++				return nil, err
++			}
++			for _, candidate := range ips {
++				if !candidate.IP.IsGlobalUnicast() || candidate.IP.IsPrivate() || candidate.IP.IsLoopback() || candidate.IP.IsLinkLocalUnicast() {
++					return nil, errors.New("custom on-call endpoint resolved to a non-public address")
++				}
++			}
++			var lastErr error
++			for _, candidate := range ips {
++				conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(candidate.IP.String(), port))
++				if dialErr == nil {
++					return conn, nil
++				}
++				lastErr = dialErr
++			}
++			if lastErr == nil {
++				lastErr = errors.New("custom on-call endpoint has no addresses")
++			}
++			return nil, lastErr
++		},
++	}
++	return &CustomEndpointAdapter{credentials: credentials, client: &http.Client{
++		Transport:     transport,
++		Timeout:       3 * time.Second,
++		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
++	}}
++}
++
++func (a *CustomEndpointAdapter) Check(ctx context.Context, userID int64, source Source) (bool, string, error) {
++	if a == nil || a.client == nil || a.credentials == nil || source.CredentialRef == "" || source.ScheduleID == "" {
++		return false, "", ErrUnavailable
++	}
++	token, err := a.credentials.ResolveCredential(ctx, source.CredentialRef)
++	if err != nil || token == "" {
++		return false, "", ErrUnavailable
++	}
++	endpoint, err := validateEndpoint(ctx, source.Endpoint)
++	if err != nil {
++		return false, "", err
++	}
++	query := endpoint.Query()
++	query.Set("userId", strconv.FormatInt(userID, 10))
++	query.Set("scheduleId", source.ScheduleID)
++	endpoint.RawQuery = query.Encode()
++	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
++	if err != nil {
++		return false, "", err
++	}
++	req.Header.Set("Authorization", "Bearer "+token)
++	resp, err := a.client.Do(req)
++	if err != nil {
++		return false, "", fmt.Errorf("call custom on-call endpoint: %w", err)
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
++		return false, "", fmt.Errorf("custom on-call endpoint returned status %d", resp.StatusCode)
++	}
++	body, err := io.ReadAll(io.LimitReader(resp.Body, maxCustomResponseBytes+1))
++	if err != nil {
++		return false, "", err
++	}
++	if len(body) > maxCustomResponseBytes {
++		return false, "", errors.New("custom on-call response exceeded size limit")
++	}
++	var result struct {
++		OnCall    bool   `json:"onCall"`
++		Reference string `json:"reference"`
++	}
++	if err := json.Unmarshal(body, &result); err != nil {
++		return false, "", err
++	}
++	return result.OnCall, result.Reference, nil
++}
++
++func validateEndpoint(ctx context.Context, raw string) (*url.URL, error) {
++	endpoint, err := url.Parse(raw)
++	if err != nil || endpoint.Scheme != "https" || endpoint.Hostname() == "" || endpoint.User != nil {
++		return nil, errors.New("custom on-call endpoint must be an HTTPS URL without user information")
++	}
++	host := strings.TrimSuffix(strings.ToLower(endpoint.Hostname()), ".")
++	if strings.HasSuffix(host, ".localhost") || host == "localhost" || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
++		return nil, errors.New("custom on-call endpoint host is not allowed")
++	}
++	if ip := net.ParseIP(host); ip != nil {
++		if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
++			return nil, errors.New("custom on-call endpoint IP is not allowed")
++		}
++		return endpoint, nil
++	}
++	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
++	if err != nil || len(ips) == 0 {
++		return nil, errors.New("custom on-call endpoint host could not be resolved")
++	}
++	for _, candidate := range ips {
++		if !candidate.IP.IsGlobalUnicast() || candidate.IP.IsPrivate() || candidate.IP.IsLoopback() || candidate.IP.IsLinkLocalUnicast() {
++			return nil, errors.New("custom on-call endpoint host resolves to a non-public address")
++		}
++	}
++	return endpoint, nil
++}
+diff --git a/pkg/services/accessrequests/oncall/oncall_test.go b/pkg/services/accessrequests/oncall/oncall_test.go
+new file mode 100644
+index 00000000000..fc657ed7a42
+--- /dev/null
++++ b/pkg/services/accessrequests/oncall/oncall_test.go
+@@ -0,0 +1,29 @@
++package oncall
++
++import (
++	"context"
++	"errors"
++	"testing"
++)
++
++type failingAdapter struct{}
++
++func (failingAdapter) Check(context.Context, int64, Source) (bool, string, error) {
++	return false, "", errors.New("provider timeout")
++}
++
++func TestResolverFallsBackToHumanReviewOnProviderFailure(t *testing.T) {
++	resolver := NewResolver(failingAdapter{}, nil, nil, nil)
++	result := resolver.Resolve(context.Background(), 9, map[string]any{"provider": "grafana_irm", "scheduleId": "primary"})
++	if !result.Fallback || result.Confirmed || result.Health != "unavailable" {
++		t.Fatalf("expected fail-closed human review fallback, got %#v", result)
++	}
++}
++
++func TestCustomEndpointRejectsInsecureAndPrivateDestinations(t *testing.T) {
++	for _, endpoint := range []string{"http://example.com/check", "https://127.0.0.1/check", "https://localhost/check", "https://user:pass@example.com/check"} {
++		if _, err := validateEndpoint(context.Background(), endpoint); err == nil {
++			t.Errorf("expected endpoint %q to be rejected", endpoint)
++		}
++	}
++}
+diff --git a/pkg/services/accessrequests/oncall/resolver.go b/pkg/services/accessrequests/oncall/resolver.go
+new file mode 100644
+index 00000000000..ece60da8f56
+--- /dev/null
++++ b/pkg/services/accessrequests/oncall/resolver.go
+@@ -0,0 +1,93 @@
++package oncall
++
++import (
++	"context"
++	"errors"
++	"fmt"
++)
++
++var ErrUnavailable = errors.New("on-call provider is unavailable")
++
++type Source struct {
++	Provider      string
++	ScheduleID    string
++	Endpoint      string
++	CredentialRef string
++}
++
++type Result struct {
++	Confirmed bool
++	Provider  string
++	Schedule  string
++	Reference string
++	Fallback  bool
++	Health    string
++}
++
++type Adapter interface {
++	Check(context.Context, int64, Source) (bool, string, error)
++}
++
++type Resolver struct {
++	adapters map[string]Adapter
++}
++
++func NewResolver(irm, pagerDuty, opsgenie, custom Adapter) *Resolver {
++	return &Resolver{adapters: map[string]Adapter{
++		"grafana_irm": irm,
++		"pagerduty":   pagerDuty,
++		"opsgenie":    opsgenie,
++		"custom":      custom,
++	}}
++}
++
++func (r *Resolver) Resolve(ctx context.Context, userID int64, raw map[string]any) Result {
++	source := parseSource(raw)
++	result := Result{Provider: source.Provider, Schedule: source.ScheduleID}
++	adapter := r.adapters[source.Provider]
++	if adapter == nil {
++		result.Fallback = true
++		result.Health = "unavailable"
++		return result
++	}
++	confirmed, reference, err := adapter.Check(ctx, userID, source)
++	if err != nil {
++		result.Fallback = true
++		result.Health = "unavailable"
++		return result
++	}
++	result.Confirmed = confirmed
++	result.Reference = reference
++	result.Health = "healthy"
++	result.Fallback = !confirmed
++	return result
++}
++
++func parseSource(raw map[string]any) Source {
++	stringValue := func(key string) string {
++		value, _ := raw[key].(string)
++		return value
++	}
++	return Source{Provider: stringValue("provider"), ScheduleID: stringValue("scheduleId"), Endpoint: stringValue("endpoint"), CredentialRef: stringValue("credentialRef")}
++}
++
++type ProviderClient interface {
++	IsAssigned(context.Context, int64, string) (bool, string, error)
++}
++
++type providerAdapter struct{ client ProviderClient }
++
++func (a providerAdapter) Check(ctx context.Context, userID int64, source Source) (bool, string, error) {
++	if a.client == nil || source.ScheduleID == "" {
++		return false, "", ErrUnavailable
++	}
++	confirmed, reference, err := a.client.IsAssigned(ctx, userID, source.ScheduleID)
++	if err != nil {
++		return false, "", fmt.Errorf("check on-call assignment: %w", err)
++	}
++	return confirmed, reference, nil
++}
++
++func NewGrafanaIRMAdapter(client ProviderClient) Adapter { return providerAdapter{client: client} }
++func NewPagerDutyAdapter(client ProviderClient) Adapter  { return providerAdapter{client: client} }
++func NewOpsgenieAdapter(client ProviderClient) Adapter   { return providerAdapter{client: client} }
+diff --git a/pkg/services/accessrequests/oncall_adapter.go b/pkg/services/accessrequests/oncall_adapter.go
+new file mode 100644
+index 00000000000..fc226881590
+--- /dev/null
++++ b/pkg/services/accessrequests/oncall_adapter.go
+@@ -0,0 +1,20 @@
++package accessrequests
++
++import (
++	"context"
++
++	"github.com/grafana/grafana/pkg/services/accessrequests/oncall"
++)
++
++type OnCallResolverAdapter struct {
++	resolver *oncall.Resolver
++}
++
++func NewOnCallResolverAdapter(resolver *oncall.Resolver) *OnCallResolverAdapter {
++	return &OnCallResolverAdapter{resolver: resolver}
++}
++
++func (a *OnCallResolverAdapter) Resolve(ctx context.Context, userID int64, source map[string]any) OnCallDecision {
++	result := a.resolver.Resolve(ctx, userID, source)
++	return OnCallDecision{Confirmed: result.Confirmed, Provider: result.Provider, Schedule: result.Schedule, Reference: result.Reference, Health: result.Health}
++}
+diff --git a/pkg/services/accessrequests/policy.go b/pkg/services/accessrequests/policy.go
+new file mode 100644
+index 00000000000..0ba672e96ed
+--- /dev/null
++++ b/pkg/services/accessrequests/policy.go
+@@ -0,0 +1,163 @@
++package accessrequests
++
++import (
++	"errors"
++	"fmt"
++	"net/url"
++	"slices"
++	"strings"
++)
++
++var ErrInvalidPolicy = errors.New("invalid access request policy")
++
++func ValidatePolicy(policy ApprovalPolicy, instanceMaximum int64) error {
++	if policy.OrgID <= 0 || !validHomeKind(policy.HomeKind) || policy.Revision < 1 {
++		return fmt.Errorf("%w: organization, home and revision are required", ErrInvalidPolicy)
++	}
++	if policy.HomeKind != "organization" && strings.TrimSpace(policy.HomeUID) == "" {
++		return fmt.Errorf("%w: home UID is required", ErrInvalidPolicy)
++	}
++	if policy.RequiredApprovals < 1 || policy.RequiredApprovals > 2 {
++		return fmt.Errorf("%w: required approvals must be one or two", ErrInvalidPolicy)
++	}
++	if policy.DefaultDuration <= 0 || policy.MaximumDuration <= 0 || policy.DefaultDuration > policy.MaximumDuration {
++		return fmt.Errorf("%w: duration defaults must be positive and default cannot exceed maximum", ErrInvalidPolicy)
++	}
++	if instanceMaximum > 0 && int64(policy.MaximumDuration.Seconds()) > instanceMaximum {
++		return fmt.Errorf("%w: policy duration exceeds instance maximum", ErrInvalidPolicy)
++	}
++	if len(policy.AllowedKinds) == 0 {
++		return fmt.Errorf("%w: at least one request kind is required", ErrInvalidPolicy)
++	}
++	for _, kind := range policy.AllowedKinds {
++		if !validRequestKind(kind) {
++			return fmt.Errorf("%w: unsupported request kind %q", ErrInvalidPolicy, kind)
++		}
++	}
++	for _, id := range policy.ApproverUserIDs {
++		if id <= 0 {
++			return fmt.Errorf("%w: approver user IDs must be positive", ErrInvalidPolicy)
++		}
++	}
++	for _, id := range policy.ApproverTeamIDs {
++		if id <= 0 {
++			return fmt.Errorf("%w: approver team IDs must be positive", ErrInvalidPolicy)
++		}
++	}
++	if err := validateOnCallSource(policy.OnCallSource); err != nil {
++		return fmt.Errorf("%w: %v", ErrInvalidPolicy, err)
++	}
++	return nil
++}
++
++func validateOnCallSource(source map[string]any) error {
++	for key, value := range source {
++		lower := strings.ToLower(strings.NewReplacer("_", "", "-", "").Replace(key))
++		if lower != "credentialref" && isCredentialFieldName(lower) {
++			return errors.New("on-call credentials must use a secure credential reference")
++		}
++		if nested, ok := value.(map[string]any); ok {
++			if err := validateOnCallSource(nested); err != nil {
++				return err
++			}
++		}
++		if nested, ok := value.([]any); ok {
++			for _, child := range nested {
++				if object, ok := child.(map[string]any); ok {
++					if err := validateOnCallSource(object); err != nil {
++						return err
++					}
++				}
++			}
++		}
++	}
++	provider, _ := source["provider"].(string)
++	if provider == "custom" {
++		endpointText, _ := source["endpoint"].(string)
++		endpoint, err := url.Parse(endpointText)
++		if err != nil || endpoint.Scheme != "https" || endpoint.Hostname() == "" || endpoint.User != nil {
++			return errors.New("custom on-call source requires an HTTPS endpoint without user information")
++		}
++		for key := range endpoint.Query() {
++			lower := strings.ToLower(strings.NewReplacer("_", "", "-", "").Replace(key))
++			if isCredentialFieldName(lower) {
++				return errors.New("custom on-call endpoint must not contain credentials in its query")
++			}
++		}
++		credentialRef, _ := source["credentialRef"].(string)
++		if strings.TrimSpace(credentialRef) == "" || len(credentialRef) > 190 {
++			return errors.New("custom on-call source requires a secure credential reference")
++		}
++	}
++	return nil
++}
++
++func isCredentialFieldName(name string) bool {
++	for _, fragment := range []string{"token", "secret", "password", "credential", "apikey", "authorization", "auth", "privatekey", "accesskey", "clientkey", "signingkey", "servicekey"} {
++		if strings.Contains(name, fragment) {
++			return true
++		}
++	}
++	switch name {
++	case "key", "clientkey", "accesskey", "signingkey":
++		return true
++	default:
++		return false
++	}
++}
++
++func validHomeKind(kind string) bool {
++	switch kind {
++	case "folder", "team", "datasource", "organization":
++		return true
++	default:
++		return false
++	}
++}
++
++func ValidateRequestInput(input CreateRequestInput, policy ApprovalPolicy, maximumDuration int64, roleElevationEnabled bool) error {
++	if strings.TrimSpace(input.Justification) == "" || len(input.Justification) > 4000 {
++		return errors.New("justification must contain between 1 and 4000 characters")
++	}
++	if !slices.Contains(policy.AllowedKinds, input.Kind) {
++		return errors.New("request kind is not allowed by policy")
++	}
++	if input.Kind == KindOrganizationRole && !roleElevationEnabled {
++		return errors.New("organization role elevation is disabled")
++	}
++	if input.Kind != KindOrganizationRole && strings.TrimSpace(input.TargetUID) == "" {
++		return errors.New("target UID is required")
++	}
++	if input.RequestedAccess == "" {
++		return errors.New("requested access is required")
++	}
++	if input.RequestedDurationSeconds == nil {
++		if input.Kind != KindTeamMembership || !policy.AllowPermanentTeamMembership {
++			return errors.New("a finite duration is required")
++		}
++		return nil
++	}
++	if *input.RequestedDurationSeconds < 1 || *input.RequestedDurationSeconds > int64(policy.MaximumDuration.Seconds()) || (maximumDuration > 0 && *input.RequestedDurationSeconds > maximumDuration) {
++		return errors.New("requested duration is outside the allowed range")
++	}
++	return nil
++}
++
++func validRequestKind(kind RequestKind) bool {
++	switch kind {
++	case KindDashboard, KindFolder, KindDatasource, KindTeamMembership, KindOrganizationRole:
++		return true
++	default:
++		return false
++	}
++}
++
++type CreateRequestInput struct {
++	Kind                     RequestKind `json:"kind"`
++	TargetUID                string      `json:"targetUid"`
++	SourceDashboardUID       string      `json:"sourceDashboardUid,omitempty"`
++	RequestedAccess          string      `json:"requestedAccess"`
++	RequestedDurationSeconds *int64      `json:"requestedDurationSeconds"`
++	Justification            string      `json:"justification"`
++	ExtensionOfGrantID       string      `json:"-"`
++}
+diff --git a/pkg/services/accessrequests/policy_resolver.go b/pkg/services/accessrequests/policy_resolver.go
+new file mode 100644
+index 00000000000..1352a67e2be
+--- /dev/null
++++ b/pkg/services/accessrequests/policy_resolver.go
+@@ -0,0 +1,58 @@
++package accessrequests
++
++import (
++	"context"
++	"errors"
++)
++
++type FolderHierarchy interface {
++	Ancestors(context.Context, int64, string) ([]string, error)
++}
++
++type StoredPolicyResolver struct {
++	store interface {
++		GetPolicy(context.Context, int64, string, string) (ApprovalPolicy, error)
++		GetOrganizationSettings(context.Context, int64) (OrganizationSettings, error)
++	}
++	hierarchy FolderHierarchy
++}
++
++func NewStoredPolicyResolver(store interface {
++	GetPolicy(context.Context, int64, string, string) (ApprovalPolicy, error)
++	GetOrganizationSettings(context.Context, int64) (OrganizationSettings, error)
++}, hierarchy FolderHierarchy) *StoredPolicyResolver {
++	return &StoredPolicyResolver{store: store, hierarchy: hierarchy}
++}
++
++func (r *StoredPolicyResolver) ResolvePolicy(ctx context.Context, orgID int64, homeKind, homeUID string) (ApprovalPolicy, error) {
++	policy, err := r.store.GetPolicy(ctx, orgID, homeKind, homeUID)
++	if err == nil {
++		return policy, nil
++	}
++	if !errors.Is(err, ErrNotFound) {
++		return ApprovalPolicy{}, err
++	}
++	if homeKind == "folder" && r.hierarchy != nil {
++		ancestors, err := r.hierarchy.Ancestors(ctx, orgID, homeUID)
++		if err != nil {
++			return ApprovalPolicy{}, err
++		}
++		for _, uid := range ancestors {
++			policy, err := r.store.GetPolicy(ctx, orgID, "folder", uid)
++			if err == nil {
++				return policy, nil
++			}
++			if !errors.Is(err, ErrNotFound) {
++				return ApprovalPolicy{}, err
++			}
++		}
++	}
++	settings, err := r.store.GetOrganizationSettings(ctx, orgID)
++	if err != nil {
++		return ApprovalPolicy{}, err
++	}
++	if settings.DefaultPolicy != nil {
++		return *settings.DefaultPolicy, nil
++	}
++	return ApprovalPolicy{}, ErrNotFound
++}
+diff --git a/pkg/services/accessrequests/policy_test.go b/pkg/services/accessrequests/policy_test.go
+new file mode 100644
+index 00000000000..ac8188831c7
+--- /dev/null
++++ b/pkg/services/accessrequests/policy_test.go
+@@ -0,0 +1,78 @@
++package accessrequests
++
++import (
++	"context"
++	"testing"
++	"time"
++)
++
++func TestValidatePolicyRejectsInvalidApprovalsAndDurationCeiling(t *testing.T) {
++	policy := ApprovalPolicy{
++		OrgID: 7, HomeKind: "folder", HomeUID: "folder-a", Revision: 1,
++		RequiredApprovals: 2, AllowedKinds: []RequestKind{KindDashboard},
++		DefaultDuration: time.Hour, MaximumDuration: 8 * time.Hour,
++	}
++	if err := ValidatePolicy(policy, 8*3600); err != nil {
++		t.Fatalf("expected valid policy: %v", err)
++	}
++	policy.RequiredApprovals = 3
++	if err := ValidatePolicy(policy, 8*3600); err == nil {
++		t.Fatal("expected unsupported approval threshold to fail")
++	}
++	policy.RequiredApprovals = 1
++	policy.MaximumDuration = 9 * time.Hour
++	if err := ValidatePolicy(policy, 8*3600); err == nil {
++		t.Fatal("expected policy above instance duration ceiling to fail")
++	}
++}
++
++type fakeFolderHierarchy []string
++
++func (h fakeFolderHierarchy) Ancestors(context.Context, int64, string) ([]string, error) {
++	return []string(h), nil
++}
++
++func TestStoredPolicyResolverUsesNearestFolderPolicy(t *testing.T) {
++	store := &fakeRepository{policies: map[string]ApprovalPolicy{
++		"3/folder/parent": {OrgID: 3, HomeKind: "folder", HomeUID: "parent", Revision: 2},
++		"3/folder/root":   {OrgID: 3, HomeKind: "folder", HomeUID: "root", Revision: 1},
++	}}
++	resolver := NewStoredPolicyResolver(store, fakeFolderHierarchy{"parent", "root"})
++	policy, err := resolver.ResolvePolicy(context.Background(), 3, "folder", "child")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if policy.HomeUID != "parent" {
++		t.Fatalf("expected nearest parent policy, got %q", policy.HomeUID)
++	}
++}
++
++func TestValidatePolicyRequiresAllowedKindsAndValidDurations(t *testing.T) {
++	policy := ApprovalPolicy{
++		OrgID: 7, HomeKind: "team", Revision: 1, RequiredApprovals: 1,
++		AllowedKinds: []RequestKind{"unknown"}, DefaultDuration: time.Hour, MaximumDuration: time.Hour,
++	}
++	if err := ValidatePolicy(policy, 24*3600); err == nil {
++		t.Fatal("expected unknown kind to fail")
++	}
++	policy.AllowedKinds = []RequestKind{KindTeamMembership}
++	policy.DefaultDuration = 2 * time.Hour
++	if err := ValidatePolicy(policy, 24*3600); err == nil {
++		t.Fatal("expected default greater than maximum to fail")
++	}
++}
++
++func TestValidatePolicyRejectsInlineOnCallCredentials(t *testing.T) {
++	policy := ApprovalPolicy{
++		OrgID: 7, HomeKind: "organization", Revision: 1, RequiredApprovals: 1,
++		AllowedKinds: []RequestKind{KindDashboard}, DefaultDuration: time.Hour, MaximumDuration: time.Hour,
++		OnCallSource: map[string]any{"provider": "custom", "endpoint": "https://oncall.example.test/check", "token": "plain-text-secret"},
++	}
++	if err := ValidatePolicy(policy, 24*3600); err == nil {
++		t.Fatal("expected inline on-call credentials to be rejected")
++	}
++	policy.OnCallSource = map[string]any{"provider": "custom", "endpoint": "https://oncall.example.test/check", "credentialRef": "access-requests/custom-oncall"}
++	if err := ValidatePolicy(policy, 24*3600); err != nil {
++		t.Fatalf("expected a credential reference to be accepted: %v", err)
++	}
++}
+diff --git a/pkg/services/accessrequests/service.go b/pkg/services/accessrequests/service.go
+new file mode 100644
+index 00000000000..9cb4f274baa
+--- /dev/null
++++ b/pkg/services/accessrequests/service.go
+@@ -0,0 +1,570 @@
++package accessrequests
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"slices"
++	"strings"
++	"time"
++)
++
++var (
++	ErrRequestResolved  = errors.New("access request is already resolved")
++	ErrForbidden        = errors.New("caller is not authorized")
++	ErrDisabled         = errors.New("access requests are disabled")
++	ErrInvalidRequest   = errors.New("invalid access request")
++	ErrConcurrentUpdate = errors.New("access request changed concurrently")
++)
++
++type TargetContext struct {
++	Kind                         RequestKind    `json:"kind"`
++	TargetUID                    string         `json:"targetUid"`
++	Summary                      map[string]any `json:"summary"`
++	HomeKind                     string         `json:"homeKind"`
++	HomeUID                      string         `json:"homeUid,omitempty"`
++	AllowedAccess                []string       `json:"allowedAccess"`
++	AllowedDurationsSeconds      []int64        `json:"allowedDurations"`
++	ApproverUserIDs              []int64        `json:"approverUserIds"`
++	NotificationDestination      string         `json:"notificationDestination,omitempty"`
++	PolicyRevision               int64          `json:"policyRevision"`
++	AllowPermanentTeamMembership bool           `json:"allowPermanentTeamMembership"`
++}
++
++type TargetResolver interface {
++	ResolveTarget(context.Context, int64, RequestKind, string, string) (TargetContext, error)
++}
++
++type PolicyResolver interface {
++	ResolvePolicy(context.Context, int64, string, string) (ApprovalPolicy, error)
++}
++
++type ReviewerAuthorizer interface {
++	CanReview(context.Context, int64, int64, ApprovalPolicy) (bool, error)
++}
++
++type PolicyManagerAuthorizer interface {
++	CanManagePolicy(context.Context, int64, int64, string, string) (bool, error)
++	CanManageOrganizationSettings(context.Context, int64, int64) (bool, error)
++}
++
++type GrantApplier interface {
++	ApplyGrant(context.Context, AccessRequest) (map[string]any, error)
++}
++
++type GrantLifecycle interface {
++	SendExpiryReminder(context.Context, AccessGrant) error
++	RevertGrant(context.Context, AccessGrant) error
++}
++
++type OnCallDecision struct {
++	Confirmed bool
++	Provider  string
++	Schedule  string
++	Reference string
++	Health    string
++}
++
++type OnCallResolver interface {
++	Resolve(context.Context, int64, map[string]any) OnCallDecision
++}
++
++type Repository interface {
++	SaveRequest(context.Context, AccessRequest) error
++	GetRequest(context.Context, int64, string) (AccessRequest, error)
++	ListRequests(context.Context, int64, int64, bool) ([]AccessRequest, error)
++	RecordDecision(context.Context, int64, string, Decision, int) (AccessRequest, error)
++	SaveGrant(context.Context, AccessGrant) error
++	GetGrant(context.Context, int64, string) (AccessGrant, error)
++	UpdateGrant(context.Context, AccessGrant) error
++	GetPolicy(context.Context, int64, string, string) (ApprovalPolicy, error)
++	SavePolicy(context.Context, ApprovalPolicy) error
++	GetOrganizationSettings(context.Context, int64) (OrganizationSettings, error)
++	SaveOrganizationSettings(context.Context, OrganizationSettings) error
++	SaveEvent(context.Context, RequestEvent) error
++	SaveOutbox(context.Context, NotificationOutbox) error
++}
++
++type Service struct {
++	store     Repository
++	config    Config
++	targets   TargetResolver
++	policies  PolicyResolver
++	reviewers ReviewerAuthorizer
++	managers  PolicyManagerAuthorizer
++	grants    GrantApplier
++	lifecycle GrantLifecycle
++	onCall    OnCallResolver
++	clock     func() time.Time
++}
++
++func NewService(store Repository, config Config, targets TargetResolver, policies PolicyResolver, reviewers ReviewerAuthorizer, managers PolicyManagerAuthorizer, grants GrantApplier, lifecycle GrantLifecycle, onCall OnCallResolver) (*Service, error) {
++	if err := config.Validate(); err != nil {
++		return nil, err
++	}
++	return &Service{store: store, config: config, targets: targets, policies: policies, reviewers: reviewers, managers: managers, grants: grants, lifecycle: lifecycle, onCall: onCall, clock: func() time.Time { return time.Now().UTC() }}, nil
++}
++
++func (s *Service) GetHomePolicy(ctx context.Context, orgID, userID int64, kind, uid string) (ApprovalPolicy, error) {
++	if s.managers == nil {
++		return ApprovalPolicy{}, errors.New("policy administration is unavailable")
++	}
++	allowed, err := s.managers.CanManagePolicy(ctx, orgID, userID, kind, uid)
++	if err != nil {
++		return ApprovalPolicy{}, err
++	}
++	if !allowed {
++		return ApprovalPolicy{}, ErrForbidden
++	}
++	return s.policies.ResolvePolicy(ctx, orgID, kind, uid)
++}
++
++func (s *Service) PutHomePolicy(ctx context.Context, orgID, userID int64, policy ApprovalPolicy) (ApprovalPolicy, error) {
++	if s.managers == nil {
++		return ApprovalPolicy{}, errors.New("policy administration is unavailable")
++	}
++	allowed, err := s.managers.CanManagePolicy(ctx, orgID, userID, policy.HomeKind, policy.HomeUID)
++	if err != nil {
++		return ApprovalPolicy{}, err
++	}
++	if !allowed {
++		return ApprovalPolicy{}, ErrForbidden
++	}
++	policy.OrgID = orgID
++	if previous, err := s.store.GetPolicy(ctx, orgID, policy.HomeKind, policy.HomeUID); err == nil {
++		policy.Revision = previous.Revision + 1
++	} else if errors.Is(err, ErrNotFound) {
++		policy.Revision = 1
++	} else {
++		return ApprovalPolicy{}, err
++	}
++	if err := ValidatePolicy(policy, int64(s.config.MaximumGrantDuration.Seconds())); err != nil {
++		return ApprovalPolicy{}, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
++	}
++	if err := s.store.SavePolicy(ctx, policy); err != nil {
++		return ApprovalPolicy{}, err
++	}
++	return policy, nil
++}
++
++func (s *Service) TestOnCallSource(ctx context.Context, orgID, userID int64, homeKind, homeUID string) (OnCallDecision, error) {
++	policy, err := s.GetHomePolicy(ctx, orgID, userID, homeKind, homeUID)
++	if err != nil {
++		return OnCallDecision{}, err
++	}
++	if policy.OnCallSource == nil || s.onCall == nil {
++		return OnCallDecision{Provider: "", Health: "unavailable"}, nil
++	}
++	return s.onCall.Resolve(ctx, userID, policy.OnCallSource), nil
++}
++
++func (s *Service) OrganizationSettings(ctx context.Context, orgID, userID int64) (OrganizationSettings, error) {
++	if s.managers == nil {
++		return OrganizationSettings{}, errors.New("organization settings administration is unavailable")
++	}
++	allowed, err := s.managers.CanManageOrganizationSettings(ctx, orgID, userID)
++	if err != nil {
++		return OrganizationSettings{}, err
++	}
++	if !allowed {
++		return OrganizationSettings{}, ErrForbidden
++	}
++	return s.store.GetOrganizationSettings(ctx, orgID)
++}
++
++func (s *Service) PutOrganizationSettings(ctx context.Context, orgID, userID int64, settings OrganizationSettings) (OrganizationSettings, error) {
++	if s.managers == nil {
++		return OrganizationSettings{}, errors.New("organization settings administration is unavailable")
++	}
++	allowed, err := s.managers.CanManageOrganizationSettings(ctx, orgID, userID)
++	if err != nil {
++		return OrganizationSettings{}, err
++	}
++	if !allowed {
++		return OrganizationSettings{}, ErrForbidden
++	}
++	settings.OrgID = orgID
++	settings.RoleElevationEnabled = settings.RoleElevationEnabled && s.config.RoleElevationEnabled
++	if settings.DefaultPolicy != nil {
++		settings.DefaultPolicy.OrgID = orgID
++		settings.DefaultPolicy.HomeKind = "organization"
++		settings.DefaultPolicy.HomeUID = ""
++		settings.DefaultPolicy.Revision = 1
++		if err := ValidatePolicy(*settings.DefaultPolicy, int64(s.config.MaximumGrantDuration.Seconds())); err != nil {
++			return OrganizationSettings{}, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
++		}
++	}
++	if err := s.store.SaveOrganizationSettings(ctx, settings); err != nil {
++		return OrganizationSettings{}, err
++	}
++	return settings, nil
++}
++
++func (s *Service) TargetContext(ctx context.Context, orgID int64, kind RequestKind, targetUID, dashboardUID string) (TargetContext, error) {
++	if !s.config.Enabled {
++		return TargetContext{}, ErrDisabled
++	}
++	settings, err := s.store.GetOrganizationSettings(ctx, orgID)
++	if err != nil {
++		return TargetContext{}, err
++	}
++	if !settings.Enabled {
++		return TargetContext{}, ErrDisabled
++	}
++	resolved, err := s.targets.ResolveTarget(ctx, orgID, kind, targetUID, dashboardUID)
++	if err != nil {
++		return TargetContext{}, err
++	}
++	if resolved.Kind != kind || !validHomeKind(resolved.HomeKind) ||
++		(resolved.HomeKind != "organization" && strings.TrimSpace(resolved.HomeUID) == "") {
++		return TargetContext{}, fmt.Errorf("%w: target resolver returned an invalid canonical target", ErrInvalidRequest)
++	}
++	if kind != KindOrganizationRole && strings.TrimSpace(resolved.TargetUID) == "" {
++		return TargetContext{}, fmt.Errorf("%w: target resolver returned an empty canonical target UID", ErrInvalidRequest)
++	}
++	policy, err := s.policies.ResolvePolicy(ctx, orgID, resolved.HomeKind, resolved.HomeUID)
++	if err != nil {
++		return TargetContext{}, err
++	}
++	resolved.Summary = SanitizeSummary(resolved.Summary)
++	resolved.PolicyRevision = policy.Revision
++	resolved.ApproverUserIDs = append([]int64(nil), policy.ApproverUserIDs...)
++	resolved.AllowPermanentTeamMembership = policy.AllowPermanentTeamMembership
++	if resolved.AllowedAccess == nil {
++		switch kind {
++		case KindTeamMembership:
++			resolved.AllowedAccess = []string{"member"}
++		case KindOrganizationRole:
++			resolved.AllowedAccess = []string{"Editor", "Admin"}
++		default:
++			resolved.AllowedAccess = []string{"view", "edit"}
++		}
++	}
++	if resolved.AllowedDurationsSeconds == nil {
++		maxSeconds := min(int64(policy.MaximumDuration.Seconds()), int64(s.config.MaximumGrantDuration.Seconds()))
++		defaultSeconds := min(int64(policy.DefaultDuration.Seconds()), maxSeconds)
++		resolved.AllowedDurationsSeconds = []int64{defaultSeconds}
++		if maxSeconds != defaultSeconds {
++			resolved.AllowedDurationsSeconds = append(resolved.AllowedDurationsSeconds, maxSeconds)
++		}
++	}
++	return resolved, nil
++}
++
++func (s *Service) CreateRequest(ctx context.Context, orgID, userID int64, input CreateRequestInput) (AccessRequest, error) {
++	if !s.config.Enabled {
++		return AccessRequest{}, ErrDisabled
++	}
++	context, err := s.TargetContext(ctx, orgID, input.Kind, input.TargetUID, input.SourceDashboardUID)
++	if err != nil {
++		return AccessRequest{}, err
++	}
++	policy, err := s.policies.ResolvePolicy(ctx, orgID, context.HomeKind, context.HomeUID)
++	if err != nil {
++		return AccessRequest{}, err
++	}
++	settings, err := s.store.GetOrganizationSettings(ctx, orgID)
++	if err != nil {
++		return AccessRequest{}, err
++	}
++	if err := ValidateRequestInput(input, policy, int64(s.config.MaximumGrantDuration.Seconds()), s.config.RoleElevationEnabled && settings.RoleElevationEnabled); err != nil {
++		return AccessRequest{}, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
++	}
++	if !slices.Contains(context.AllowedAccess, input.RequestedAccess) {
++		return AccessRequest{}, fmt.Errorf("%w: requested access level is not allowed", ErrInvalidRequest)
++	}
++	if input.RequestedDurationSeconds != nil && !slices.Contains(context.AllowedDurationsSeconds, *input.RequestedDurationSeconds) {
++		return AccessRequest{}, fmt.Errorf("%w: requested duration is not an allowed choice", ErrInvalidRequest)
++	}
++	now := s.clock()
++	request := AccessRequest{
++		ID: newID(), OrgID: orgID, RequesterUserID: userID, Kind: context.Kind,
++		TargetUID: context.TargetUID, RequestedAccess: input.RequestedAccess, HomeKind: context.HomeKind,
++		HomeUID: context.HomeUID, Justification: strings.TrimSpace(input.Justification),
++		RequestedDurationSeconds: input.RequestedDurationSeconds, Summary: context.Summary, PolicyRevision: policy.Revision,
++		Status: RequestPending, ExtensionOfGrantID: input.ExtensionOfGrantID, CreatedAt: now, UpdatedAt: now,
++		ApproverUserIDs: append([]int64(nil), policy.ApproverUserIDs...),
++	}
++	if err := s.store.SaveRequest(ctx, request); err != nil {
++		return AccessRequest{}, err
++	}
++	if policy.OnCallSource != nil && s.onCall != nil && s.grants != nil {
++		result := s.onCall.Resolve(ctx, userID, policy.OnCallSource)
++		if !result.Confirmed {
++			eventType := "on_call_unavailable"
++			if result.Health == "healthy" {
++				eventType = "on_call_no_match"
++			}
++			if err := s.store.SaveEvent(ctx, RequestEvent{
++				ID: newID(), RequestID: request.ID, OrgID: orgID, EventType: eventType, CreatedAt: s.clock(),
++				Payload: map[string]any{"provider": result.Provider, "schedule": result.Schedule, "health": result.Health},
++			}); err != nil {
++				return request, fmt.Errorf("record on-call policy health event: %w", err)
++			}
++			return request, nil
++		}
++		decision := Decision{
++			ID: newID(), Outcome: DecisionApprove, Channel: ChannelOnCall,
++			ActorLabel: result.Provider + " / " + result.Schedule, ProviderReference: result.Reference, CreatedAt: s.clock(),
++		}
++		approved, err := s.store.RecordDecision(ctx, orgID, request.ID, decision, 1)
++		if err != nil {
++			return AccessRequest{}, err
++		}
++		return s.applyApprovedGrant(ctx, approved)
++	}
++	return request, nil
++}
++
++func (s *Service) CreateExtensionRequest(ctx context.Context, orgID, userID int64, grantID string, durationSeconds int64, justification string) (AccessRequest, error) {
++	grant, err := s.store.GetGrant(ctx, orgID, grantID)
++	if err != nil {
++		return AccessRequest{}, err
++	}
++	if grant.Status != GrantActive || grant.UserID != userID || (grant.EndsAt != nil && !grant.EndsAt.After(s.clock())) {
++		return AccessRequest{}, errors.New("grant is not active for this requester")
++	}
++	duration := durationSeconds
++	return s.CreateRequest(ctx, orgID, userID, CreateRequestInput{
++		Kind: grant.TargetKind, TargetUID: grant.TargetUID, RequestedAccess: grant.AccessLevel,
++		RequestedDurationSeconds: &duration, Justification: justification, ExtensionOfGrantID: grant.ID,
++	})
++}
++
++func (s *Service) RevokeGrant(ctx context.Context, orgID, userID int64, grantID string) (AccessGrant, error) {
++	grant, err := s.store.GetGrant(ctx, orgID, grantID)
++	if err != nil {
++		return AccessGrant{}, err
++	}
++	if grant.Status != GrantActive {
++		return AccessGrant{}, errors.New("grant is not active")
++	}
++	authorized := grant.UserID == userID
++	if !authorized {
++		request, err := s.store.GetRequest(ctx, orgID, grant.RequestID)
++		if err != nil {
++			return AccessGrant{}, err
++		}
++		policy, err := s.policies.ResolvePolicy(ctx, orgID, request.HomeKind, request.HomeUID)
++		if err != nil {
++			return AccessGrant{}, err
++		}
++		authorized, err = s.reviewers.CanReview(ctx, orgID, userID, policy)
++		if err != nil {
++			return AccessGrant{}, err
++		}
++	}
++	if !authorized {
++		return AccessGrant{}, ErrForbidden
++	}
++	if s.lifecycle == nil {
++		return AccessGrant{}, errors.New("grant reversion is unavailable")
++	}
++	if err := s.lifecycle.RevertGrant(ctx, grant); err != nil {
++		return AccessGrant{}, err
++	}
++	now := s.clock()
++	grant.Status = GrantRevoked
++	grant.RevokedBy = &userID
++	grant.UpdatedAt = now
++	if err := s.store.UpdateGrant(ctx, grant); err != nil {
++		return AccessGrant{}, err
++	}
++	return grant, nil
++}
++
++func (s *Service) GetRequest(ctx context.Context, orgID, userID int64, requestID string, reviewer bool) (AccessRequest, error) {
++	request, err := s.store.GetRequest(ctx, orgID, requestID)
++	if err != nil {
++		return AccessRequest{}, err
++	}
++	if request.RequesterUserID != userID {
++		if !reviewer {
++			return AccessRequest{}, ErrNotFound
++		}
++		policy, err := s.policies.ResolvePolicy(ctx, orgID, request.HomeKind, request.HomeUID)
++		if err != nil {
++			return AccessRequest{}, err
++		}
++		eligible, err := s.reviewers.CanReview(ctx, orgID, userID, policy)
++		if err != nil {
++			return AccessRequest{}, err
++		}
++		if !eligible {
++			return AccessRequest{}, ErrNotFound
++		}
++	}
++	return request, nil
++}
++
++func (s *Service) ReviewableRequest(ctx context.Context, orgID, userID int64, requestID string) (AccessRequest, error) {
++	request, err := s.store.GetRequest(ctx, orgID, requestID)
++	if err != nil {
++		return AccessRequest{}, err
++	}
++	if request.RequesterUserID == userID {
++		return AccessRequest{}, ErrForbidden
++	}
++	policy, err := s.policies.ResolvePolicy(ctx, orgID, request.HomeKind, request.HomeUID)
++	if err != nil {
++		return AccessRequest{}, err
++	}
++	allowed, err := s.reviewers.CanReview(ctx, orgID, userID, policy)
++	if err != nil {
++		return AccessRequest{}, err
++	}
++	if !allowed {
++		return AccessRequest{}, ErrForbidden
++	}
++	return request, nil
++}
++
++func (s *Service) ListRequests(ctx context.Context, orgID, userID int64) ([]AccessRequest, error) {
++	return s.store.ListRequests(ctx, orgID, userID, false)
++}
++
++func (s *Service) ListReviewRequests(ctx context.Context, orgID, userID int64) ([]AccessRequest, error) {
++	requests, err := s.store.ListRequests(ctx, orgID, 0, true)
++	if err != nil {
++		return nil, err
++	}
++	visible := make([]AccessRequest, 0, len(requests))
++	for _, request := range requests {
++		if request.RequesterUserID == userID {
++			continue
++		}
++		policy, err := s.policies.ResolvePolicy(ctx, orgID, request.HomeKind, request.HomeUID)
++		if err != nil {
++			return nil, err
++		}
++		allowed, err := s.reviewers.CanReview(ctx, orgID, userID, policy)
++		if err != nil {
++			return nil, err
++		}
++		if allowed {
++			visible = append(visible, request)
++		}
++	}
++	return visible, nil
++}
++
++func (s *Service) Decide(ctx context.Context, orgID, actorID int64, requestID string, outcome DecisionOutcome, channel DecisionChannel, actorLabel string) (AccessRequest, error) {
++	request, err := s.store.GetRequest(ctx, orgID, requestID)
++	if err != nil {
++		return AccessRequest{}, err
++	}
++	policy, err := s.policies.ResolvePolicy(ctx, orgID, request.HomeKind, request.HomeUID)
++	if err != nil {
++		return AccessRequest{}, err
++	}
++	eligible, err := s.reviewers.CanReview(ctx, orgID, actorID, policy)
++	if err != nil {
++		return AccessRequest{}, err
++	}
++	if !eligible || actorID == request.RequesterUserID {
++		return AccessRequest{}, ErrForbidden
++	}
++	if outcome == DecisionApprove && s.grants == nil {
++		return AccessRequest{}, errors.New("grant application is unavailable")
++	}
++	actor := actorID
++	updated, err := s.store.RecordDecision(ctx, orgID, requestID, Decision{ActorUserID: &actor, Outcome: outcome, Channel: channel, ActorLabel: actorLabel}, policy.RequiredApprovals)
++	if err != nil {
++		return AccessRequest{}, err
++	}
++	if updated.Status == RequestApproved {
++		return s.applyApprovedGrant(ctx, updated)
++	}
++	return updated, nil
++}
++
++func (s *Service) applyApprovedGrant(ctx context.Context, request AccessRequest) (AccessRequest, error) {
++	if request.ExtensionOfGrantID != "" {
++		if request.RequestedDurationSeconds == nil {
++			return request, fmt.Errorf("%w: grant extensions require a finite duration", ErrInvalidRequest)
++		}
++		grant, err := s.store.GetGrant(ctx, request.OrgID, request.ExtensionOfGrantID)
++		if err != nil {
++			return request, err
++		}
++		if grant.Status != GrantActive || grant.UserID != request.RequesterUserID || grant.TargetKind != request.Kind || grant.TargetUID != request.TargetUID {
++			return request, fmt.Errorf("%w: extension grant is no longer active for this request", ErrInvalidRequest)
++		}
++		now := s.clock()
++		end := now.Add(time.Duration(*request.RequestedDurationSeconds) * time.Second)
++		if grant.EndsAt != nil && !end.After(*grant.EndsAt) {
++			return request, fmt.Errorf("%w: extension must extend the current grant", ErrInvalidRequest)
++		}
++		grant.EndsAt = &end
++		grant.UpdatedAt = now
++		if err := s.store.UpdateGrant(ctx, grant); err != nil {
++			return request, fmt.Errorf("extend approved access grant: %w", err)
++		}
++		if err := s.store.SaveEvent(ctx, RequestEvent{
++			ID: newID(), RequestID: request.ID, GrantID: grant.ID, OrgID: request.OrgID,
++			EventType: "grant_extended", CreatedAt: now,
++			Payload: map[string]any{"requestId": request.ID, "grantId": grant.ID, "endsAt": end},
++		}); err != nil {
++			return request, fmt.Errorf("record grant extension: %w", err)
++		}
++		request.Grant = &grant
++		return request, nil
++	}
++	if s.grants == nil {
++		return request, errors.New("grant application is unavailable")
++	}
++	effect, err := s.grants.ApplyGrant(ctx, request)
++	if err != nil {
++		return request, fmt.Errorf("apply approved access grant: %w", err)
++	}
++	now := s.clock()
++	grant := AccessGrant{ID: newID(), RequestID: request.ID, OrgID: request.OrgID, UserID: request.RequesterUserID, TargetKind: request.Kind, TargetUID: request.TargetUID, AccessLevel: request.RequestedAccess, StartsAt: now, Status: GrantActive, AppliedEffect: effect, CreatedAt: now, UpdatedAt: now, Version: 1}
++	if request.RequestedDurationSeconds != nil {
++		end := now.Add(time.Duration(*request.RequestedDurationSeconds) * time.Second)
++		grant.EndsAt = &end
++	}
++	if err := s.store.SaveGrant(ctx, grant); err != nil {
++		return request, fmt.Errorf("save approved access grant: %w", err)
++	}
++	request.Grant = &grant
++	return request, nil
++}
++
++var sensitiveSummaryKeyFragments = []string{
++	"password", "secret", "token", "credential", "secure", "config", "url", "apikey", "authorization",
++	"private", "certificate", "connection", "header", "jsondata", "accesskey", "clientkey",
++}
++
++func SanitizeSummary(input map[string]any) map[string]any {
++	output := make(map[string]any, len(input))
++	for key, value := range input {
++		lower := strings.ToLower(strings.NewReplacer("_", "", "-", "").Replace(key))
++		sensitive := false
++		for _, fragment := range sensitiveSummaryKeyFragments {
++			if strings.Contains(lower, fragment) {
++				sensitive = true
++				break
++			}
++		}
++		if sensitive {
++			continue
++		}
++		output[key] = sanitizeSummaryValue(value)
++	}
++	return output
++}
++
++func sanitizeSummaryValue(value any) any {
++	switch nested := value.(type) {
++	case map[string]any:
++		return SanitizeSummary(nested)
++	case []any:
++		values := make([]any, len(nested))
++		for i, item := range nested {
++			values[i] = sanitizeSummaryValue(item)
++		}
++		return values
++	default:
++		return value
++	}
++}
+diff --git a/pkg/services/accessrequests/service_test.go b/pkg/services/accessrequests/service_test.go
+new file mode 100644
+index 00000000000..3a6cd1cc335
+--- /dev/null
++++ b/pkg/services/accessrequests/service_test.go
+@@ -0,0 +1,494 @@
++package accessrequests
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"testing"
++	"time"
++)
++
++func TestValidateRequestInput(t *testing.T) {
++	maximum := int64(3600)
++	policy := ApprovalPolicy{
++		OrgID: 1, HomeKind: "folder", Revision: 1, RequiredApprovals: 1,
++		AllowedKinds: []RequestKind{KindDashboard}, DefaultDuration: time.Hour, MaximumDuration: time.Hour,
++	}
++	input := CreateRequestInput{Kind: KindDashboard, TargetUID: "dashboard-1", RequestedAccess: "view", RequestedDurationSeconds: &maximum, Justification: "Incident response"}
++	if err := ValidateRequestInput(input, policy, 3600, false); err != nil {
++		t.Fatalf("expected valid request, got %v", err)
++	}
++
++	tooLong := int64(3601)
++	input.RequestedDurationSeconds = &tooLong
++	if err := ValidateRequestInput(input, policy, 3600, false); err == nil {
++		t.Fatal("expected overlong request duration to be rejected")
++	}
++
++	input.Kind = KindOrganizationRole
++	input.TargetUID = ""
++	input.RequestedDurationSeconds = &maximum
++	policy.AllowedKinds = append(policy.AllowedKinds, KindOrganizationRole)
++	if err := ValidateRequestInput(input, policy, 3600, false); err == nil {
++		t.Fatal("expected disabled role elevation to be rejected")
++	}
++}
++
++func TestValidatePermanentTeamMembership(t *testing.T) {
++	policy := ApprovalPolicy{
++		OrgID: 1, HomeKind: "team", Revision: 1, RequiredApprovals: 1,
++		AllowedKinds: []RequestKind{KindTeamMembership}, DefaultDuration: time.Hour, MaximumDuration: 24 * time.Hour,
++		AllowPermanentTeamMembership: true,
++	}
++	input := CreateRequestInput{Kind: KindTeamMembership, TargetUID: "team-1", RequestedAccess: "member", Justification: "Project access"}
++	if err := ValidateRequestInput(input, policy, 24*3600, false); err != nil {
++		t.Fatalf("expected permanent team membership to be allowed, got %v", err)
++	}
++	policy.AllowPermanentTeamMembership = false
++	if err := ValidateRequestInput(input, policy, 24*3600, false); err == nil {
++		t.Fatal("expected permanent team membership to be rejected by policy")
++	}
++}
++
++func TestSanitizeSummaryRemovesSensitiveFieldsRecursively(t *testing.T) {
++	got := SanitizeSummary(map[string]any{
++		"title":          "Production dashboard",
++		"token":          "do-not-return",
++		"datasource-url": "https://user:password@example.test",
++		"dataSource":     map[string]any{"name": "Prometheus", "secureJsonData": "do-not-return"},
++		"links":          []any{map[string]any{"label": "Overview", "nested": []any{map[string]any{"password": "do-not-return"}}}},
++	})
++	if got["title"] != "Production dashboard" {
++		t.Fatalf("expected safe title to remain, got %#v", got["title"])
++	}
++	if _, ok := got["token"]; ok {
++		t.Fatal("token leaked from summary")
++	}
++	dataSource := got["dataSource"].(map[string]any)
++	if _, ok := dataSource["secureJsonData"]; ok {
++		t.Fatal("nested secure value leaked from summary")
++	}
++	links := got["links"].([]any)
++	if _, ok := got["datasource-url"]; ok {
++		t.Fatal("datasource URL leaked from summary")
++	}
++	nested := links[0].(map[string]any)["nested"].([]any)
++	if _, ok := nested[0].(map[string]any)["password"]; ok {
++		t.Fatal("array nested secure value leaked from summary")
++	}
++}
++
++func TestConfigValidateEnforcesDurationCeiling(t *testing.T) {
++	config := Config{Enabled: true, DefaultGrantDuration: 8 * time.Hour, MaximumGrantDuration: 25 * time.Hour}
++	if err := config.Validate(); err == nil {
++		t.Fatal("expected duration above hard ceiling to fail")
++	}
++}
++
++type fakeRepository struct {
++	requests  map[string]AccessRequest
++	grants    []AccessGrant
++	grantRows map[string]AccessGrant
++	policies  map[string]ApprovalPolicy
++	settings  map[int64]OrganizationSettings
++}
++
++func (r *fakeRepository) SaveRequest(_ context.Context, request AccessRequest) error {
++	if r.requests == nil {
++		r.requests = make(map[string]AccessRequest)
++	}
++	r.requests[request.ID] = request
++	return nil
++}
++
++func (r *fakeRepository) GetRequest(_ context.Context, orgID int64, id string) (AccessRequest, error) {
++	request, ok := r.requests[id]
++	if !ok || request.OrgID != orgID {
++		return AccessRequest{}, ErrNotFound
++	}
++	return request, nil
++}
++
++func (r *fakeRepository) ListRequests(_ context.Context, orgID int64, userID int64, reviewer bool) ([]AccessRequest, error) {
++	var result []AccessRequest
++	for _, request := range r.requests {
++		if request.OrgID == orgID && ((reviewer && request.Status == RequestPending) || (!reviewer && request.RequesterUserID == userID)) {
++			result = append(result, request)
++		}
++	}
++	return result, nil
++}
++
++func (r *fakeRepository) RecordDecision(_ context.Context, orgID int64, id string, decision Decision, required int) (AccessRequest, error) {
++	request, err := r.GetRequest(context.Background(), orgID, id)
++	if err != nil {
++		return AccessRequest{}, err
++	}
++	if request.Status != RequestPending {
++		return AccessRequest{}, errors.New("request already resolved")
++	}
++	request.Decisions = append(request.Decisions, decision)
++	approvals := 0
++	for _, item := range request.Decisions {
++		if item.Outcome == DecisionApprove {
++			approvals++
++		}
++		if item.Outcome == DecisionDeny {
++			request.Status = RequestDenied
++		}
++	}
++	if approvals >= required {
++		request.Status = RequestApproved
++	}
++	if request.Status != RequestPending {
++		resolved := decision.CreatedAt
++		request.ResolvedAt = &resolved
++	}
++	r.requests[id] = request
++	return request, nil
++}
++
++func (r *fakeRepository) SaveGrant(_ context.Context, grant AccessGrant) error {
++	r.grants = append(r.grants, grant)
++	if r.grantRows == nil {
++		r.grantRows = make(map[string]AccessGrant)
++	}
++	r.grantRows[grant.ID] = grant
++	return nil
++}
++
++func (r *fakeRepository) GetGrant(_ context.Context, orgID int64, id string) (AccessGrant, error) {
++	grant, ok := r.grantRows[id]
++	if !ok || grant.OrgID != orgID {
++		return AccessGrant{}, ErrNotFound
++	}
++	return grant, nil
++}
++
++func (r *fakeRepository) UpdateGrant(_ context.Context, grant AccessGrant) error {
++	if r.grantRows == nil {
++		r.grantRows = make(map[string]AccessGrant)
++	}
++	r.grantRows[grant.ID] = grant
++	return nil
++}
++
++func (r *fakeRepository) GetPolicy(_ context.Context, orgID int64, kind, uid string) (ApprovalPolicy, error) {
++	policy, ok := r.policies[fmt.Sprintf("%d/%s/%s", orgID, kind, uid)]
++	if !ok {
++		return ApprovalPolicy{}, ErrNotFound
++	}
++	return policy, nil
++}
++
++func (r *fakeRepository) SavePolicy(_ context.Context, policy ApprovalPolicy) error {
++	if r.policies == nil {
++		r.policies = make(map[string]ApprovalPolicy)
++	}
++	r.policies[fmt.Sprintf("%d/%s/%s", policy.OrgID, policy.HomeKind, policy.HomeUID)] = policy
++	return nil
++}
++
++func (r *fakeRepository) GetOrganizationSettings(_ context.Context, orgID int64) (OrganizationSettings, error) {
++	if r.settings == nil {
++		return OrganizationSettings{OrgID: orgID}, nil
++	}
++	return r.settings[orgID], nil
++}
++
++func (r *fakeRepository) SaveOrganizationSettings(_ context.Context, settings OrganizationSettings) error {
++	if r.settings == nil {
++		r.settings = make(map[int64]OrganizationSettings)
++	}
++	r.settings[settings.OrgID] = settings
++	return nil
++}
++
++func (*fakeRepository) SaveEvent(context.Context, RequestEvent) error        { return nil }
++func (*fakeRepository) SaveOutbox(context.Context, NotificationOutbox) error { return nil }
++
++type fakeTargetResolver struct{}
++
++func (fakeTargetResolver) ResolveTarget(_ context.Context, _ int64, kind RequestKind, targetUID, _ string) (TargetContext, error) {
++	return TargetContext{Kind: kind, TargetUID: targetUID, HomeKind: "folder", HomeUID: "home", Summary: map[string]any{"title": "Target", "secret": "redact"}}, nil
++}
++
++type canonicalTargetResolver struct{ TargetContext }
++
++func (r canonicalTargetResolver) ResolveTarget(context.Context, int64, RequestKind, string, string) (TargetContext, error) {
++	return r.TargetContext, nil
++}
++
++type fakePolicyResolver struct{ policy ApprovalPolicy }
++
++func (r fakePolicyResolver) ResolvePolicy(context.Context, int64, string, string) (ApprovalPolicy, error) {
++	return r.policy, nil
++}
++
++type fakeReviewerAuthorizer map[int64]bool
++
++func (a fakeReviewerAuthorizer) CanReview(_ context.Context, _, userID int64, _ ApprovalPolicy) (bool, error) {
++	return a[userID], nil
++}
++
++type fakePolicyManagerAuthorizer struct{}
++
++func (fakePolicyManagerAuthorizer) CanManagePolicy(context.Context, int64, int64, string, string) (bool, error) {
++	return true, nil
++}
++
++func (fakePolicyManagerAuthorizer) CanManageOrganizationSettings(context.Context, int64, int64) (bool, error) {
++	return true, nil
++}
++
++type denyingPolicyManagerAuthorizer struct{}
++
++func (denyingPolicyManagerAuthorizer) CanManagePolicy(context.Context, int64, int64, string, string) (bool, error) {
++	return false, nil
++}
++
++func (denyingPolicyManagerAuthorizer) CanManageOrganizationSettings(context.Context, int64, int64) (bool, error) {
++	return false, nil
++}
++
++type fakeGrantApplier struct{ calls int }
++
++func (a *fakeGrantApplier) ApplyGrant(context.Context, AccessRequest) (map[string]any, error) {
++	a.calls++
++	return map[string]any{"permissionCreated": true}, nil
++}
++
++func (*fakeGrantApplier) SendExpiryReminder(context.Context, AccessGrant) error { return nil }
++func (*fakeGrantApplier) RevertGrant(context.Context, AccessGrant) error        { return nil }
++
++type fakeOnCallResolver struct{ decision OnCallDecision }
++
++func (r fakeOnCallResolver) Resolve(context.Context, int64, map[string]any) OnCallDecision {
++	return r.decision
++}
++
++func TestServiceCreatesSanitizedRequestAndRequiresTwoApprovers(t *testing.T) {
++	maximum := int64(3600)
++	policy := ApprovalPolicy{
++		OrgID: 1, HomeKind: "folder", HomeUID: "home", Revision: 2, RequiredApprovals: 2,
++		AllowedKinds: []RequestKind{KindDashboard}, DefaultDuration: time.Hour, MaximumDuration: time.Hour,
++	}
++	repository := &fakeRepository{settings: map[int64]OrganizationSettings{1: {OrgID: 1, Enabled: true}}}
++	applier := &fakeGrantApplier{}
++	service, err := NewService(repository, Config{Enabled: true, DefaultGrantDuration: time.Hour, MaximumGrantDuration: 8 * time.Hour}, fakeTargetResolver{}, fakePolicyResolver{policy}, fakeReviewerAuthorizer{2: true, 3: true}, fakePolicyManagerAuthorizer{}, applier, applier, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	request, err := service.CreateRequest(context.Background(), 1, 9, CreateRequestInput{
++		Kind: KindDashboard, TargetUID: "dash", RequestedAccess: "view", RequestedDurationSeconds: &maximum, Justification: "Need access",
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, hasSecret := request.Summary["secret"]; hasSecret {
++		t.Fatal("sanitized target summary contains a secret")
++	}
++	first, err := service.Decide(context.Background(), 1, 2, request.ID, DecisionApprove, ChannelGrafana, "reviewer 2")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if first.Status != RequestPending || applier.calls != 0 {
++		t.Fatal("a two-approval request resolved after only one approval")
++	}
++	second, err := service.Decide(context.Background(), 1, 3, request.ID, DecisionApprove, ChannelGrafana, "reviewer 3")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if second.Status != RequestApproved || second.Grant == nil || applier.calls != 1 || len(repository.grants) != 1 {
++		t.Fatal("second approval did not apply exactly one grant")
++	}
++}
++
++func TestServiceSingleApprovalAppliesTimeBoundGrant(t *testing.T) {
++	maximum := int64(3600)
++	policy := ApprovalPolicy{
++		OrgID: 1, HomeKind: "folder", HomeUID: "home", Revision: 1, RequiredApprovals: 1,
++		AllowedKinds: []RequestKind{KindDashboard}, DefaultDuration: time.Hour, MaximumDuration: time.Hour,
++	}
++	repository := &fakeRepository{settings: map[int64]OrganizationSettings{1: {OrgID: 1, Enabled: true}}}
++	applier := &fakeGrantApplier{}
++	service, err := NewService(repository, Config{Enabled: true, DefaultGrantDuration: time.Hour, MaximumGrantDuration: 8 * time.Hour}, fakeTargetResolver{}, fakePolicyResolver{policy}, fakeReviewerAuthorizer{2: true}, fakePolicyManagerAuthorizer{}, applier, applier, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	request, err := service.CreateRequest(context.Background(), 1, 9, CreateRequestInput{
++		Kind: KindDashboard, TargetUID: "dash", RequestedAccess: "view", RequestedDurationSeconds: &maximum, Justification: "Investigate an alert",
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	decided, err := service.Decide(context.Background(), 1, 2, request.ID, DecisionApprove, ChannelGrafana, "reviewer")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if decided.Status != RequestApproved || decided.Grant == nil || decided.Grant.Status != GrantActive || decided.Grant.EndsAt == nil {
++		t.Fatalf("single approval did not apply a time-bound active grant: %#v", decided)
++	}
++	if applier.calls != 1 || decided.Grant.AppliedEffect["permissionCreated"] != true {
++		t.Fatalf("grant application was not recorded exactly once: %#v", decided.Grant)
++	}
++}
++
++func TestServiceTargetContextReturnsSanitizedPolicyChoices(t *testing.T) {
++	policy := ApprovalPolicy{
++		OrgID: 1, HomeKind: "folder", HomeUID: "home", Revision: 4, RequiredApprovals: 1,
++		AllowedKinds: []RequestKind{KindDashboard}, DefaultDuration: time.Hour, MaximumDuration: 2 * time.Hour,
++		ApproverUserIDs: []int64{2},
++	}
++	repository := &fakeRepository{settings: map[int64]OrganizationSettings{1: {OrgID: 1, Enabled: true}}}
++	service, err := NewService(repository, Config{Enabled: true, DefaultGrantDuration: time.Hour, MaximumGrantDuration: 8 * time.Hour}, fakeTargetResolver{}, fakePolicyResolver{policy}, fakeReviewerAuthorizer{}, fakePolicyManagerAuthorizer{}, nil, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	context, err := service.TargetContext(context.Background(), 1, KindDashboard, "dash", "")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if context.HomeUID != "home" || context.PolicyRevision != 4 || len(context.ApproverUserIDs) != 1 {
++		t.Fatalf("target context did not include the resolved home policy: %#v", context)
++	}
++	if _, ok := context.Summary["secret"]; ok {
++		t.Fatal("target context exposed a sensitive summary field")
++	}
++	if len(context.AllowedDurationsSeconds) != 2 || context.AllowedDurationsSeconds[0] != 3600 || context.AllowedDurationsSeconds[1] != 7200 {
++		t.Fatalf("target context returned invalid duration choices: %#v", context.AllowedDurationsSeconds)
++	}
++}
++
++func TestPolicyManagementRequiresHomeAdministrator(t *testing.T) {
++	service, err := NewService(&fakeRepository{}, Config{DefaultGrantDuration: time.Hour, MaximumGrantDuration: 8 * time.Hour}, nil, fakePolicyResolver{}, nil, denyingPolicyManagerAuthorizer{}, nil, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := service.GetHomePolicy(context.Background(), 1, 7, "folder", "folder-1"); !errors.Is(err, ErrForbidden) {
++		t.Fatalf("expected unrelated user to be denied policy access, got %v", err)
++	}
++	if _, err := service.OrganizationSettings(context.Background(), 1, 7); !errors.Is(err, ErrForbidden) {
++		t.Fatalf("expected unrelated user to be denied organization settings, got %v", err)
++	}
++}
++
++func TestOrganizationSettingsCannotEnableRoleElevationWhenInstanceDisabled(t *testing.T) {
++	repository := &fakeRepository{}
++	service, err := NewService(repository, Config{DefaultGrantDuration: time.Hour, MaximumGrantDuration: 8 * time.Hour, RoleElevationEnabled: false}, nil, nil, nil, fakePolicyManagerAuthorizer{}, nil, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	settings, err := service.PutOrganizationSettings(context.Background(), 1, 7, OrganizationSettings{Enabled: true, RoleElevationEnabled: true})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !settings.Enabled || settings.RoleElevationEnabled {
++		t.Fatalf("organization settings exceeded instance role-elevation configuration: %#v", settings)
++	}
++}
++
++func TestServicePersistsCanonicalTargetReturnedByResolver(t *testing.T) {
++	maximum := int64(3600)
++	policy := ApprovalPolicy{
++		OrgID: 1, HomeKind: "folder", HomeUID: "home", Revision: 1, RequiredApprovals: 1,
++		AllowedKinds: []RequestKind{KindDashboard}, DefaultDuration: time.Hour, MaximumDuration: time.Hour,
++	}
++	repository := &fakeRepository{settings: map[int64]OrganizationSettings{1: {OrgID: 1, Enabled: true}}}
++	service, err := NewService(repository, Config{Enabled: true, DefaultGrantDuration: time.Hour, MaximumGrantDuration: 8 * time.Hour}, canonicalTargetResolver{TargetContext{
++		Kind: KindDashboard, TargetUID: "canonical-dashboard-uid", HomeKind: "folder", HomeUID: "home", Summary: map[string]any{"title": "Canonical"},
++	}}, fakePolicyResolver{policy}, fakeReviewerAuthorizer{}, fakePolicyManagerAuthorizer{}, &fakeGrantApplier{}, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	request, err := service.CreateRequest(context.Background(), 1, 9, CreateRequestInput{
++		Kind: KindDashboard, TargetUID: "alias", RequestedAccess: "view", RequestedDurationSeconds: &maximum, Justification: "Need access",
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if request.TargetUID != "canonical-dashboard-uid" {
++		t.Fatalf("request stored the caller supplied target instead of canonical target: %q", request.TargetUID)
++	}
++}
++
++func TestServiceRejectsDurationOutsideTargetChoices(t *testing.T) {
++	policy := ApprovalPolicy{
++		OrgID: 1, HomeKind: "folder", HomeUID: "home", Revision: 1, RequiredApprovals: 1,
++		AllowedKinds: []RequestKind{KindDashboard}, DefaultDuration: time.Hour, MaximumDuration: 2 * time.Hour,
++	}
++	repository := &fakeRepository{settings: map[int64]OrganizationSettings{1: {OrgID: 1, Enabled: true}}}
++	service, err := NewService(repository, Config{Enabled: true, DefaultGrantDuration: time.Hour, MaximumGrantDuration: 8 * time.Hour}, canonicalTargetResolver{TargetContext{
++		Kind: KindDashboard, TargetUID: "dash", HomeKind: "folder", HomeUID: "home", AllowedAccess: []string{"view"}, AllowedDurationsSeconds: []int64{3600},
++	}}, fakePolicyResolver{policy}, fakeReviewerAuthorizer{}, fakePolicyManagerAuthorizer{}, &fakeGrantApplier{}, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	duration := int64(1800)
++	if _, err := service.CreateRequest(context.Background(), 1, 9, CreateRequestInput{
++		Kind: KindDashboard, TargetUID: "dash", RequestedAccess: "view", RequestedDurationSeconds: &duration, Justification: "Need access",
++	}); err == nil {
++		t.Fatal("expected duration outside the target context choices to be rejected")
++	}
++}
++
++func TestApprovedExtensionExtendsExistingGrant(t *testing.T) {
++	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
++	oldEnd := now.Add(30 * time.Minute)
++	grant := AccessGrant{ID: "grant-1", OrgID: 1, RequestID: "original", UserID: 9, TargetKind: KindDashboard, TargetUID: "dash", AccessLevel: "view", EndsAt: &oldEnd, Status: GrantActive}
++	repository := &fakeRepository{grantRows: map[string]AccessGrant{grant.ID: grant}}
++	service := &Service{store: repository, clock: func() time.Time { return now }}
++	duration := int64(3600)
++	request := AccessRequest{ID: "extension-1", OrgID: 1, RequesterUserID: 9, Kind: KindDashboard, TargetUID: "dash", ExtensionOfGrantID: grant.ID, RequestedDurationSeconds: &duration}
++	updated, err := service.applyApprovedGrant(context.Background(), request)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if updated.Grant == nil || updated.Grant.ID != grant.ID || updated.Grant.EndsAt == nil || !updated.Grant.EndsAt.Equal(now.Add(time.Hour)) {
++		t.Fatalf("extension did not update the active grant's end time: %#v", updated.Grant)
++	}
++	if len(repository.grants) != 0 {
++		t.Fatal("extension created a duplicate access grant")
++	}
++}
++
++func TestServiceExcludesRequesterFromDecision(t *testing.T) {
++	policy := ApprovalPolicy{OrgID: 1, HomeKind: "folder", Revision: 1, RequiredApprovals: 1, AllowedKinds: []RequestKind{KindDashboard}, DefaultDuration: time.Hour, MaximumDuration: time.Hour}
++	service, err := NewService(&fakeRepository{requests: map[string]AccessRequest{
++		"request": {ID: "request", OrgID: 1, RequesterUserID: 7, HomeKind: "folder", Status: RequestPending},
++	}}, Config{Enabled: true, DefaultGrantDuration: time.Hour, MaximumGrantDuration: 8 * time.Hour}, fakeTargetResolver{}, fakePolicyResolver{policy}, fakeReviewerAuthorizer{7: true}, fakePolicyManagerAuthorizer{}, nil, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := service.Decide(context.Background(), 1, 7, "request", DecisionApprove, ChannelGrafana, "requester"); err == nil {
++		t.Fatal("requester was allowed to approve their own request")
++	}
++}
++
++func TestConfirmedOnCallResponderIsAutomaticallyApproved(t *testing.T) {
++	maximum := int64(3600)
++	policy := ApprovalPolicy{
++		OrgID: 1, HomeKind: "folder", HomeUID: "home", Revision: 3, RequiredApprovals: 2,
++		AllowedKinds: []RequestKind{KindDashboard}, DefaultDuration: time.Hour, MaximumDuration: time.Hour,
++		OnCallSource: map[string]any{"provider": "grafana_irm", "scheduleId": "primary"},
++	}
++	repository := &fakeRepository{settings: map[int64]OrganizationSettings{1: {OrgID: 1, Enabled: true}}}
++	applier := &fakeGrantApplier{}
++	service, err := NewService(repository, Config{Enabled: true, DefaultGrantDuration: time.Hour, MaximumGrantDuration: 8 * time.Hour}, fakeTargetResolver{}, fakePolicyResolver{policy}, fakeReviewerAuthorizer{}, fakePolicyManagerAuthorizer{}, applier, applier, fakeOnCallResolver{decision: OnCallDecision{Confirmed: true, Provider: "grafana_irm", Schedule: "primary", Reference: "shift-42", Health: "healthy"}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	request, err := service.CreateRequest(context.Background(), 1, 9, CreateRequestInput{
++		Kind: KindDashboard, TargetUID: "dash", RequestedAccess: "view", RequestedDurationSeconds: &maximum, Justification: "Incident response",
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if request.Status != RequestApproved || request.Grant == nil || len(request.Decisions) != 1 {
++		t.Fatalf("confirmed responder did not receive an automatic grant: %#v", request)
++	}
++	decision := request.Decisions[0]
++	if decision.Channel != ChannelOnCall || decision.ActorUserID != nil || decision.ProviderReference != "shift-42" {
++		t.Fatalf("on-call decision did not retain its provider context: %#v", decision)
++	}
++}
+diff --git a/pkg/services/accessrequests/store.go b/pkg/services/accessrequests/store.go
+new file mode 100644
+index 00000000000..5289b66f4b6
+--- /dev/null
++++ b/pkg/services/accessrequests/store.go
+@@ -0,0 +1,461 @@
++package accessrequests
++
++import (
++	"context"
++	"crypto/rand"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"time"
++
++	"github.com/grafana/grafana/pkg/services/sqlstore"
++)
++
++var ErrNotFound = errors.New("access request record not found")
++
++type Store struct {
++	db *sqlstore.SQLStore
++}
++
++func NewStore(db *sqlstore.SQLStore) *Store { return &Store{db: db} }
++
++func (s *Store) SaveRequest(ctx context.Context, request AccessRequest) error {
++	if request.Version == 0 {
++		request.Version = 1
++	}
++	payload, err := json.Marshal(request)
++	if err != nil {
++		return fmt.Errorf("encode access request: %w", err)
++	}
++	return s.db.InTransaction(ctx, func(txCtx context.Context) error {
++		return s.db.WithDbSession(txCtx, func(sess *sqlstore.DBSession) error {
++			if _, err := sess.Exec(`INSERT INTO access_request (id, org_id, requester_user_id, status, payload, version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, request.ID, request.OrgID, request.RequesterUserID, request.Status, string(payload), request.Version, request.CreatedAt, request.UpdatedAt); err != nil {
++				return err
++			}
++			return insertEventAndOutbox(sess, request.OrgID, request.ID, "request_created", nil, request.CreatedAt, request.ApproverUserIDs)
++		})
++	})
++}
++
++func (s *Store) GetRequest(ctx context.Context, orgID int64, id string) (AccessRequest, error) {
++	var request AccessRequest
++	err := s.db.WithDbSession(ctx, func(sess *sqlstore.DBSession) error {
++		var row struct {
++			Payload string `xorm:"payload"`
++			Version int    `xorm:"version"`
++		}
++		found, err := sess.SQL(`SELECT payload, version FROM access_request WHERE org_id = ? AND id = ?`, orgID, id).Get(&row)
++		if err != nil {
++			return err
++		}
++		if !found {
++			return ErrNotFound
++		}
++		if err := json.Unmarshal([]byte(row.Payload), &request); err != nil {
++			return err
++		}
++		request.Version = row.Version
++		return nil
++	})
++	return request, err
++}
++
++func (s *Store) ListRequests(ctx context.Context, orgID int64, userID int64, reviewer bool) ([]AccessRequest, error) {
++	requests := make([]AccessRequest, 0)
++	err := s.db.WithDbSession(ctx, func(sess *sqlstore.DBSession) error {
++		var rows []struct {
++			Payload string `xorm:"payload"`
++		}
++		query := `SELECT payload FROM access_request WHERE org_id = ? AND requester_user_id = ? ORDER BY created_at DESC`
++		args := []any{orgID, userID}
++		if reviewer {
++			query = `SELECT payload FROM access_request WHERE org_id = ? AND status = ? ORDER BY created_at DESC`
++			args = []any{orgID, string(RequestPending)}
++		}
++		if err := sess.SQL(query, args...).Find(&rows); err != nil {
++			return err
++		}
++		for _, row := range rows {
++			var request AccessRequest
++			if err := json.Unmarshal([]byte(row.Payload), &request); err != nil {
++				return err
++			}
++			requests = append(requests, request)
++		}
++		return nil
++	})
++	return requests, err
++}
++
++func (s *Store) SavePolicy(ctx context.Context, policy ApprovalPolicy) error {
++	payload, err := json.Marshal(policy)
++	if err != nil {
++		return fmt.Errorf("encode approval policy: %w", err)
++	}
++	now := time.Now().UTC()
++	return s.db.InTransaction(ctx, func(txCtx context.Context) error {
++		return s.db.WithDbSession(txCtx, func(sess *sqlstore.DBSession) error {
++			if _, err := sess.Exec(`INSERT INTO access_request_policy (org_id, home_kind, home_uid, revision, payload, updated_at) VALUES (?, ?, ?, ?, ?, ?)`, policy.OrgID, policy.HomeKind, policy.HomeUID, policy.Revision, string(payload), now); err != nil {
++				return err
++			}
++			return insertAuditEvent(sess, RequestEvent{ID: newID(), OrgID: policy.OrgID, EventType: "policy_changed", CreatedAt: now, Payload: map[string]any{"homeKind": policy.HomeKind, "homeUid": policy.HomeUID, "revision": policy.Revision}})
++		})
++	})
++}
++
++func (s *Store) GetPolicy(ctx context.Context, orgID int64, homeKind, homeUID string) (ApprovalPolicy, error) {
++	var policy ApprovalPolicy
++	err := s.db.WithDbSession(ctx, func(sess *sqlstore.DBSession) error {
++		var payload string
++		found, err := sess.SQL(`SELECT payload FROM access_request_policy WHERE org_id = ? AND home_kind = ? AND home_uid = ? ORDER BY revision DESC LIMIT 1`, orgID, homeKind, homeUID).Get(&payload)
++		if err != nil {
++			return err
++		}
++		if !found {
++			return ErrNotFound
++		}
++		return json.Unmarshal([]byte(payload), &policy)
++	})
++	return policy, err
++}
++
++func (s *Store) SaveGrant(ctx context.Context, grant AccessGrant) error {
++	if grant.Version == 0 {
++		grant.Version = 1
++	}
++	payload, err := json.Marshal(grant)
++	if err != nil {
++		return fmt.Errorf("encode access grant: %w", err)
++	}
++	return s.db.InTransaction(ctx, func(txCtx context.Context) error {
++		return s.db.WithDbSession(txCtx, func(sess *sqlstore.DBSession) error {
++			if _, err := sess.Exec(`INSERT INTO access_request_grant (id, org_id, request_id, status, ends_at, payload, version) VALUES (?, ?, ?, ?, ?, ?, ?)`, grant.ID, grant.OrgID, grant.RequestID, grant.Status, grant.EndsAt, string(payload), grant.Version); err != nil {
++				return err
++			}
++			return insertAuditEvent(sess, RequestEvent{ID: newID(), RequestID: grant.RequestID, GrantID: grant.ID, OrgID: grant.OrgID, EventType: "grant_created", CreatedAt: grant.CreatedAt, Payload: map[string]any{"requestId": grant.RequestID, "grantId": grant.ID, "status": grant.Status}})
++		})
++	})
++}
++
++func (s *Store) GetGrant(ctx context.Context, orgID int64, id string) (AccessGrant, error) {
++	var grant AccessGrant
++	err := s.db.WithDbSession(ctx, func(sess *sqlstore.DBSession) error {
++		var row struct {
++			Payload string `xorm:"payload"`
++			Version int    `xorm:"version"`
++		}
++		found, err := sess.SQL(`SELECT payload, version FROM access_request_grant WHERE org_id = ? AND id = ?`, orgID, id).Get(&row)
++		if err != nil {
++			return err
++		}
++		if !found {
++			return ErrNotFound
++		}
++		if err := json.Unmarshal([]byte(row.Payload), &grant); err != nil {
++			return err
++		}
++		grant.Version = row.Version
++		return nil
++	})
++	return grant, err
++}
++
++func (s *Store) SaveEvent(ctx context.Context, event RequestEvent) error {
++	return s.db.WithDbSession(ctx, func(sess *sqlstore.DBSession) error {
++		return insertAuditEvent(sess, event)
++	})
++}
++
++func insertAuditEvent(sess *sqlstore.DBSession, event RequestEvent) error {
++	if event.ID == "" {
++		event.ID = newID()
++	}
++	if event.CreatedAt.IsZero() {
++		event.CreatedAt = time.Now().UTC()
++	}
++	payload, err := json.Marshal(event)
++	if err != nil {
++		return fmt.Errorf("encode access request event: %w", err)
++	}
++	_, err = sess.Exec(`INSERT INTO access_request_event (id, org_id, request_id, event_type, created_at, payload) VALUES (?, ?, ?, ?, ?, ?)`, event.ID, event.OrgID, event.RequestID, event.EventType, event.CreatedAt, string(payload))
++	return err
++}
++
++func (s *Store) SaveOutbox(ctx context.Context, item NotificationOutbox) error {
++	payload, err := json.Marshal(item)
++	if err != nil {
++		return fmt.Errorf("encode access request outbox item: %w", err)
++	}
++	return s.db.WithDbSession(ctx, func(sess *sqlstore.DBSession) error {
++		_, err := sess.Exec(`INSERT INTO access_request_outbox (id, org_id, request_id, delivery_status, attempt_count, next_attempt_at, delivered_at, created_at, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, item.ID, item.OrgID, item.RequestID, item.DeliveryStatus, item.AttemptCount, item.NextAttemptAt, item.DeliveredAt, item.CreatedAt, string(payload))
++		return err
++	})
++}
++
++func (s *Store) GetOrganizationSettings(ctx context.Context, orgID int64) (OrganizationSettings, error) {
++	settings := OrganizationSettings{OrgID: orgID}
++	err := s.db.WithDbSession(ctx, func(sess *sqlstore.DBSession) error {
++		var payload string
++		found, err := sess.SQL(`SELECT payload FROM access_request_org_settings WHERE org_id = ?`, orgID).Get(&payload)
++		if err != nil {
++			return err
++		}
++		if !found {
++			return nil
++		}
++		return json.Unmarshal([]byte(payload), &settings)
++	})
++	return settings, err
++}
++
++func (s *Store) SaveOrganizationSettings(ctx context.Context, settings OrganizationSettings) error {
++	payload, err := json.Marshal(settings)
++	if err != nil {
++		return fmt.Errorf("encode organization access request settings: %w", err)
++	}
++	now := time.Now().UTC()
++	return s.db.InTransaction(ctx, func(txCtx context.Context) error {
++		return s.db.WithDbSession(txCtx, func(sess *sqlstore.DBSession) error {
++			var existing int64
++			found, err := sess.SQL(`SELECT org_id FROM access_request_org_settings WHERE org_id = ?`, settings.OrgID).Get(&existing)
++			if err != nil {
++				return err
++			}
++			if found {
++				_, err = sess.Exec(`UPDATE access_request_org_settings SET payload = ?, updated_at = ? WHERE org_id = ?`, string(payload), now, settings.OrgID)
++			} else {
++				_, err = sess.Exec(`INSERT INTO access_request_org_settings (org_id, payload, updated_at) VALUES (?, ?, ?)`, settings.OrgID, string(payload), now)
++			}
++			if err != nil {
++				return err
++			}
++			return insertAuditEvent(sess, RequestEvent{ID: newID(), OrgID: settings.OrgID, EventType: "organization_settings_changed", CreatedAt: now, Payload: map[string]any{"enabled": settings.Enabled, "roleElevationEnabled": settings.RoleElevationEnabled}})
++		})
++	})
++}
++
++func (s *Store) RecordDecision(ctx context.Context, orgID int64, requestID string, decision Decision, requiredApprovals int) (AccessRequest, error) {
++	var updated AccessRequest
++	err := s.db.InTransaction(ctx, func(txCtx context.Context) error {
++		request, err := s.GetRequest(txCtx, orgID, requestID)
++		if err != nil {
++			return err
++		}
++		if request.Status != RequestPending {
++			return ErrRequestResolved
++		}
++		if decision.ActorUserID != nil && *decision.ActorUserID == request.RequesterUserID {
++			return errors.New("requester cannot decide their own request")
++		}
++		if decision.ActorUserID != nil {
++			for _, prior := range request.Decisions {
++				if prior.ActorUserID != nil && *prior.ActorUserID == *decision.ActorUserID {
++					return errors.New("approver has already decided this request")
++				}
++			}
++		}
++		if decision.Outcome != DecisionApprove && decision.Outcome != DecisionDeny {
++			return ErrInvalidRequest
++		}
++		if decision.ID == "" {
++			decision.ID = newID()
++		}
++		decision.RequestID = request.ID
++		if decision.CreatedAt.IsZero() {
++			decision.CreatedAt = time.Now().UTC()
++		}
++		request.Decisions = append(request.Decisions, decision)
++		if decision.Outcome == DecisionDeny {
++			request.Status = RequestDenied
++		} else {
++			approvals := 0
++			for _, item := range request.Decisions {
++				if item.Outcome == DecisionApprove {
++					approvals++
++				}
++			}
++			if approvals >= requiredApprovals {
++				request.Status = RequestApproved
++			}
++		}
++		request.UpdatedAt = decision.CreatedAt
++		if request.Status != RequestPending {
++			resolved := decision.CreatedAt
++			request.ResolvedAt = &resolved
++		}
++		payload, err := json.Marshal(request)
++		if err != nil {
++			return err
++		}
++		return s.db.WithDbSession(txCtx, func(sess *sqlstore.DBSession) error {
++			res, err := sess.Exec(`UPDATE access_request SET status = ?, payload = ?, version = version + 1, updated_at = ? WHERE id = ? AND org_id = ? AND status = ? AND version = ?`, request.Status, string(payload), request.UpdatedAt, request.ID, orgID, RequestPending, request.Version)
++			if err != nil {
++				return err
++			}
++			changed, err := res.RowsAffected()
++			if err != nil {
++				return err
++			}
++			if changed != 1 {
++				return ErrConcurrentUpdate
++			}
++			decisionPayload, err := json.Marshal(decision)
++			if err != nil {
++				return err
++			}
++			_, err = sess.Exec(`INSERT INTO access_request_decision (id, org_id, request_id, outcome, channel, created_at, payload) VALUES (?, ?, ?, ?, ?, ?, ?)`, decision.ID, orgID, request.ID, decision.Outcome, decision.Channel, decision.CreatedAt, string(decisionPayload))
++			if err != nil {
++				return err
++			}
++			return insertEventAndOutbox(sess, orgID, request.ID, "decision_recorded", decision.ActorUserID, decision.CreatedAt, []int64{request.RequesterUserID})
++		})
++	})
++	if err != nil {
++		return AccessRequest{}, err
++	}
++	updated, err = s.GetRequest(ctx, orgID, requestID)
++	return updated, err
++}
++
++func insertEventAndOutbox(sess *sqlstore.DBSession, orgID int64, requestID, eventType string, actorID *int64, now time.Time, recipients []int64) error {
++	event := RequestEvent{
++		ID: newID(), RequestID: requestID, OrgID: orgID, ActorUserID: actorID,
++		EventType: eventType, Payload: map[string]any{"requestId": requestID, "eventType": eventType}, CreatedAt: now,
++	}
++	eventPayload, err := json.Marshal(event)
++	if err != nil {
++		return err
++	}
++	if _, err := sess.Exec(`INSERT INTO access_request_event (id, org_id, request_id, event_type, created_at, payload) VALUES (?, ?, ?, ?, ?, ?)`, event.ID, event.OrgID, event.RequestID, event.EventType, event.CreatedAt, string(eventPayload)); err != nil {
++		return err
++	}
++	channels := []string{"in_app"}
++	if len(recipients) > 0 {
++		channels = append(channels, "email")
++	}
++	if len(recipients) == 0 {
++		recipients = []int64{0}
++	}
++	for _, recipient := range recipients {
++		for _, channel := range channels {
++			var recipientID *int64
++			if recipient > 0 {
++				id := recipient
++				recipientID = &id
++			}
++			item := NotificationOutbox{
++				ID: newID(), RequestID: requestID, OrgID: orgID, Channel: channel, RecipientUserID: recipientID, EventType: eventType,
++				Payload:        map[string]any{"requestId": requestID, "eventType": eventType},
++				DeliveryStatus: DeliveryPending, NextAttemptAt: now, CreatedAt: now,
++			}
++			outboxPayload, err := json.Marshal(item)
++			if err != nil {
++				return err
++			}
++			if _, err := sess.Exec(`INSERT INTO access_request_outbox (id, org_id, request_id, delivery_status, attempt_count, next_attempt_at, delivered_at, created_at, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, item.ID, item.OrgID, item.RequestID, item.DeliveryStatus, item.AttemptCount, item.NextAttemptAt, item.DeliveredAt, item.CreatedAt, string(outboxPayload)); err != nil {
++				return err
++			}
++		}
++	}
++	return nil
++}
++
++func (s *Store) DueOutbox(ctx context.Context, now time.Time, limit int) ([]NotificationOutbox, error) {
++	items := make([]NotificationOutbox, 0)
++	err := s.db.WithDbSession(ctx, func(sess *sqlstore.DBSession) error {
++		var rows []struct {
++			Payload string `xorm:"payload"`
++		}
++		if err := sess.SQL(`SELECT payload FROM access_request_outbox WHERE delivery_status = ? AND next_attempt_at <= ? ORDER BY next_attempt_at LIMIT ?`, DeliveryPending, now, limit).Find(&rows); err != nil {
++			return err
++		}
++		for _, row := range rows {
++			var item NotificationOutbox
++			if err := json.Unmarshal([]byte(row.Payload), &item); err != nil {
++				return err
++			}
++			items = append(items, item)
++		}
++		return nil
++	})
++	return items, err
++}
++
++func (s *Store) UpdateOutbox(ctx context.Context, item NotificationOutbox) error {
++	payload, err := json.Marshal(item)
++	if err != nil {
++		return err
++	}
++	return s.db.WithDbSession(ctx, func(sess *sqlstore.DBSession) error {
++		_, err := sess.Exec(`UPDATE access_request_outbox SET delivery_status = ?, attempt_count = ?, next_attempt_at = ?, delivered_at = ?, payload = ? WHERE id = ? AND org_id = ?`, item.DeliveryStatus, item.AttemptCount, item.NextAttemptAt, item.DeliveredAt, string(payload), item.ID, item.OrgID)
++		return err
++	})
++}
++
++func (s *Store) DueGrants(ctx context.Context, now time.Time, limit int) ([]AccessGrant, error) {
++	grants := make([]AccessGrant, 0)
++	err := s.db.WithDbSession(ctx, func(sess *sqlstore.DBSession) error {
++		var rows []struct {
++			Payload string `xorm:"payload"`
++		}
++		if err := sess.SQL(`SELECT payload FROM access_request_grant WHERE status = ? AND ends_at <= ? ORDER BY ends_at LIMIT ?`, GrantActive, now.Add(15*time.Minute), limit).Find(&rows); err != nil {
++			return err
++		}
++		for _, row := range rows {
++			var grant AccessGrant
++			if err := json.Unmarshal([]byte(row.Payload), &grant); err != nil {
++				return err
++			}
++			grants = append(grants, grant)
++		}
++		return nil
++	})
++	return grants, err
++}
++
++func (s *Store) UpdateGrant(ctx context.Context, grant AccessGrant) error {
++	if grant.Version < 1 {
++		return errors.New("access grant version is required for update")
++	}
++	updated := grant
++	updated.Version++
++	payload, err := json.Marshal(updated)
++	if err != nil {
++		return err
++	}
++	return s.db.InTransaction(ctx, func(txCtx context.Context) error {
++		return s.db.WithDbSession(txCtx, func(sess *sqlstore.DBSession) error {
++			var priorStatus string
++			found, err := sess.SQL(`SELECT status FROM access_request_grant WHERE id = ? AND org_id = ? AND version = ?`, grant.ID, grant.OrgID, grant.Version).Get(&priorStatus)
++			if err != nil {
++				return err
++			}
++			if !found {
++				return ErrConcurrentUpdate
++			}
++			result, err := sess.Exec(`UPDATE access_request_grant SET status = ?, ends_at = ?, payload = ?, version = ? WHERE id = ? AND org_id = ? AND version = ?`, updated.Status, updated.EndsAt, string(payload), updated.Version, updated.ID, updated.OrgID, grant.Version)
++			if err != nil {
++				return err
++			}
++			changed, err := result.RowsAffected()
++			if err != nil {
++				return err
++			}
++			if changed != 1 {
++				return ErrConcurrentUpdate
++			}
++			if priorStatus != string(updated.Status) {
++				return insertAuditEvent(sess, RequestEvent{ID: newID(), RequestID: updated.RequestID, GrantID: updated.ID, OrgID: updated.OrgID, EventType: "grant_status_changed", CreatedAt: updated.UpdatedAt, Payload: map[string]any{"grantId": updated.ID, "from": priorStatus, "to": updated.Status}})
++			}
++			return nil
++		})
++	})
++}
++
++func newID() string {
++	var b [16]byte
++	if _, err := rand.Read(b[:]); err != nil {
++		panic("crypto/rand unavailable")
++	}
++	return fmt.Sprintf("%x", b)
++}
+diff --git a/pkg/services/accessrequests/worker.go b/pkg/services/accessrequests/worker.go
+new file mode 100644
+index 00000000000..414b86af822
+--- /dev/null
++++ b/pkg/services/accessrequests/worker.go
+@@ -0,0 +1,136 @@
++package accessrequests
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"time"
++
++	"github.com/grafana/grafana/pkg/infra/log"
++	"github.com/grafana/grafana/pkg/infra/serverlock"
++)
++
++const workerBatchSize = 100
++
++type WorkerStore interface {
++	DueOutbox(context.Context, time.Time, int) ([]NotificationOutbox, error)
++	UpdateOutbox(context.Context, NotificationOutbox) error
++	DueGrants(context.Context, time.Time, int) ([]AccessGrant, error)
++	UpdateGrant(context.Context, AccessGrant) error
++}
++
++type NotificationSender interface {
++	SendAccessRequestNotification(context.Context, NotificationOutbox) error
++}
++
++type Worker struct {
++	store    WorkerStore
++	sender   NotificationSender
++	grants   GrantLifecycle
++	lock     *serverlock.ServerLockService
++	logger   log.Logger
++	interval time.Duration
++}
++
++func NewWorker(store WorkerStore, sender NotificationSender, grants GrantLifecycle, lock *serverlock.ServerLockService) *Worker {
++	return &Worker{store: store, sender: sender, grants: grants, lock: lock, logger: log.New("accessrequests.worker"), interval: 30 * time.Second}
++}
++
++func (w *Worker) Run(ctx context.Context) error {
++	ticker := time.NewTicker(w.interval)
++	defer ticker.Stop()
++	for {
++		select {
++		case <-ticker.C:
++			if err := w.lock.LockAndExecute(ctx, "access-request-lifecycle", time.Minute, func(lockCtx context.Context) {
++				if err := w.ProcessOnce(lockCtx, time.Now().UTC()); err != nil {
++					w.logger.Error("Failed to process access request lifecycle batch", "error", err)
++				}
++			}); err != nil {
++				w.logger.Error("Failed to acquire access request lifecycle lock", "error", err)
++			}
++		case <-ctx.Done():
++			return ctx.Err()
++		}
++	}
++}
++
++func (w *Worker) ProcessOnce(ctx context.Context, now time.Time) error {
++	var failures []error
++	if err := w.processOutbox(ctx, now); err != nil {
++		failures = append(failures, err)
++	}
++	if err := w.processGrants(ctx, now); err != nil {
++		failures = append(failures, err)
++	}
++	return errors.Join(failures...)
++}
++
++func (w *Worker) processOutbox(ctx context.Context, now time.Time) error {
++	items, err := w.store.DueOutbox(ctx, now, workerBatchSize)
++	if err != nil {
++		return fmt.Errorf("load due notification outbox: %w", err)
++	}
++	var failures []error
++	for _, item := range items {
++		if err := w.sender.SendAccessRequestNotification(ctx, item); err != nil {
++			item.AttemptCount++
++			if item.AttemptCount >= 10 {
++				item.DeliveryStatus = DeliveryFailed
++			} else {
++				item.DeliveryStatus = DeliveryPending
++				item.NextAttemptAt = now.Add(time.Duration(1<<min(item.AttemptCount, 10)) * time.Second)
++			}
++			if updateErr := w.store.UpdateOutbox(ctx, item); updateErr != nil {
++				failures = append(failures, updateErr)
++			}
++			continue
++		}
++		item.DeliveryStatus = DeliveryDelivered
++		item.DeliveredAt = &now
++		if err := w.store.UpdateOutbox(ctx, item); err != nil {
++			failures = append(failures, err)
++		}
++	}
++	return errors.Join(failures...)
++}
++
++func (w *Worker) processGrants(ctx context.Context, now time.Time) error {
++	grants, err := w.store.DueGrants(ctx, now, workerBatchSize)
++	if err != nil {
++		return fmt.Errorf("load due access grants: %w", err)
++	}
++	var failures []error
++	for _, grant := range grants {
++		if grant.Status != GrantActive {
++			continue
++		}
++		if grant.EndsAt == nil {
++			continue
++		}
++		if !grant.EndsAt.After(now) {
++			if err := w.grants.RevertGrant(ctx, grant); err != nil {
++				failures = append(failures, err)
++				continue
++			}
++			grant.Status = GrantExpired
++			grant.UpdatedAt = now
++			if err := w.store.UpdateGrant(ctx, grant); err != nil {
++				failures = append(failures, err)
++			}
++			continue
++		}
++		if grant.LastReminderAt == nil && !grant.EndsAt.Add(-15*time.Minute).After(now) {
++			if err := w.grants.SendExpiryReminder(ctx, grant); err != nil {
++				failures = append(failures, err)
++				continue
++			}
++			grant.LastReminderAt = &now
++			grant.UpdatedAt = now
++			if err := w.store.UpdateGrant(ctx, grant); err != nil {
++				failures = append(failures, err)
++			}
++		}
++	}
++	return errors.Join(failures...)
++}
+diff --git a/pkg/services/accessrequests/worker_test.go b/pkg/services/accessrequests/worker_test.go
+new file mode 100644
+index 00000000000..73aaefed19f
+--- /dev/null
++++ b/pkg/services/accessrequests/worker_test.go
+@@ -0,0 +1,99 @@
++package accessrequests
++
++import (
++	"context"
++	"errors"
++	"testing"
++	"time"
++)
++
++type fakeWorkerStore struct {
++	outbox []NotificationOutbox
++	grants []AccessGrant
++}
++
++func (s *fakeWorkerStore) DueOutbox(context.Context, time.Time, int) ([]NotificationOutbox, error) {
++	return append([]NotificationOutbox(nil), s.outbox...), nil
++}
++func (s *fakeWorkerStore) UpdateOutbox(_ context.Context, item NotificationOutbox) error {
++	for i := range s.outbox {
++		if s.outbox[i].ID == item.ID {
++			s.outbox[i] = item
++		}
++	}
++	return nil
++}
++func (s *fakeWorkerStore) DueGrants(context.Context, time.Time, int) ([]AccessGrant, error) {
++	return append([]AccessGrant(nil), s.grants...), nil
++}
++func (s *fakeWorkerStore) UpdateGrant(_ context.Context, grant AccessGrant) error {
++	for i := range s.grants {
++		if s.grants[i].ID == grant.ID {
++			s.grants[i] = grant
++		}
++	}
++	return nil
++}
++
++type fakeNotificationSender struct{ err error }
++
++func (s fakeNotificationSender) SendAccessRequestNotification(context.Context, NotificationOutbox) error {
++	return s.err
++}
++
++type fakeLifecycle struct {
++	reminders  int
++	reversions int
++}
++
++func (s *fakeLifecycle) SendExpiryReminder(context.Context, AccessGrant) error {
++	s.reminders++
++	return nil
++}
++func (s *fakeLifecycle) RevertGrant(context.Context, AccessGrant) error { s.reversions++; return nil }
++
++func TestWorkerRetriesOutboxAndRemindsBeforeExpiry(t *testing.T) {
++	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
++	end := now.Add(10 * time.Minute)
++	store := &fakeWorkerStore{
++		outbox: []NotificationOutbox{{ID: "notice", OrgID: 1, DeliveryStatus: DeliveryPending, NextAttemptAt: now, CreatedAt: now}},
++		grants: []AccessGrant{{ID: "grant", OrgID: 1, Status: GrantActive, EndsAt: &end}},
++	}
++	lifecycle := &fakeLifecycle{}
++	worker := &Worker{store: store, sender: fakeNotificationSender{err: errors.New("mail unavailable")}, grants: lifecycle}
++	if err := worker.ProcessOnce(context.Background(), now); err != nil {
++		t.Fatal(err)
++	}
++	if store.outbox[0].AttemptCount != 1 || !store.outbox[0].NextAttemptAt.After(now) {
++		t.Fatal("failed notification did not get a retry schedule")
++	}
++	if lifecycle.reminders != 1 || store.grants[0].LastReminderAt == nil {
++		t.Fatal("grant expiry reminder was not recorded")
++	}
++	if err := worker.ProcessOnce(context.Background(), now); err != nil {
++		t.Fatal(err)
++	}
++	if lifecycle.reminders != 1 {
++		t.Fatal("expiry reminder was sent more than once")
++	}
++}
++
++func TestWorkerRevertsExpiredGrantIdempotently(t *testing.T) {
++	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
++	end := now.Add(-time.Second)
++	store := &fakeWorkerStore{grants: []AccessGrant{{ID: "grant", OrgID: 1, Status: GrantActive, EndsAt: &end}}}
++	lifecycle := &fakeLifecycle{}
++	worker := &Worker{store: store, sender: fakeNotificationSender{}, grants: lifecycle}
++	if err := worker.ProcessOnce(context.Background(), now); err != nil {
++		t.Fatal(err)
++	}
++	if store.grants[0].Status != GrantExpired || lifecycle.reversions != 1 {
++		t.Fatal("expired grant was not reverted and marked expired")
++	}
++	if err := worker.ProcessOnce(context.Background(), now); err != nil {
++		t.Fatal(err)
++	}
++	if lifecycle.reversions != 1 {
++		t.Fatal("expired grant was reverted again")
++	}
++}
+diff --git a/pkg/services/sqlstore/migrations/access_requests_mig.go b/pkg/services/sqlstore/migrations/access_requests_mig.go
+new file mode 100644
+index 00000000000..ff43a314c02
+--- /dev/null
++++ b/pkg/services/sqlstore/migrations/access_requests_mig.go
+@@ -0,0 +1,105 @@
++package migrations
++
++import . "github.com/grafana/grafana/pkg/services/sqlstore/migrator"
++
++func addAccessRequestMigrations(mg *Migrator) {
++	request := Table{
++		Name: "access_request",
++		Columns: []*Column{
++			{Name: "id", Type: DB_NVarchar, Length: 40, IsPrimaryKey: true},
++			{Name: "org_id", Type: DB_BigInt, Nullable: false},
++			{Name: "requester_user_id", Type: DB_BigInt, Nullable: false},
++			{Name: "status", Type: DB_Varchar, Length: 20, Nullable: false},
++			{Name: "payload", Type: DB_LongText, Nullable: false},
++			{Name: "version", Type: DB_Int, Nullable: false, Default: "1"},
++			{Name: "created_at", Type: DB_DateTime, Nullable: false},
++			{Name: "updated_at", Type: DB_DateTime, Nullable: false},
++		},
++		Indices: []*Index{
++			{Cols: []string{"org_id", "requester_user_id", "created_at"}, Type: IndexType},
++			{Cols: []string{"org_id", "status", "created_at"}, Type: IndexType},
++		},
++	}
++	policy := Table{
++		Name: "access_request_policy",
++		Columns: []*Column{
++			{Name: "id", Type: DB_BigInt, IsPrimaryKey: true, IsAutoIncrement: true},
++			{Name: "org_id", Type: DB_BigInt, Nullable: false},
++			{Name: "home_kind", Type: DB_Varchar, Length: 32, Nullable: false},
++			{Name: "home_uid", Type: DB_NVarchar, Length: 190, Nullable: false, Default: ""},
++			{Name: "revision", Type: DB_BigInt, Nullable: false},
++			{Name: "payload", Type: DB_LongText, Nullable: false},
++			{Name: "updated_at", Type: DB_DateTime, Nullable: true},
++		},
++		Indices: []*Index{{Cols: []string{"org_id", "home_kind", "home_uid", "revision"}, Type: UniqueIndex}},
++	}
++	decision := Table{
++		Name: "access_request_decision",
++		Columns: []*Column{
++			{Name: "id", Type: DB_NVarchar, Length: 40, IsPrimaryKey: true},
++			{Name: "org_id", Type: DB_BigInt, Nullable: false},
++			{Name: "request_id", Type: DB_NVarchar, Length: 40, Nullable: false},
++			{Name: "outcome", Type: DB_Varchar, Length: 16, Nullable: false},
++			{Name: "channel", Type: DB_Varchar, Length: 16, Nullable: false},
++			{Name: "created_at", Type: DB_DateTime, Nullable: false},
++			{Name: "payload", Type: DB_LongText, Nullable: false},
++		},
++		Indices: []*Index{{Cols: []string{"org_id", "request_id", "created_at"}, Type: IndexType}},
++	}
++	grant := Table{
++		Name: "access_request_grant",
++		Columns: []*Column{
++			{Name: "id", Type: DB_NVarchar, Length: 40, IsPrimaryKey: true},
++			{Name: "org_id", Type: DB_BigInt, Nullable: false},
++			{Name: "request_id", Type: DB_NVarchar, Length: 40, Nullable: false},
++			{Name: "status", Type: DB_Varchar, Length: 16, Nullable: false},
++			{Name: "ends_at", Type: DB_DateTime, Nullable: true},
++			{Name: "payload", Type: DB_LongText, Nullable: false},
++			{Name: "version", Type: DB_Int, Nullable: false, Default: "1"},
++		},
++		Indices: []*Index{
++			{Cols: []string{"org_id", "status", "ends_at"}, Type: IndexType},
++			{Cols: []string{"org_id", "request_id"}, Type: IndexType},
++		},
++	}
++	event := Table{
++		Name: "access_request_event",
++		Columns: []*Column{
++			{Name: "id", Type: DB_NVarchar, Length: 40, IsPrimaryKey: true},
++			{Name: "org_id", Type: DB_BigInt, Nullable: false},
++			{Name: "request_id", Type: DB_NVarchar, Length: 40, Nullable: true},
++			{Name: "event_type", Type: DB_Varchar, Length: 40, Nullable: false},
++			{Name: "created_at", Type: DB_DateTime, Nullable: false},
++			{Name: "payload", Type: DB_LongText, Nullable: false},
++		},
++		Indices: []*Index{{Cols: []string{"org_id", "request_id", "created_at"}, Type: IndexType}},
++	}
++	outbox := Table{
++		Name: "access_request_outbox",
++		Columns: []*Column{
++			{Name: "id", Type: DB_NVarchar, Length: 40, IsPrimaryKey: true},
++			{Name: "org_id", Type: DB_BigInt, Nullable: false},
++			{Name: "request_id", Type: DB_NVarchar, Length: 40, Nullable: true},
++			{Name: "delivery_status", Type: DB_Varchar, Length: 16, Nullable: false},
++			{Name: "attempt_count", Type: DB_Int, Nullable: false, Default: "0"},
++			{Name: "next_attempt_at", Type: DB_DateTime, Nullable: false},
++			{Name: "delivered_at", Type: DB_DateTime, Nullable: true},
++			{Name: "created_at", Type: DB_DateTime, Nullable: false},
++			{Name: "payload", Type: DB_LongText, Nullable: false},
++		},
++		Indices: []*Index{{Cols: []string{"delivery_status", "next_attempt_at"}, Type: IndexType}},
++	}
++	orgSettings := Table{
++		Name: "access_request_org_settings",
++		Columns: []*Column{
++			{Name: "org_id", Type: DB_BigInt, IsPrimaryKey: true},
++			{Name: "payload", Type: DB_LongText, Nullable: false},
++			{Name: "updated_at", Type: DB_DateTime, Nullable: false},
++		},
++	}
++
++	for _, table := range []Table{request, policy, decision, grant, event, outbox, orgSettings} {
++		mg.AddMigration("create "+table.Name+" table", NewAddTableMigration(table))
++		addTableIndicesMigrations(mg, "access-requests-v1", table)
++	}
++}
+diff --git a/pkg/services/sqlstore/migrations/migrations.go b/pkg/services/sqlstore/migrations/migrations.go
+index 8b7de41c8c1..480ce510f29 100644
+--- a/pkg/services/sqlstore/migrations/migrations.go
++++ b/pkg/services/sqlstore/migrations/migrations.go
+@@ -195,4 +195,6 @@ func (oss *OSSMigrations) AddMigration(mg *Migrator) {
+ 	ualert.ExpandAlertRuleMissingSeriesEvalsToResolve(mg)
+ 
+ 	accesscontrol.AddReceiverUIDPermissionsMigration(mg)
++
++	addAccessRequestMigrations(mg)
+ }
+diff --git a/pkg/services/sqlstore/migrations/testdata/migration_ids.txt b/pkg/services/sqlstore/migrations/testdata/migration_ids.txt
+index b463e7206ed..a2ba0eddcf3 100644
+--- a/pkg/services/sqlstore/migrations/testdata/migration_ids.txt
++++ b/pkg/services/sqlstore/migrations/testdata/migration_ids.txt
+@@ -744,3 +744,18 @@
+ "alter alert_rule missing_series_evals_to_resolve column to bigint"
+ "alter alert_rule_version missing_series_evals_to_resolve column to bigint"
+ "copy receiver permissions to the uids of receivers"
++"create access_request table"
++"create index IDX_access_request_org_id_requester_user_id_created_at - access-requests-v1"
++"create index IDX_access_request_org_id_status_created_at - access-requests-v1"
++"create access_request_policy table"
++"create index UQE_access_request_policy_org_id_home_kind_home_uid_revision - access-requests-v1"
++"create access_request_decision table"
++"create index IDX_access_request_decision_org_id_request_id_created_at - access-requests-v1"
++"create access_request_grant table"
++"create index IDX_access_request_grant_org_id_status_ends_at - access-requests-v1"
++"create index IDX_access_request_grant_org_id_request_id - access-requests-v1"
++"create access_request_event table"
++"create index IDX_access_request_event_org_id_request_id_created_at - access-requests-v1"
++"create access_request_outbox table"
++"create index IDX_access_request_outbox_delivery_status_next_attempt_at - access-requests-v1"
++"create access_request_org_settings table"
+diff --git a/public/app/features/access-requests/api/accessRequestsApi.ts b/public/app/features/access-requests/api/accessRequestsApi.ts
+new file mode 100644
+index 00000000000..56a663a2d17
+--- /dev/null
++++ b/public/app/features/access-requests/api/accessRequestsApi.ts
+@@ -0,0 +1,138 @@
++import { useEffect, useState } from 'react';
++
++import { getBackendSrv } from '@grafana/runtime';
++
++import type { AccessRequest, ApprovalPolicy, CreateRequestInput, OrganizationSettings, TargetContext } from '../types';
++
++const BASE_URL = '/api/access-requests';
++
++export async function getTargetContext(kind: string, targetUid: string, sourceDashboardUid?: string) {
++  const query = new URLSearchParams({ kind, targetUid });
++  if (sourceDashboardUid) {
++    query.set('sourceDashboardUid', sourceDashboardUid);
++  }
++  return getBackendSrv().get<TargetContext>(`${BASE_URL}/target-context?${query.toString()}`);
++}
++
++export async function createAccessRequest(input: CreateRequestInput) {
++  return getBackendSrv().post<AccessRequest>(`${BASE_URL}/requests`, input);
++}
++
++export async function getAccessRequests() {
++  const result = await getBackendSrv().get<{ items: AccessRequest[] }>(`${BASE_URL}/requests`);
++  return result.items;
++}
++
++export async function getReviewRequests() {
++  const result = await getBackendSrv().get<{ items: AccessRequest[] }>(`${BASE_URL}/requests?view=review`);
++  return result.items;
++}
++
++export async function getAccessRequest(requestId: string) {
++  return getBackendSrv().get<AccessRequest>(`${BASE_URL}/requests/${encodeURIComponent(requestId)}`);
++}
++
++export async function decideAccessRequest(requestId: string, outcome: 'approve' | 'deny') {
++  return getBackendSrv().post<AccessRequest>(`${BASE_URL}/requests/${encodeURIComponent(requestId)}/decisions`, { outcome });
++}
++
++export async function requestGrantExtension(grantId: string, requestedDurationSeconds: number, justification: string) {
++  return getBackendSrv().post<AccessRequest>(`${BASE_URL}/grants/${encodeURIComponent(grantId)}/extensions`, {
++    requestedDurationSeconds,
++    justification,
++  });
++}
++
++export async function revokeGrant(grantId: string) {
++  return getBackendSrv().post(`${BASE_URL}/grants/${encodeURIComponent(grantId)}/revoke`, {});
++}
++
++export async function testPolicyOnCallSource(homeKind: string, homeUid: string) {
++  const query = new URLSearchParams({ homeUid });
++  return getBackendSrv().post<{ status: 'healthy' | 'unavailable' | 'invalid'; message: string }>(
++    `${BASE_URL}/policies/${encodeURIComponent(homeKind)}/on-call-test?${query}`,
++    {}
++  );
++}
++
++export async function getApprovalPolicy(homeKind: string, homeUid: string) {
++  const query = new URLSearchParams({ homeUid });
++  const result = await getBackendSrv().get<{ policy: ApprovalPolicy }>(
++    `${BASE_URL}/policies/${encodeURIComponent(homeKind)}?${query}`
++  );
++  return result.policy;
++}
++
++export async function putApprovalPolicy(homeKind: string, homeUid: string, policy: ApprovalPolicy) {
++  const query = new URLSearchParams({ homeUid });
++  const result = await getBackendSrv().put<{ policy: ApprovalPolicy }>(
++    `${BASE_URL}/policies/${encodeURIComponent(homeKind)}?${query}`,
++    policy
++  );
++  return result.policy;
++}
++
++export async function getOrganizationSettings() {
++  return getBackendSrv().get<OrganizationSettings>(`${BASE_URL}/settings/organization`);
++}
++
++export async function putOrganizationSettings(settings: OrganizationSettings) {
++  return getBackendSrv().put<OrganizationSettings>(`${BASE_URL}/settings/organization`, settings);
++}
++
++function useLoad<T>(key: string, load: () => Promise<T>) {
++  const [result, setResult] = useState<{ key: string; data?: T; loading: boolean; error: boolean }>({
++    key,
++    loading: true,
++    error: false,
++  });
++  const current = result.key === key ? result : { key, loading: true, error: false };
++  async function refresh() {
++    setResult({ key, loading: true, error: false });
++    try {
++      setResult({ key, data: await load(), loading: false, error: false });
++    } catch {
++      setResult({ key, loading: false, error: true });
++    }
++  }
++  useEffect(() => {
++    let active = true;
++    void Promise.resolve().then(load).then((result) => {
++      if (active) {
++        setResult({ key, data: result, loading: false, error: false });
++      }
++    }).catch(() => {
++      if (active) {
++        setResult({ key, loading: false, error: true });
++      }
++    });
++    return () => { active = false; };
++    // `key` controls when to reload; callers provide a stable key for each request identity.
++    // eslint-disable-next-line react-hooks/exhaustive-deps
++  }, [key]);
++  return { data: current.data, loading: current.loading, error: current.error, refresh };
++}
++
++export function useTargetContext(kind: string, targetUid: string, sourceDashboardUid?: string) {
++  return useLoad(`target:${kind}:${targetUid}:${sourceDashboardUid ?? ''}`, () => getTargetContext(kind, targetUid, sourceDashboardUid));
++}
++
++export function useAccessRequests() {
++  return useLoad('requests', getAccessRequests);
++}
++
++export function useReviewRequests() {
++  return useLoad('review-requests', getReviewRequests);
++}
++
++export function useAccessRequest(requestId: string) {
++  return useLoad(`request:${requestId}`, () => getAccessRequest(requestId));
++}
++
++export function useApprovalPolicy(homeKind: string, homeUid: string) {
++  return useLoad(`policy:${homeKind}:${homeUid}`, () => getApprovalPolicy(homeKind, homeUid));
++}
++
++export function useOrganizationSettings() {
++  return useLoad('organization-settings', getOrganizationSettings);
++}
+diff --git a/public/app/features/access-requests/components/DecisionHistory.tsx b/public/app/features/access-requests/components/DecisionHistory.tsx
+new file mode 100644
+index 00000000000..1e3b10e2d7c
+--- /dev/null
++++ b/public/app/features/access-requests/components/DecisionHistory.tsx
+@@ -0,0 +1,18 @@
++import { t } from '@grafana/i18n';
++
++import type { AccessRequest } from '../types';
++
++export function DecisionHistory({ request }: { request: AccessRequest }) {
++  return (
++    <section aria-label={t('access-requests.decision-history.label', 'Decision history')}>
++      <h3>{t('access-requests.decision-history.title', 'Decision history')}</h3>
++      {'decisions' in request && Array.isArray(request.decisions) ? (
++        <ol>
++          {request.decisions.map((decision: { id: string; actorLabel?: string; outcome: string; channel: string; createdAt: string }) => (
++            <li key={decision.id}>{t('access-requests.decision-history.item', '{{actor}} {{outcome}} via {{channel}} at {{createdAt}}', { actor: decision.actorLabel ?? t('access-requests.decision-history.approver', 'Approver'), outcome: decision.outcome, channel: decision.channel, createdAt: decision.createdAt })}</li>
++          ))}
++        </ol>
++      ) : <p>{t('access-requests.decision-history.empty', 'No decisions recorded.')}</p>}
++    </section>
++  );
++}
+diff --git a/public/app/features/access-requests/components/GrantControls.test.tsx b/public/app/features/access-requests/components/GrantControls.test.tsx
+new file mode 100644
+index 00000000000..b80feb40a3a
+--- /dev/null
++++ b/public/app/features/access-requests/components/GrantControls.test.tsx
+@@ -0,0 +1,27 @@
++import { fireEvent, render, screen, waitFor } from '@testing-library/react';
++
++import { requestGrantExtension, revokeGrant } from '../api/accessRequestsApi';
++
++import { GrantControls } from './GrantControls';
++
++jest.mock('../api/accessRequestsApi', () => ({
++  requestGrantExtension: jest.fn(),
++  revokeGrant: jest.fn(),
++}));
++
++describe('Grant controls', () => {
++  beforeEach(() => jest.clearAllMocks());
++
++  it('submits an extension request and exposes revocation only when authorized', async () => {
++    jest.mocked(requestGrantExtension).mockResolvedValue({} as never);
++    jest.mocked(revokeGrant).mockResolvedValue({} as never);
++    const { rerender } = render(<GrantControls grantId="grant-1" canRevoke={false} />);
++    expect(screen.queryByRole('button', { name: 'Revoke grant' })).not.toBeInTheDocument();
++    fireEvent.click(screen.getByRole('button', { name: 'Request extension' }));
++    await waitFor(() => expect(requestGrantExtension).toHaveBeenCalledWith('grant-1', 3600, 'Requesting continued access'));
++
++    rerender(<GrantControls grantId="grant-1" canRevoke />);
++    fireEvent.click(screen.getByRole('button', { name: 'Revoke grant' }));
++    await waitFor(() => expect(revokeGrant).toHaveBeenCalledWith('grant-1'));
++  });
++});
+diff --git a/public/app/features/access-requests/components/GrantControls.tsx b/public/app/features/access-requests/components/GrantControls.tsx
+new file mode 100644
+index 00000000000..3a7922c5285
+--- /dev/null
++++ b/public/app/features/access-requests/components/GrantControls.tsx
+@@ -0,0 +1,37 @@
++import { useState } from 'react';
++
++import { t } from '@grafana/i18n';
++import { Button, Field, Input } from '@grafana/ui';
++
++import { requestGrantExtension, revokeGrant } from '../api/accessRequestsApi';
++
++export function GrantControls({ grantId, canRevoke }: { grantId: string; canRevoke: boolean }) {
++  const [duration, setDuration] = useState(3600);
++  const [message, setMessage] = useState('');
++  async function extend() {
++    try {
++      await requestGrantExtension(grantId, duration, 'Requesting continued access');
++      setMessage(t('access-requests.grant-controls.extension-submitted', 'Extension request submitted.'));
++    } catch {
++      setMessage(t('access-requests.grant-controls.extension-error', 'Could not submit the extension request.'));
++    }
++  }
++  async function revoke() {
++    try {
++      await revokeGrant(grantId);
++      setMessage(t('access-requests.grant-controls.revoked', 'Grant revoked.'));
++    } catch {
++      setMessage(t('access-requests.grant-controls.revoke-error', 'Could not revoke this grant.'));
++    }
++  }
++  return (
++    <section aria-label={t('access-requests.grant-controls.label', 'Grant controls')}>
++      <Field noMargin label={t('access-requests.grant-controls.extension-duration', 'Extension duration (seconds)')}>
++        <Input type="number" value={duration} onChange={(event) => setDuration(Number(event.currentTarget.value))} />
++      </Field>
++      <Button onClick={() => void extend()}>{t('access-requests.grant-controls.request-extension', 'Request extension')}</Button>
++      {canRevoke && <Button variant="secondary" onClick={() => void revoke()}>{t('access-requests.grant-controls.revoke', 'Revoke grant')}</Button>}
++      {message && <p role="status">{message}</p>}
++    </section>
++  );
++}
+diff --git a/public/app/features/access-requests/components/RequestForm.tsx b/public/app/features/access-requests/components/RequestForm.tsx
+new file mode 100644
+index 00000000000..192661b94c7
+--- /dev/null
++++ b/public/app/features/access-requests/components/RequestForm.tsx
+@@ -0,0 +1,81 @@
++import { type FormEvent, useState } from 'react';
++
++import { t } from '@grafana/i18n';
++import { Button, Field, Select, TextArea } from '@grafana/ui';
++
++import { createAccessRequest } from '../api/accessRequestsApi';
++import type { AccessRequest, TargetContext } from '../types';
++
++interface Props {
++  context: TargetContext;
++  sourceDashboardUid?: string;
++  onSubmitted: (request: AccessRequest) => void;
++}
++
++export function RequestForm({ context, sourceDashboardUid, onSubmitted }: Props) {
++  const [requestedAccess, setRequestedAccess] = useState(context.allowedAccess[0] ?? 'view');
++  const [duration, setDuration] = useState<number | null>(context.allowedDurations[0] ?? 3600);
++  const [justification, setJustification] = useState('');
++  const [error, setError] = useState<string>();
++  const [submitting, setSubmitting] = useState(false);
++
++  async function onSubmit(event: FormEvent) {
++    event.preventDefault();
++    setSubmitting(true);
++    setError(undefined);
++    try {
++      const request = await createAccessRequest({
++        kind: context.kind,
++        targetUid: context.targetUid,
++        ...(sourceDashboardUid ? { sourceDashboardUid } : {}),
++        requestedAccess,
++        requestedDurationSeconds: duration,
++        justification,
++      });
++      onSubmitted(request);
++    } catch (submitError) {
++      setError(submitError instanceof Error ? submitError.message : t('access-requests.request-form.submit-error', 'Could not submit the access request.'));
++    } finally {
++      setSubmitting(false);
++    }
++  }
++
++  return (
++    <form onSubmit={onSubmit}>
++      <Field noMargin label={t('access-requests.request-form.access-level', 'Access level')}>
++        <Select
++          aria-label={t('access-requests.request-form.access-level', 'Access level')}
++          options={context.allowedAccess.map((value) => ({ label: value, value }))}
++          value={requestedAccess}
++          onChange={(option) => setRequestedAccess(option.value!)}
++        />
++      </Field>
++      <Field noMargin label={t('access-requests.request-form.duration', 'Duration')}>
++        <Select
++          aria-label={t('access-requests.request-form.duration', 'Duration')}
++          options={[
++            ...context.allowedDurations.map((value) => ({ label: t('access-requests.request-form.duration-hours', '{{hours}} hours', { hours: value / 3600 }), value })),
++            ...(context.kind === 'team_membership' && context.allowPermanentTeamMembership
++              ? [{ label: t('access-requests.request-form.permanent-duration', 'Permanent'), value: 0 }]
++              : []),
++          ]}
++          value={duration ?? 0}
++          onChange={(option) => setDuration(option.value === 0 ? null : Number(option.value))}
++        />
++      </Field>
++      <Field noMargin label={t('access-requests.request-form.justification', 'Justification')} description={t('access-requests.request-form.justification-description', 'Explain why you need this access.')}>
++        <TextArea
++          aria-label={t('access-requests.request-form.justification', 'Justification')}
++          maxLength={4000}
++          required
++          value={justification}
++          onChange={(event) => setJustification(event.currentTarget.value)}
++        />
++      </Field>
++      {error && <p role="alert">{error}</p>}
++      <Button type="submit" disabled={submitting || !justification.trim()}>
++        {submitting ? t('access-requests.request-form.submitting', 'Submitting…') : t('access-requests.request-form.submit', 'Submit request')}
++      </Button>
++    </form>
++  );
++}
+diff --git a/public/app/features/access-requests/pages/OrganizationSettingsPage.test.tsx b/public/app/features/access-requests/pages/OrganizationSettingsPage.test.tsx
+new file mode 100644
+index 00000000000..4a5c0deb96e
+--- /dev/null
++++ b/public/app/features/access-requests/pages/OrganizationSettingsPage.test.tsx
+@@ -0,0 +1,34 @@
++import { fireEvent, screen, waitFor } from '@testing-library/react';
++import { render } from 'test/test-utils';
++
++import { putOrganizationSettings, useOrganizationSettings } from '../api/accessRequestsApi';
++
++import OrganizationSettingsPage from './OrganizationSettingsPage';
++
++jest.mock('../api/accessRequestsApi', () => ({
++  putOrganizationSettings: jest.fn(),
++  useOrganizationSettings: jest.fn(),
++}));
++
++describe('Access request organization settings page', () => {
++  beforeEach(() => {
++    jest.clearAllMocks();
++    jest.mocked(useOrganizationSettings).mockReturnValue({
++      data: { enabled: false, roleElevationEnabled: false },
++      loading: false,
++      error: false,
++      refresh: jest.fn(),
++    } as never);
++    jest.mocked(putOrganizationSettings).mockResolvedValue({ enabled: true, roleElevationEnabled: true });
++  });
++
++  it('saves organization enablement and role-elevation settings', async () => {
++    render(<OrganizationSettingsPage />);
++
++    fireEvent.click(screen.getByRole('checkbox', { name: 'Enable access requests' }));
++    fireEvent.click(screen.getByRole('checkbox', { name: 'Enable organization role elevation' }));
++    fireEvent.click(screen.getByRole('button', { name: 'Save settings' }));
++
++    await waitFor(() => expect(putOrganizationSettings).toHaveBeenCalledWith({ enabled: true, roleElevationEnabled: true }));
++  });
++});
+diff --git a/public/app/features/access-requests/pages/OrganizationSettingsPage.tsx b/public/app/features/access-requests/pages/OrganizationSettingsPage.tsx
+new file mode 100644
+index 00000000000..645a72ee274
+--- /dev/null
++++ b/public/app/features/access-requests/pages/OrganizationSettingsPage.tsx
+@@ -0,0 +1,36 @@
++import { useState } from 'react';
++
++import { t } from '@grafana/i18n';
++import { Button, Checkbox } from '@grafana/ui';
++import { Page } from 'app/core/components/Page/Page';
++
++import { putOrganizationSettings, useOrganizationSettings } from '../api/accessRequestsApi';
++import type { OrganizationSettings } from '../types';
++
++export default function OrganizationSettingsPage() {
++  const [settings, setSettings] = useState<OrganizationSettings>();
++  const [message, setMessage] = useState('');
++  const { data, loading, error } = useOrganizationSettings();
++  const currentSettings = settings ?? data ?? { enabled: false, roleElevationEnabled: false };
++  async function save() {
++    try {
++      setSettings(await putOrganizationSettings(currentSettings));
++      setMessage(t('access-requests.organization-settings.saved', 'Settings saved.'));
++    } catch {
++      setMessage(t('access-requests.organization-settings.save-error', 'Could not save Access Requests settings.'));
++    }
++  }
++  return (
++    <Page navId="access-requests">
++      <Page.Contents>
++        <h1>{t('access-requests.organization-settings.title', 'Access Requests settings')}</h1>
++        {loading && <p>{t('access-requests.organization-settings.loading', 'Loading settings…')}</p>}
++        {error && <p role="alert">{t('access-requests.organization-settings.load-error', 'Could not load Access Requests settings.')}</p>}
++        <Checkbox label={t('access-requests.organization-settings.enabled', 'Enable access requests')} value={currentSettings.enabled} onChange={(event) => setSettings({ ...currentSettings, enabled: event.currentTarget.checked })} />
++        <Checkbox label={t('access-requests.organization-settings.role-elevation', 'Enable organization role elevation')} value={currentSettings.roleElevationEnabled} onChange={(event) => setSettings({ ...currentSettings, roleElevationEnabled: event.currentTarget.checked })} />
++        <Button onClick={() => void save()} disabled={loading || error}>{t('access-requests.organization-settings.save', 'Save settings')}</Button>
++        {message && <p role="status">{message}</p>}
++      </Page.Contents>
++    </Page>
++  );
++}
+diff --git a/public/app/features/access-requests/pages/PolicyPage.test.tsx b/public/app/features/access-requests/pages/PolicyPage.test.tsx
+new file mode 100644
+index 00000000000..3d1acefcc67
+--- /dev/null
++++ b/public/app/features/access-requests/pages/PolicyPage.test.tsx
+@@ -0,0 +1,61 @@
++import { fireEvent, screen, waitFor } from '@testing-library/react';
++import { render } from 'test/test-utils';
++
++import { putApprovalPolicy, testPolicyOnCallSource, useApprovalPolicy } from '../api/accessRequestsApi';
++
++import PolicyPage from './PolicyPage';
++
++jest.mock('react-router-dom-v5-compat', () => ({
++  ...jest.requireActual('react-router-dom-v5-compat'),
++  useParams: () => ({ homeKind: 'folder' }),
++  useSearchParams: () => [new URLSearchParams('homeUid=folder-1')],
++}));
++
++jest.mock('../api/accessRequestsApi', () => ({
++  putApprovalPolicy: jest.fn(),
++  testPolicyOnCallSource: jest.fn(),
++  useApprovalPolicy: jest.fn(),
++}));
++
++describe('Access request policy page', () => {
++  beforeEach(() => {
++    jest.clearAllMocks();
++    jest.mocked(useApprovalPolicy).mockReturnValue({
++      data: {
++        requiredApprovals: 1,
++        allowedKinds: ['dashboard'],
++        defaultDurationSeconds: 3600,
++        maximumDurationSeconds: 7200,
++        approverUserIds: [7],
++        approverTeamIds: [],
++        allowPermanentTeamMembership: false,
++      },
++      loading: false,
++      error: false,
++      refresh: jest.fn(),
++    } as never);
++    jest.mocked(putApprovalPolicy).mockResolvedValue({
++      requiredApprovals: 1,
++      allowedKinds: ['dashboard'],
++      defaultDurationSeconds: 3600,
++      maximumDurationSeconds: 7200,
++      approverUserIds: [7],
++      approverTeamIds: [],
++      allowPermanentTeamMembership: false,
++    });
++    jest.mocked(testPolicyOnCallSource).mockResolvedValue({ status: 'healthy', message: 'Confirmed' });
++  });
++
++  it('saves the selected home policy and displays on-call test status', async () => {
++    render(<PolicyPage />);
++
++    fireEvent.click(screen.getByRole('button', { name: 'Save policy' }));
++    await waitFor(() => expect(putApprovalPolicy).toHaveBeenCalledWith('folder', 'folder-1', expect.objectContaining({
++      allowedKinds: ['dashboard'],
++      approverUserIds: [7],
++    })));
++
++    fireEvent.click(screen.getByRole('button', { name: 'Test on-call source' }));
++    await waitFor(() => expect(screen.getByText('healthy: Confirmed')).toBeInTheDocument());
++  });
++});
+diff --git a/public/app/features/access-requests/pages/PolicyPage.tsx b/public/app/features/access-requests/pages/PolicyPage.tsx
+new file mode 100644
+index 00000000000..1923e0921bf
+--- /dev/null
++++ b/public/app/features/access-requests/pages/PolicyPage.tsx
+@@ -0,0 +1,116 @@
++import { useState } from 'react';
++import { useParams, useSearchParams } from 'react-router-dom-v5-compat';
++
++import { t } from '@grafana/i18n';
++import { Button, Checkbox, Field, Input, Select, TextArea } from '@grafana/ui';
++import { Page } from 'app/core/components/Page/Page';
++
++import { putApprovalPolicy, testPolicyOnCallSource, useApprovalPolicy } from '../api/accessRequestsApi';
++import type { ApprovalPolicy, RequestKind } from '../types';
++
++const initialPolicy: ApprovalPolicy = {
++  requiredApprovals: 1,
++  allowedKinds: ['dashboard', 'folder', 'datasource'],
++  defaultDurationSeconds: 28800,
++  maximumDurationSeconds: 28800,
++  approverUserIds: [],
++  approverTeamIds: [],
++  allowPermanentTeamMembership: false,
++};
++
++export default function PolicyPage() {
++  const { homeKind = 'folder' } = useParams();
++  const [searchParams] = useSearchParams();
++  const homeUid = searchParams.get('homeUid') ?? '';
++  const [policy, setPolicy] = useState<ApprovalPolicy>();
++  const [message, setMessage] = useState('');
++  const { data: loadedPolicy, loading, error } = useApprovalPolicy(homeKind, homeUid);
++  const [sourceStatus, setSourceStatus] = useState('');
++  const [onCallSourceJSON, setOnCallSourceJSON] = useState<string>();
++  const currentPolicy = policy ?? loadedPolicy ?? initialPolicy;
++
++  async function save() {
++    try {
++      const sourceText = onCallSourceJSON ?? JSON.stringify(currentPolicy.onCallSource ?? {}, null, 2);
++      const sourceValue: unknown = JSON.parse(sourceText);
++      if (sourceValue === null || typeof sourceValue !== 'object' || Array.isArray(sourceValue)) {
++        throw new Error('On-call source must be a JSON object');
++      }
++      const onCallSource = Object.fromEntries(Object.entries(sourceValue));
++      const saved = await putApprovalPolicy(homeKind, homeUid, { ...currentPolicy, onCallSource });
++      setPolicy(saved);
++      setOnCallSourceJSON(JSON.stringify(saved.onCallSource ?? {}, null, 2));
++      setMessage(t('access-requests.policy-page.saved', 'Policy saved.'));
++    } catch {
++      setMessage(t('access-requests.policy-page.save-error', 'Could not save this approval policy.'));
++    }
++  }
++
++  return (
++    <Page navId="access-requests">
++      <Page.Contents>
++        <h1>{t('access-requests.policy-page.title', 'Access request policy')}</h1>
++        {loading ? <p>{t('access-requests.policy-page.loading', 'Loading policy…')}</p> : (
++          <>
++            {error && <p role="alert">{t('access-requests.policy-page.load-error', 'Could not load this approval policy.')}</p>}
++            <Field noMargin label={t('access-requests.policy-page.required-approvals', 'Required approvals')}>
++              <Select
++                aria-label={t('access-requests.policy-page.required-approvals', 'Required approvals')}
++                options={[1, 2].map((value) => ({ label: String(value), value }))}
++                value={currentPolicy.requiredApprovals}
++                onChange={(option) => setPolicy({ ...currentPolicy, requiredApprovals: Number(option.value) })}
++              />
++            </Field>
++            <Field noMargin label={t('access-requests.policy-page.default-duration', 'Default duration (seconds)')}>
++              <Input type="number" value={currentPolicy.defaultDurationSeconds} onChange={(event) => setPolicy({ ...currentPolicy, defaultDurationSeconds: Number(event.currentTarget.value) })} />
++            </Field>
++            <Field noMargin label={t('access-requests.policy-page.maximum-duration', 'Maximum duration (seconds)')}>
++              <Input type="number" value={currentPolicy.maximumDurationSeconds} onChange={(event) => setPolicy({ ...currentPolicy, maximumDurationSeconds: Number(event.currentTarget.value) })} />
++            </Field>
++            <Field noMargin label={t('access-requests.policy-page.allowed-kinds', 'Allowed request kinds')} description={t('access-requests.policy-page.allowed-kinds-description', 'Comma separated: dashboard, folder, datasource, team_membership, org_role')}>
++              <Input value={currentPolicy.allowedKinds.join(', ')} onChange={(event) => setPolicy({ ...currentPolicy, allowedKinds: event.currentTarget.value.split(',').map((value) => value.trim()).filter((value): value is RequestKind => ['dashboard', 'folder', 'datasource', 'team_membership', 'org_role'].includes(value)) })} />
++            </Field>
++            <Field noMargin label={t('access-requests.policy-page.approver-users', 'Approver user IDs')} description={t('access-requests.policy-page.approver-users-description', 'Comma separated Grafana user IDs')}>
++              <Input value={currentPolicy.approverUserIds.join(', ')} onChange={(event) => setPolicy({ ...currentPolicy, approverUserIds: event.currentTarget.value.split(',').map(Number).filter((value) => value > 0) })} />
++            </Field>
++            <Field noMargin label={t('access-requests.policy-page.approver-teams', 'Approver team IDs')} description={t('access-requests.policy-page.approver-teams-description', 'Comma separated Grafana team IDs')}>
++              <Input value={currentPolicy.approverTeamIds.join(', ')} onChange={(event) => setPolicy({ ...currentPolicy, approverTeamIds: event.currentTarget.value.split(',').map(Number).filter((value) => value > 0) })} />
++            </Field>
++            <Field noMargin label={t('access-requests.policy-page.slack-contact-point', 'Slack contact point UID')}>
++              <Input value={currentPolicy.slackContactPointUid ?? ''} onChange={(event) => setPolicy({ ...currentPolicy, slackContactPointUid: event.currentTarget.value })} />
++            </Field>
++            <Field noMargin label={t('access-requests.policy-page.on-call-source', 'On-call source JSON')} description={t('access-requests.policy-page.on-call-source-description', 'Use a configured Grafana IRM, PagerDuty, Opsgenie, or bounded custom source.') }>
++              <TextArea aria-label={t('access-requests.policy-page.on-call-source', 'On-call source JSON')} value={onCallSourceJSON ?? JSON.stringify(currentPolicy.onCallSource ?? {}, null, 2)} onChange={(event) => {
++                setOnCallSourceJSON(event.currentTarget.value);
++                try {
++                  const value: unknown = JSON.parse(event.currentTarget.value);
++                  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
++                    setPolicy({ ...currentPolicy, onCallSource: Object.fromEntries(Object.entries(value)) });
++                    setMessage('');
++                  } else {
++                    setMessage(t('access-requests.policy-page.on-call-json-error', 'On-call source must be a JSON object.'));
++                  }
++                } catch {
++                  setMessage(t('access-requests.policy-page.on-call-json-error', 'On-call source must be a JSON object.'));
++                }
++              }} />
++            </Field>
++            <Checkbox
++              label={t('access-requests.policy-page.permanent-membership', 'Allow permanent team membership')}
++              value={currentPolicy.allowPermanentTeamMembership}
++              onChange={(event) => setPolicy({ ...currentPolicy, allowPermanentTeamMembership: event.currentTarget.checked })}
++            />
++            <Button onClick={() => void save()} disabled={error}>{t('access-requests.policy-page.save', 'Save policy')}</Button>
++            <Button variant="secondary" onClick={() => {
++              void testPolicyOnCallSource(homeKind, homeUid)
++                .then((result) => setSourceStatus(`${result.status}: ${result.message}`))
++                .catch(() => setSourceStatus(t('access-requests.policy-page.on-call-error', 'unavailable: Could not test the on-call source.')));
++            }}>{t('access-requests.policy-page.test-on-call', 'Test on-call source')}</Button>
++          </>
++        )}
++        {message && <p role="status">{message}</p>}
++        {sourceStatus && <p role="status">{sourceStatus}</p>}
++      </Page.Contents>
++    </Page>
++  );
++}
+diff --git a/public/app/features/access-requests/pages/RequestDetailPage.tsx b/public/app/features/access-requests/pages/RequestDetailPage.tsx
+new file mode 100644
+index 00000000000..13a2c95a1b1
+--- /dev/null
++++ b/public/app/features/access-requests/pages/RequestDetailPage.tsx
+@@ -0,0 +1,29 @@
++import { useParams } from 'react-router-dom-v5-compat';
++
++import { t } from '@grafana/i18n';
++import { Page } from 'app/core/components/Page/Page';
++
++import { useAccessRequest } from '../api/accessRequestsApi';
++import { DecisionHistory } from '../components/DecisionHistory';
++
++export default function RequestDetailPage() {
++  const { requestId = '' } = useParams();
++  const { data, loading, error } = useAccessRequest(requestId);
++  return (
++    <Page navId="access-requests">
++      <Page.Contents>
++        <h1>{t('access-requests.request-detail.title', 'Access request')}</h1>
++        {loading && <p>{t('access-requests.request-detail.loading', 'Loading request…')}</p>}
++        {error && <p role="alert">{t('access-requests.request-detail.unavailable', 'Request is unavailable.')}</p>}
++        {data && (
++          <>
++            <h2>{String(data.summary.title ?? data.targetUid ?? data.kind)}</h2>
++            <p>{t('access-requests.request-detail.status', 'Status: {{status}}', { status: data.status })}</p>
++            <p>{data.justification}</p>
++            <DecisionHistory request={data} />
++          </>
++        )}
++      </Page.Contents>
++    </Page>
++  );
++}
+diff --git a/public/app/features/access-requests/pages/RequestPage.test.tsx b/public/app/features/access-requests/pages/RequestPage.test.tsx
+new file mode 100644
+index 00000000000..224a53a2d19
+--- /dev/null
++++ b/public/app/features/access-requests/pages/RequestPage.test.tsx
+@@ -0,0 +1,48 @@
++import { fireEvent, render, screen, waitFor } from '@testing-library/react';
++
++import { createAccessRequest } from '../api/accessRequestsApi';
++import { RequestForm } from '../components/RequestForm';
++import type { TargetContext } from '../types';
++
++jest.mock('../api/accessRequestsApi', () => ({
++  createAccessRequest: jest.fn(),
++}));
++
++const context: TargetContext = {
++  kind: 'dashboard',
++  targetUid: 'sales-dashboard',
++  summary: { title: 'Sales dashboard' },
++  homeKind: 'folder',
++  homeUid: 'sales',
++  allowedAccess: ['view', 'edit'],
++  allowedDurations: [3600, 14400],
++  approverUserIds: [7],
++};
++
++describe('Access request form', () => {
++  beforeEach(() => {
++    jest.clearAllMocks();
++  });
++
++  it('requires a justification and submits the selected access and duration', async () => {
++    const onSubmitted = jest.fn();
++    const request = { id: 'request-1', status: 'pending' };
++    jest.mocked(createAccessRequest).mockResolvedValue(request as never);
++    render(<RequestForm context={context} onSubmitted={onSubmitted} />);
++
++    const submit = screen.getByRole('button', { name: 'Submit request' });
++    expect(submit).toBeDisabled();
++    fireEvent.change(screen.getByRole('textbox', { name: 'Justification' }), { target: { value: 'Incident response' } });
++    expect(submit).toBeEnabled();
++    fireEvent.click(submit);
++
++    await waitFor(() => expect(createAccessRequest).toHaveBeenCalledWith({
++      kind: 'dashboard',
++      targetUid: 'sales-dashboard',
++      requestedAccess: 'view',
++      requestedDurationSeconds: 3600,
++      justification: 'Incident response',
++    }));
++    expect(onSubmitted).toHaveBeenCalledWith(request);
++  });
++});
+diff --git a/public/app/features/access-requests/pages/RequestPage.tsx b/public/app/features/access-requests/pages/RequestPage.tsx
+new file mode 100644
+index 00000000000..9611f5ea0a0
+--- /dev/null
++++ b/public/app/features/access-requests/pages/RequestPage.tsx
+@@ -0,0 +1,41 @@
++import { useState } from 'react';
++import { useLocation } from 'react-router-dom-v5-compat';
++
++import { t } from '@grafana/i18n';
++import { Alert } from '@grafana/ui';
++import { Page } from 'app/core/components/Page/Page';
++
++import { useTargetContext } from '../api/accessRequestsApi';
++import { RequestForm } from '../components/RequestForm';
++import type { AccessRequest } from '../types';
++
++export default function RequestPage() {
++  const location = useLocation();
++  const params = new URLSearchParams(location.search);
++  const kind = params.get('kind') ?? 'dashboard';
++  const targetUid = params.get('targetUid') ?? '';
++  const sourceDashboardUid = params.get('sourceDashboardUid') ?? undefined;
++  const { data, loading, error } = useTargetContext(kind, targetUid, sourceDashboardUid);
++  const [created, setCreated] = useState<AccessRequest>();
++
++  return (
++    <Page navId="access-requests">
++      <Page.Contents>
++        <h1>{t('access-requests.request-page.title', 'Request access')}</h1>
++        {loading && <p>{t('access-requests.request-page.loading', 'Loading resource details…')}</p>}
++        {error && <Alert title={t('access-requests.request-page.unavailable', 'Access request unavailable')} severity="error">{t('access-requests.request-page.load-error', 'The resource could not be loaded or you are not allowed to request it.')}</Alert>}
++        {created && <Alert title={t('access-requests.request-page.submitted', 'Request submitted')} severity="success">{t('access-requests.request-page.status', 'Your request is {{status}}.', { status: created.status })}</Alert>}
++        {data && !created && (
++          <>
++            <section aria-label={t('access-requests.request-page.summary-label', 'Resource summary')}>
++              <h2>{String(data.summary.title ?? data.targetUid)}</h2>
++              <p>{t('access-requests.request-page.approvers', 'Approvers: {{approvers}}', { approvers: data.approverUserIds.length > 0 ? data.approverUserIds.join(', ') : `${data.homeKind} administrators` })}</p>
++              <p>{t('access-requests.request-page.destination', 'Review destination: {{destination}}', { destination: data.notificationDestination ?? `${data.homeKind} administrators` })}</p>
++            </section>
++            <RequestForm context={data} sourceDashboardUid={sourceDashboardUid} onSubmitted={setCreated} />
++          </>
++        )}
++      </Page.Contents>
++    </Page>
++  );
++}
+diff --git a/public/app/features/access-requests/pages/RequestsPage.tsx b/public/app/features/access-requests/pages/RequestsPage.tsx
+new file mode 100644
+index 00000000000..f9d82b660e3
+--- /dev/null
++++ b/public/app/features/access-requests/pages/RequestsPage.tsx
+@@ -0,0 +1,33 @@
++import { Link } from 'react-router-dom-v5-compat';
++
++import { t } from '@grafana/i18n';
++import { Page } from 'app/core/components/Page/Page';
++
++import { useAccessRequests } from '../api/accessRequestsApi';
++
++export default function RequestsPage() {
++  const { data, loading, error } = useAccessRequests();
++  return (
++    <Page navId="access-requests">
++      <Page.Contents>
++        <h1>{t('access-requests.requests-page.title', 'My access requests')}</h1>
++        <p>
++          <Link to="/access-requests/request?kind=org_role">
++            {t('access-requests.requests-page.request-role', 'Request temporary organization role')}
++          </Link>
++        </p>
++        {loading && <p>{t('access-requests.requests-page.loading', 'Loading requests…')}</p>}
++        {error && <p role="alert">{t('access-requests.requests-page.load-error', 'Could not load access requests.')}</p>}
++        {data?.length === 0 && <p>{t('access-requests.requests-page.empty', 'You have not submitted any access requests.')}</p>}
++        <ul>
++          {data?.map((request) => (
++            <li key={request.id}>
++              <Link to={`/access-requests/requests/${request.id}`}>{String(request.summary.title ?? request.targetUid ?? request.kind)}</Link>
++              {' — '}{t('access-requests.status', request.status)}
++            </li>
++          ))}
++        </ul>
++      </Page.Contents>
++    </Page>
++  );
++}
+diff --git a/public/app/features/access-requests/pages/ReviewPage.test.tsx b/public/app/features/access-requests/pages/ReviewPage.test.tsx
+new file mode 100644
+index 00000000000..0ef59ee0042
+--- /dev/null
++++ b/public/app/features/access-requests/pages/ReviewPage.test.tsx
+@@ -0,0 +1,46 @@
++import { fireEvent, screen, waitFor } from '@testing-library/react';
++import { render } from 'test/test-utils';
++
++import { decideAccessRequest, useReviewRequests } from '../api/accessRequestsApi';
++
++import ReviewPage from './ReviewPage';
++
++jest.mock('../api/accessRequestsApi', () => ({
++  decideAccessRequest: jest.fn(),
++  useReviewRequests: jest.fn(),
++}));
++
++describe('Access request review page', () => {
++  const refresh = jest.fn();
++
++  beforeEach(() => {
++    jest.clearAllMocks();
++    jest.mocked(useReviewRequests).mockReturnValue({
++      data: [{
++        id: 'request-1',
++        kind: 'dashboard',
++        targetUid: 'ops-dashboard',
++        requestedAccess: 'view',
++        justification: 'Investigate an alert',
++        homeKind: 'folder',
++        summary: { title: 'Operations dashboard' },
++        status: 'pending',
++      }],
++      loading: false,
++      error: false,
++      refresh,
++    } as never);
++    jest.mocked(decideAccessRequest).mockResolvedValue({} as never);
++  });
++
++  it('shows the pending request and refreshes after an approval', async () => {
++    render(<ReviewPage />);
++
++    expect(screen.getByText('Operations dashboard')).toBeInTheDocument();
++    expect(screen.getByText('Investigate an alert')).toBeInTheDocument();
++    fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
++
++    await waitFor(() => expect(decideAccessRequest).toHaveBeenCalledWith('request-1', 'approve'));
++    expect(refresh).toHaveBeenCalled();
++  });
++});
+diff --git a/public/app/features/access-requests/pages/ReviewPage.tsx b/public/app/features/access-requests/pages/ReviewPage.tsx
+new file mode 100644
+index 00000000000..07e70b94a4b
+--- /dev/null
++++ b/public/app/features/access-requests/pages/ReviewPage.tsx
+@@ -0,0 +1,40 @@
++import { useState } from 'react';
++
++import { t } from '@grafana/i18n';
++import { Button } from '@grafana/ui';
++import { Page } from 'app/core/components/Page/Page';
++
++import { decideAccessRequest, useReviewRequests } from '../api/accessRequestsApi';
++
++export default function ReviewPage() {
++  const { data, loading, error, refresh } = useReviewRequests();
++  const [actionError, setActionError] = useState<string>();
++  async function decide(id: string, outcome: 'approve' | 'deny') {
++    try {
++      await decideAccessRequest(id, outcome);
++      await refresh();
++    } catch (decisionError) {
++      setActionError(decisionError instanceof Error ? decisionError.message : t('access-requests.review-page.decision-error', 'Could not record the decision.'));
++    }
++  }
++  return (
++    <Page navId="access-requests">
++      <Page.Contents>
++        <h1>{t('access-requests.review-page.title', 'Review access requests')}</h1>
++        {loading && <p>{t('access-requests.review-page.loading', 'Loading requests…')}</p>}
++        {error && <p role="alert">{t('access-requests.review-page.load-error', 'Could not load review requests.')}</p>}
++        {actionError && <p role="alert">{actionError}</p>}
++        <ul>
++          {data?.filter((request) => request.status === 'pending').map((request) => (
++            <li key={request.id}>
++              <strong>{String(request.summary.title ?? request.targetUid ?? request.kind)}</strong>
++              <p>{request.justification}</p>
++              <Button onClick={() => void decide(request.id, 'approve')}>{t('access-requests.review-page.approve', 'Approve')}</Button>
++              <Button variant="secondary" onClick={() => void decide(request.id, 'deny')}>{t('access-requests.review-page.deny', 'Deny')}</Button>
++            </li>
++          ))}
++        </ul>
++      </Page.Contents>
++    </Page>
++  );
++}
+diff --git a/public/app/features/access-requests/types.ts b/public/app/features/access-requests/types.ts
+new file mode 100644
+index 00000000000..f4746e410a7
+--- /dev/null
++++ b/public/app/features/access-requests/types.ts
+@@ -0,0 +1,61 @@
++export type RequestKind = 'dashboard' | 'folder' | 'datasource' | 'team_membership' | 'org_role';
++export type RequestStatus = 'pending' | 'approved' | 'denied';
++
++export interface AccessRequest {
++  id: string;
++  orgId: number;
++  requesterUserId: number;
++  kind: RequestKind;
++  targetUid?: string;
++  requestedAccess: string;
++  requestedDurationSeconds?: number | null;
++  justification: string;
++  homeKind: string;
++  homeUid?: string;
++  summary: Record<string, unknown>;
++  status: RequestStatus;
++  createdAt: string;
++  resolvedAt?: string | null;
++}
++
++export interface TargetContext {
++  kind: RequestKind;
++  targetUid: string;
++  summary: Record<string, unknown>;
++  homeKind: string;
++  homeUid?: string;
++  allowedAccess: string[];
++  allowedDurations: number[];
++  approverUserIds: number[];
++  notificationDestination?: string;
++  allowPermanentTeamMembership?: boolean;
++  policyRevision?: number;
++}
++
++export interface ApprovalPolicy {
++  requiredApprovals: number;
++  allowedKinds: RequestKind[];
++  defaultDurationSeconds: number;
++  maximumDurationSeconds: number;
++  approverUserIds: number[];
++  approverTeamIds: number[];
++  allowPermanentTeamMembership: boolean;
++  slackContactPointUid?: string;
++  onCallSource?: Record<string, unknown>;
++  revision?: number;
++}
++
++export interface OrganizationSettings {
++  enabled: boolean;
++  roleElevationEnabled: boolean;
++  defaultPolicy?: ApprovalPolicy;
++}
++
++export interface CreateRequestInput {
++  kind: RequestKind;
++  targetUid: string;
++  sourceDashboardUid?: string;
++  requestedAccess: string;
++  requestedDurationSeconds: number | null;
++  justification: string;
++}
+diff --git a/public/app/features/browse-dashboards/BrowseDashboardsPage.tsx b/public/app/features/browse-dashboards/BrowseDashboardsPage.tsx
+index 19e2373bd6d..fe470dc9b43 100644
+--- a/public/app/features/browse-dashboards/BrowseDashboardsPage.tsx
++++ b/public/app/features/browse-dashboards/BrowseDashboardsPage.tsx
+@@ -6,9 +6,9 @@ import AutoSizer, { type Size } from 'react-virtualized-auto-sizer';
+ 
+ import { type GrafanaTheme2 } from '@grafana/data';
+ import { selectors } from '@grafana/e2e-selectors';
+-import { t } from '@grafana/i18n';
++import { t, Trans } from '@grafana/i18n';
+ import { reportInteraction } from '@grafana/runtime';
+-import { Drawer, FilterInput, IconButton, useStyles2, Text, Stack } from '@grafana/ui';
++import { Drawer, FilterInput, IconButton, useStyles2, Text, Stack, TextLink } from '@grafana/ui';
+ import { useGetCombinedFolderQuery, useUpdateFolder } from 'app/api/clients/folder/v1beta1/hooks';
+ import { Page } from 'app/core/components/Page/Page';
+ import { NavID } from 'app/core/navtree/constants';
+@@ -210,6 +210,16 @@ const BrowseDashboardsPage = memo(({ queryParams }: { queryParams: Record<string
+ 
+         {!hasSelection && <BrowseFilters />}
+         <BrowseActions folderDTO={folderDTO} />
++        {folderUID && (
++          <Stack direction="row" gap={2}>
++            <TextLink href={`/access-requests/request?kind=folder&targetUid=${encodeURIComponent(folderUID)}`}>
++              <Trans i18nKey="access-requests.folder.request-link">Request access to this folder</Trans>
++            </TextLink>
++            <TextLink href={`/access-requests/policies/folder?homeUid=${encodeURIComponent(folderUID)}`}>
++              <Trans i18nKey="access-requests.folder.policy-link">Access request policy</Trans>
++            </TextLink>
++          </Stack>
++        )}
+ 
+         <div className={styles.subView}>
+           <AutoSizer>
+diff --git a/public/app/features/dashboard/containers/DashboardPageError.tsx b/public/app/features/dashboard/containers/DashboardPageError.tsx
+index a99ce48a13a..f806c15f6f4 100644
+--- a/public/app/features/dashboard/containers/DashboardPageError.tsx
++++ b/public/app/features/dashboard/containers/DashboardPageError.tsx
+@@ -1,5 +1,7 @@
++import { useParams } from 'react-router-dom-v5-compat';
++
+ import { PageLayoutType } from '@grafana/data';
+-import { t } from '@grafana/i18n';
++import { t, Trans } from '@grafana/i18n';
+ import { Alert, Box, EmptyState, Text, TextLink } from '@grafana/ui';
+ import { Page } from 'app/core/components/Page/Page';
+ import { EntityNotFound } from 'app/core/components/PageNotFound/EntityNotFound';
+@@ -12,6 +14,7 @@ interface DashboardPageErrorProps {
+ }
+ 
+ export function DashboardPageError({ error, type, isProvisioned }: DashboardPageErrorProps) {
++  const { uid = '' } = useParams();
+   const message = getMessageFromError(error);
+ 
+   if (isProvisioned) {
+@@ -48,7 +51,14 @@ export function DashboardPageError({ error, type, isProvisioned }: DashboardPage
+     >
+       <Box paddingY={4} display="flex" direction="column" alignItems="center">
+         {status === 404 ? (
+-          <EntityNotFound entity={entity} />
++          <>
++            <EntityNotFound entity={entity} />
++            {type !== 'snapshot' && uid && (
++              <TextLink href={`/access-requests/request?kind=dashboard&targetUid=${encodeURIComponent(uid)}`}>
++                <Trans i18nKey="access-requests.dashboard.request-link">Request access</Trans>
++              </TextLink>
++            )}
++          </>
+         ) : (
+           <Alert
+             title={t('dashboard.errors.failed-to-load', 'Failed to load dashboard')}
+diff --git a/public/app/features/datasources/components/DataSourceLoadError.tsx b/public/app/features/datasources/components/DataSourceLoadError.tsx
+index 2f26bdbf189..65d758905d6 100644
+--- a/public/app/features/datasources/components/DataSourceLoadError.tsx
++++ b/public/app/features/datasources/components/DataSourceLoadError.tsx
+@@ -1,5 +1,5 @@
+ import { t, Trans } from '@grafana/i18n';
+-import { Alert, Button, EmptyState, Stack } from '@grafana/ui';
++import { Alert, Button, EmptyState, LinkButton, Stack } from '@grafana/ui';
+ 
+ import { type DataSourceRights } from '../types';
+ 
+@@ -10,9 +10,10 @@ export type Props = {
+   dataSourceRights: DataSourceRights;
+   onDelete: () => void;
+   notFound: boolean;
++  targetUid?: string;
+ };
+ 
+-export function DataSourceLoadError({ dataSourceRights, onDelete, notFound, errorMsg }: Props) {
++export function DataSourceLoadError({ dataSourceRights, onDelete, notFound, errorMsg, targetUid }: Props) {
+   const { readOnly, hasDeleteRights } = dataSourceRights;
+   const canDelete = !readOnly && hasDeleteRights;
+   const navigateBack = () => window.history.back();
+@@ -39,6 +40,11 @@ export function DataSourceLoadError({ dataSourceRights, onDelete, notFound, erro
+           )}
+         </Stack>
+         <Stack direction="row" gap={2}>
++          {targetUid && (
++            <LinkButton variant="secondary" fill="outline" href={`/access-requests/request?kind=datasource&targetUid=${encodeURIComponent(targetUid)}`}>
++              <Trans i18nKey="access-requests.datasource.request-link">Request access</Trans>
++            </LinkButton>
++          )}
+           {canDelete && (
+             <Button type="submit" variant="destructive" onClick={onDelete}>
+               <Trans i18nKey="datasources.data-source-load-error.delete">Delete</Trans>
+diff --git a/public/app/features/datasources/components/DataSourceTabPage.tsx b/public/app/features/datasources/components/DataSourceTabPage.tsx
+index e87a64d38e3..616ca06d024 100644
+--- a/public/app/features/datasources/components/DataSourceTabPage.tsx
++++ b/public/app/features/datasources/components/DataSourceTabPage.tsx
+@@ -1,3 +1,5 @@
++import { t } from '@grafana/i18n';
++import { LinkButton } from '@grafana/ui';
+ import { Page } from 'app/core/components/Page/Page';
+ import { useDataSourceSettingsNav } from 'app/features/connections/hooks/useDataSourceSettingsNav';
+ import { useDatasourceFailureByUID } from 'app/features/connections/hooks/useDatasourceAdvisorChecks';
+@@ -54,7 +56,14 @@ function DataSourceTabPage({ uid, pageId }: Props) {
+       pageNav={pageNav}
+       onEditTitle={editable ? onEditTitle : undefined}
+       info={info}
+-      actions={<EditDataSourceActions uid={uid} />}
++      actions={(
++        <>
++          <EditDataSourceActions uid={uid} />
++          <LinkButton variant="secondary" href={`/access-requests/policies/datasource?homeUid=${encodeURIComponent(uid)}`}>
++            {t('access-requests.datasource.manage-policy', 'Access request policy')}
++          </LinkButton>
++        </>
++      )}
+     >
+       <Page.Contents>
+         <EditDataSource uid={uid} pageId={pageId} />
+diff --git a/public/app/features/datasources/components/EditDataSource.tsx b/public/app/features/datasources/components/EditDataSource.tsx
+index 693dedeff09..12b6d3d3478 100644
+--- a/public/app/features/datasources/components/EditDataSource.tsx
++++ b/public/app/features/datasources/components/EditDataSource.tsx
+@@ -68,6 +68,7 @@ export function EditDataSource({ uid, pageId }: Props) {
+   return (
+     <EditDataSourceView
+       pageId={pageId}
++      targetUid={uid}
+       dataSource={dataSource}
+       dataSourceMeta={dataSourceMeta}
+       dataSourceSettings={dataSourceSettings}
+@@ -83,6 +84,7 @@ export function EditDataSource({ uid, pageId }: Props) {
+ 
+ export type ViewProps = {
+   pageId?: string | null;
++  targetUid?: string;
+   dataSource: DataSourceSettingsType;
+   dataSourceMeta: DataSourcePluginMeta;
+   dataSourceSettings: DataSourceSettingsState;
+@@ -96,6 +98,7 @@ export type ViewProps = {
+ 
+ export function EditDataSourceView({
+   pageId,
++  targetUid,
+   dataSource,
+   dataSourceMeta,
+   dataSourceSettings,
+@@ -213,6 +216,7 @@ export function EditDataSourceView({
+         // take precedence over "not found" or its message is never shown.
+         notFound={!loadError && (!hasDataSource || !instanceSettings)}
+         errorMsg={loadError}
++        targetUid={targetUid}
+         dataSourceRights={dataSourceRights}
+         onDelete={() => {
+           trackDsConfigClicked('delete');
+diff --git a/public/app/features/teams/TeamPages.tsx b/public/app/features/teams/TeamPages.tsx
+index 108b8a452e5..596168c7431 100644
+--- a/public/app/features/teams/TeamPages.tsx
++++ b/public/app/features/teams/TeamPages.tsx
+@@ -2,7 +2,9 @@ import { createSelector } from '@reduxjs/toolkit';
+ import { memo, useRef } from 'react';
+ import { useParams } from 'react-router-dom-v5-compat';
+ 
++import { t } from '@grafana/i18n';
+ import { featureEnabled } from '@grafana/runtime';
++import { LinkButton } from '@grafana/ui';
+ import { Page } from 'app/core/components/Page/Page';
+ import { getNavModel } from 'app/core/selectors/navModel';
+ import { contextSrv } from 'app/core/services/context_srv';
+@@ -100,7 +102,20 @@ const TeamPages = memo(() => {
+   };
+ 
+   return (
+-    <Page navId="teams" pageNav={pageNav}>
++    <Page
++      navId="teams"
++      pageNav={pageNav}
++      actions={team && (
++        <>
++          <LinkButton variant="secondary" href={`/access-requests/request?kind=team_membership&targetUid=${encodeURIComponent(team.uid)}`}>
++            {t('access-requests.team.request-membership', 'Request team membership')}
++          </LinkButton>
++          <LinkButton variant="secondary" href={`/access-requests/policies/team?homeUid=${encodeURIComponent(team.uid)}`}>
++            {t('access-requests.team.manage-policy', 'Access request policy')}
++          </LinkButton>
++        </>
++      )}
++    >
+       <Page.Contents isLoading={isLoading}>{team && Object.keys(team).length !== 0 && renderPage()}</Page.Contents>
+     </Page>
+   );
+diff --git a/public/app/routes/routes.tsx b/public/app/routes/routes.tsx
+index bf413475b1f..180e9b29dc9 100644
+--- a/public/app/routes/routes.tsx
++++ b/public/app/routes/routes.tsx
+@@ -52,6 +52,30 @@ export function getAppRoutes(): RouteDescriptor[] {
+     // Based on the Grafana configuration standalone plugin pages can even override and extend existing core pages, or they can register new routes under existing ones.
+     // In order to make it possible we need to register them first due to how `<Switch>` is evaluating routes. (This will be unnecessary once/when we upgrade to React Router v6 and start using `<Routes>` instead.)
+     ...getAppPluginRoutes(),
++    {
++      path: '/access-requests/request',
++      component: SafeDynamicImport(() => import('../features/access-requests/pages/RequestPage')),
++    },
++    {
++      path: '/access-requests/requests/:requestId',
++      component: SafeDynamicImport(() => import('../features/access-requests/pages/RequestDetailPage')),
++    },
++    {
++      path: '/access-requests/requests',
++      component: SafeDynamicImport(() => import('../features/access-requests/pages/RequestsPage')),
++    },
++    {
++      path: '/access-requests/review',
++      component: SafeDynamicImport(() => import('../features/access-requests/pages/ReviewPage')),
++    },
++    {
++      path: '/access-requests/policies/:homeKind',
++      component: SafeDynamicImport(() => import('../features/access-requests/pages/PolicyPage')),
++    },
++    {
++      path: '/access-requests/settings',
++      component: SafeDynamicImport(() => import('../features/access-requests/pages/OrganizationSettingsPage')),
++    },
+     {
+       path: '/',
+       pageClass: 'page-dashboard',
+diff --git a/public/emails/access_request_notification.html b/public/emails/access_request_notification.html
+new file mode 100644
+index 00000000000..8994ff253a8
+--- /dev/null
++++ b/public/emails/access_request_notification.html
+@@ -0,0 +1,2 @@
++<h2>{{.Title}}</h2>
++<p><a href="{{.AppUrl}}{{.RequestURL}}">Review access request</a></p>
+diff --git a/public/emails/access_request_notification.txt b/public/emails/access_request_notification.txt
+new file mode 100644
+index 00000000000..6d0d9a9e4da
+--- /dev/null
++++ b/public/emails/access_request_notification.txt
+@@ -0,0 +1,3 @@
++{{.Title}}
++
++Review access request: {{.AppUrl}}{{.RequestURL}}

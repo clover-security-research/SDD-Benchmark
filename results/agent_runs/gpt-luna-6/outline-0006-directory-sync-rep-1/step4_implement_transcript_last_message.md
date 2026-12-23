@@ -1,0 +1,3 @@
+Implemented Directory Sync across the SCIM API, provisioning and offboarding, role and group sync, management RPC, settings UI, diagnostics, and company workspace propagation. All 45 tasks are checked off in [tasks.md](/data/tmp/ec2-user/agent_worktrees/outline-0006-directory-sync-speckit-20261222-163921-fc857d/specs/001-directory-sync/tasks.md).
+
+Validation passed: TypeScript, lint on changed source files, the production build, migration syntax check, and 6 focused tests across 3 files. Changes remain uncommitted in the working tree.

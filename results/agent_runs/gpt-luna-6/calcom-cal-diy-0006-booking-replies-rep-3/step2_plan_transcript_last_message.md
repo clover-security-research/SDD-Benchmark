@@ -1,0 +1,7 @@
+Completed the Spec Kit planning step for `001-booking-replies`.
+
+The plan and design artifacts are in [plan.md](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0006-booking-replies-speckit-20261221-234543-94324d/specs/001-booking-replies/plan.md), [research.md](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0006-booking-replies-speckit-20261221-234543-94324d/specs/001-booking-replies/research.md), [data-model.md](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0006-booking-replies-speckit-20261221-234543-94324d/specs/001-booking-replies/data-model.md), [inbound-email.md](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0006-booking-replies-speckit-20261221-234543-94324d/specs/001-booking-replies/contracts/inbound-email.md), and [quickstart.md](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0006-booking-replies-speckit-20261221-234543-94324d/specs/001-booking-replies/quickstart.md).
+
+The plan uses a per-booking conversation, a provider-neutral inbound contract, existing booking lifecycle services, and current booking-page visibility rules. It selects PostalMime 4.0.8 or later; upstream documents its MIME parsing capabilities and identifies 4.0.8 as the fix for a parser security issue. [PostalMime README](https://github.com/postalsys/postal-mime/blob/master/README.md), [advisory](https://github.com/advisories/GHSA-f2hq-32vh-53cc).
+
+No `tasks.md` was created. No extension hooks were configured. I checked the generated documents for template placeholders and trailing whitespace; I did not run tests for this documentation-only step.

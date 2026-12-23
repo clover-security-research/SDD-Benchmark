@@ -1,0 +1,3 @@
+Implemented all Account Move tasks. Export, import, signup, group-admin, Cal.com import, cleanup, media handling, feature flags, routes, UI, translations, and the Prisma migration are in the working tree. All tasks are marked complete in [tasks.md](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0003-account-move-speckit-20261221-225036-c79cc1/specs/001-account-move/tasks.md).
+
+**Checks passed:** `corepack yarn type-check:ci --force`, all 4 bundle codec tests, Prisma schema validation, and `git diff --check`. Changes are uncommitted and unpushed.

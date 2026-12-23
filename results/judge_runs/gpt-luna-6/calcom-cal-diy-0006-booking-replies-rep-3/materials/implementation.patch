@@ -1,0 +1,3228 @@
+diff --git a/.dockerignore b/.dockerignore
+index 236b80b4b1..6312dc1470 100644
+--- a/.dockerignore
++++ b/.dockerignore
+@@ -13,6 +13,8 @@ build
+ # Git
+ .git
+ .github
++Dockerfile*
++.dockerignore
+ 
+ # Testing
+ coverage
+@@ -24,10 +26,14 @@ test-results
+ 
+ # Logs
+ *.log
++*.log*
+ npm-debug.log*
+ yarn-debug.log*
+ yarn-error.log*
+ 
++# Environment secrets
++.env*
++
+ # OS
+ .DS_Store
+ Thumbs.db
+diff --git a/apps/web/app/(use-page-wrapper)/settings/(admin-layout)/admin/booking-replies/page.tsx b/apps/web/app/(use-page-wrapper)/settings/(admin-layout)/admin/booking-replies/page.tsx
+new file mode 100644
+index 0000000000..54e1ff9f04
+--- /dev/null
++++ b/apps/web/app/(use-page-wrapper)/settings/(admin-layout)/admin/booking-replies/page.tsx
+@@ -0,0 +1,33 @@
++import { _generateMetadata, getTranslate } from "app/_utils";
++import { cookies, headers } from "next/headers";
++import { redirect } from "next/navigation";
++
++import { getServerSession } from "@calcom/features/auth/lib/getServerSession";
++import SettingsHeader from "@calcom/features/settings/appDir/SettingsHeader";
++import { UserPermissionRole } from "@calcom/prisma/enums";
++import { BookingRepliesAdmin } from "@calcom/web/modules/booking-replies/components/BookingRepliesAdmin";
++import { buildLegacyRequest } from "@lib/buildLegacyCtx";
++
++export const generateMetadata = async () =>
++  await _generateMetadata(
++    (t) => t("booking_replies_admin_title"),
++    (t) => t("booking_replies_admin_description"),
++    undefined,
++    undefined,
++    "/settings/admin/booking-replies"
++  );
++
++export default async function BookingRepliesAdminPage() {
++  const session = await getServerSession({ req: buildLegacyRequest(await headers(), await cookies()) });
++  if (session?.user?.role !== UserPermissionRole.ADMIN) {
++    redirect("/settings/my-account/profile");
++  }
++  const t = await getTranslate();
++  return (
++    <SettingsHeader
++      title={t("booking_replies_admin_title")}
++      description={t("booking_replies_admin_description")}>
++      <BookingRepliesAdmin />
++    </SettingsHeader>
++  );
++}
+diff --git a/apps/web/app/api/cron/booking-replies/route.ts b/apps/web/app/api/cron/booking-replies/route.ts
+new file mode 100644
+index 0000000000..2abc254bc7
+--- /dev/null
++++ b/apps/web/app/api/cron/booking-replies/route.ts
+@@ -0,0 +1,25 @@
++import type { NextRequest } from "next/server";
++import { NextResponse } from "next/server";
++
++import { BookingReplyDeliveryWorker } from "@calcom/features/booking-replies/services/BookingReplyDeliveryWorker";
++import { defaultResponderForAppDir } from "@calcom/web/app/api/defaultResponderForAppDir";
++
++async function getHandler(request: NextRequest) {
++  const apiKey = request.headers.get("authorization") || request.nextUrl.searchParams.get("apiKey");
++  if (![process.env.CRON_API_KEY, `Bearer ${process.env.CRON_SECRET}`].includes(`${apiKey}`)) {
++    return NextResponse.json({ message: "Forbidden" }, { status: 403 });
++  }
++  const worker = new BookingReplyDeliveryWorker();
++  try {
++    await worker.dispatchPending();
++    const now = new Date();
++    if (now.getUTCHours() === 3 && now.getUTCMinutes() === 0) {
++      await worker.cleanupExpiredDiagnostics();
++    }
++    return NextResponse.json({ ok: true });
++  } catch {
++    return NextResponse.json({ message: "Booking Replies processing failed" }, { status: 500 });
++  }
++}
++
++export const GET = defaultResponderForAppDir(getHandler);
+diff --git a/apps/web/app/api/email/booking-replies/v1/inbound/route.ts b/apps/web/app/api/email/booking-replies/v1/inbound/route.ts
+new file mode 100644
+index 0000000000..01eca008d2
+--- /dev/null
++++ b/apps/web/app/api/email/booking-replies/v1/inbound/route.ts
+@@ -0,0 +1,134 @@
++import { createHmac, timingSafeEqual } from "node:crypto";
++
++import { InboundBookingReplyService } from "@calcom/features/booking-replies/services/InboundBookingReplyService";
++import { serverConfig } from "@calcom/lib/serverConfig";
++import { z } from "zod";
++
++export const runtime = "nodejs";
++
++const MAX_REQUEST_BYTES = 8 * 1024 * 1024;
++const MAX_DECODED_MIME_BYTES = 5 * 1024 * 1024;
++const REPLAY_WINDOW_SECONDS = 300;
++
++const inboundEnvelopeSchema = z.object({
++  schemaVersion: z.literal(1),
++  provider: z.string().min(1).max(80),
++  providerMessageId: z.string().min(1).max(500),
++  receivedAt: z.string().datetime(),
++  envelopeFrom: z.union([z.string().email(), z.literal("")]).pipe(z.string().max(320)),
++  envelopeTo: z.string().email().max(320),
++  authenticationResults: z.record(z.string().max(30), z.string().max(100)).optional(),
++  rawMimeBase64: z
++    .string()
++    .min(1)
++    .max(Math.ceil((MAX_DECODED_MIME_BYTES * 4) / 3) + 4),
++});
++
++async function readLimitedBody(request: Request) {
++  const contentLength = Number(request.headers.get("content-length") ?? 0);
++  if (contentLength > MAX_REQUEST_BYTES) return null;
++  if (!request.body) return new Uint8Array();
++  const reader = request.body.getReader();
++  const chunks: Uint8Array[] = [];
++  let size = 0;
++  try {
++    while (true) {
++      const { done, value } = await reader.read();
++      if (done) break;
++      size += value.byteLength;
++      if (size > MAX_REQUEST_BYTES) {
++        await reader.cancel();
++        return null;
++      }
++      chunks.push(value);
++    }
++  } finally {
++    reader.releaseLock();
++  }
++  const body = new Uint8Array(size);
++  let offset = 0;
++  for (const chunk of chunks) {
++    body.set(chunk, offset);
++    offset += chunk.byteLength;
++  }
++  return body;
++}
++
++function jsonResponse(body: object, status: number) {
++  return Response.json(body, { status });
++}
++
++export async function POST(request: Request) {
++  const configuration = serverConfig.bookingRepliesInbound;
++  if (
++    !configuration.enabled ||
++    !configuration.webhookSecret ||
++    !configuration.method ||
++    !configuration.domain
++  ) {
++    return jsonResponse({ error: "Inbound replies are unavailable" }, 503);
++  }
++
++  const rawBody = await readLimitedBody(request);
++  if (!rawBody) return jsonResponse({ error: "Request is too large" }, 413);
++  const timestampHeader = request.headers.get("x-booking-replies-timestamp") ?? "";
++  const signatureHeader = request.headers.get("x-booking-replies-signature") ?? "";
++  const timestamp = Number(timestampHeader);
++  if (
++    !Number.isInteger(timestamp) ||
++    Math.abs(Math.floor(Date.now() / 1000) - timestamp) > REPLAY_WINDOW_SECONDS ||
++    !/^[a-f0-9]{64}$/i.test(signatureHeader)
++  ) {
++    return jsonResponse({ error: "Invalid request signature" }, 401);
++  }
++  const expectedSignature = createHmac("sha256", configuration.webhookSecret).update(rawBody).digest();
++  const suppliedSignature = Buffer.from(signatureHeader, "hex");
++  if (!timingSafeEqual(expectedSignature, suppliedSignature)) {
++    return jsonResponse({ error: "Invalid request signature" }, 401);
++  }
++
++  let envelope: z.infer<typeof inboundEnvelopeSchema>;
++  try {
++    const parsed = inboundEnvelopeSchema.safeParse(JSON.parse(new TextDecoder().decode(rawBody)));
++    if (!parsed.success) return jsonResponse({ error: "Invalid request envelope" }, 400);
++    envelope = parsed.data;
++  } catch {
++    return jsonResponse({ error: "Invalid request envelope" }, 400);
++  }
++  if (envelope.provider !== configuration.method) {
++    return jsonResponse({ error: "Inbound adapter is not configured" }, 400);
++  }
++  const receivedAt = Math.floor(Date.parse(envelope.receivedAt) / 1000);
++  if (Math.abs(Math.floor(Date.now() / 1000) - receivedAt) > REPLAY_WINDOW_SECONDS) {
++    return jsonResponse({ error: "Invalid request timestamp" }, 401);
++  }
++  const envelopeDomain = envelope.envelopeTo.toLowerCase().split("@").at(-1);
++  if (envelopeDomain !== configuration.domain) {
++    return jsonResponse({ error: "Invalid recipient domain" }, 400);
++  }
++  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(envelope.rawMimeBase64)) {
++    return jsonResponse({ error: "Invalid encoded message" }, 400);
++  }
++  const rawMime = Buffer.from(envelope.rawMimeBase64, "base64");
++  if (
++    rawMime.byteLength === 0 ||
++    rawMime.byteLength > MAX_DECODED_MIME_BYTES ||
++    rawMime.toString("base64") !== envelope.rawMimeBase64
++  ) {
++    return jsonResponse({ error: "Decoded message is too large or invalid" }, 413);
++  }
++
++  try {
++    const result = await new InboundBookingReplyService().process({
++      provider: envelope.provider,
++      providerMessageId: envelope.providerMessageId,
++      envelopeFrom: envelope.envelopeFrom,
++      envelopeTo: envelope.envelopeTo,
++      rawMime,
++      authenticationResults: envelope.authenticationResults,
++    });
++    return jsonResponse({ accepted: true, duplicate: result.duplicate }, result.duplicate ? 200 : 202);
++  } catch {
++    return jsonResponse({ error: "Unable to process inbound message" }, 503);
++  }
++}
+diff --git a/apps/web/modules/booking-audit/components/BookingHistory.tsx b/apps/web/modules/booking-audit/components/BookingHistory.tsx
+index 151ef66357..48047e828d 100644
+--- a/apps/web/modules/booking-audit/components/BookingHistory.tsx
++++ b/apps/web/modules/booking-audit/components/BookingHistory.tsx
+@@ -30,14 +30,14 @@ type TranslationWithParams = {
+ };
+ 
+ type DisplayFieldValue =
+-    | { type: "translationKey"; valueKey: string }
+-    | { type: "rawValue"; value: string }
+-    | { type: "rawValues"; values: string[] }
+-    | { type: "translationsWithParams"; valuesWithParams: TranslationWithParams[] };
++  | { type: "translationKey"; valueKey: string }
++  | { type: "rawValue"; value: string }
++  | { type: "rawValues"; values: string[] }
++  | { type: "translationsWithParams"; valuesWithParams: TranslationWithParams[] };
+ 
+ type DisplayField = {
+-    labelKey: string;
+-    fieldValue: DisplayFieldValue;
++  labelKey: string;
++  fieldValue: DisplayFieldValue;
+ };
+ 
+ type AuditLog = {
+@@ -95,6 +95,7 @@ const ACTOR_ROLE_LABEL_MAP: Record<AuditActorType, string | null> = {
+   SYSTEM: null,
+   USER: null,
+   APP: null,
++  EMAIL: null,
+ } as const;
+ 
+ function BookingLogsFilters({
+@@ -333,15 +334,15 @@ function BookingLogsTimeline({ logs }: BookingLogsTimelineProps) {
+                       {/* Render displayFields if available, otherwise show type */}
+                       {log.displayFields && log.displayFields.length > 0
+                         ? log.displayFields.map((field, idx) => (
+-                          <div
+-                            key={idx}
+-                            className="flex items-start gap-2 py-2 border-b px-3 border-subtle">
+-                            <span className="font-medium text-emphasis w-[140px]">{t(field.labelKey)}</span>
+-                            <span className="font-medium">
+-                              <DisplayFieldValueComponent fieldValue={field.fieldValue} />
+-                            </span>
+-                          </div>
+-                        ))
++                            <div
++                              key={idx}
++                              className="flex items-start gap-2 py-2 border-b px-3 border-subtle">
++                              <span className="font-medium text-emphasis w-[140px]">{t(field.labelKey)}</span>
++                              <span className="font-medium">
++                                <DisplayFieldValueComponent fieldValue={field.fieldValue} />
++                              </span>
++                            </div>
++                          ))
+                         : null}
+                       <div className="flex items-start gap-2 py-2 border-b px-3 border-subtle">
+                         <span className="font-medium text-emphasis w-[140px]">{t("actor")}</span>
+diff --git a/apps/web/modules/booking-replies/components/BookingConversation.tsx b/apps/web/modules/booking-replies/components/BookingConversation.tsx
+new file mode 100644
+index 0000000000..6b0039e8ff
+--- /dev/null
++++ b/apps/web/modules/booking-replies/components/BookingConversation.tsx
+@@ -0,0 +1,74 @@
++import { useLocale } from "@calcom/lib/hooks/useLocale";
++import { trpc } from "@calcom/trpc/react";
++
++import { BookingConversationComposer } from "./BookingConversationComposer";
++
++export type ConversationMessage = {
++  id: string;
++  senderName: string | null;
++  senderEmail?: string;
++  senderRole: string;
++  body: string;
++  omittedAttachmentCount: number;
++  commandOutcome: string | null;
++  createdAt: Date | string;
++};
++
++export function BookingConversation({
++  bookingId,
++  messages: initialMessages,
++  canSend = false,
++}: {
++  bookingId?: number;
++  messages?: ConversationMessage[];
++  canSend?: boolean;
++}) {
++  const { t } = useLocale();
++  const query = trpc.viewer.bookings.bookingReplies.getConversation.useQuery(
++    { bookingId: bookingId ?? 0 },
++    { enabled: !!bookingId, refetchOnWindowFocus: false }
++  );
++  const messages = initialMessages ?? query.data?.messages ?? [];
++  const senderLabels: Record<string, string> = {
++    host: t("booking_replies_sender_host"),
++    attendee: t("booking_replies_sender_attendee"),
++    guest: t("booking_replies_sender_guest"),
++    seat_attendee: t("booking_replies_sender_seat_attendee"),
++    outside: t("booking_replies_sender_outside"),
++  };
++
++  return (
++    <section className="border-subtle rounded-lg border p-4" aria-label={t("booking_replies_conversation")}>
++      <h3 className="mb-3 font-semibold text-emphasis">{t("booking_replies_conversation")}</h3>
++      {messages.length === 0 ? (
++        <p className="text-subtle text-sm">{t("booking_replies_no_messages")}</p>
++      ) : (
++        <ol className="flex flex-col gap-3">
++          {messages.map((message) => (
++            <li key={message.id} className="bg-subtle rounded-md p-3">
++              <div className="mb-1 flex flex-wrap items-baseline justify-between gap-2 text-sm">
++                <span className="font-medium text-emphasis">
++                  {message.senderName ||
++                    senderLabels[message.senderRole.toLowerCase()] ||
++                    t("booking_replies_sender_guest")}
++                  {message.senderEmail ? ` <${message.senderEmail}>` : ""}
++                </span>
++                <time className="text-subtle" dateTime={new Date(message.createdAt).toISOString()}>
++                  {new Date(message.createdAt).toLocaleString()}
++                </time>
++              </div>
++              <p className="whitespace-pre-wrap break-words text-sm">{message.body}</p>
++              {message.omittedAttachmentCount > 0 && (
++                <p className="mt-2 text-subtle text-xs">
++                  {t("booking_replies_attachments_omitted", { count: message.omittedAttachmentCount })}
++                </p>
++              )}
++              {message.commandOutcome && <p className="mt-2 text-subtle text-xs">{message.commandOutcome}</p>}
++            </li>
++          ))}
++        </ol>
++      )}
++      {canSend && bookingId && <BookingConversationComposer bookingId={bookingId} />}
++    </section>
++  );
++}
+diff --git a/apps/web/modules/booking-replies/components/BookingConversationComposer.tsx b/apps/web/modules/booking-replies/components/BookingConversationComposer.tsx
+new file mode 100644
+index 0000000000..91a239540d
+--- /dev/null
++++ b/apps/web/modules/booking-replies/components/BookingConversationComposer.tsx
+@@ -0,0 +1,40 @@
++import { useState } from "react";
++
++import { useLocale } from "@calcom/lib/hooks/useLocale";
++import { trpc } from "@calcom/trpc/react";
++import { Button } from "@calcom/ui/components/button";
++
++export function BookingConversationComposer({ bookingId }: { bookingId: number }) {
++  const { t } = useLocale();
++  const utils = trpc.useUtils();
++  const [body, setBody] = useState("");
++  const mutation = trpc.viewer.bookings.bookingReplies.sendMessage.useMutation({
++    onSuccess: async () => {
++      setBody("");
++      await utils.viewer.bookings.bookingReplies.getConversation.invalidate({ bookingId });
++    },
++  });
++  return (
++    <form
++      className="mt-4 flex flex-col items-end gap-2"
++      onSubmit={(event) => {
++        event.preventDefault();
++        mutation.mutate({ bookingId, body });
++      }}>
++      <label className="w-full text-sm font-medium" htmlFor={`booking-reply-${bookingId}`}>
++        {t("booking_replies_compose_label")}
++      </label>
++      <textarea
++        id={`booking-reply-${bookingId}`}
++        className="border-subtle bg-default min-h-24 w-full rounded-md border p-2 text-sm"
++        maxLength={10_000}
++        value={body}
++        onChange={(event) => setBody(event.target.value)}
++      />
++      <Button type="submit" disabled={!body.trim() || mutation.isPending}>
++        {t("booking_replies_send")}
++      </Button>
++      {mutation.error && <p role="alert" className="text-error text-sm">{t("booking_replies_send_error")}</p>}
++    </form>
++  );
++}
+diff --git a/apps/web/modules/booking-replies/components/BookingRepliesAdmin.tsx b/apps/web/modules/booking-replies/components/BookingRepliesAdmin.tsx
+new file mode 100644
+index 0000000000..1a37842b18
+--- /dev/null
++++ b/apps/web/modules/booking-replies/components/BookingRepliesAdmin.tsx
+@@ -0,0 +1,74 @@
++"use client";
++
++import { useLocale } from "@calcom/lib/hooks/useLocale";
++import { trpc } from "@calcom/trpc/react";
++
++export function BookingRepliesAdmin() {
++  const { t } = useLocale();
++  const query = trpc.viewer.admin.bookingRepliesStatus.useQuery();
++  const data = query.data;
++  const statusLabels: Record<string, string> = {
++    received: t("booking_replies_status_received"),
++    ignored_automated: t("booking_replies_status_ignored_automated"),
++    routed: t("booking_replies_status_routed"),
++    message_saved: t("booking_replies_status_message_saved"),
++    command_applied: t("booking_replies_status_command_applied"),
++    unavailable: t("booking_replies_status_unavailable"),
++    rejected: t("booking_replies_status_rejected"),
++    failed: t("booking_replies_status_failed"),
++  };
++  return (
++    <div className="stack-y-6">
++      <section className="border-subtle rounded-lg border p-4">
++        <h2 className="font-semibold">{t("booking_replies_inbound_setup")}</h2>
++        <p className="text-subtle mt-2 text-sm">
++          {data?.configured
++            ? t("booking_replies_configured", { method: data.method, domain: data.domain })
++            : t("booking_replies_not_configured")}
++        </p>
++        <div className="mt-4 grid gap-4 md:grid-cols-2">
++          <article className="bg-subtle rounded-md p-4">
++            <h3 className="font-medium">{t("booking_replies_hosted_setup_title")}</h3>
++            <p className="text-subtle mt-2 text-sm">{t("booking_replies_hosted_setup_description")}</p>
++          </article>
++          <article className="bg-subtle rounded-md p-4">
++            <h3 className="font-medium">{t("booking_replies_self_hosted_setup_title")}</h3>
++            <p className="text-subtle mt-2 text-sm">{t("booking_replies_self_hosted_setup_description")}</p>
++          </article>
++        </div>
++        <p className="text-subtle mt-4 text-sm">{t("booking_replies_size_limits")}</p>
++      </section>
++      <section className="border-subtle rounded-lg border p-4">
++        <h2 className="font-semibold">{t("booking_replies_recent_statuses")}</h2>
++        {query.isPending ? (
++          <p className="text-subtle mt-3 text-sm">{t("loading")}</p>
++        ) : data?.statuses.length ? (
++          <div className="mt-3 overflow-x-auto">
++            <table className="w-full text-left text-sm">
++              <thead>
++                <tr>
++                  <th className="p-2">{t("status")}</th>
++                  <th className="p-2">{t("email")}</th>
++                  <th className="p-2">{t("subject")}</th>
++                  <th className="p-2">{t("date")}</th>
++                </tr>
++              </thead>
++              <tbody>
++                {data.statuses.map((status) => (
++                  <tr key={status.id} className="border-subtle border-t">
++                    <td className="p-2">{statusLabels[status.status.toLowerCase()] ?? status.status}</td>
++                    <td className="p-2">{status.senderAddress ?? "—"}</td>
++                    <td className="max-w-xs truncate p-2">{status.subject ?? "—"}</td>
++                    <td className="whitespace-nowrap p-2">{new Date(status.createdAt).toLocaleString()}</td>
++                  </tr>
++                ))}
++              </tbody>
++            </table>
++          </div>
++        ) : (
++          <p className="text-subtle mt-3 text-sm">{t("booking_replies_no_statuses")}</p>
++        )}
++      </section>
++    </div>
++  );
++}
+diff --git a/apps/web/modules/booking-replies/components/BookingRepliesSettings.tsx b/apps/web/modules/booking-replies/components/BookingRepliesSettings.tsx
+new file mode 100644
+index 0000000000..d47a4601f0
+--- /dev/null
++++ b/apps/web/modules/booking-replies/components/BookingRepliesSettings.tsx
+@@ -0,0 +1,71 @@
++import { useState } from "react";
++
++import { useLocale } from "@calcom/lib/hooks/useLocale";
++import { trpc } from "@calcom/trpc/react";
++
++export function BookingRepliesSettings({ eventTypeId }: { eventTypeId?: number }) {
++  const { t } = useLocale();
++  const isEventType = eventTypeId !== undefined;
++  const host = trpc.viewer.bookings.bookingReplies.getHostSettings.useQuery();
++  const eventType = trpc.viewer.bookings.bookingReplies.getEventTypeSettings.useQuery(
++    { eventTypeId: eventTypeId ?? 0 },
++    { enabled: isEventType }
++  );
++  const [error, setError] = useState("");
++  const updateHost = trpc.viewer.bookings.bookingReplies.updateHostSettings.useMutation({
++    onSuccess: () => host.refetch(),
++    onError: (mutationError) => setError(mutationError.message),
++  });
++  const updateEventType = trpc.viewer.bookings.bookingReplies.updateEventTypeSettings.useMutation({
++    onSuccess: () => eventType.refetch(),
++    onError: (mutationError) => setError(mutationError.message),
++  });
++
++  if (!isEventType) {
++    return (
++      <section className="border-subtle my-4 rounded-lg border p-4">
++        <label className="flex items-center justify-between gap-4">
++          <span>
++            <span className="block font-medium">{t("booking_replies_settings_title")}</span>
++            <span className="text-subtle text-sm">{t("booking_replies_host_description")}</span>
++          </span>
++          <input
++            type="checkbox"
++            checked={host.data?.bookingRepliesEnabled ?? false}
++            disabled={host.isPending || updateHost.isPending || !host.data?.instanceAvailable}
++            onChange={(event) => updateHost.mutate({ enabled: event.target.checked })}
++          />
++        </label>
++        {error && <p role="alert" className="mt-2 text-error text-sm">{error}</p>}
++      </section>
++    );
++  }
++
++  const value = eventType.data?.bookingRepliesEnabled ?? null;
++  return (
++    <section className="border-subtle my-4 rounded-lg border p-4">
++      <label className="block font-medium" htmlFor={`booking-replies-event-${eventTypeId}`}>
++        {t("booking_replies_event_type_title")}
++      </label>
++      <p className="text-subtle mb-2 text-sm">{t("booking_replies_event_type_description")}</p>
++      <select
++        id={`booking-replies-event-${eventTypeId}`}
++        className="border-subtle bg-default rounded-md border px-3 py-2 text-sm"
++        value={value === null ? "inherit" : value ? "enabled" : "disabled"}
++        disabled={eventType.isPending || updateEventType.isPending || !host.data?.bookingRepliesEnabled}
++        onChange={(event) => {
++          setError("");
++          const next = event.target.value;
++          updateEventType.mutate({
++            eventTypeId,
++            enabled: next === "inherit" ? null : next === "enabled",
++          });
++        }}>
++        <option value="inherit">{t("booking_replies_inherit")}</option>
++        <option value="enabled">{t("booking_replies_enabled")}</option>
++        <option value="disabled">{t("booking_replies_disabled")}</option>
++      </select>
++      {error && <p role="alert" className="mt-2 text-error text-sm">{error}</p>}
++    </section>
++  );
++}
+diff --git a/apps/web/modules/bookings/components/BookingDetailsSheet.tsx b/apps/web/modules/bookings/components/BookingDetailsSheet.tsx
+index 199f91fa8d..2116956f2d 100644
+--- a/apps/web/modules/bookings/components/BookingDetailsSheet.tsx
++++ b/apps/web/modules/bookings/components/BookingDetailsSheet.tsx
+@@ -31,6 +31,7 @@ import {
+   SheetTitle,
+ } from "@calcom/ui/components/sheet";
+ import { Tooltip } from "@calcom/ui/components/tooltip";
++import { BookingConversation } from "@calcom/web/modules/booking-replies/components/BookingConversation";
+ import { ExternalLinkIcon, RepeatIcon } from "@coss/ui/icons";
+ import assignmentReasonBadgeTitleMap from "@lib/booking/assignmentReasonBadgeTitleMap";
+ import Link from "next/link";
+@@ -424,6 +425,7 @@ function BookingDetailsSheetInner({
+                 />
+ 
+                 <TrackingSection tracking={bookingDetails?.tracking} />
++                <BookingConversation bookingId={booking.id} canSend={!!userId && booking.user?.id === userId} />
+               </>
+             )}
+ 
+diff --git a/apps/web/modules/bookings/views/BookingConversationView.tsx b/apps/web/modules/bookings/views/BookingConversationView.tsx
+new file mode 100644
+index 0000000000..a4fde3020b
+--- /dev/null
++++ b/apps/web/modules/bookings/views/BookingConversationView.tsx
+@@ -0,0 +1,6 @@
++import { BookingConversation } from "@calcom/web/modules/booking-replies/components/BookingConversation";
++import type { ConversationMessage } from "@calcom/web/modules/booking-replies/components/BookingConversation";
++
++export function BookingConversationView({ messages }: { messages: ConversationMessage[] }) {
++  return <BookingConversation messages={messages} />;
++}
+diff --git a/apps/web/modules/bookings/views/bookings-single-view.getServerSideProps.tsx b/apps/web/modules/bookings/views/bookings-single-view.getServerSideProps.tsx
+index 4290fa1296..35ef5786dc 100644
+--- a/apps/web/modules/bookings/views/bookings-single-view.getServerSideProps.tsx
++++ b/apps/web/modules/bookings/views/bookings-single-view.getServerSideProps.tsx
+@@ -231,6 +231,38 @@ export async function getServerSideProps(context: GetServerSidePropsContext) {
+ 
+   const internalNotes = await getInternalNotePresets(eventType.team?.id ?? eventType.parent?.teamId ?? null);
+ 
++  const replyConversation = await prisma.bookingReplyConversation.findUnique({
++    where: { bookingId: bookingInfo.id },
++    select: {
++      messages: {
++        orderBy: { createdAt: "asc" },
++        take: 100,
++        select: {
++          id: true,
++          senderEmail: true,
++          senderName: true,
++          senderRole: true,
++          body: true,
++          omittedAttachmentCount: true,
++          commandOutcome: true,
++          createdAt: true,
++        },
++      },
++    },
++  });
++  const bookingReplyMessages = (replyConversation?.messages ?? []).map((message) => {
++    const hiddenSeatAttendee =
++      !!eventType.seatsPerTimeSlot && !eventType.seatsShowAttendees && !canViewHiddenData;
++    const isParticipant = ["ATTENDEE", "GUEST", "SEAT_ATTENDEE"].includes(message.senderRole);
++    const hideIdentity =
++      !canViewHiddenData && (message.senderRole === "OUTSIDE" || (hiddenSeatAttendee && isParticipant));
++    return {
++      ...message,
++      senderEmail: hideIdentity ? undefined : message.senderEmail,
++      senderName: hideIdentity ? null : message.senderName,
++    };
++  });
++
+   // Filter out organizer information if hideOrganizerEmail is true
+   const sanitizedPreviousBooking =
+     eventType.hideOrganizerEmail &&
+@@ -258,6 +290,7 @@ export async function getServerSideProps(context: GetServerSidePropsContext) {
+       recurringBookings: await getRecurringBookings(bookingInfo.recurringEventId),
+       dynamicEventName: bookingInfo?.eventType?.eventName || "",
+       bookingInfo,
++      bookingReplyMessages,
+       previousBooking: sanitizedPreviousBooking,
+       paymentStatus: payment,
+       ...(tz && { tz }),
+diff --git a/apps/web/modules/bookings/views/bookings-single-view.tsx b/apps/web/modules/bookings/views/bookings-single-view.tsx
+index e13c3c26b9..69c2e6b770 100644
+--- a/apps/web/modules/bookings/views/bookings-single-view.tsx
++++ b/apps/web/modules/bookings/views/bookings-single-view.tsx
+@@ -66,6 +66,7 @@ import { useCalcomTheme } from "@calcom/ui/styles";
+ import CancelBooking from "@calcom/web/components/booking/CancelBooking";
+ import EventReservationSchema from "@calcom/web/components/schemas/EventReservationSchema";
+ import { timeZone } from "@calcom/web/lib/clock";
++import { BookingConversationView } from "./BookingConversationView";
+ 
+ import { usePaymentStatus } from "../hooks/usePaymentStatus";
+ import type { PageProps } from "./bookings-single-view.getServerSideProps";
+@@ -1133,6 +1134,9 @@ export default function Success(props: PageProps) {
+                     </>
+                   ))}
+               </div>
++              <div className="mx-auto mt-6 w-full max-w-xl px-4 sm:px-0">
++                <BookingConversationView messages={props.bookingReplyMessages} />
++              </div>
+               {isGmail && !isFeedbackMode && (
+                 <Alert
+                   className="main -mb-20 mt-4 inline-block ltr:text-left rtl:text-right sm:-mt-4 sm:mb-4 sm:w-full sm:max-w-xl sm:align-middle"
+diff --git a/apps/web/modules/event-types/components/tabs/advanced/EventAdvancedTab.tsx b/apps/web/modules/event-types/components/tabs/advanced/EventAdvancedTab.tsx
+index 889fd0d686..4a62ede0bc 100644
+--- a/apps/web/modules/event-types/components/tabs/advanced/EventAdvancedTab.tsx
++++ b/apps/web/modules/event-types/components/tabs/advanced/EventAdvancedTab.tsx
+@@ -42,6 +42,7 @@ import {
+   Switch,
+   TextField,
+ } from "@calcom/ui/components/form";
++import { BookingRepliesSettings } from "@calcom/web/modules/booking-replies/components/BookingRepliesSettings";
+ import {
+   SelectedCalendarSettingsScope,
+   SelectedCalendarsSettingsWebWrapper,
+@@ -669,7 +670,9 @@ export const EventAdvancedTab = ({
+       {!isPlatform && (
+         <Controller
+           name="requiresCancellationReason"
+-          defaultValue={eventType.requiresCancellationReason ?? CancellationReasonRequirement.MANDATORY_HOST_ONLY}
++          defaultValue={
++            eventType.requiresCancellationReason ?? CancellationReasonRequirement.MANDATORY_HOST_ONLY
++          }
+           render={({ field: { value, onChange } }) => {
+             const cancellationReasonOptions = [
+               { value: CancellationReasonRequirement.MANDATORY_BOTH, label: t("mandatory_for_both") },
+@@ -1342,6 +1345,7 @@ export const EventAdvancedTab = ({
+           </>
+         )}
+       />
++      <BookingRepliesSettings eventTypeId={eventType.id} />
+       <Controller
+         name="eventTypeColor"
+         render={() => (
+diff --git a/apps/web/modules/settings/my-account/general-view.tsx b/apps/web/modules/settings/my-account/general-view.tsx
+index db0af10015..811e6a3df5 100644
+--- a/apps/web/modules/settings/my-account/general-view.tsx
++++ b/apps/web/modules/settings/my-account/general-view.tsx
+@@ -14,6 +14,7 @@ import { Form, Label, Select, SettingsToggle } from "@calcom/ui/components/form"
+ import { Icon } from "@calcom/ui/components/icon";
+ import { showToast } from "@calcom/ui/components/toast";
+ import { revalidateTravelSchedules } from "@calcom/web/app/cache/travelSchedule";
++import { BookingRepliesSettings } from "@calcom/web/modules/booking-replies/components/BookingRepliesSettings";
+ import { TimezoneSelect } from "@calcom/web/modules/timezone/components/TimezoneSelect";
+ import TravelScheduleModal from "@components/settings/TravelScheduleModal";
+ import { revalidateSettingsGeneral } from "app/(use-page-wrapper)/settings/(settings-layout)/my-account/general/actions";
+@@ -167,6 +168,7 @@ const GeneralView = ({ user, travelSchedules }: GeneralViewProps) => {
+             });
+           }}>
+           <div className="border-subtle border-x border-y-0 px-4 py-8 sm:px-6">
++            <BookingRepliesSettings />
+             <Controller
+               name="locale"
+               render={({ field: { value, onChange } }) => (
+@@ -281,7 +283,11 @@ const GeneralView = ({ user, travelSchedules }: GeneralViewProps) => {
+                     <>{t("time_format")}</>
+                   </Label>
+                   <Select
+-                    value={timeFormatOptions.find((option) => option.value === (typeof value === "object" ? value?.value : value)) || value}
++                    value={
++                      timeFormatOptions.find(
++                        (option) => option.value === (typeof value === "object" ? value?.value : value)
++                      ) || value
++                    }
+                     options={timeFormatOptions}
+                     onChange={(event) => {
+                       if (event) formMethods.setValue("timeFormat", { ...event }, { shouldDirty: true });
+@@ -303,7 +309,11 @@ const GeneralView = ({ user, travelSchedules }: GeneralViewProps) => {
+                     <>{t("start_of_week")}</>
+                   </Label>
+                   <Select
+-                    value={weekStartOptions.find((option) => option.value === (typeof value === "object" ? value?.value : value)) || value}
++                    value={
++                      weekStartOptions.find(
++                        (option) => option.value === (typeof value === "object" ? value?.value : value)
++                      ) || value
++                    }
+                     options={weekStartOptions}
+                     onChange={(event) => {
+                       if (event) formMethods.setValue("weekStart", { ...event }, { shouldDirty: true });
+diff --git a/apps/web/vercel.json b/apps/web/vercel.json
+index 6194c43f85..5e266442fa 100644
+--- a/apps/web/vercel.json
++++ b/apps/web/vercel.json
+@@ -8,6 +8,10 @@
+       "path": "/api/cron/calendar-subscriptions-cleanup",
+       "schedule": "0 3 * * *"
+     },
++    {
++      "path": "/api/cron/booking-replies",
++      "schedule": "* * * * *"
++    },
+     {
+       "path": "/api/cron/queuedFormResponseCleanup",
+       "schedule": "0 */12 * * *"
+diff --git a/packages/emails/templates/attendee-scheduled-email.ts b/packages/emails/templates/attendee-scheduled-email.ts
+index 96c2c9373e..6ba42956c7 100644
+--- a/packages/emails/templates/attendee-scheduled-email.ts
++++ b/packages/emails/templates/attendee-scheduled-email.ts
+@@ -1,6 +1,9 @@
++import { randomUUID } from "node:crypto";
++import { getBookingReplyAddress } from "@calcom/features/booking-replies/lib/getBookingReplyAddress";
+ import { getRichDescription } from "@calcom/lib/CalEventParser";
+ import { getReplyToHeader } from "@calcom/lib/getReplyToHeader";
+ import { TimeFormat } from "@calcom/lib/timeFormat";
++import { prisma } from "@calcom/prisma";
+ import type { CalendarEvent, Person } from "@calcom/types/Calendar";
+ import type { TFunction } from "i18next";
+ import { default as cloneDeep } from "lodash/cloneDeep";
+@@ -38,6 +41,23 @@ export default class AttendeeScheduledEmail extends BaseEmail {
+ 
+   protected async getNodeMailerPayload(): Promise<Record<string, unknown>> {
+     const clonedCalEvent = cloneDeep(this.calEvent);
++    const bookingReply = clonedCalEvent.uid ? await getBookingReplyAddress(clonedCalEvent.uid) : null;
++    const legacyReplyTo = getReplyToHeader(
++      this.calEvent,
++      this.calEvent.attendees.filter(({ email }) => email !== this.attendee.email).map(({ email }) => email)
++    );
++
++    const replyDomain = bookingReply?.address.split("@").at(-1);
++    const messageId =
++      bookingReply && clonedCalEvent.uid && replyDomain
++        ? `booking.${clonedCalEvent.uid}.${randomUUID()}@${replyDomain}`
++        : undefined;
++    if (bookingReply && messageId) {
++      await prisma.bookingReplyEmailReference.createMany({
++        data: [{ conversationId: bookingReply.conversationId, messageId: `<${messageId.toLowerCase()}>` }],
++        skipDuplicates: true,
++      });
++    }
+ 
+     return {
+       icalEvent: generateIcsFile({
+@@ -47,11 +67,9 @@ export default class AttendeeScheduledEmail extends BaseEmail {
+       }),
+       to: `${this.attendee.name} <${this.attendee.email}>`,
+       from: `${this.calEvent.organizer.name} <${this.getMailerOptions().from}>`,
+-      ...getReplyToHeader(
+-        this.calEvent,
+-        this.calEvent.attendees.filter(({ email }) => email !== this.attendee.email).map(({ email }) => email)
+-      ),
+-      subject: `${this.calEvent.title}`,
++      ...(bookingReply ? { replyTo: bookingReply.address } : legacyReplyTo),
++      ...(messageId ? { messageId } : {}),
++      subject: `${bookingReply ? `[booking:${this.calEvent.uid}] ` : ""}${this.calEvent.title}`,
+       html: await this.getHtml(clonedCalEvent, this.attendee),
+       text: this.getTextBody(),
+     };
+diff --git a/packages/emails/templates/booking-reply-email.ts b/packages/emails/templates/booking-reply-email.ts
+new file mode 100644
+index 0000000000..14d0c09d3b
+--- /dev/null
++++ b/packages/emails/templates/booking-reply-email.ts
+@@ -0,0 +1,87 @@
++import process from "node:process";
++import { FeaturesRepository } from "@calcom/features/flags/features.repository";
++import isSmsCalEmail from "@calcom/lib/isSmsCalEmail";
++import { setTestEmail } from "@calcom/lib/testEmails";
++import { prisma } from "@calcom/prisma";
++import { sanitizeDisplayName } from "../lib/sanitizeDisplayName";
++import BaseEmail from "./_base-email";
++
++function escapeHtml(value: string) {
++  return value
++    .replace(/&/g, "&amp;")
++    .replace(/</g, "&lt;")
++    .replace(/>/g, "&gt;")
++    .replace(/"/g, "&quot;")
++    .replace(/'/g, "&#39;");
++}
++
++export class BookingReplyEmail extends BaseEmail {
++  constructor(
++    private readonly payload: {
++      to: string;
++      subject: string;
++      body: string;
++      senderLabel?: string | null;
++      bookingTitle?: string | null;
++      includeParticipantsNotice?: boolean;
++      messageId?: string;
++      actionUrl?: string;
++    }
++  ) {
++    super();
++    this.name = "BOOKING_REPLY";
++  }
++
++  protected async getNodeMailerPayload(): Promise<Record<string, unknown>> {
++    const messageBody = [
++      this.payload.senderLabel ? `From: ${this.payload.senderLabel}` : undefined,
++      this.payload.bookingTitle ? `Booking: ${this.payload.bookingTitle}` : undefined,
++      this.payload.includeParticipantsNotice
++        ? "The host and booking participants can see messages in this conversation."
++        : undefined,
++      this.payload.body,
++    ]
++      .filter((line): line is string => !!line)
++      .join("\n\n");
++    return {
++      from: this.getMailerOptions().from,
++      to: this.payload.to,
++      subject: this.payload.subject,
++      ...(this.payload.messageId ? { messageId: this.payload.messageId } : {}),
++      text: `${messageBody}${this.payload.actionUrl ? `\n\nReview and confirm or decline: ${this.payload.actionUrl}` : ""}`,
++      html: `<p>${escapeHtml(messageBody).replace(/\n/g, "<br>")}</p>${
++        this.payload.actionUrl
++          ? `<p><a href="${escapeHtml(this.payload.actionUrl)}">Review and confirm or decline</a></p>`
++          : ""
++      }`,
++    };
++  }
++
++  public override async sendEmail() {
++    if (await new FeaturesRepository(prisma).checkIfFeatureIsEnabledGlobally("emails")) return;
++    const payload = await this.getNodeMailerPayload();
++    const { to, from, subject, html, text } = payload;
++    if (
++      typeof to !== "string" ||
++      typeof from !== "string" ||
++      typeof subject !== "string" ||
++      typeof html !== "string" ||
++      typeof text !== "string"
++    ) {
++      throw new Error("Booking reply email is missing required fields");
++    }
++    if (process.env.INTEGRATION_TEST_MODE === "true") {
++      setTestEmail({ to, from, subject, html });
++      return;
++    }
++    if (isSmsCalEmail(to)) return;
++    const { createTransport } = await import("nodemailer");
++    const mailerOptions = this.getMailerOptions();
++    await createTransport(mailerOptions.transport).sendMail({
++      ...payload,
++      to: sanitizeDisplayName(to),
++      from: sanitizeDisplayName(from),
++      headers: mailerOptions.headers,
++    });
++  }
++}
+diff --git a/packages/features/booking-audit/lib/repository/IAuditActorRepository.ts b/packages/features/booking-audit/lib/repository/IAuditActorRepository.ts
+index 8f081b88e7..789d3a11e1 100644
+--- a/packages/features/booking-audit/lib/repository/IAuditActorRepository.ts
++++ b/packages/features/booking-audit/lib/repository/IAuditActorRepository.ts
+@@ -1,4 +1,4 @@
+-export type AuditActorType = "USER" | "GUEST" | "ATTENDEE" | "SYSTEM" | "APP";
++export type AuditActorType = "USER" | "GUEST" | "ATTENDEE" | "SYSTEM" | "APP" | "EMAIL";
+ 
+ type AuditActor = {
+   id: string;
+diff --git a/packages/features/booking-audit/lib/repository/IBookingAuditRepository.ts b/packages/features/booking-audit/lib/repository/IBookingAuditRepository.ts
+index a0cc734054..58703723d9 100644
+--- a/packages/features/booking-audit/lib/repository/IBookingAuditRepository.ts
++++ b/packages/features/booking-audit/lib/repository/IBookingAuditRepository.ts
+@@ -1,7 +1,7 @@
+ import type { JsonValue } from "@calcom/types/Json";
+-import type { AuditActorType } from "./IAuditActorRepository";
+-import type { ActionSource } from "../types/actionSource";
+ import type { BookingAuditContext } from "../dto/types";
++import type { ActionSource } from "../types/actionSource";
++import type { AuditActorType } from "./IAuditActorRepository";
+ 
+ export type BookingAuditType = "RECORD_CREATED" | "RECORD_UPDATED" | "RECORD_DELETED";
+ 
+diff --git a/packages/features/booking-audit/lib/repository/PrismaBookingAuditRepository.ts b/packages/features/booking-audit/lib/repository/PrismaBookingAuditRepository.ts
+index 48bd14891e..ea83fa2ca1 100644
+--- a/packages/features/booking-audit/lib/repository/PrismaBookingAuditRepository.ts
++++ b/packages/features/booking-audit/lib/repository/PrismaBookingAuditRepository.ts
+@@ -1,20 +1,18 @@
+ import type { PrismaClient } from "@calcom/prisma";
+ import type { Prisma } from "@calcom/prisma/client";
+-
++import { BookingAuditContextSchema } from "../dto/types";
+ import type {
+-  IBookingAuditRepository,
+   BookingAuditCreateInput,
+   BookingAuditWithActor,
++  IBookingAuditRepository,
+ } from "./IBookingAuditRepository";
+-import { BookingAuditContextSchema } from "../dto/types";
+ 
+ type Dependencies = {
+   prismaClient: PrismaClient;
+ };
+ 
+ /**
+- * Safe actor fields to expose in audit logs
+- * Excludes PII fields like email and phone that aren't needed for display
++ * Safe actor fields to expose in audit logs.
+  */
+ const safeActorSelect = {
+   id: true,
+diff --git a/packages/features/booking-audit/lib/service/ActorStrategies.ts b/packages/features/booking-audit/lib/service/ActorStrategies.ts
+index 86a2cf80aa..76c15552ad 100644
+--- a/packages/features/booking-audit/lib/service/ActorStrategies.ts
++++ b/packages/features/booking-audit/lib/service/ActorStrategies.ts
+@@ -1,6 +1,6 @@
++import { getAppNameFromSlug } from "../getAppNameFromSlug";
+ import type { AuditActorType } from "../repository/IAuditActorRepository";
+ import type { BookingAuditWithActor } from "../repository/IBookingAuditRepository";
+-import { getAppNameFromSlug } from "../getAppNameFromSlug";
+ import type { DataRequirements, EnrichmentDataStore } from "./EnrichmentDataStore";
+ 
+ type ActorEnrichmentResult = {
+@@ -80,6 +80,14 @@ export const ACTOR_STRATEGIES: Record<AuditActorType, ActorStrategy> = {
+     getRequirements: () => ({}),
+     enrich: (actor) => ({ displayName: actor.name || "Guest", displayEmail: null, displayAvatar: null }),
+   },
++  EMAIL: {
++    getRequirements: () => ({}),
++    enrich: (actor) => ({
++      displayName: actor.name || "Email sender",
++      displayEmail: null,
++      displayAvatar: null,
++    }),
++  },
+ };
+ 
+ /**
+diff --git a/packages/features/booking-audit/lib/types/actionSource.ts b/packages/features/booking-audit/lib/types/actionSource.ts
+index 085c2adb60..0b2a370915 100644
+--- a/packages/features/booking-audit/lib/types/actionSource.ts
++++ b/packages/features/booking-audit/lib/types/actionSource.ts
+@@ -10,6 +10,7 @@ export const ActionSourceSchema = z.enum([
+   "MAGIC_LINK",
+   "SYSTEM",
+   "UNKNOWN",
++  "EMAIL",
+ ]);
+ export type ActionSource = z.infer<typeof ActionSourceSchema>;
+ 
+@@ -22,5 +23,6 @@ export const ValidActionSourceSchema = z.enum([
+   "WEBHOOK",
+   "MAGIC_LINK",
+   "SYSTEM",
++  "EMAIL",
+ ]);
+ export type ValidActionSource = z.infer<typeof ValidActionSourceSchema>;
+diff --git a/packages/features/booking-replies/lib/getBookingReplyAddress.ts b/packages/features/booking-replies/lib/getBookingReplyAddress.ts
+new file mode 100644
+index 0000000000..a1d87ca1ac
+--- /dev/null
++++ b/packages/features/booking-replies/lib/getBookingReplyAddress.ts
+@@ -0,0 +1,38 @@
++import { createHash, createHmac } from "node:crypto";
++
++import { serverConfig } from "@calcom/lib/serverConfig";
++import { prisma } from "@calcom/prisma";
++
++import { resolveBookingReplyAvailability } from "../services/BookingReplySettingsService";
++
++export async function getBookingReplyAddress(bookingUid: string) {
++  const configuration = serverConfig.bookingRepliesInbound;
++  if (!configuration.enabled || !configuration.domain || !configuration.webhookSecret) return null;
++  const booking = await prisma.booking.findUnique({
++    where: { uid: bookingUid },
++    select: { id: true, userId: true, eventTypeId: true },
++  });
++  if (!booking) return null;
++  const availability = await resolveBookingReplyAvailability({
++    hostId: booking.userId,
++    eventTypeId: booking.eventTypeId,
++  });
++  if (!availability.enabled) return null;
++
++  const token = createHmac("sha256", configuration.webhookSecret)
++    .update(`booking-reply:${booking.id}:${bookingUid}`)
++    .digest("base64url");
++  const replyTokenHash = createHash("sha256").update(token).digest("hex");
++  await prisma.bookingReplyConversation.upsert({
++    where: { bookingId: booking.id },
++    create: { bookingId: booking.id, replyTokenHash },
++    update: {},
++    select: { id: true },
++  });
++  const conversation = await prisma.bookingReplyConversation.findUnique({
++    where: { bookingId: booking.id },
++    select: { id: true, replyTokenHash: true, disabledAt: true },
++  });
++  if (!conversation || conversation.disabledAt || conversation.replyTokenHash !== replyTokenHash) return null;
++  return { address: `${token}@${configuration.domain}`, conversationId: conversation.id };
++}
+diff --git a/packages/features/booking-replies/lib/parseBookingReplyCommand.test.ts b/packages/features/booking-replies/lib/parseBookingReplyCommand.test.ts
+new file mode 100644
+index 0000000000..6780b04910
+--- /dev/null
++++ b/packages/features/booking-replies/lib/parseBookingReplyCommand.test.ts
+@@ -0,0 +1,18 @@
++import { describe, expect, it } from "vitest";
++
++import { isBookingReplyCommandAuthorized, parseBookingReplyCommand } from "./parseBookingReplyCommand";
++
++describe("parseBookingReplyCommand", () => {
++  it("recognizes only an exact first word without case sensitivity", () => {
++    expect(parseBookingReplyCommand("  cOnFiRm please")).toEqual({ command: "CONFIRM", reason: "please" });
++    expect(parseBookingReplyCommand("CONFIRMED").command).toBeNull();
++    expect(parseBookingReplyCommand("I confirm").command).toBeNull();
++  });
++
++  it("restricts confirmation and decline to hosts and blocks outside cancellation", () => {
++    expect(isBookingReplyCommandAuthorized("CONFIRM", "HOST")).toBe(true);
++    expect(isBookingReplyCommandAuthorized("DECLINE", "ATTENDEE")).toBe(false);
++    expect(isBookingReplyCommandAuthorized("CANCEL", "GUEST")).toBe(true);
++    expect(isBookingReplyCommandAuthorized("CANCEL", "OUTSIDE")).toBe(false);
++  });
++});
+diff --git a/packages/features/booking-replies/lib/parseBookingReplyCommand.ts b/packages/features/booking-replies/lib/parseBookingReplyCommand.ts
+new file mode 100644
+index 0000000000..99c4482b9b
+--- /dev/null
++++ b/packages/features/booking-replies/lib/parseBookingReplyCommand.ts
+@@ -0,0 +1,22 @@
++export type BookingReplyCommand = "CANCEL" | "CONFIRM" | "DECLINE";
++export type BookingReplySenderRole = "HOST" | "ATTENDEE" | "GUEST" | "SEAT_ATTENDEE" | "OUTSIDE";
++
++export function parseBookingReplyCommand(body: string): {
++  command: BookingReplyCommand | null;
++  reason: string;
++} {
++  const match = /^\s*(CANCEL|CONFIRM|DECLINE)(?=\s|$)([\s\S]*)$/i.exec(body);
++  if (!match) return { command: null, reason: "" };
++  return {
++    command: match[1].toUpperCase() as BookingReplyCommand,
++    reason: match[2].trim(),
++  };
++}
++
++export function isBookingReplyCommandAuthorized(
++  command: BookingReplyCommand,
++  senderRole: BookingReplySenderRole
++) {
++  if (command === "CANCEL") return senderRole !== "OUTSIDE";
++  return senderRole === "HOST";
++}
+diff --git a/packages/features/booking-replies/lib/parseInboundReply.test.ts b/packages/features/booking-replies/lib/parseInboundReply.test.ts
+new file mode 100644
+index 0000000000..e9a71ceb0f
+--- /dev/null
++++ b/packages/features/booking-replies/lib/parseInboundReply.test.ts
+@@ -0,0 +1,32 @@
++import { describe, expect, it } from "vitest";
++
++import { InboundReplyTooLongError, parseInboundReply } from "./parseInboundReply";
++
++describe("parseInboundReply", () => {
++  it("extracts new text and removes quoted history", async () => {
++    const result = await parseInboundReply(
++      new TextEncoder().encode(
++        "From: Casey <casey@example.com>\r\nSubject: Re: Booking\r\nMessage-ID: <reply@example.com>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nI will be there\r\n\r\n> old message"
++      )
++    );
++    expect(result.body).toBe("I will be there");
++    expect(result.senderEmail).toBe("casey@example.com");
++    expect(result.messageId).toBe("<reply@example.com>");
++  });
++
++  it("converts basic HTML to readable text", async () => {
++    const result = await parseInboundReply(
++      new TextEncoder().encode(
++        "From: Casey <casey@example.com>\r\nSubject: Re: Booking\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Hello &amp; welcome</p>"
++      )
++    );
++    expect(result.body).toBe("Hello & welcome");
++  });
++
++  it("rejects oversized extracted replies without truncating them", async () => {
++    const raw = new TextEncoder().encode(
++      `From: Casey <casey@example.com>\r\nSubject: Re: Booking\r\nContent-Type: text/plain\r\n\r\n${"x".repeat(10_001)}`
++    );
++    await expect(parseInboundReply(raw)).rejects.toBeInstanceOf(InboundReplyTooLongError);
++  });
++});
+diff --git a/packages/features/booking-replies/lib/parseInboundReply.ts b/packages/features/booking-replies/lib/parseInboundReply.ts
+new file mode 100644
+index 0000000000..580827167c
+--- /dev/null
++++ b/packages/features/booking-replies/lib/parseInboundReply.ts
+@@ -0,0 +1,126 @@
++import PostalMime from "postal-mime";
++import type { Email } from "postal-mime";
++
++const MAX_REPLY_CHARACTERS = 10_000;
++
++export class InboundReplyTooLongError extends Error {
++  constructor(readonly senderEmail: string) {
++    super("MESSAGE_TOO_LONG");
++    this.name = "InboundReplyTooLongError";
++  }
++}
++
++function decodeHtmlEntities(value: string) {
++  return value.replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos|nbsp);/gi, (entity, code: string) => {
++    if (code[0] === "#") {
++      const isHex = code[1]?.toLowerCase() === "x";
++      const parsed = Number.parseInt(code.slice(isHex ? 2 : 1), isHex ? 16 : 10);
++      return Number.isFinite(parsed) && parsed > 0 && parsed <= 0x10ffff ? String.fromCodePoint(parsed) : "";
++    }
++    return ({ amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " })[
++      code.toLowerCase()
++    ] ?? entity;
++  });
++}
++
++export function htmlToReadableText(html: string) {
++  return decodeHtmlEntities(
++    html
++      .replace(/<(script|style|head)[^>]*>[\s\S]*?<\/\1\s*>/gi, "")
++      .replace(/<(br|hr)\b[^>]*>/gi, "\n")
++      .replace(/<\/(p|div|li|tr|h[1-6])\s*>/gi, "\n")
++      .replace(/<[^>]+>/g, " ")
++      .replace(/[\t ]+\n/g, "\n")
++      .replace(/\n[\t ]+/g, "\n")
++      .replace(/[\t ]{2,}/g, " ")
++  ).trim();
++}
++
++export function removeQuotedHistory(value: string) {
++  const lines = value.replace(/\r\n?/g, "\n").split("\n");
++  const kept: string[] = [];
++  for (const line of lines) {
++    if (/^\s*>/.test(line)) break;
++    if (/^\s*(On .{1,200}wrote:|From:.*|_{5,}|-{2,}\s*Original Message\s*-{2,})\s*$/i.test(line)) break;
++    kept.push(line);
++  }
++  return kept.join("\n").trim();
++}
++
++function firstMailbox(email: Email) {
++  const from = email.from;
++  if (!from) return null;
++  if ("group" in from && from.group) return from.group[0] ?? null;
++  return from;
++}
++
++export type ParsedInboundReply = {
++  senderEmail: string;
++  senderName: string | null;
++  subject: string;
++  messageId: string | null;
++  inReplyTo: string[];
++  references: string[];
++  body: string;
++  omittedAttachmentCount: number;
++  isAutomated: boolean;
++};
++
++const normalizeMessageIds = (value: string | undefined) =>
++  (value?.match(/<[^<>\s]+>/g) ?? []).map((id) => id.toLowerCase());
++
++export async function parseInboundReply(rawMime: Uint8Array): Promise<ParsedInboundReply> {
++  const email = await PostalMime.parse(rawMime, {
++    attachmentEncoding: "utf8",
++    maxNestingDepth: 16,
++    maxHeadersSize: 131_072,
++    maxRfc822NestingDepth: 2,
++  });
++  const mailbox = firstMailbox(email);
++  const senderEmail = mailbox?.address.trim().toLowerCase() ?? "";
++  const headers = new Map(email.headers.map(({ key, value }) => [key.toLowerCase(), value]));
++  const autoSubmitted = headers.get("auto-submitted");
++  const precedence = headers.get("precedence");
++  const contentType = headers.get("content-type") ?? "";
++  const subject = email.subject ?? "";
++  const isAutomated =
++    (!!autoSubmitted && autoSubmitted.toLowerCase() !== "no") ||
++    /^(bulk|junk|list)$/i.test(precedence ?? "") ||
++    /^(auto:|automatic reply:|autoreply:|out of office:|delivery status notification|undelivered mail)/i.test(
++      subject.trim()
++    ) ||
++    senderEmail === "mailer-daemon" ||
++    senderEmail.startsWith("mailer-daemon@") ||
++    /multipart\/report|report-type\s*=\s*delivery-status/i.test(contentType) ||
++    (!senderEmail && /^(delivery status notification|undelivered mail|failure notice)/i.test(subject.trim()));
++  if (!senderEmail || !senderEmail.includes("@")) {
++    if (isAutomated) {
++      return {
++        senderEmail: "",
++        senderName: null,
++        subject: subject.replace(/[\r\n\u0000-\u001f]/g, " ").slice(0, 998),
++        messageId: email.messageId?.trim().toLowerCase() || null,
++        inReplyTo: normalizeMessageIds(email.inReplyTo),
++        references: normalizeMessageIds(email.references),
++        body: "",
++        omittedAttachmentCount: email.attachments.length,
++        isAutomated: true,
++      };
++    }
++    throw new Error("INVALID_SENDER");
++  }
++  const body = removeQuotedHistory(email.text || htmlToReadableText(email.html || ""));
++  if (body.length > MAX_REPLY_CHARACTERS) throw new InboundReplyTooLongError(senderEmail);
++
++  return {
++    senderEmail,
++    senderName: mailbox?.name?.replace(/[\r\n\u0000-\u001f]/g, " ").slice(0, 200).trim() || null,
++    subject: subject.replace(/[\r\n\u0000-\u001f]/g, " ").slice(0, 998),
++    messageId: email.messageId?.trim().toLowerCase() || null,
++    inReplyTo: normalizeMessageIds(email.inReplyTo),
++    references: normalizeMessageIds(email.references),
++    body,
++    omittedAttachmentCount: email.attachments.length,
++    isAutomated,
++  };
++}
+diff --git a/packages/features/booking-replies/lib/parseReplyAddress.test.ts b/packages/features/booking-replies/lib/parseReplyAddress.test.ts
+new file mode 100644
+index 0000000000..079031c3b5
+--- /dev/null
++++ b/packages/features/booking-replies/lib/parseReplyAddress.test.ts
+@@ -0,0 +1,13 @@
++import { describe, expect, it } from "vitest";
++
++import { parseBookingReplyAddress } from "./parseReplyAddress";
++
++describe("parseBookingReplyAddress", () => {
++  it("preserves the case-sensitive token and normalizes the domain", () => {
++    expect(parseBookingReplyAddress("AbC_123@example.COM")).toEqual({ token: "AbC_123", domain: "example.com" });
++  });
++
++  it("rejects incomplete addresses", () => {
++    expect(parseBookingReplyAddress("token")).toBeNull();
++  });
++});
+diff --git a/packages/features/booking-replies/lib/parseReplyAddress.ts b/packages/features/booking-replies/lib/parseReplyAddress.ts
+new file mode 100644
+index 0000000000..4f1172f86f
+--- /dev/null
++++ b/packages/features/booking-replies/lib/parseReplyAddress.ts
+@@ -0,0 +1,5 @@
++export function parseBookingReplyAddress(address: string) {
++  const [localPart, domain] = address.trim().split("@");
++  const token = localPart?.split("+")[0];
++  return token && domain ? { token, domain: domain.toLowerCase() } : null;
++}
+diff --git a/packages/features/booking-replies/repositories/BookingReplyRepository.ts b/packages/features/booking-replies/repositories/BookingReplyRepository.ts
+new file mode 100644
+index 0000000000..efe8fc0f3b
+--- /dev/null
++++ b/packages/features/booking-replies/repositories/BookingReplyRepository.ts
+@@ -0,0 +1,346 @@
++import { createHash } from "node:crypto";
++
++import { prisma } from "@calcom/prisma";
++import { Prisma } from "@calcom/prisma/client";
++
++export const conversationSelect = {
++  id: true,
++  bookingId: true,
++  replyTokenHash: true,
++  createdAt: true,
++  disabledAt: true,
++  lastMessageAt: true,
++} as const;
++
++export const messageSelect = {
++  id: true,
++  conversationId: true,
++  senderEmail: true,
++  senderName: true,
++  senderRole: true,
++  source: true,
++  body: true,
++  omittedAttachmentCount: true,
++  relayStatus: true,
++  command: true,
++  commandOutcome: true,
++  createdAt: true,
++} as const;
++
++export const inboundLogSelect = {
++  id: true,
++  receiptHash: true,
++  senderAddress: true,
++  recipientAddress: true,
++  subject: true,
++  authenticationResults: true,
++  status: true,
++  bookingUid: true,
++  failureCode: true,
++  failureDetail: true,
++  createdAt: true,
++} as const;
++
++export const hashReplyToken = (token: string) => createHash("sha256").update(token).digest("hex");
++
++function nullableJson(value?: Record<string, string> | null) {
++  return value === null ? Prisma.JsonNull : value;
++}
++
++export class BookingReplyRepository {
++  async findConversationByBookingId(bookingId: number) {
++    return prisma.bookingReplyConversation.findUnique({
++      where: { bookingId },
++      select: { ...conversationSelect, booking: { select: { uid: true } } },
++    });
++  }
++
++  async findConversationByToken(token: string) {
++    return prisma.bookingReplyConversation.findUnique({
++      where: { replyTokenHash: hashReplyToken(token) },
++      select: { ...conversationSelect, booking: { select: { uid: true, userId: true, eventTypeId: true } } },
++    });
++  }
++
++  async findConversationByBookingUid(uid: string) {
++    return prisma.bookingReplyConversation.findFirst({
++      where: { booking: { uid } },
++      select: { ...conversationSelect, booking: { select: { uid: true, userId: true, eventTypeId: true } } },
++    });
++  }
++
++  async findConversationByMessageId(messageId: string) {
++    const reference = await prisma.bookingReplyEmailReference.findUnique({
++      where: { messageId },
++      select: { conversation: { select: { ...conversationSelect, booking: { select: { uid: true, userId: true, eventTypeId: true } } } } },
++    });
++    return reference?.conversation ?? null;
++  }
++
++  async findBookingForConversation(bookingId: number) {
++    return prisma.booking.findUnique({
++      where: { id: bookingId },
++      select: {
++        id: true,
++        uid: true,
++        userId: true,
++        eventTypeId: true,
++        status: true,
++        userPrimaryEmail: true,
++        responses: true,
++        user: {
++          select: {
++            id: true,
++            uuid: true,
++            email: true,
++            name: true,
++            username: true,
++            role: true,
++            destinationCalendar: true,
++            verifiedEmails: { select: { email: true } },
++          },
++        },
++        attendees: {
++          orderBy: { id: "asc" },
++          select: { email: true, name: true, bookingSeat: { select: { id: true } } },
++        },
++        eventType: {
++          select: {
++            bookingRepliesEnabled: true,
++            seatsShowAttendees: true,
++            hosts: { select: { user: { select: { id: true, email: true } } } },
++          },
++        },
++      },
++    });
++  }
++
++  async createConversation(bookingId: number, replyTokenHash: string) {
++    return prisma.bookingReplyConversation.create({
++      data: { bookingId, replyTokenHash },
++      select: conversationSelect,
++    });
++  }
++
++  async claimReceipt(receiptHash: string) {
++    try {
++      await prisma.bookingReplyInboundReceipt.create({
++        data: { receiptHash },
++        select: { id: true },
++      });
++      return true;
++    } catch (error) {
++      if (typeof error === "object" && error !== null && "code" in error && error.code === "P2002") {
++        const receipt = await prisma.bookingReplyInboundReceipt.findUnique({
++          where: { receiptHash },
++          select: { outcome: true, receivedAt: true },
++        });
++        if (!receipt || (receipt.outcome !== "PROCESSING" && receipt.outcome !== "FAILED")) return false;
++        const isStale = Date.now() - receipt.receivedAt.getTime() > 5 * 60 * 1000;
++        if (receipt.outcome === "PROCESSING" && !isStale) return false;
++        const claimedAgain = await prisma.bookingReplyInboundReceipt.updateMany({
++          where: {
++            receiptHash,
++            receivedAt: receipt.receivedAt,
++            outcome: receipt.outcome,
++          },
++          data: { outcome: "PROCESSING", receivedAt: new Date() },
++        });
++        return claimedAgain.count === 1;
++      }
++      throw error;
++    }
++  }
++
++  async createInboundLog(data: {
++    receiptHash: string;
++    senderAddress?: string | null;
++    recipientAddress?: string | null;
++    subject?: string | null;
++    authenticationResults?: Record<string, string> | null;
++    status:
++      | "RECEIVED"
++      | "IGNORED_AUTOMATED"
++      | "ROUTED"
++      | "MESSAGE_SAVED"
++      | "COMMAND_APPLIED"
++      | "UNAVAILABLE"
++      | "REJECTED"
++      | "FAILED";
++    bookingUid?: string | null;
++    failureCode?: string | null;
++    failureDetail?: string | null;
++  }) {
++    return prisma.bookingReplyInboundLog.create({
++      data: { ...data, authenticationResults: nullableJson(data.authenticationResults) },
++      select: inboundLogSelect,
++    });
++  }
++
++  async setReceiptOutcome(receiptHash: string, outcome: "PROCESSED" | "IGNORED" | "FAILED") {
++    return prisma.bookingReplyInboundReceipt.update({
++      where: { receiptHash },
++      data: { outcome },
++      select: { id: true, outcome: true },
++    });
++  }
++
++  async saveMessageAndIntents(args: {
++    receiptHash?: string;
++    inboundMessageId?: string | null;
++    conversationId: string;
++    senderEmail: string;
++    senderName?: string | null;
++    senderRole: "HOST" | "ATTENDEE" | "GUEST" | "SEAT_ATTENDEE" | "OUTSIDE";
++    source: "EMAIL" | "HOST_WEB";
++    body: string;
++    omittedAttachmentCount: number;
++    recipients: string[];
++    idempotencyPrefix: string;
++    command?: "CANCEL" | "CONFIRM" | "DECLINE";
++    commandOutcome?: string;
++    commandNoticeRecipient?: string;
++    inboundLog?: {
++      senderAddress?: string | null;
++      recipientAddress?: string | null;
++      subject?: string | null;
++      authenticationResults?: Record<string, string> | null;
++      status: "MESSAGE_SAVED" | "COMMAND_APPLIED";
++      bookingUid: string;
++    };
++  }) {
++    return prisma.$transaction(async (tx) => {
++      const now = new Date();
++      const utcDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
++      let relayStatus: "SENT" | "SUPPRESSED_DAILY_LIMIT" = "SENT";
++      if (args.recipients.length) {
++        await tx.bookingReplyDailyRelayCounter.upsert({
++          where: { conversationId_utcDate: { conversationId: args.conversationId, utcDate } },
++          create: { conversationId: args.conversationId, utcDate, reservedCount: 0 },
++          update: {},
++          select: { conversationId: true },
++        });
++        const reservation = await tx.bookingReplyDailyRelayCounter.updateMany({
++          where: { conversationId: args.conversationId, utcDate, reservedCount: { lt: 50 } },
++          data: { reservedCount: { increment: 1 } },
++        });
++        if (reservation.count !== 1) relayStatus = "SUPPRESSED_DAILY_LIMIT";
++      }
++      const message = await tx.bookingReplyMessage.create({
++        data: {
++          conversationId: args.conversationId,
++          senderEmail: args.senderEmail,
++          senderName: args.senderName,
++          senderRole: args.senderRole,
++          source: args.source,
++          body: args.body,
++          omittedAttachmentCount: args.omittedAttachmentCount,
++          relayStatus: relayStatus === "SUPPRESSED_DAILY_LIMIT" ? relayStatus : "NOT_APPLICABLE",
++          command: args.command,
++          commandOutcome: args.commandOutcome,
++          inboundReceiptHash: args.receiptHash,
++        },
++        select: messageSelect,
++      });
++      if (args.inboundMessageId) {
++        await tx.bookingReplyEmailReference.createMany({
++          data: [{ conversationId: args.conversationId, messageId: args.inboundMessageId }],
++          skipDuplicates: true,
++        });
++      }
++      if (args.recipients.length && relayStatus === "SENT") {
++        await tx.bookingReplyDelivery.createMany({
++          data: args.recipients.map((recipientAddress) => ({
++            idempotencyKey: `${args.idempotencyPrefix}:${recipientAddress.toLowerCase()}`,
++            conversationMessageId: message.id,
++            recipientAddress,
++            deliveryType: "MESSAGE_RELAY",
++          })),
++          skipDuplicates: true,
++        });
++      }
++      if (args.commandNoticeRecipient) {
++        await tx.bookingReplyDelivery.createMany({
++          data: [
++            {
++              idempotencyKey: `${args.idempotencyPrefix}:command-notice`,
++              conversationMessageId: message.id,
++              recipientAddress: args.commandNoticeRecipient,
++              deliveryType: "COMMAND_NOTICE",
++            },
++          ],
++          skipDuplicates: true,
++        });
++      }
++      await tx.bookingReplyConversation.update({
++        where: { id: args.conversationId },
++        data: { lastMessageAt: message.createdAt },
++        select: { id: true },
++      });
++      if (args.receiptHash && args.inboundLog) {
++        await tx.bookingReplyInboundReceipt.update({
++          where: { receiptHash: args.receiptHash },
++          data: { outcome: "PROCESSED" },
++          select: { id: true },
++        });
++        await tx.bookingReplyInboundLog.create({
++          data: {
++            receiptHash: args.receiptHash,
++            ...args.inboundLog,
++            authenticationResults: nullableJson(args.inboundLog.authenticationResults),
++          },
++          select: { id: true },
++        });
++      }
++      return message;
++    });
++  }
++
++  async recordInboundOutcome(args: {
++    receiptHash: string;
++    outcome: "IGNORED" | "FAILED";
++    log: {
++      senderAddress?: string | null;
++      recipientAddress?: string | null;
++      subject?: string | null;
++      authenticationResults?: Record<string, string> | null;
++      status: "IGNORED_AUTOMATED" | "UNAVAILABLE" | "REJECTED";
++      bookingUid?: string | null;
++      failureCode?: string | null;
++      failureDetail?: string | null;
++    };
++  }) {
++    return prisma.$transaction(async (tx) => {
++      await tx.bookingReplyInboundReceipt.update({
++        where: { receiptHash: args.receiptHash },
++        data: { outcome: args.outcome },
++        select: { id: true },
++      });
++      return tx.bookingReplyInboundLog.create({
++        data: {
++          receiptHash: args.receiptHash,
++          ...args.log,
++          authenticationResults: nullableJson(args.log.authenticationResults),
++        },
++        select: inboundLogSelect,
++      });
++    });
++  }
++
++  async getConversationMessages(conversationId: string, take = 100) {
++    return prisma.bookingReplyMessage.findMany({
++      where: { conversationId },
++      orderBy: { createdAt: "asc" },
++      take,
++      select: messageSelect,
++    });
++  }
++
++  async getRecentInboundStatuses(take = 50) {
++    return prisma.bookingReplyInboundLog.findMany({
++      orderBy: { createdAt: "desc" },
++      take,
++      select: inboundLogSelect,
++    });
++  }
++}
+diff --git a/packages/features/booking-replies/services/BookingReplyCommandService.ts b/packages/features/booking-replies/services/BookingReplyCommandService.ts
+new file mode 100644
+index 0000000000..d9faeec559
+--- /dev/null
++++ b/packages/features/booking-replies/services/BookingReplyCommandService.ts
+@@ -0,0 +1,161 @@
++import handleCancelBooking from "@calcom/features/bookings/lib/handleCancelBooking";
++import { distributedTracing } from "@calcom/lib/tracing/factory";
++import { prisma } from "@calcom/prisma";
++import { BookingStatus } from "@calcom/prisma/enums";
++
++import { isBookingReplyCommandAuthorized, parseBookingReplyCommand } from "../lib/parseBookingReplyCommand";
++import type { BookingReplyRepository } from "../repositories/BookingReplyRepository";
++
++type BookingForReply = NonNullable<Awaited<ReturnType<BookingReplyRepository["findBookingForConversation"]>>>;
++
++type CommandRequest = {
++  booking: BookingForReply;
++  senderEmail: string;
++  senderRole: "HOST" | "ATTENDEE" | "GUEST" | "SEAT_ATTENDEE" | "OUTSIDE";
++  receiptHash: string;
++  body: string;
++};
++
++export type BookingReplyCommandResult = {
++  kind: "ordinary" | "incompatible" | "applied";
++  command: "CANCEL" | "CONFIRM" | "DECLINE" | null;
++  outcome: string | null;
++};
++
++async function recordEmailAuditEvent({
++  bookingUid,
++  email,
++  action,
++  receiptHash,
++}: {
++  bookingUid: string;
++  email: string;
++  action: "CANCELLED" | "ACCEPTED" | "REJECTED";
++  receiptHash: string;
++}) {
++  const existingAudit = await prisma.bookingAudit.findFirst({
++    where: { operationId: receiptHash },
++    select: { id: true },
++  });
++  if (existingAudit) return;
++
++  const actor = await prisma.auditActor.findFirst({
++    where: { type: "EMAIL", name: email },
++    select: { id: true },
++  });
++  const actorId = actor
++    ? actor.id
++    : (
++        await prisma.auditActor.create({
++          data: { type: "EMAIL", name: email },
++          select: { id: true },
++        })
++      ).id;
++
++  await prisma.bookingAudit.create({
++    data: {
++      bookingUid,
++      actorId,
++      type: "RECORD_UPDATED",
++      action,
++      timestamp: new Date(),
++      source: "EMAIL",
++      operationId: receiptHash,
++    },
++    select: { id: true },
++  });
++}
++
++export class BookingReplyCommandService {
++  async execute(request: CommandRequest): Promise<BookingReplyCommandResult> {
++    const parsed = parseBookingReplyCommand(request.body);
++    if (!parsed.command || !isBookingReplyCommandAuthorized(parsed.command, request.senderRole)) {
++      return { kind: "ordinary", command: null, outcome: null };
++    }
++    if (
++      (parsed.command === "CONFIRM" || parsed.command === "DECLINE") &&
++      request.booking.status !== BookingStatus.PENDING
++    ) {
++      return {
++        kind: "incompatible",
++        command: null,
++        outcome: "This booking is no longer awaiting confirmation.",
++      };
++    }
++    if (
++      parsed.command === "CANCEL" &&
++      (request.booking.status === BookingStatus.CANCELLED ||
++        request.booking.status === BookingStatus.REJECTED)
++    ) {
++      return { kind: "incompatible", command: null, outcome: "This booking has already ended." };
++    }
++    if (!request.booking.user) {
++      return { kind: "incompatible", command: null, outcome: "The booking host could not be verified." };
++    }
++
++    if (parsed.command === "CANCEL") {
++      await handleCancelBooking({
++        ...(request.senderRole === "HOST" ? { userId: request.booking.user.id } : {}),
++        actionSource: "EMAIL",
++        actor: { type: "EMAIL", email: request.senderEmail },
++        bookingData: {
++          uid: request.booking.uid,
++          cancellationReason: parsed.reason || "Cancelled by email reply",
++          cancelledBy: request.senderEmail,
++          skipCancellationReasonValidation: true,
++        },
++      });
++      await recordEmailAuditEvent({
++        bookingUid: request.booking.uid,
++        email: request.senderEmail,
++        action: "CANCELLED",
++        receiptHash: request.receiptHash,
++      });
++      return { kind: "applied", command: parsed.command, outcome: "Booking cancelled." };
++    }
++
++    const host = request.booking.user;
++    if (
++      ![host.email.toLowerCase(), ...host.verifiedEmails.map(({ email }) => email.toLowerCase())].includes(
++        request.senderEmail.toLowerCase()
++      )
++    ) {
++      return { kind: "ordinary", command: null, outcome: null };
++    }
++    const traceContext = distributedTracing.createTrace("booking_reply_command", {
++      meta: { bookingUid: request.booking.uid },
++    });
++    const { confirmHandler } = await import("@calcom/trpc/server/routers/viewer/bookings/confirm.handler");
++    await confirmHandler({
++      ctx: {
++        user: {
++          id: host.id,
++          uuid: host.uuid,
++          email: host.email,
++          username: host.username,
++          role: host.role,
++          destinationCalendar: host.destinationCalendar,
++        },
++        traceContext,
++      },
++      input: {
++        bookingId: request.booking.id,
++        confirmed: parsed.command === "CONFIRM",
++        reason: parsed.reason,
++        emailsEnabled: true,
++        actionSource: "EMAIL",
++      },
++    });
++    await recordEmailAuditEvent({
++      bookingUid: request.booking.uid,
++      email: request.senderEmail,
++      action: parsed.command === "CONFIRM" ? "ACCEPTED" : "REJECTED",
++      receiptHash: request.receiptHash,
++    });
++    return {
++      kind: "applied",
++      command: parsed.command,
++      outcome: parsed.command === "CONFIRM" ? "Booking confirmed." : "Booking declined.",
++    };
++  }
++}
+diff --git a/packages/features/booking-replies/services/BookingReplyDeliveryService.ts b/packages/features/booking-replies/services/BookingReplyDeliveryService.ts
+new file mode 100644
+index 0000000000..cce657fd25
+--- /dev/null
++++ b/packages/features/booking-replies/services/BookingReplyDeliveryService.ts
+@@ -0,0 +1,31 @@
++import { prisma } from "@calcom/prisma";
++
++export class BookingReplyDeliveryService {
++  async enqueueUnavailableNotice(receiptHash: string, recipientAddress: string) {
++    if (!recipientAddress.includes("@")) return;
++    await prisma.bookingReplyDelivery.createMany({
++      data: [
++        {
++          idempotencyKey: `${receiptHash}:unavailable`,
++          recipientAddress,
++          deliveryType: "UNAVAILABLE_NOTICE",
++        },
++      ],
++      skipDuplicates: true,
++    });
++  }
++
++  async enqueueCommandNotice(receiptHash: string, recipientAddress: string) {
++    if (!recipientAddress.includes("@")) return;
++    await prisma.bookingReplyDelivery.createMany({
++      data: [
++        {
++          idempotencyKey: `${receiptHash}:command-notice`,
++          recipientAddress,
++          deliveryType: "COMMAND_NOTICE",
++        },
++      ],
++      skipDuplicates: true,
++    });
++  }
++}
+diff --git a/packages/features/booking-replies/services/BookingReplyDeliveryWorker.ts b/packages/features/booking-replies/services/BookingReplyDeliveryWorker.ts
+new file mode 100644
+index 0000000000..670ab33d7f
+--- /dev/null
++++ b/packages/features/booking-replies/services/BookingReplyDeliveryWorker.ts
+@@ -0,0 +1,170 @@
++import { randomUUID } from "node:crypto";
++
++import { BookingReplyEmail } from "@calcom/emails/templates/booking-reply-email";
++import { WEBAPP_URL } from "@calcom/lib/constants";
++import { serverConfig } from "@calcom/lib/serverConfig";
++import { prisma } from "@calcom/prisma";
++
++const UNAVAILABLE_NOTICE = "This booking reply address is no longer available.";
++const COMMAND_NOTICE =
++  "This reply could not be processed. Keep new reply text under 10,000 characters and try again.";
++const MAX_ATTEMPTS = 5;
++
++export class BookingReplyDeliveryWorker {
++  async dispatchPending(take = 50) {
++    const deliveries = await prisma.bookingReplyDelivery.findMany({
++      where: { status: "PENDING" },
++      orderBy: { createdAt: "asc" },
++      take,
++      select: {
++        id: true,
++        conversationMessageId: true,
++        recipientAddress: true,
++        deliveryType: true,
++        attemptCount: true,
++        conversationMessage: {
++          select: {
++            id: true,
++            body: true,
++            senderName: true,
++            senderEmail: true,
++            commandOutcome: true,
++            omittedAttachmentCount: true,
++            senderRole: true,
++            conversation: {
++              select: {
++                id: true,
++                booking: {
++                  select: {
++                    title: true,
++                    uid: true,
++                    status: true,
++                    userPrimaryEmail: true,
++                    user: { select: { email: true } },
++                    eventType: { select: { seatsPerTimeSlot: true, seatsShowAttendees: true } },
++                  },
++                },
++              },
++            },
++          },
++        },
++      },
++    });
++
++    for (const delivery of deliveries) {
++      const body =
++        delivery.deliveryType === "UNAVAILABLE_NOTICE"
++          ? UNAVAILABLE_NOTICE
++          : delivery.deliveryType === "COMMAND_NOTICE"
++            ? (delivery.conversationMessage?.commandOutcome ?? COMMAND_NOTICE)
++            : delivery.conversationMessage?.body;
++      if (!body) {
++        await prisma.bookingReplyDelivery.update({
++          where: { id: delivery.id },
++          data: { status: "FAILED", lastFailureCode: "SOURCE_MESSAGE_MISSING" },
++          select: { id: true },
++        });
++        if (delivery.conversationMessageId)
++          await this.updateMessageRelayStatus(delivery.conversationMessageId);
++        continue;
++      }
++      try {
++        const messageDomain = serverConfig.bookingRepliesInbound.domain ?? "localhost";
++        const messageId = `booking-reply.${randomUUID()}@${messageDomain}`;
++        const booking = delivery.conversationMessage?.conversation.booking;
++        const isHostRecipient =
++          delivery.recipientAddress.toLowerCase() === booking?.userPrimaryEmail?.toLowerCase() ||
++          delivery.recipientAddress.toLowerCase() === booking?.user?.email.toLowerCase();
++        const hideSeatSender =
++          delivery.conversationMessage?.senderRole === "SEAT_ATTENDEE" &&
++          !!booking?.eventType?.seatsPerTimeSlot &&
++          !booking.eventType.seatsShowAttendees &&
++          !isHostRecipient;
++        const actionUrl =
++          ((delivery.deliveryType === "COMMAND_NOTICE" &&
++            delivery.conversationMessage?.senderRole === "HOST") ||
++            (delivery.deliveryType === "MESSAGE_RELAY" && isHostRecipient)) &&
++          booking?.status === "PENDING"
++            ? new URL(`/bookings/upcoming?uid=${encodeURIComponent(booking.uid)}`, WEBAPP_URL).toString()
++            : undefined;
++        if (delivery.conversationMessage) {
++          await prisma.bookingReplyEmailReference.createMany({
++            data: [
++              {
++                conversationId: delivery.conversationMessage.conversation.id,
++                messageId: `<${messageId.toLowerCase()}>`,
++              },
++            ],
++            skipDuplicates: true,
++          });
++        }
++        await new BookingReplyEmail({
++          to: delivery.recipientAddress,
++          subject:
++            delivery.deliveryType === "MESSAGE_RELAY"
++              ? `Booking reply: ${delivery.conversationMessage?.conversation.booking.title ?? "Booking"}`
++              : delivery.deliveryType === "COMMAND_NOTICE"
++                ? "Booking reply update"
++                : "Booking reply unavailable",
++          body:
++            delivery.deliveryType === "MESSAGE_RELAY" && delivery.conversationMessage?.omittedAttachmentCount
++              ? `${body}\n\n${delivery.conversationMessage.omittedAttachmentCount} attachment${delivery.conversationMessage.omittedAttachmentCount === 1 ? "" : "s"} omitted.`
++              : body,
++          senderLabel: hideSeatSender
++            ? "Participant"
++            : delivery.conversationMessage?.senderName || delivery.conversationMessage?.senderEmail,
++          bookingTitle: delivery.deliveryType === "UNAVAILABLE_NOTICE" ? undefined : booking?.title,
++          includeParticipantsNotice: delivery.deliveryType === "MESSAGE_RELAY",
++          messageId,
++          actionUrl,
++        }).sendEmail();
++        await prisma.bookingReplyDelivery.update({
++          where: { id: delivery.id },
++          data: { status: "SENT", sentAt: new Date(), attemptCount: { increment: 1 } },
++          select: { id: true },
++        });
++        if (delivery.deliveryType === "MESSAGE_RELAY" && delivery.conversationMessageId) {
++          await this.updateMessageRelayStatus(delivery.conversationMessageId);
++        }
++      } catch {
++        await prisma.bookingReplyDelivery.update({
++          where: { id: delivery.id },
++          data: {
++            status: delivery.attemptCount + 1 >= MAX_ATTEMPTS ? "FAILED" : "PENDING",
++            attemptCount: { increment: 1 },
++            lastFailureCode: "TRANSPORT_FAILED",
++          },
++          select: { id: true },
++        });
++        if (delivery.deliveryType === "MESSAGE_RELAY" && delivery.conversationMessageId) {
++          await this.updateMessageRelayStatus(delivery.conversationMessageId);
++        }
++      }
++    }
++  }
++
++  private async updateMessageRelayStatus(messageId: string) {
++    const [pendingCount, failedCount] = await Promise.all([
++      prisma.bookingReplyDelivery.count({
++        where: { conversationMessageId: messageId, status: "PENDING" },
++      }),
++      prisma.bookingReplyDelivery.count({
++        where: { conversationMessageId: messageId, status: "FAILED" },
++      }),
++    ]);
++    if (pendingCount !== 0) return;
++    await prisma.bookingReplyMessage.update({
++      where: { id: messageId },
++      data: { relayStatus: failedCount ? "FAILED" : "SENT" },
++      select: { id: true },
++    });
++  }
++
++  async cleanupExpiredDiagnostics() {
++    const cutoff = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
++    await prisma.$transaction([
++      prisma.bookingReplyInboundLog.deleteMany({ where: { createdAt: { lt: cutoff } } }),
++      prisma.bookingReplyDelivery.deleteMany({ where: { createdAt: { lt: cutoff } } }),
++    ]);
++  }
++}
+diff --git a/packages/features/booking-replies/services/BookingReplySettingsService.ts b/packages/features/booking-replies/services/BookingReplySettingsService.ts
+new file mode 100644
+index 0000000000..8762349583
+--- /dev/null
++++ b/packages/features/booking-replies/services/BookingReplySettingsService.ts
+@@ -0,0 +1,97 @@
++import { serverConfig } from "@calcom/lib/serverConfig";
++import { ErrorCode } from "@calcom/lib/errorCodes";
++import { ErrorWithCode } from "@calcom/lib/errors";
++import { prisma } from "@calcom/prisma";
++
++export type BookingReplyAvailability = {
++  instanceAvailable: boolean;
++  enabled: boolean;
++  hostEnabled: boolean;
++  eventTypeEnabled: boolean;
++};
++
++export function getBookingRepliesInboundConfiguration() {
++  return serverConfig.bookingRepliesInbound;
++}
++
++export async function resolveBookingReplyAvailability({
++  hostId,
++  eventTypeId,
++}: {
++  hostId: number | null;
++  eventTypeId: number | null;
++}): Promise<BookingReplyAvailability> {
++  const instanceAvailable = serverConfig.bookingRepliesInbound.enabled;
++  if (!instanceAvailable || !hostId) {
++    return { instanceAvailable, enabled: false, hostEnabled: false, eventTypeEnabled: false };
++  }
++
++  const host = await prisma.user.findUnique({
++    where: { id: hostId },
++    select: { bookingRepliesEnabled: true },
++  });
++  const hostEnabled = host?.bookingRepliesEnabled ?? false;
++  if (!hostEnabled) {
++    return { instanceAvailable, enabled: false, hostEnabled, eventTypeEnabled: false };
++  }
++
++  if (!eventTypeId) {
++    return { instanceAvailable, enabled: true, hostEnabled, eventTypeEnabled: true };
++  }
++
++  const eventType = await prisma.eventType.findUnique({
++    where: { id: eventTypeId },
++    select: { bookingRepliesEnabled: true },
++  });
++  const eventTypeEnabled = !!eventType && eventType.bookingRepliesEnabled !== false;
++  return { instanceAvailable, enabled: eventTypeEnabled, hostEnabled, eventTypeEnabled };
++}
++
++export async function updateHostBookingReplies(hostId: number, enabled: boolean) {
++  if (enabled && !serverConfig.bookingRepliesInbound.enabled) {
++    throw new ErrorWithCode(
++      ErrorCode.BadRequest,
++      "Booking Replies inbound email is not configured for this instance"
++    );
++  }
++
++  return prisma.user.update({
++    where: { id: hostId },
++    data: { bookingRepliesEnabled: enabled },
++    select: { bookingRepliesEnabled: true },
++  });
++}
++
++export async function updateEventTypeBookingReplies(eventTypeId: number, enabled: boolean | null) {
++  const eventType = await prisma.eventType.findUnique({
++    where: { id: eventTypeId },
++    select: { id: true, userId: true },
++  });
++  if (!eventType?.userId) {
++    throw new ErrorWithCode(
++      ErrorCode.BadRequest,
++      "Booking Replies can only be configured for event types with an owner"
++    );
++  }
++  const availability = await resolveBookingReplyAvailability({
++    hostId: eventType.userId,
++    eventTypeId,
++  });
++  if (enabled === true && !availability.instanceAvailable) {
++    throw new ErrorWithCode(
++      ErrorCode.BadRequest,
++      "Booking Replies inbound email is not configured for this instance"
++    );
++  }
++  if (enabled === true && !availability.hostEnabled) {
++    throw new ErrorWithCode(
++      ErrorCode.BadRequest,
++      "Enable Booking Replies for your account before enabling it for this event type"
++    );
++  }
++  return prisma.eventType.update({
++    where: { id: eventTypeId },
++    data: { bookingRepliesEnabled: enabled },
++    select: { bookingRepliesEnabled: true },
++  });
++}
+diff --git a/packages/features/booking-replies/services/InboundBookingReplyService.ts b/packages/features/booking-replies/services/InboundBookingReplyService.ts
+new file mode 100644
+index 0000000000..ad199eb740
+--- /dev/null
++++ b/packages/features/booking-replies/services/InboundBookingReplyService.ts
+@@ -0,0 +1,242 @@
++import { createHmac } from "node:crypto";
++
++import { ErrorCode } from "@calcom/lib/errorCodes";
++import { ErrorWithCode } from "@calcom/lib/errors";
++import { InboundReplyTooLongError, parseInboundReply } from "../lib/parseInboundReply";
++import { parseBookingReplyCommand } from "../lib/parseBookingReplyCommand";
++import { parseBookingReplyAddress } from "../lib/parseReplyAddress";
++import { BookingReplyRepository } from "../repositories/BookingReplyRepository";
++import { BookingReplyCommandService } from "./BookingReplyCommandService";
++import { BookingReplyDeliveryService } from "./BookingReplyDeliveryService";
++import { getBookingRepliesInboundConfiguration } from "./BookingReplySettingsService";
++import { resolveBookingReplyAvailability } from "./BookingReplySettingsService";
++
++const repository = new BookingReplyRepository();
++const deliveryService = new BookingReplyDeliveryService();
++const commandService = new BookingReplyCommandService();
++
++export type InboundBookingReply = {
++  provider: string;
++  providerMessageId: string;
++  envelopeFrom: string;
++  envelopeTo: string;
++  rawMime: Uint8Array;
++  authenticationResults?: Record<string, string>;
++};
++
++function safeAuthenticationResults(results?: Record<string, string>) {
++  if (!results) return null;
++  const allowed = new Set(["spf", "dkim", "dmarc", "provider"]);
++  const safeValues = new Set(["pass", "fail", "neutral", "none", "temperror", "permerror"]);
++  return Object.fromEntries(
++    Object.entries(results)
++      .filter(([key, value]) => allowed.has(key.toLowerCase()) && safeValues.has(value.toLowerCase()))
++      .map(([key, value]) => [key.toLowerCase(), value.toLowerCase()])
++  );
++}
++
++function bookingUidFromSubject(subject: string) {
++  return /\[booking:([a-z0-9_-]{6,128})\]/i.exec(subject)?.[1] ?? null;
++}
++
++function normalizeAddress(address: string) {
++  return address.trim().toLowerCase();
++}
++
++export class InboundBookingReplyService {
++  async process(input: InboundBookingReply) {
++    const signingSecret = getBookingRepliesInboundConfiguration().webhookSecret;
++    if (!signingSecret) {
++      throw new ErrorWithCode(
++        ErrorCode.InternalServerError,
++        "Booking Replies inbound signing is unavailable"
++      );
++    }
++    const receiptHash = createHmac("sha256", signingSecret)
++      .update(`${input.provider}\0${input.providerMessageId}`)
++      .digest("hex");
++    const claimed = await repository.claimReceipt(receiptHash);
++    if (!claimed) return { duplicate: true } as const;
++
++    let parsed;
++    try {
++      parsed = await parseInboundReply(input.rawMime);
++    } catch (error) {
++      const tooLong = error instanceof InboundReplyTooLongError;
++      const code = tooLong ? "MESSAGE_TOO_LONG" : "INVALID_MIME";
++      if (tooLong) await deliveryService.enqueueCommandNotice(receiptHash, error.senderEmail);
++      await repository.recordInboundOutcome({
++        receiptHash,
++        outcome: "IGNORED",
++        log: {
++          senderAddress: (tooLong ? error.senderEmail : normalizeAddress(input.envelopeFrom)) || null,
++          recipientAddress: normalizeAddress(input.envelopeTo) || null,
++          authenticationResults: safeAuthenticationResults(input.authenticationResults),
++          status: "REJECTED",
++          failureCode: code,
++          failureDetail:
++            code === "MESSAGE_TOO_LONG" ? "Extracted reply exceeds 10,000 characters" : "MIME parsing failed",
++        },
++      });
++      return { duplicate: false, accepted: true, status: "REJECTED" } as const;
++    }
++
++    if (parsed.isAutomated) {
++      await repository.recordInboundOutcome({
++        receiptHash,
++        outcome: "IGNORED",
++        log: {
++          senderAddress: parsed.senderEmail || null,
++          recipientAddress: normalizeAddress(input.envelopeTo),
++          subject: parsed.subject,
++          authenticationResults: safeAuthenticationResults(input.authenticationResults),
++          status: "IGNORED_AUTOMATED",
++        },
++      });
++      return { duplicate: false, accepted: true, status: "IGNORED_AUTOMATED" } as const;
++    }
++
++    const recipient = parseBookingReplyAddress(input.envelopeTo);
++    let conversation = recipient ? await repository.findConversationByToken(recipient.token) : null;
++    if (!conversation) {
++      const bookingUid = bookingUidFromSubject(parsed.subject);
++      if (bookingUid) conversation = await repository.findConversationByBookingUid(bookingUid);
++    }
++    if (!conversation) {
++      const messageIds = [...parsed.inReplyTo, ...parsed.references];
++      for (const messageId of messageIds) {
++        conversation = await repository.findConversationByMessageId(messageId);
++        if (conversation) break;
++      }
++    }
++
++    if (!conversation || (recipient && recipient.domain !== getBookingRepliesInboundConfiguration().domain)) {
++      await deliveryService.enqueueUnavailableNotice(receiptHash, parsed.senderEmail);
++      await repository.recordInboundOutcome({
++        receiptHash,
++        outcome: "IGNORED",
++        log: {
++          senderAddress: parsed.senderEmail,
++          recipientAddress: normalizeAddress(input.envelopeTo),
++          subject: parsed.subject,
++          authenticationResults: safeAuthenticationResults(input.authenticationResults),
++          status: "UNAVAILABLE",
++          failureCode: "UNAVAILABLE_ADDRESS",
++          failureDetail: "Reply address could not be resolved",
++        },
++      });
++      return { duplicate: false, accepted: true, status: "UNAVAILABLE" } as const;
++    }
++
++    const booking = await repository.findBookingForConversation(conversation.bookingId);
++    const availability = await resolveBookingReplyAvailability({
++      hostId: booking?.userId ?? null,
++      eventTypeId: booking?.eventTypeId ?? null,
++    });
++    if (!availability.enabled || conversation.disabledAt) {
++      await deliveryService.enqueueUnavailableNotice(receiptHash, parsed.senderEmail);
++      await repository.recordInboundOutcome({
++        receiptHash,
++        outcome: "IGNORED",
++        log: {
++          senderAddress: parsed.senderEmail,
++          recipientAddress: normalizeAddress(input.envelopeTo),
++          subject: parsed.subject,
++          authenticationResults: safeAuthenticationResults(input.authenticationResults),
++          status: "UNAVAILABLE",
++          bookingUid: booking?.uid,
++        },
++      });
++      return { duplicate: false, accepted: true, status: "UNAVAILABLE" } as const;
++    }
++
++    if (!booking || !parsed.body) {
++      await repository.recordInboundOutcome({
++        receiptHash,
++        outcome: "IGNORED",
++        log: {
++          senderAddress: parsed.senderEmail,
++          recipientAddress: normalizeAddress(input.envelopeTo),
++          subject: parsed.subject,
++          authenticationResults: safeAuthenticationResults(input.authenticationResults),
++          status: "REJECTED",
++          bookingUid: booking?.uid,
++          failureCode: "EMPTY_REPLY",
++          failureDetail: "No new reply text was found",
++        },
++      });
++      return { duplicate: false, accepted: true, status: "REJECTED" } as const;
++    }
++
++    const hostEmails = [
++      booking.user?.email,
++      booking.userPrimaryEmail,
++      ...(booking.user?.verifiedEmails.map(({ email }) => email) ?? []),
++    ]
++      .filter((email): email is string => !!email)
++      .map(normalizeAddress);
++    const attendeeIndex = booking.attendees.findIndex(
++      ({ email }) => normalizeAddress(email) === parsed.senderEmail
++    );
++    const matchedAttendee = attendeeIndex >= 0 ? booking.attendees[attendeeIndex] : null;
++    const senderRole = hostEmails.includes(parsed.senderEmail)
++      ? "HOST"
++      : matchedAttendee?.bookingSeat
++        ? "SEAT_ATTENDEE"
++        : matchedAttendee && attendeeIndex > 0
++          ? "GUEST"
++          : matchedAttendee
++            ? "ATTENDEE"
++            : "OUTSIDE";
++    const commandResult = await commandService.execute({
++      booking,
++      senderEmail: parsed.senderEmail,
++      senderRole,
++      receiptHash,
++      body: parsed.body,
++    });
++    const hostRecipient = booking.userPrimaryEmail ?? booking.user?.email;
++    const recipients =
++      commandResult.kind !== "ordinary"
++        ? []
++        : senderRole === "OUTSIDE"
++          ? [hostRecipient].filter((email): email is string => !!email)
++          : [hostRecipient, ...booking.attendees.map(({ email }) => email)]
++              .filter((email): email is string => !!email)
++              .map(normalizeAddress)
++              .filter((email, index, list) => {
++                if (email === parsed.senderEmail || list.indexOf(email) !== index) return false;
++                return !(senderRole === "HOST" && email === normalizeAddress(hostRecipient ?? ""));
++              });
++
++    await repository.saveMessageAndIntents({
++      receiptHash,
++      inboundMessageId: parsed.messageId,
++      conversationId: conversation.id,
++      senderEmail: parsed.senderEmail,
++      senderName: parsed.senderName,
++      senderRole,
++      source: "EMAIL",
++      body: parsed.body,
++      omittedAttachmentCount: parsed.omittedAttachmentCount,
++      recipients,
++      idempotencyPrefix: receiptHash,
++      command: commandResult.kind === "applied" ? (commandResult.command ?? undefined) : undefined,
++      commandOutcome: commandResult.outcome ?? undefined,
++      commandNoticeRecipient: commandResult.kind !== "ordinary" ? parsed.senderEmail : undefined,
++      inboundLog: {
++        senderAddress: parsed.senderEmail,
++        recipientAddress: normalizeAddress(input.envelopeTo),
++        subject: parsed.subject,
++        authenticationResults: safeAuthenticationResults(input.authenticationResults),
++        status: commandResult.kind === "applied" ? "COMMAND_APPLIED" : "MESSAGE_SAVED",
++        bookingUid: booking.uid,
++      },
++    });
++    return {
++      duplicate: false,
++      accepted: true,
++      status: commandResult.kind === "applied" ? "COMMAND_APPLIED" : "MESSAGE_SAVED",
++    } as const;
++  }
++}
+diff --git a/packages/features/package.json b/packages/features/package.json
+index 1ba6fdcbc0..02e91f493d 100644
+--- a/packages/features/package.json
++++ b/packages/features/package.json
+@@ -32,6 +32,7 @@
+     "deasync": "^0.1.31",
+     "framer-motion": "10.12.8",
+     "p-limit": "6.2.0",
++    "postal-mime": "4.0.8",
+     "react-select": "5.8.0",
+     "react-sticky-box": "2.0.4",
+     "recharts": "3.0.2",
+diff --git a/packages/features/tasker/tasker.ts b/packages/features/tasker/tasker.ts
+index fabff25bc0..19ce9f9080 100644
+--- a/packages/features/tasker/tasker.ts
++++ b/packages/features/tasker/tasker.ts
+@@ -18,6 +18,7 @@ type TaskPayloads = {
+   createCRMEvent: z.infer<typeof import("./tasks/crm/schema").createCRMEventSchema>;
+   sendAnalyticsEvent: z.infer<typeof import("./tasks/analytics/schema").sendAnalyticsEventSchema>;
+   bookingAudit: BookingAuditTaskConsumerPayload;
++  bookingReplies: string;
+   sendAwaitingPaymentEmail: z.infer<
+     typeof import("./tasks/sendAwaitingPaymentEmail").sendAwaitingPaymentEmailPayloadSchema
+   >;
+diff --git a/packages/features/tasker/tasks/bookingReplies.ts b/packages/features/tasker/tasks/bookingReplies.ts
+new file mode 100644
+index 0000000000..24c9e6d123
+--- /dev/null
++++ b/packages/features/tasker/tasks/bookingReplies.ts
+@@ -0,0 +1,29 @@
++import { BookingReplyDeliveryWorker } from "@calcom/features/booking-replies/services/BookingReplyDeliveryWorker";
++
++const worker = new BookingReplyDeliveryWorker();
++
++type BookingRepliesTask = { action: "dispatch" | "cleanup" };
++
++export async function bookingReplies(payload: string) {
++  let task: BookingRepliesTask;
++  try {
++    const parsed: unknown = JSON.parse(payload);
++    if (
++      typeof parsed !== "object" ||
++      parsed === null ||
++      !("action" in parsed) ||
++      (parsed.action !== "dispatch" && parsed.action !== "cleanup")
++    ) {
++      throw new Error("Invalid Booking Replies task action");
++    }
++    task = { action: parsed.action };
++  } catch {
++    throw new Error("Invalid Booking Replies task payload");
++  }
++
++  if (task.action === "cleanup") {
++    await worker.cleanupExpiredDiagnostics();
++    return;
++  }
++  await worker.dispatchPending();
++}
+diff --git a/packages/features/tasker/tasks/index.ts b/packages/features/tasker/tasks/index.ts
+index 70708baba0..f3f85f0658 100644
+--- a/packages/features/tasker/tasks/index.ts
++++ b/packages/features/tasker/tasks/index.ts
+@@ -21,6 +21,7 @@ const tasks: Record<TaskTypes, () => Promise<TaskHandler>> = {
+   sendAwaitingPaymentEmail: () =>
+     import("./sendAwaitingPaymentEmail").then((module) => module.sendAwaitingPaymentEmail),
+   bookingAudit: () => import("./bookingAudit").then((module) => module.bookingAudit),
++  bookingReplies: () => import("./bookingReplies").then((module) => module.bookingReplies),
+   webhookDelivery: () => import("./webhookDelivery").then((module) => module.webhookDelivery),
+ };
+ 
+diff --git a/packages/i18n/locales/en/common.json b/packages/i18n/locales/en/common.json
+index b4ce47c7eb..6bc86d809b 100644
+--- a/packages/i18n/locales/en/common.json
++++ b/packages/i18n/locales/en/common.json
+@@ -4748,5 +4748,44 @@
+   "user_updated_successfully": "User updated successfully.",
+   "error_updating_user": "There was an error updating this user.",
+   "please_reschedule": "Please reschedule.",
+-  "ADD_NEW_STRINGS_ABOVE_THIS_LINE_TO_PREVENT_MERGE_CONFLICTS": "↑↑↑↑↑↑↑↑↑↑↑↑↑ Add your new strings above here ↑↑↑↑↑↑↑↑↑↑↑↑↑↑↑↑↑↑↑↑"
++  "ADD_NEW_STRINGS_ABOVE_THIS_LINE_TO_PREVENT_MERGE_CONFLICTS": "↑↑↑↑↑↑↑↑↑↑↑↑↑ Add your new strings above here ↑↑↑↑↑↑↑↑↑↑↑↑↑↑↑↑↑↑↑↑",
++  "booking_replies_conversation": "Booking conversation",
++  "booking_replies_no_messages": "There are no replies yet.",
++  "booking_replies_sender_host": "Host",
++  "booking_replies_sender_attendee": "Attendee",
++  "booking_replies_sender_guest": "Guest",
++  "booking_replies_sender_seat_attendee": "Participant",
++  "booking_replies_sender_outside": "Outside sender",
++  "booking_replies_attachments_omitted_one": "{{count}} attachment omitted",
++  "booking_replies_attachments_omitted_other": "{{count}} attachments omitted",
++  "booking_replies_compose_label": "Write a message",
++  "booking_replies_send": "Send message",
++  "booking_replies_send_error": "The message could not be sent. Try again.",
++  "booking_replies_settings_title": "Booking Replies",
++  "booking_replies_host_description": "Allow booking conversations for your bookings.",
++  "booking_replies_event_type_title": "Booking Replies for this event type",
++  "booking_replies_event_type_description": "Choose whether replies are enabled for bookings made with this event type.",
++  "booking_replies_inherit": "Use account setting",
++  "booking_replies_enabled": "Enabled",
++  "booking_replies_disabled": "Disabled",
++  "booking_replies_admin_title": "Booking Replies",
++  "booking_replies_admin_description": "Configure inbound email and inspect recent body-free delivery statuses.",
++  "booking_replies_inbound_setup": "Inbound email setup",
++  "booking_replies_configured": "Inbound email is configured with {{method}} on {{domain}}.",
++  "booking_replies_not_configured": "Inbound email is not configured. Set the three server-only BOOKING_REPLIES_INBOUND settings to enable it.",
++  "booking_replies_hosted_setup_title": "Hosted provider",
++  "booking_replies_hosted_setup_description": "Configure your hosted mail provider to forward original MIME messages to /api/email/booking-replies/v1/inbound and sign requests with the instance webhook secret.",
++  "booking_replies_self_hosted_setup_title": "Self-hosted mail server",
++  "booking_replies_self_hosted_setup_description": "Route the replies subdomain to your MTA, then have it forward signed v1 envelopes to the inbound endpoint. Keep the inbound secret private and separate from outgoing mail settings.",
++  "booking_replies_size_limits": "Requests are limited to 8 MiB and decoded MIME messages to 5 MiB. Replies over 10,000 characters are rejected in full.",
++  "booking_replies_recent_statuses": "Recent inbound statuses",
++  "booking_replies_no_statuses": "No inbound messages have been recorded.",
++  "booking_replies_status_received": "Received",
++  "booking_replies_status_ignored_automated": "Automated reply ignored",
++  "booking_replies_status_routed": "Routed",
++  "booking_replies_status_message_saved": "Message saved",
++  "booking_replies_status_command_applied": "Command applied",
++  "booking_replies_status_unavailable": "Unavailable address",
++  "booking_replies_status_rejected": "Rejected",
++  "booking_replies_status_failed": "Failed"
+ }
+diff --git a/packages/lib/serverConfig.ts b/packages/lib/serverConfig.ts
+index 8a13b31ff2..02c2b9ceaf 100644
+--- a/packages/lib/serverConfig.ts
++++ b/packages/lib/serverConfig.ts
+@@ -1,10 +1,20 @@
++import process from "node:process";
++import { isENVDev } from "@calcom/lib/env";
+ import type SendmailTransport from "nodemailer/lib/sendmail-transport";
+ import type SMTPConnection from "nodemailer/lib/smtp-connection";
+-
+-import { isENVDev } from "@calcom/lib/env";
+-
+ import { getAdditionalEmailHeaders } from "./getAdditionalEmailHeaders";
+ 
++const bookingRepliesInboundDomain = process.env.BOOKING_REPLIES_INBOUND_DOMAIN?.trim().toLowerCase();
++const bookingRepliesInboundMethod = process.env.BOOKING_REPLIES_INBOUND_METHOD?.trim().toLowerCase();
++const bookingRepliesInboundWebhookSecret = process.env.BOOKING_REPLIES_INBOUND_WEBHOOK_SECRET;
++const isValidDomain =
++  !!bookingRepliesInboundDomain &&
++  /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(bookingRepliesInboundDomain);
++const isValidInboundMethod =
++  bookingRepliesInboundMethod === "hosted" || bookingRepliesInboundMethod === "self_hosted";
++const isValidWebhookSecret =
++  !!bookingRepliesInboundWebhookSecret && bookingRepliesInboundWebhookSecret.length >= 32;
++
+ function detectTransport(): SendmailTransport.Options | SMTPConnection.Options | string {
+   if (process.env.RESEND_API_KEY) {
+     const transport = {
+@@ -58,4 +68,10 @@ export const serverConfig = {
+   transport: detectTransport(),
+   from: process.env.EMAIL_FROM,
+   headers: getAdditionalEmailHeaders()[process.env.EMAIL_SERVER_HOST || ""] || undefined,
++  bookingRepliesInbound: {
++    domain: isValidDomain ? bookingRepliesInboundDomain : undefined,
++    method: isValidInboundMethod ? bookingRepliesInboundMethod : undefined,
++    webhookSecret: isValidWebhookSecret ? bookingRepliesInboundWebhookSecret : undefined,
++    enabled: isValidDomain && isValidInboundMethod && isValidWebhookSecret,
++  },
+ };
+diff --git a/packages/prisma/migrations/20261221000000_booking_replies/migration.sql b/packages/prisma/migrations/20261221000000_booking_replies/migration.sql
+new file mode 100644
+index 0000000000..773aec8adc
+--- /dev/null
++++ b/packages/prisma/migrations/20261221000000_booking_replies/migration.sql
+@@ -0,0 +1,116 @@
++CREATE TYPE "BookingReplySenderRole" AS ENUM ('HOST', 'ATTENDEE', 'GUEST', 'SEAT_ATTENDEE', 'OUTSIDE');
++CREATE TYPE "BookingReplyMessageSource" AS ENUM ('EMAIL', 'HOST_WEB');
++CREATE TYPE "BookingReplyRelayStatus" AS ENUM ('NOT_APPLICABLE', 'SENT', 'SUPPRESSED_DAILY_LIMIT', 'FAILED');
++CREATE TYPE "BookingReplyCommand" AS ENUM ('CANCEL', 'CONFIRM', 'DECLINE');
++CREATE TYPE "BookingReplyDeliveryType" AS ENUM ('MESSAGE_RELAY', 'COMMAND_NOTICE', 'UNAVAILABLE_NOTICE');
++CREATE TYPE "BookingReplyDeliveryStatus" AS ENUM ('PENDING', 'SENT', 'FAILED');
++CREATE TYPE "BookingReplyInboundReceiptOutcome" AS ENUM ('PROCESSING', 'PROCESSED', 'IGNORED', 'FAILED');
++CREATE TYPE "BookingReplyInboundStatus" AS ENUM ('RECEIVED', 'IGNORED_AUTOMATED', 'ROUTED', 'MESSAGE_SAVED', 'COMMAND_APPLIED', 'UNAVAILABLE', 'REJECTED', 'FAILED');
++ALTER TYPE "BookingAuditSource" ADD VALUE 'email';
++ALTER TYPE "AuditActorType" ADD VALUE 'email';
++
++ALTER TABLE "User" ADD COLUMN "bookingRepliesEnabled" BOOLEAN NOT NULL DEFAULT false;
++ALTER TABLE "EventType" ADD COLUMN "bookingRepliesEnabled" BOOLEAN;
++
++CREATE TABLE "BookingReplyConversation" (
++  "id" TEXT NOT NULL,
++  "bookingId" INTEGER NOT NULL,
++  "replyTokenHash" TEXT NOT NULL,
++  "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
++  "disabledAt" TIMESTAMP(3),
++  "lastMessageAt" TIMESTAMP(3),
++  CONSTRAINT "BookingReplyConversation_pkey" PRIMARY KEY ("id")
++);
++CREATE UNIQUE INDEX "BookingReplyConversation_bookingId_key" ON "BookingReplyConversation"("bookingId");
++CREATE UNIQUE INDEX "BookingReplyConversation_replyTokenHash_key" ON "BookingReplyConversation"("replyTokenHash");
++ALTER TABLE "BookingReplyConversation" ADD CONSTRAINT "BookingReplyConversation_bookingId_fkey" FOREIGN KEY ("bookingId") REFERENCES "Booking"("id") ON DELETE CASCADE ON UPDATE CASCADE;
++
++CREATE TABLE "BookingReplyInboundReceipt" (
++  "id" TEXT NOT NULL,
++  "receiptHash" TEXT NOT NULL,
++  "receivedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
++  "outcome" "BookingReplyInboundReceiptOutcome" NOT NULL DEFAULT 'PROCESSING',
++  CONSTRAINT "BookingReplyInboundReceipt_pkey" PRIMARY KEY ("id")
++);
++CREATE UNIQUE INDEX "BookingReplyInboundReceipt_receiptHash_key" ON "BookingReplyInboundReceipt"("receiptHash");
++
++CREATE TABLE "BookingReplyMessage" (
++  "id" TEXT NOT NULL,
++  "conversationId" TEXT NOT NULL,
++  "senderEmail" TEXT NOT NULL,
++  "senderName" TEXT,
++  "senderRole" "BookingReplySenderRole" NOT NULL,
++  "source" "BookingReplyMessageSource" NOT NULL,
++  "body" TEXT NOT NULL,
++  "omittedAttachmentCount" INTEGER NOT NULL DEFAULT 0,
++  "relayStatus" "BookingReplyRelayStatus" NOT NULL DEFAULT 'NOT_APPLICABLE',
++  "command" "BookingReplyCommand",
++  "commandOutcome" TEXT,
++  "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
++  "inboundReceiptHash" TEXT,
++  CONSTRAINT "BookingReplyMessage_pkey" PRIMARY KEY ("id"),
++  CONSTRAINT "BookingReplyMessage_body_length_check" CHECK (char_length("body") BETWEEN 1 AND 10000),
++  CONSTRAINT "BookingReplyMessage_attachment_count_check" CHECK ("omittedAttachmentCount" >= 0)
++);
++CREATE UNIQUE INDEX "BookingReplyMessage_inboundReceiptHash_key" ON "BookingReplyMessage"("inboundReceiptHash");
++CREATE INDEX "BookingReplyMessage_conversationId_createdAt_idx" ON "BookingReplyMessage"("conversationId", "createdAt");
++ALTER TABLE "BookingReplyMessage" ADD CONSTRAINT "BookingReplyMessage_conversationId_fkey" FOREIGN KEY ("conversationId") REFERENCES "BookingReplyConversation"("id") ON DELETE CASCADE ON UPDATE CASCADE;
++ALTER TABLE "BookingReplyMessage" ADD CONSTRAINT "BookingReplyMessage_inboundReceiptHash_fkey" FOREIGN KEY ("inboundReceiptHash") REFERENCES "BookingReplyInboundReceipt"("receiptHash") ON DELETE SET NULL ON UPDATE CASCADE;
++
++CREATE TABLE "BookingReplyDailyRelayCounter" (
++  "conversationId" TEXT NOT NULL,
++  "utcDate" DATE NOT NULL,
++  "reservedCount" INTEGER NOT NULL DEFAULT 0,
++  CONSTRAINT "BookingReplyDailyRelayCounter_pkey" PRIMARY KEY ("conversationId", "utcDate"),
++  CONSTRAINT "BookingReplyDailyRelayCounter_reservedCount_check" CHECK ("reservedCount" BETWEEN 0 AND 50)
++);
++ALTER TABLE "BookingReplyDailyRelayCounter" ADD CONSTRAINT "BookingReplyDailyRelayCounter_conversationId_fkey" FOREIGN KEY ("conversationId") REFERENCES "BookingReplyConversation"("id") ON DELETE CASCADE ON UPDATE CASCADE;
++
++CREATE TABLE "BookingReplyDelivery" (
++  "id" TEXT NOT NULL,
++  "idempotencyKey" TEXT NOT NULL,
++  "conversationMessageId" TEXT,
++  "recipientAddress" TEXT NOT NULL,
++  "deliveryType" "BookingReplyDeliveryType" NOT NULL,
++  "status" "BookingReplyDeliveryStatus" NOT NULL DEFAULT 'PENDING',
++  "attemptCount" INTEGER NOT NULL DEFAULT 0,
++  "lastFailureCode" TEXT,
++  "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
++  "sentAt" TIMESTAMP(3),
++  CONSTRAINT "BookingReplyDelivery_pkey" PRIMARY KEY ("id"),
++  CONSTRAINT "BookingReplyDelivery_attemptCount_check" CHECK ("attemptCount" >= 0)
++);
++CREATE UNIQUE INDEX "BookingReplyDelivery_idempotencyKey_key" ON "BookingReplyDelivery"("idempotencyKey");
++CREATE INDEX "BookingReplyDelivery_status_createdAt_idx" ON "BookingReplyDelivery"("status", "createdAt");
++CREATE INDEX "BookingReplyDelivery_createdAt_idx" ON "BookingReplyDelivery"("createdAt");
++ALTER TABLE "BookingReplyDelivery" ADD CONSTRAINT "BookingReplyDelivery_conversationMessageId_fkey" FOREIGN KEY ("conversationMessageId") REFERENCES "BookingReplyMessage"("id") ON DELETE SET NULL ON UPDATE CASCADE;
++
++CREATE TABLE "BookingReplyEmailReference" (
++  "id" TEXT NOT NULL,
++  "conversationId" TEXT NOT NULL,
++  "messageId" TEXT NOT NULL,
++  "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
++  CONSTRAINT "BookingReplyEmailReference_pkey" PRIMARY KEY ("id")
++);
++CREATE UNIQUE INDEX "BookingReplyEmailReference_messageId_key" ON "BookingReplyEmailReference"("messageId");
++CREATE INDEX "BookingReplyEmailReference_conversationId_idx" ON "BookingReplyEmailReference"("conversationId");
++ALTER TABLE "BookingReplyEmailReference" ADD CONSTRAINT "BookingReplyEmailReference_conversationId_fkey" FOREIGN KEY ("conversationId") REFERENCES "BookingReplyConversation"("id") ON DELETE CASCADE ON UPDATE CASCADE;
++
++CREATE TABLE "BookingReplyInboundLog" (
++  "id" TEXT NOT NULL,
++  "receiptHash" TEXT NOT NULL,
++  "senderAddress" TEXT,
++  "recipientAddress" TEXT,
++  "subject" TEXT,
++  "authenticationResults" JSONB,
++  "status" "BookingReplyInboundStatus" NOT NULL,
++  "bookingUid" TEXT,
++  "failureCode" TEXT,
++  "failureDetail" TEXT,
++  "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
++  CONSTRAINT "BookingReplyInboundLog_pkey" PRIMARY KEY ("id")
++);
++CREATE UNIQUE INDEX "BookingReplyInboundLog_receiptHash_key" ON "BookingReplyInboundLog"("receiptHash");
++CREATE INDEX "BookingReplyInboundLog_createdAt_idx" ON "BookingReplyInboundLog"("createdAt" DESC);
++CREATE INDEX "BookingReplyInboundLog_status_createdAt_idx" ON "BookingReplyInboundLog"("status", "createdAt" DESC);
++ALTER TABLE "BookingReplyInboundLog" ADD CONSTRAINT "BookingReplyInboundLog_receiptHash_fkey" FOREIGN KEY ("receiptHash") REFERENCES "BookingReplyInboundReceipt"("receiptHash") ON DELETE CASCADE ON UPDATE CASCADE;
+diff --git a/packages/prisma/schema.prisma b/packages/prisma/schema.prisma
+index 743ca56040..cf2bb7a7e5 100644
+--- a/packages/prisma/schema.prisma
++++ b/packages/prisma/schema.prisma
+@@ -153,6 +153,62 @@ enum CancellationReasonRequirement {
+   OPTIONAL_BOTH
+ }
+ 
++enum BookingReplySenderRole {
++  HOST
++  ATTENDEE
++  GUEST
++  SEAT_ATTENDEE
++  OUTSIDE
++}
++
++enum BookingReplyMessageSource {
++  EMAIL
++  HOST_WEB
++}
++
++enum BookingReplyRelayStatus {
++  NOT_APPLICABLE
++  SENT
++  SUPPRESSED_DAILY_LIMIT
++  FAILED
++}
++
++enum BookingReplyCommand {
++  CANCEL
++  CONFIRM
++  DECLINE
++}
++
++enum BookingReplyDeliveryType {
++  MESSAGE_RELAY
++  COMMAND_NOTICE
++  UNAVAILABLE_NOTICE
++}
++
++enum BookingReplyDeliveryStatus {
++  PENDING
++  SENT
++  FAILED
++}
++
++enum BookingReplyInboundReceiptOutcome {
++  PROCESSING
++  PROCESSED
++  IGNORED
++  FAILED
++}
++
++enum BookingReplyInboundStatus {
++  RECEIVED
++  IGNORED_AUTOMATED
++  ROUTED
++  MESSAGE_SAVED
++  COMMAND_APPLIED
++  UNAVAILABLE
++  REJECTED
++  FAILED
++}
++
+ model EventType {
+   id                Int     @id @default(autoincrement())
+   /// @zod.string.min(1)
+@@ -268,6 +324,7 @@ model EventType {
+   maxActiveBookingPerBookerOfferReschedule Boolean                @default(false)
+   /// @zod.import(["import { emailSchema } from '../../zod-utils'"]).custom.use(emailSchema)
+   customReplyToEmail                       String?
++  bookingRepliesEnabled                    Boolean?
+   calVideoSettings                         CalVideoSettings?
+ 
+   /// @zod.import(["import { eventTypeColor } from '../../zod-utils'"]).custom.use(eventTypeColor)
+@@ -452,6 +509,7 @@ model User {
+   receiveMonthlyDigestEmail       Boolean? @default(true)
+   // require email verification when someone books using your email
+   requiresBookerEmailVerification Boolean? @default(false)
++  bookingRepliesEnabled           Boolean  @default(false)
+ 
+   /// @zod.import(["import { userMetadata } from '../../zod-utils'"]).custom.use(userMetadata)
+   metadata           Json?
+@@ -849,69 +907,70 @@ enum BookingStatus {
+ }
+ 
+ model Booking {
+-  id                     Int                        @id @default(autoincrement())
+-  uid                    String                     @unique
++  id                       Int                        @id @default(autoincrement())
++  uid                      String                     @unique
+   // (optional) UID based on slot start/end time & email against duplicates
+-  idempotencyKey         String?                    @unique
+-  user                   User?                      @relation(fields: [userId], references: [id], onDelete: Cascade)
+-  userId                 Int?
++  idempotencyKey           String?                    @unique
++  user                     User?                      @relation(fields: [userId], references: [id], onDelete: Cascade)
++  userId                   Int?
+   // User's email at the time of booking
+   /// @zod.import(["import { emailSchema } from '../../zod-utils'"]).custom.use(emailSchema)
+-  userPrimaryEmail       String?
+-  references             BookingReference[]
+-  eventType              EventType?                 @relation(fields: [eventTypeId], references: [id])
+-  eventTypeId            Int?
+-  title                  String
+-  description            String?
+-  customInputs           Json?
++  userPrimaryEmail         String?
++  references               BookingReference[]
++  eventType                EventType?                 @relation(fields: [eventTypeId], references: [id])
++  eventTypeId              Int?
++  title                    String
++  description              String?
++  customInputs             Json?
+   /// @zod.import(["import { bookingResponses } from '../../zod-utils'"]).custom.use(bookingResponses)
+-  responses              Json?
+-  startTime              DateTime
+-  endTime                DateTime
+-  attendees              Attendee[]
+-  location               String?
+-  createdAt              DateTime                   @default(now())
+-  updatedAt              DateTime?                  @updatedAt
+-  status                 BookingStatus              @default(ACCEPTED)
+-  paid                   Boolean                    @default(false)
+-  payment                Payment[]
+-  destinationCalendar    DestinationCalendar?       @relation(fields: [destinationCalendarId], references: [id])
+-  destinationCalendarId  Int?
+-  cancellationReason     String?
+-  rejectionReason        String?
+-  reassignReason         String?
+-  reassignBy             User?                      @relation("reassignByUser", fields: [reassignById], references: [id])
+-  reassignById           Int?
+-  dynamicEventSlugRef    String?
+-  dynamicGroupSlugRef    String?
+-  rescheduled            Boolean?
+-  fromReschedule         String?
+-  recurringEventId       String?
+-  smsReminderNumber      String?
+-  scheduledJobs          String[] // scheduledJobs is deprecated, please use scheduledTriggers instead
+-  seatsReferences        BookingSeat[]
++  responses                Json?
++  startTime                DateTime
++  endTime                  DateTime
++  attendees                Attendee[]
++  location                 String?
++  createdAt                DateTime                   @default(now())
++  updatedAt                DateTime?                  @updatedAt
++  status                   BookingStatus              @default(ACCEPTED)
++  paid                     Boolean                    @default(false)
++  payment                  Payment[]
++  destinationCalendar      DestinationCalendar?       @relation(fields: [destinationCalendarId], references: [id])
++  destinationCalendarId    Int?
++  cancellationReason       String?
++  rejectionReason          String?
++  reassignReason           String?
++  reassignBy               User?                      @relation("reassignByUser", fields: [reassignById], references: [id])
++  reassignById             Int?
++  dynamicEventSlugRef      String?
++  dynamicGroupSlugRef      String?
++  rescheduled              Boolean?
++  fromReschedule           String?
++  recurringEventId         String?
++  smsReminderNumber        String?
++  scheduledJobs            String[] // scheduledJobs is deprecated, please use scheduledTriggers instead
++  seatsReferences          BookingSeat[]
+   /// @zod.import(["import { bookingMetadataSchema } from '../../zod-utils'"]).custom.use(bookingMetadataSchema)
+-  metadata               Json?
+-  isRecorded             Boolean                    @default(false)
+-  iCalUID                String?                    @default("")
+-  iCalSequence           Int                        @default(0)
+-  instantMeetingToken    InstantMeetingToken?
+-  rating                 Int?
+-  ratingFeedback         String?
+-  noShowHost             Boolean?                   @default(false)
+-  scheduledTriggers      WebhookScheduledTriggers[]
+-  oneTimePassword        String?                    @unique @default(uuid())
++  metadata                 Json?
++  isRecorded               Boolean                    @default(false)
++  iCalUID                  String?                    @default("")
++  iCalSequence             Int                        @default(0)
++  instantMeetingToken      InstantMeetingToken?
++  rating                   Int?
++  ratingFeedback           String?
++  noShowHost               Boolean?                   @default(false)
++  scheduledTriggers        WebhookScheduledTriggers[]
++  oneTimePassword          String?                    @unique @default(uuid())
+   /// @zod.import(["import { emailSchema } from '../../zod-utils'"]).custom.use(emailSchema)
+-  cancelledBy            String?
++  cancelledBy              String?
+   /// @zod.import(["import { emailSchema } from '../../zod-utils'"]).custom.use(emailSchema)
+-  rescheduledBy          String?
+-  assignmentReason       AssignmentReason[]
+-  internalNote           BookingInternalNote[]
+-  creationSource         CreationSource?
+-  tracking               Tracking?
+-  expenseLogs            CreditExpenseLog[]
+-  report                 BookingReport?
+-  wrongAssignmentReports WrongAssignmentReport[]
++  rescheduledBy            String?
++  assignmentReason         AssignmentReason[]
++  internalNote             BookingInternalNote[]
++  creationSource           CreationSource?
++  tracking                 Tracking?
++  expenseLogs              CreditExpenseLog[]
++  report                   BookingReport?
++  wrongAssignmentReports   WrongAssignmentReport[]
++  bookingReplyConversation BookingReplyConversation?
+ 
+   // @@partial_index([reassignById])
+ 
+@@ -929,6 +988,103 @@ model Booking {
+   @@index([userId, createdAt])
+ }
+ 
++model BookingReplyConversation {
++  id             String                          @id @default(cuid())
++  bookingId      Int                             @unique
++  booking        Booking                         @relation(fields: [bookingId], references: [id], onDelete: Cascade)
++  replyTokenHash String                          @unique
++  createdAt      DateTime                        @default(now())
++  disabledAt     DateTime?
++  lastMessageAt  DateTime?
++  messages       BookingReplyMessage[]
++  references     BookingReplyEmailReference[]
++  dailyCounters  BookingReplyDailyRelayCounter[]
++}
++
++model BookingReplyMessage {
++  id                     String                      @id @default(cuid())
++  conversationId         String
++  conversation           BookingReplyConversation    @relation(fields: [conversationId], references: [id], onDelete: Cascade)
++  senderEmail            String
++  senderName             String?
++  senderRole             BookingReplySenderRole
++  source                 BookingReplyMessageSource
++  body                   String                      @db.Text
++  omittedAttachmentCount Int                         @default(0)
++  relayStatus            BookingReplyRelayStatus     @default(NOT_APPLICABLE)
++  command                BookingReplyCommand?
++  commandOutcome         String?
++  createdAt              DateTime                    @default(now())
++  inboundReceiptHash     String?                     @unique
++  inboundReceipt         BookingReplyInboundReceipt? @relation("BookingReplyInboundMessage", fields: [inboundReceiptHash], references: [receiptHash], onDelete: SetNull)
++  deliveries             BookingReplyDelivery[]
++
++  @@index([conversationId, createdAt])
++}
++
++model BookingReplyDailyRelayCounter {
++  conversationId String
++  conversation   BookingReplyConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
++  utcDate        DateTime                 @db.Date
++  reservedCount  Int                      @default(0)
++
++  @@id([conversationId, utcDate])
++}
++
++model BookingReplyDelivery {
++  id                    String                     @id @default(cuid())
++  idempotencyKey        String                     @unique
++  conversationMessageId String?
++  conversationMessage   BookingReplyMessage?       @relation(fields: [conversationMessageId], references: [id], onDelete: SetNull)
++  recipientAddress      String
++  deliveryType          BookingReplyDeliveryType
++  status                BookingReplyDeliveryStatus @default(PENDING)
++  attemptCount          Int                        @default(0)
++  lastFailureCode       String?
++  createdAt             DateTime                   @default(now())
++  sentAt                DateTime?
++
++  @@index([status, createdAt])
++  @@index([createdAt])
++}
++
++model BookingReplyEmailReference {
++  id             String                   @id @default(cuid())
++  conversationId String
++  conversation   BookingReplyConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
++  messageId      String                   @unique
++  createdAt      DateTime                 @default(now())
++
++  @@index([conversationId])
++}
++
++model BookingReplyInboundReceipt {
++  id          String                            @id @default(cuid())
++  receiptHash String                            @unique
++  receivedAt  DateTime                          @default(now())
++  outcome     BookingReplyInboundReceiptOutcome @default(PROCESSING)
++  log         BookingReplyInboundLog?           @relation("BookingReplyReceiptLog")
++  message     BookingReplyMessage?              @relation("BookingReplyInboundMessage")
++}
++
++model BookingReplyInboundLog {
++  id                    String                     @id @default(cuid())
++  receiptHash           String                     @unique
++  receipt               BookingReplyInboundReceipt @relation("BookingReplyReceiptLog", fields: [receiptHash], references: [receiptHash], onDelete: Cascade)
++  senderAddress         String?
++  recipientAddress      String?
++  subject               String?
++  authenticationResults Json?
++  status                BookingReplyInboundStatus
++  bookingUid            String?
++  failureCode           String?
++  failureDetail         String?
++  createdAt             DateTime                   @default(now())
++
++  @@index([createdAt(sort: Desc)])
++  @@index([status, createdAt(sort: Desc)])
++}
++
+ model Tracking {
+   id           Int     @id @default(autoincrement())
+   bookingId    Int
+@@ -2434,6 +2590,7 @@ enum BookingAuditSource {
+   SYSTEM     @map("system")
+   MAGIC_LINK @map("magic_link")
+   UNKNOWN    @map("unknown")
++  EMAIL      @map("email")
+ }
+ 
+ enum AuditActorType {
+@@ -2442,6 +2599,7 @@ enum AuditActorType {
+   ATTENDEE @map("attendee") // Has Attendee record with us
+   SYSTEM   @map("system") // Automated actions
+   APP      @map("app") // App-triggered actions (payment webhooks, integrations)
++  EMAIL    @map("email") // Verified sender address for booking reply commands
+ }
+ 
+ model AuditActor {
+diff --git a/packages/trpc/server/routers/viewer/admin/_router.ts b/packages/trpc/server/routers/viewer/admin/_router.ts
+index 4bcac4270a..a7d8d085eb 100644
+--- a/packages/trpc/server/routers/viewer/admin/_router.ts
++++ b/packages/trpc/server/routers/viewer/admin/_router.ts
+@@ -1,6 +1,7 @@
+ import { authedAdminProcedure } from "../../../procedures/authedProcedure";
+ import { router } from "../../../trpc";
+ import { ZAdminAssignFeatureToTeamSchema } from "./assignFeatureToTeam.schema";
++import { getBookingRepliesAdminStatus } from "./bookingReplies";
+ import { ZCreateCouponSchema } from "./createCoupon.schema";
+ import { ZCreateSelfHostedLicenseSchema } from "./createSelfHostedLicenseKey.schema";
+ import { ZAdminGetTeamsForFeatureSchema } from "./getTeamsForFeature.schema";
+@@ -68,4 +69,5 @@ export const adminRouter = router({
+       return handler(opts);
+     }),
+   watchlist: watchlistRouter,
++  bookingRepliesStatus: getBookingRepliesAdminStatus,
+ });
+diff --git a/packages/trpc/server/routers/viewer/admin/bookingReplies.ts b/packages/trpc/server/routers/viewer/admin/bookingReplies.ts
+new file mode 100644
+index 0000000000..a26ea3edc0
+--- /dev/null
++++ b/packages/trpc/server/routers/viewer/admin/bookingReplies.ts
+@@ -0,0 +1,16 @@
++import { BookingReplyRepository } from "@calcom/features/booking-replies/repositories/BookingReplyRepository";
++import { getBookingRepliesInboundConfiguration } from "@calcom/features/booking-replies/services/BookingReplySettingsService";
++import { authedAdminProcedure } from "../../../procedures/authedProcedure";
++
++const repository = new BookingReplyRepository();
++
++export const getBookingRepliesAdminStatus = authedAdminProcedure.query(async () => {
++  const configuration = getBookingRepliesInboundConfiguration();
++  const statuses = await repository.getRecentInboundStatuses(50);
++  return {
++    configured: configuration.enabled,
++    method: configuration.method ?? null,
++    domain: configuration.domain ?? null,
++    statuses,
++  };
++});
+diff --git a/packages/trpc/server/routers/viewer/bookings/_router.tsx b/packages/trpc/server/routers/viewer/bookings/_router.tsx
+index 8916d53770..b3bc423ce0 100644
+--- a/packages/trpc/server/routers/viewer/bookings/_router.tsx
++++ b/packages/trpc/server/routers/viewer/bookings/_router.tsx
+@@ -4,6 +4,7 @@ import { createTeamPbacProcedure } from "../../../procedures/pbacProcedures";
+ import publicProcedure from "../../../procedures/publicProcedure";
+ import { router } from "../../../trpc";
+ import { ZAddGuestsInputSchema } from "./addGuests.schema";
++import { bookingRepliesRouter } from "./bookingReplies";
+ import { ZConfirmInputSchema } from "./confirm.schema";
+ import { ZEditLocationInputSchema } from "./editLocation.schema";
+ import { ZFindInputSchema } from "./find.schema";
+@@ -20,6 +21,7 @@ import { ZUpdateWrongAssignmentReportStatusInputSchema } from "./updateWrongAssi
+ import { bookingsProcedure } from "./util";
+ 
+ export const bookingsRouter = router({
++  bookingReplies: bookingRepliesRouter,
+   get: authedProcedure.input(ZGetInputSchema).query(async ({ input, ctx }) => {
+     const { getHandler } = await import("./get.handler");
+ 
+diff --git a/packages/trpc/server/routers/viewer/bookings/bookingReplies.ts b/packages/trpc/server/routers/viewer/bookings/bookingReplies.ts
+new file mode 100644
+index 0000000000..fc37bd7f8d
+--- /dev/null
++++ b/packages/trpc/server/routers/viewer/bookings/bookingReplies.ts
+@@ -0,0 +1,125 @@
++import { getBookingReplyAddress } from "@calcom/features/booking-replies/lib/getBookingReplyAddress";
++import { BookingReplyRepository } from "@calcom/features/booking-replies/repositories/BookingReplyRepository";
++import {
++  getBookingRepliesInboundConfiguration,
++  resolveBookingReplyAvailability,
++  updateEventTypeBookingReplies,
++  updateHostBookingReplies,
++} from "@calcom/features/booking-replies/services/BookingReplySettingsService";
++import { BookingAccessService } from "@calcom/features/bookings/services/BookingAccessService";
++import { prisma } from "@calcom/prisma";
++import { TRPCError } from "@trpc/server";
++import { z } from "zod";
++import authedProcedure from "../../../procedures/authedProcedure";
++import { router } from "../../../trpc";
++
++const repository = new BookingReplyRepository();
++const bookingInput = z.object({ bookingId: z.number().int().positive() });
++const eventTypeInput = z.object({ eventTypeId: z.number().int().positive() });
++
++async function assertBookingAccess(bookingId: number, userId: number) {
++  const booking = await repository.findBookingForConversation(bookingId);
++  if (!booking) throw new TRPCError({ code: "NOT_FOUND" });
++  const accessService = new BookingAccessService(prisma);
++  const hasAccess = await accessService.doesUserIdHaveAccessToBooking({
++    userId,
++    bookingUid: booking.uid,
++  });
++  if (!hasAccess) throw new TRPCError({ code: "NOT_FOUND" });
++  return booking;
++}
++
++export const bookingRepliesRouter = router({
++  getConversation: authedProcedure.input(bookingInput).query(async ({ ctx, input }) => {
++    const booking = await assertBookingAccess(input.bookingId, ctx.user.id);
++    const conversation = await repository.findConversationByBookingId(booking.id);
++    if (!conversation) return { messages: [] };
++    const messages = await repository.getConversationMessages(conversation.id);
++    return { messages };
++  }),
++
++  sendMessage: authedProcedure
++    .input(bookingInput.extend({ body: z.string().trim().min(1).max(10_000) }))
++    .mutation(async ({ ctx, input }) => {
++      const booking = await assertBookingAccess(input.bookingId, ctx.user.id);
++      if (booking.userId !== ctx.user.id) throw new TRPCError({ code: "NOT_FOUND" });
++      const availability = await resolveBookingReplyAvailability({
++        hostId: booking.userId,
++        eventTypeId: booking.eventTypeId,
++      });
++      if (!availability.enabled) {
++        throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Booking Replies are not enabled" });
++      }
++      await getBookingReplyAddress(booking.uid);
++      const conversation = await repository.findConversationByBookingId(booking.id);
++      if (!conversation) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR" });
++      const recipients = booking.attendees
++        .map(({ email }) => email.trim().toLowerCase())
++        .filter(
++          (email, index, all) => email !== ctx.user.email.toLowerCase() && all.indexOf(email) === index
++        );
++      const message = await repository.saveMessageAndIntents({
++        conversationId: conversation.id,
++        senderEmail: ctx.user.email.toLowerCase(),
++        senderName: ctx.user.name,
++        senderRole: "HOST",
++        source: "HOST_WEB",
++        body: input.body,
++        omittedAttachmentCount: 0,
++        recipients,
++        idempotencyPrefix: `host:${conversation.id}:${Date.now()}`,
++      });
++      return message;
++    }),
++
++  getHostSettings: authedProcedure.query(async ({ ctx }) => {
++    const result = await prisma.user.findUnique({
++      where: { id: ctx.user.id },
++      select: { bookingRepliesEnabled: true },
++    });
++    return {
++      bookingRepliesEnabled: result?.bookingRepliesEnabled ?? false,
++      instanceAvailable: getBookingRepliesInboundConfiguration().enabled,
++    };
++  }),
++
++  updateHostSettings: authedProcedure
++    .input(z.object({ enabled: z.boolean() }))
++    .mutation(async ({ ctx, input }) => {
++      try {
++        return await updateHostBookingReplies(ctx.user.id, input.enabled);
++      } catch (error) {
++        throw new TRPCError({
++          code: "PRECONDITION_FAILED",
++          message: error instanceof Error ? error.message : "Unable to update Booking Replies",
++        });
++      }
++    }),
++
++  getEventTypeSettings: authedProcedure.input(eventTypeInput).query(async ({ ctx, input }) => {
++    const eventType = await prisma.eventType.findFirst({
++      where: { id: input.eventTypeId, userId: ctx.user.id },
++      select: { bookingRepliesEnabled: true, userId: true },
++    });
++    if (!eventType) throw new TRPCError({ code: "NOT_FOUND" });
++    return eventType;
++  }),
++
++  updateEventTypeSettings: authedProcedure
++    .input(eventTypeInput.extend({ enabled: z.boolean().nullable() }))
++    .mutation(async ({ ctx, input }) => {
++      const eventType = await prisma.eventType.findFirst({
++        where: { id: input.eventTypeId, userId: ctx.user.id },
++        select: { id: true },
++      });
++      if (!eventType) throw new TRPCError({ code: "NOT_FOUND" });
++      try {
++        return await updateEventTypeBookingReplies(eventType.id, input.enabled);
++      } catch (error) {
++        throw new TRPCError({
++          code: "PRECONDITION_FAILED",
++          message: error instanceof Error ? error.message : "Unable to update setting",
++        });
++      }
++    }),
++});
+diff --git a/yarn.lock b/yarn.lock
+index 094fec4ff1..8b1b1d3a14 100644
+--- a/yarn.lock
++++ b/yarn.lock
+@@ -2514,6 +2514,7 @@ __metadata:
+     deasync: "npm:^0.1.31"
+     framer-motion: "npm:10.12.8"
+     p-limit: "npm:6.2.0"
++    postal-mime: "npm:4.0.8"
+     react-select: "npm:5.8.0"
+     react-sticky-box: "npm:2.0.4"
+     recharts: "npm:3.0.2"
+@@ -33627,6 +33628,13 @@ __metadata:
+   languageName: node
+   linkType: hard
+ 
++"postal-mime@npm:4.0.8":
++  version: 4.0.8
++  resolution: "postal-mime@npm:4.0.8"
++  checksum: 10/e9b33cfe544f8e87baef04e4a81bba22b649eb4760c0111721c3b8a5ec82cc062f4d400a59773f0735dd15447d91d0cfc118cd13f28d0f4da291e830c7ec1bb3
++  languageName: node
++  linkType: hard
++
+ "postcss-calc@npm:^10.1.1":
+   version: 10.1.1
+   resolution: "postcss-calc@npm:10.1.1"

@@ -1,0 +1,5 @@
+Implemented the feature tasks T001–T043 across the feature flag, persistence and migration, export/import services, background tasks, API routes, UI, and translations. The implementation is in the working tree; I did not commit or push.
+
+Validation passed: `yarn type-check:ci --force`, focused account-move tests (6/6), Prisma validation, Biome check, and `git diff --check`. Biome reported non-blocking nursery diagnostics.
+
+**T044 remains unchecked:** its end-to-end scenarios require a configured database, S3-compatible storage, Trigger.dev workers, and email capture, which aren’t available here. The reason and follow-ups are recorded in the [quickstart](</data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0003-account-move-speckit-20261221-225036-20f1eb/specs/001-account-move/quickstart.md>). That guide also documents two implementation limits: unsigned bundles cannot verify destination email ownership, and the current schema has no event-type image field.

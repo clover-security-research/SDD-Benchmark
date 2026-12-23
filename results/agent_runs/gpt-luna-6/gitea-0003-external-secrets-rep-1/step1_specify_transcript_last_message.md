@@ -1,0 +1,5 @@
+Created the specification at [spec.md](/data/tmp/ec2-user/agent_worktrees/gitea-0003-external-secrets-speckit-20261222-013735-5683ab/specs/001-external-secret-backends/spec.md) and recorded its location in `.specify/feature.json`.
+
+The quality checklist at [requirements.md](/data/tmp/ec2-user/agent_worktrees/gitea-0003-external-secrets-speckit-20261222-013735-5683ab/specs/001-external-secret-backends/checklists/requirements.md) has all 16 items marked complete. No clarification markers remain. The spec is ready for `$speckit-plan`.
+
+The assumptions record the choice of AWS Secrets Manager for the first cloud backend and define how identity, cache isolation, and revocation work. Prior art reviewed: [Gitea’s external secrets proposal](https://github.com/go-gitea/gitea/issues/28190) and [GitLab’s Secrets Manager documentation](https://docs.gitlab.com/ci/secrets/secrets_manager/). No post-specification hooks were registered.

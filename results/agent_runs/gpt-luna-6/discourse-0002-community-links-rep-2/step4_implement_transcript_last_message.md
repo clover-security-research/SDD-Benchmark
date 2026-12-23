@@ -1,0 +1,5 @@
+Implemented the Community Links feature across settings, signed protocol endpoints, link and bridge management, ordered content delivery, backfill, author attribution, media import, moderation, health reporting, admin UI, and category-manager UI. Added focused RSpec and QUnit coverage, and corrected delivery handling for first-post edits and unsequenced topic moves.
+
+All tasks are checked in [tasks.md](/data/tmp/ec2-user/agent_worktrees/discourse-0002-community-links-speckit-20261222-001608-076f34/specs/001-community-links/tasks.md). Changes remain uncommitted.
+
+`git diff --check` passes. I couldn’t run the automated checks: lint, RSpec, and QUnit require Ruby, which is unavailable; the frontend build also lacks `rolldown` and the installed Node version does not meet the repository requirement.

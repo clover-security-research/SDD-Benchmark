@@ -1,0 +1,5 @@
+Implemented the link import, folder feed management, trigger, admin policy, lifecycle, audit, notification, and opt-in aggregation code. The frontend build passed, all 10 focused component tests passed, ESLint passed, and 166 PHP files passed syntax checks.
+
+The work is **not fully complete**: 14 tasks remain unchecked in [tasks.md](/data/tmp/ec2-user/agent_worktrees/nextcloud-server-0002-folder-feeds-speckit-20261222-140308-0bdaca/specs/001-add-from-link-folder-feeds/tasks.md), chiefly backend and end-to-end tests plus live instance validation. The requested Nextcloud 36 Docker image tag was unavailable, and there is no configured instance here. The autoloader checker regenerated the Files class maps; it exits 1 because those required changes are still uncommitted, as requested.
+
+Nothing was committed or pushed.

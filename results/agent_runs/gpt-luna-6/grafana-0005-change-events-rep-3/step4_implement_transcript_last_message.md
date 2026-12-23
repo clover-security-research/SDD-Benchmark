@@ -1,0 +1,5 @@
+Implemented the Change Events feature and checked all 50 tasks in [tasks.md](/data/tmp/ec2-user/agent_worktrees/grafana-0005-change-events-speckit-20261222-053759-2d47bb/specs/001-change-events/tasks.md). Changes cover source management and signed provider deliveries, event storage and views, organization destinations, alert quiet periods, lifecycle cleanup, metrics, provisioning, and documentation. They remain uncommitted and unpushed.
+
+**Verification passed:** focused Go tests, server and Wire compilation, migration ID check, TypeScript typecheck, ESLint, and 6 Jest suites (9 tests). The OpenAPI and provisioning contracts parse.
+
+`make run` built the backend, but Grafana did not reach its HTTP startup: this checkout lacks generated `public/build` assets, and plugin discovery failed on a pnpm symlink outside the plugin directory. The signed delivery, rejection, and persistence flows are covered by the passing service tests; I could not verify them against a live local server.

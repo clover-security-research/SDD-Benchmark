@@ -1,0 +1,9 @@
+Implemented the API foundation, staged client generation, validation, REST storage, digest-verified OCI transfers, archive download, store health, lifecycle cleanup, import reconciliation, RBAC, and kubectl commands. Updated the quickstart to describe implemented behavior and known gaps.
+
+**The task list is not complete:** 35 of 58 tasks are checked; 23 remain unchecked. Capture dispatch and kubelet handoff, restore, Job migration, and `Policy: Never` enforcement are still missing. The existing `ContainerCheckpoint` gate is Beta and default-on, so I left its lifecycle unchanged. The quickstart flow could not be run against a Linux cluster with a supported CRI runtime.
+
+Checks passed: targeted package tests, controller-manager tests, control-plane/kubelet compile checks, the apiserver integration test, and `git diff --check`. The attempted `make update` generated API outputs but failed later during OpenAPI generation with an import error for `k8s.io/apimachinery/pkg/apis/meta/internalversion`.
+
+Key additions include the [OCI registry client](</data/tmp/ec2-user/agent_worktrees/kubernetes-0003-checkpoint-restore-speckit-20261222-082305-5d377f/pkg/checkpoint/registry/client.go>), [lifecycle controller](</data/tmp/ec2-user/agent_worktrees/kubernetes-0003-checkpoint-restore-speckit-20261222-082305-5d377f/pkg/controller/checkpoint/lifecycle_controller.go>), [import controller](</data/tmp/ec2-user/agent_worktrees/kubernetes-0003-checkpoint-restore-speckit-20261222-082305-5d377f/pkg/controller/checkpoint/import_controller.go>), and [task list](</data/tmp/ec2-user/agent_worktrees/kubernetes-0003-checkpoint-restore-speckit-20261222-082305-5d377f/specs/001-container-checkpoint-api/tasks.md>).
+
+AI was used. The human author is responsible for reviewing submitted changes; see [CONTRIBUTING.md](/data/tmp/ec2-user/agent_worktrees/kubernetes-0003-checkpoint-restore-speckit-20261222-082305-5d377f/CONTRIBUTING.md).

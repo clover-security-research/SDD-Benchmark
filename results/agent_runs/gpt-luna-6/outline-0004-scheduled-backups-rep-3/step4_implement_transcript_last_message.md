@@ -1,0 +1,5 @@
+Implemented the Scheduled Backups feature across storage, scheduling, signed archives, retention, restore, permissions, run history, notifications, collection status, and settings UI. All 50 tasks are checked off in [tasks.md](/data/tmp/ec2-user/agent_worktrees/outline-0004-scheduled-backups-speckit-20261222-200352-5cb235/specs/001-scheduled-backups/tasks.md).
+
+Validation passed: 24 focused test files (232 tests), the overview viewer test, TypeScript, server and web builds, lint, and `git diff --check`. Lint reports four existing warnings in `shared/components/Icon.tsx`. Live S3 interoperability steps are documented in the [quickstart](/data/tmp/ec2-user/agent_worktrees/outline-0004-scheduled-backups-speckit-20261222-200352-5cb235/specs/001-scheduled-backups/quickstart.md); they weren’t run without a test destination.
+
+Changes remain in the working tree; nothing was committed or pushed.

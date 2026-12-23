@@ -1,0 +1,3 @@
+Implemented the API Tokens & Connected Apps feature and marked all 46 tasks complete in [tasks.md](/data/tmp/ec2-user/agent_worktrees/zulip-0005-api-tokens-speckit-20261222-205818-d92230/specs/001-api-tokens-connected-apps/tasks.md).
+
+Validation passed: 27 focused backend tests, the OpenAPI and event checks, both browser tests, Node tests, TypeScript checks, migration checks, and modified-file lint. `git diff --check` is clean. Gitlint was skipped because this checkout has no `upstream/main` ref. Changes remain uncommitted and unpushed.

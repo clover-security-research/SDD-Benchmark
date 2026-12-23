@@ -1,0 +1,3 @@
+Implemented the Policy Acknowledgements feature across persistence, authorization, API routes, notifications, reporting and export, and the app UI. All 47 tasks in [tasks.md](/data/tmp/ec2-user/agent_worktrees/outline-0002-policy-acknowledgements-speckit-20261222-155522-64642e/specs/001-policy-acknowledgements/tasks.md) are marked complete.
+
+Validation passed: `yarn build`, TypeScript, and the focused audit metadata test (1 passed). Oxlint reported no errors; it emitted one purity warning in `Notices.tsx`. Changes remain uncommitted in the working tree.

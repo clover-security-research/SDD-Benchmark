@@ -1,0 +1,3364 @@
+diff --git a/app/controllers/admin/appeals_controller.rb b/app/controllers/admin/appeals_controller.rb
+new file mode 100644
+index 00000000000..9a18a3de2c0
+--- /dev/null
++++ b/app/controllers/admin/appeals_controller.rb
+@@ -0,0 +1,22 @@
++# frozen_string_literal: true
++
++class Admin::AppealsController < Admin::AdminController
++  def metrics
++    render json: Appeals::CalculateMetrics.call(from: date_param(:from), to: date_param(:to))
++  end
++
++  def export
++    filters = params.permit(:year, :outcome, :from, :to).to_h
++    StaffActionLogger.new(current_user).log_custom("appeals_export_requested", filters: filters)
++    Jobs.enqueue(Jobs::Appeals::ExportCases, user_id: current_user.id, filters:)
++    render json: { status: "queued" }, status: :accepted
++  end
++
++  private
++
++  def date_param(key)
++    Date.iso8601(params[key]) if params[key].present?
++  rescue Date::Error
++    raise Discourse::InvalidParameters.new(key)
++  end
++end
+diff --git a/app/controllers/appeals_controller.rb b/app/controllers/appeals_controller.rb
+new file mode 100644
+index 00000000000..7b358b8bc0d
+--- /dev/null
++++ b/app/controllers/appeals_controller.rb
+@@ -0,0 +1,279 @@
++# frozen_string_literal: true
++
++class AppealsController < ApplicationController
++  MAX_PER_PAGE = 50
++  ACCESS_COOKIE = "appeal_access"
++
++  def index
++    require_appeals_enabled!
++    require_signed_in!
++    cases =
++      AppealCase
++        .joins(:parties)
++        .where(
++          appeal_case_parties: {
++            user_id: current_user.id,
++            role: AppealCaseParty.roles[:affected_member],
++          },
++        )
++        .distinct
++        .order(decision_at: :desc)
++    cases = cases.where(status: params[:status]) if AppealCase.statuses.key?(params[:status].to_s)
++    case_results =
++      cases.limit(page_limit).offset(page_offset).map do |appeal_case|
++        party = appeal_case.parties.find_by(user_id: current_user.id)
++        AppealCaseSerializer.serialize(appeal_case, party:)
++      end
++    render json: {
++      cases: case_results,
++      meta: pagination_meta(cases.except(:limit, :offset)),
++    }
++  end
++
++  def show
++    appeal_case = find_case!
++    party = authorized_party(appeal_case)
++    render json: AppealCaseSerializer.serialize(
++                  appeal_case,
++                  party:,
++                  reviewer: guardian.can_review_appeal_case?(appeal_case),
++                )
++  end
++
++  def file_appeal
++    appeal_case = find_case!
++    party = authorized_party(appeal_case)
++    submission = Appeals::FileAppeal.call(
++      appeal_case:,
++      party:,
++      explanation: params.require(:explanation),
++      evidence: evidence_params,
++      guardian:,
++    )
++    render json: {
++      submission: AppealSubmissionSerializer.serialize(submission),
++      case: AppealCaseSerializer.serialize(appeal_case.reload, party:),
++    }, status: :created
++  rescue ArgumentError, ActiveRecord::RecordInvalid => e
++    render_json_error(e.message, status: :unprocessable_entity)
++  end
++
++  def create_submission
++    appeal_case = find_case!
++    party = authorized_party(appeal_case)
++    body = params.require(:body).to_s
++    raise Discourse::InvalidParameters.new(:body) if body.blank? || body.length > 20_000
++
++    submission_type = party.reviewer? ? :reviewer_message : :reply
++    submission = nil
++    evidence = evidence_params
++    AppealCase.transaction do
++      appeal_case.lock!
++      if appeal_case.decided? || appeal_case.closed?
++        raise Discourse::InvalidParameters.new(:status)
++      end
++      submission = appeal_case.submissions.create!(appeal_case_party: party, body:, submission_type:)
++      Appeals::AddEvidence.call(submission:, evidence_items: evidence, guardian:) if evidence.present?
++      appeal_case.record_event!(:submission_added, actor_party: party, details: { submission_id: submission.id })
++      if evidence.present?
++        appeal_case.record_event!(:evidence_added, actor_party: party, details: { count: evidence.length })
++      end
++    end
++    Appeals::NotifyCaseParties.call(appeal_case:, event: "reply")
++    render json: { submission: AppealSubmissionSerializer.serialize(submission) }, status: :created
++  end
++
++  def request_access_code
++    require_appeals_enabled!
++    Appeals::RequestAccessCode.call(reference: params[:reference], email: params[:email], ip_address: request.remote_ip)
++    render json: { message: I18n.t("appeals.access_requested") }, status: :accepted
++  rescue RateLimiter::LimitExceeded
++    render json: { message: I18n.t("appeals.access_requested") }, status: :accepted
++  end
++
++  def verify_access_code
++    result = Appeals::VerifyCaseAccess.call(
++      reference: params[:reference],
++      email: params[:email],
++      code: params[:code],
++    )
++    raise Discourse::InvalidAccess unless result
++
++    cookies.encrypted[ACCESS_COOKIE] = {
++      value: result[:credential],
++      expires: result[:grant].expires_at,
++      secure: true,
++      httponly: true,
++      same_site: :lax,
++    }
++    render json: { role: result[:party].role, url: "/appeal-access/#{params[:reference]}" }
++  rescue RateLimiter::LimitExceeded, ActiveRecord::RecordInvalid
++    raise Discourse::InvalidAccess
++  end
++
++  def revoke_access
++    grant = AppealAccessGrant.resolve(cookies.encrypted[ACCESS_COOKIE])
++    grant&.update!(revoked_at: Time.current)
++    cookies.delete(ACCESS_COOKIE, secure: true, httponly: true, same_site: :lax)
++    head :no_content
++  end
++
++  def register
++    raise Discourse::NotFound unless SiteSetting.appeals_enabled && SiteSetting.appeals_public_register_enabled
++
++    entries = AppealCase.publicly_visible.order(decision_at: :desc, id: :desc)
++    if params[:year].present? && params[:year].to_s.match?(/\A\d{4}\z/)
++      entries = entries.where(decision_year: params[:year].to_i)
++    end
++    if AppealCase.outcomes.key?(params[:outcome].to_s)
++      entries = entries.where(outcome: AppealCase.outcomes[params[:outcome]])
++    end
++    render json: {
++      entries:
++        entries
++          .limit(page_limit)
++          .offset(page_offset)
++          .map { |appeal_case| PublicAppealEntrySerializer.serialize(appeal_case) },
++      meta: pagination_meta(entries),
++    }
++  end
++
++  def review_queue
++    require_appeals_enabled!
++    require_signed_in!
++
++    cases = Appeals::SearchQueue.call(user: current_user, filters: params)
++    render json: {
++      cases: cases.map { |appeal_case| AppealReviewerCaseSerializer.serialize(appeal_case) },
++      meta: pagination_meta(cases.except(:limit, :offset)),
++    }
++  end
++
++  def review_show
++    appeal_case = find_case!
++    raise Discourse::NotFound unless guardian.can_review_appeal_case?(appeal_case)
++    render json: AppealReviewerCaseSerializer.serialize(appeal_case)
++  end
++
++  def assign
++    appeal_case = find_case!
++    raise Discourse::InvalidAccess unless guardian.can_review_appeal_case?(appeal_case)
++    raise Discourse::InvalidParameters.new(:status) unless %w[filed in_review].include?(appeal_case.status)
++    group = Group.find_by(id: params[:group_id])
++    reviewer = params[:reviewer_id].present? ? User.find_by(id: params[:reviewer_id]) : nil
++    if params[:reviewer_id].present? && !reviewer
++      raise Discourse::InvalidParameters.new(:reviewer_id)
++    end
++    unless group &&
++             (group.id == appeal_case.review_group_id ||
++               group.id == SiteSetting.appeals_review_group_id.to_i)
++      raise Discourse::InvalidParameters.new(:group_id)
++    end
++    if reviewer &&
++         (!reviewer.active? ||
++           (!reviewer.staff? && !reviewer.in_any_groups?([group.id])) ||
++           reviewer.id == appeal_case.original_decision_maker_id)
++      raise Discourse::InvalidAccess
++    end
++
++    previous = appeal_case.assigned_reviewer_id
++    AppealCase.transaction do
++      appeal_case.lock!
++      raise Discourse::InvalidParameters.new(:status) unless %w[filed in_review].include?(appeal_case.status)
++      appeal_case.update!(review_group: group, assigned_reviewer: reviewer, status: :in_review)
++      actor_party = appeal_case.parties.find_or_create_by!(user: current_user, role: :reviewer) do |party|
++        party.joined_at = Time.current
++      end
++      appeal_case.record_event!(
++        :assigned,
++        actor_party:,
++        details: { reviewer_id: reviewer&.id, previous_reviewer_id: previous, group_id: group.id },
++      )
++    end
++    render json: { group_id: group.id, assigned_reviewer_id: reviewer&.id }
++  end
++
++  def decide
++    appeal_case = find_case!
++    result = Appeals::DecideCase.call(
++      appeal_case:,
++      reviewer: current_user,
++      outcome: params[:outcome],
++      reason: params[:reason],
++      changes: decision_changes,
++    )
++    render json: AppealReviewerCaseSerializer.serialize(result)
++  end
++
++  def download_case_file
++    appeal_case = find_case!
++    authorized_party(appeal_case)
++    reviewer = guardian.can_review_appeal_case?(appeal_case)
++    html = Appeals::BuildCaseFile.call(appeal_case, reviewer:)
++    response.headers["Cache-Control"] = "private, no-store"
++    send_data html,
++              type: "text/html; charset=utf-8",
++              disposition: "attachment",
++              filename: "#{appeal_case.reference}.html"
++  end
++
++  private
++
++  def require_signed_in!
++    raise Discourse::InvalidAccess unless current_user
++  end
++
++  def require_appeals_enabled!
++    raise Discourse::NotFound unless SiteSetting.appeals_enabled
++  end
++
++  def find_case!
++    require_appeals_enabled!
++    AppealCase.find_by(reference: params[:reference]) || (raise Discourse::NotFound)
++  end
++
++  def authorized_party(appeal_case)
++    grant = guardian.appeal_case_grant(appeal_case, cookies.encrypted[ACCESS_COOKIE])
++    party = Appeals::JoinCase.call(appeal_case:, user: current_user, grant:)
++    return party if party
++    if guardian.can_review_appeal_case?(appeal_case)
++      return appeal_case.parties.find_or_create_by!(user: current_user, role: :reviewer) do |party|
++        party.joined_at = Time.current
++      end
++    end
++
++    raise Discourse::NotFound
++  end
++
++  def page_limit
++    [[params[:per_page].to_i.positive? ? params[:per_page].to_i : 20, 1].max, MAX_PER_PAGE].min
++  end
++
++  def evidence_params
++    evidence = params[:evidence]
++    return [] if evidence.nil?
++    raise Discourse::InvalidParameters.new(:evidence) unless evidence.is_a?(Array)
++    raise Discourse::InvalidParameters.new(:evidence) if evidence.length > 10
++
++    evidence.map do |item|
++      raise Discourse::InvalidParameters.new(:evidence) unless item.respond_to?(:permit)
++      item.permit(:upload_id, :url, :post_id, :topic_id)
++    end
++  end
++
++  def decision_changes
++    changes = params[:changes]
++    return {} if changes.nil?
++    raise Discourse::InvalidParameters.new(:changes) unless changes.respond_to?(:permit)
++
++    changes.permit(:restriction_end_date, :content_action).to_h
++  end
++
++  def page_offset
++    ([params[:page].to_i, 1].max - 1) * page_limit
++  end
++
++  def pagination_meta(relation)
++    { page: [params[:page].to_i, 1].max, per_page: page_limit, total: relation.count }
++  end
++end
+diff --git a/app/controllers/application_controller.rb b/app/controllers/application_controller.rb
+index 028bec56199..1ba8ae1ec10 100644
+--- a/app/controllers/application_controller.rb
++++ b/app/controllers/application_controller.rb
+@@ -38,6 +38,7 @@ class ApplicationController < ActionController::Base
+   before_action :check_readonly_mode
+   before_action :handle_theme
+   before_action :set_current_user_for_logs
++  before_action :redirect_suspended_appeal_member
+   before_action :set_mp_snapshot_fields
+   before_action :clear_notifications
+   around_action :with_resolved_locale
+@@ -74,6 +75,12 @@ class ApplicationController < ActionController::Base
+     SiteSetting.enable_escaped_fragments? && params.key?("_escaped_fragment_")
+   end
+ 
++  def redirect_suspended_appeal_member
++    return unless request.env["APPEAL_MODE_REDIRECT"] && request.get? && request.format.html?
++
++    redirect_to "/my/appeals", status: :see_other
++  end
++
+   def show_browser_update?
+     @show_browser_update ||= CrawlerDetection.show_browser_update?(request.user_agent)
+   end
+diff --git a/app/controllers/session_controller.rb b/app/controllers/session_controller.rb
+index 7621dd5c9e6..4d6fa49eec0 100644
+--- a/app/controllers/session_controller.rb
++++ b/app/controllers/session_controller.rb
+@@ -940,7 +940,7 @@ class SessionController < ApplicationController
+   end
+ 
+   def login_error_check(user)
+-    return failed_to_login(user) if user.suspended?
++    return failed_to_login(user) if user.suspended? && !appeal_case_available_for?(user)
+ 
+     return not_allowed_from_ip_address(user) if ScreenedIpAddress.should_block?(request.remote_ip)
+ 
+@@ -949,6 +949,17 @@ class SessionController < ApplicationController
+     end
+   end
+ 
++  def appeal_case_available_for?(user)
++    return false unless SiteSetting.appeals_enabled
++
++    AppealCase
++      .joins(:parties)
++      .where(appeal_case_parties: { user_id: user.id, role: AppealCaseParty.roles[:affected_member] })
++      .where(status: %i[appealable filed in_review])
++      .where("appeal_cases.status <> ? OR appeal_cases.appeal_deadline > ?", AppealCase.statuses[:appealable], Time.current)
++      .exists?
++  end
++
+   def login_not_approved_for?(user)
+     SiteSetting.must_approve_users? && !user.approved? && !user.admin?
+   end
+diff --git a/app/jobs/appeals/apply_outcome.rb b/app/jobs/appeals/apply_outcome.rb
+new file mode 100644
+index 00000000000..1cf989730ef
+--- /dev/null
++++ b/app/jobs/appeals/apply_outcome.rb
+@@ -0,0 +1,12 @@
++# frozen_string_literal: true
++
++module Jobs
++  module Appeals
++    class ApplyOutcome < ::Jobs::Base
++      def execute(args)
++        appeal_case = AppealCase.find_by(id: args[:appeal_case_id])
++        ::Appeals::ApplyOutcome.call(appeal_case) if appeal_case
++      end
++    end
++  end
++end
+diff --git a/app/jobs/appeals/backfill_cases.rb b/app/jobs/appeals/backfill_cases.rb
+new file mode 100644
+index 00000000000..009725c2d40
+--- /dev/null
++++ b/app/jobs/appeals/backfill_cases.rb
+@@ -0,0 +1,11 @@
++# frozen_string_literal: true
++
++module Jobs
++  module Appeals
++    class BackfillCases < ::Jobs::Base
++      def execute(_args)
++        ::Appeals::BackfillCases.call
++      end
++    end
++  end
++end
+diff --git a/app/jobs/appeals/export_cases.rb b/app/jobs/appeals/export_cases.rb
+new file mode 100644
+index 00000000000..1aafefa9371
+--- /dev/null
++++ b/app/jobs/appeals/export_cases.rb
+@@ -0,0 +1,15 @@
++# frozen_string_literal: true
++
++module Jobs
++  module Appeals
++    class ExportCases < ::Jobs::Base
++      def execute(args)
++        user = User.find_by(id: args[:user_id])
++        return unless user&.admin?
++
++        csv = ::Appeals::BuildExport.call(args[:filters] || {})
++        AppealMailer.export(email: user.email, csv:).deliver_now
++      end
++    end
++  end
++end
+diff --git a/app/jobs/appeals/notify_accountless_case_party.rb b/app/jobs/appeals/notify_accountless_case_party.rb
+new file mode 100644
+index 00000000000..1fd6bffb1c7
+--- /dev/null
++++ b/app/jobs/appeals/notify_accountless_case_party.rb
+@@ -0,0 +1,12 @@
++# frozen_string_literal: true
++
++module Jobs
++  module Appeals
++    class NotifyAccountlessCaseParty < ::Jobs::Base
++      def execute(args)
++        appeal_case = AppealCase.find_by(id: args[:appeal_case_id])
++        ::Appeals::NotifyAccountlessCaseParties.call(appeal_case:, event: args[:event]) if appeal_case
++      end
++    end
++  end
++end
+diff --git a/app/jobs/appeals/notify_member_case_party.rb b/app/jobs/appeals/notify_member_case_party.rb
+new file mode 100644
+index 00000000000..516d866098e
+--- /dev/null
++++ b/app/jobs/appeals/notify_member_case_party.rb
+@@ -0,0 +1,12 @@
++# frozen_string_literal: true
++
++module Jobs
++  module Appeals
++    class NotifyMemberCaseParty < ::Jobs::Base
++      def execute(args)
++        appeal_case = AppealCase.find_by(id: args[:appeal_case_id])
++        ::Appeals::NotifyMemberCaseParties.call(appeal_case:, event: args[:event]) if appeal_case
++      end
++    end
++  end
++end
+diff --git a/app/jobs/appeals/send_access_code.rb b/app/jobs/appeals/send_access_code.rb
+new file mode 100644
+index 00000000000..fa15b1ee559
+--- /dev/null
++++ b/app/jobs/appeals/send_access_code.rb
+@@ -0,0 +1,14 @@
++# frozen_string_literal: true
++
++module Jobs
++  module Appeals
++    class SendAccessCode < ::Jobs::Base
++      def execute(args)
++        verification = ::Appeals::AccessCode.challenge(args[:appeal_case_id], args[:email_digest])
++        return unless verification&.dig(:code)
++
++        AppealMailer.access_code(email: verification[:email], code: verification[:code]).deliver_now
++      end
++    end
++  end
++end
+diff --git a/app/mailers/appeal_mailer.rb b/app/mailers/appeal_mailer.rb
+new file mode 100644
+index 00000000000..5dc66abd02c
+--- /dev/null
++++ b/app/mailers/appeal_mailer.rb
+@@ -0,0 +1,16 @@
++# frozen_string_literal: true
++
++class AppealMailer < ActionMailer::Base
++  def access_code(email:, code:)
++    mail(to: email, subject: I18n.t("appeals.access_code_subject", site_title: SiteSetting.title), body: I18n.t("appeals.access_code_body", site_title: SiteSetting.title, code:))
++  end
++
++  def case_update(email:, reference:, event:)
++    mail(to: email, subject: I18n.t("appeals.update_subject", reference:), body: I18n.t("appeals.update_body", reference:, event:, url: Discourse.base_url + "/appeal-access/#{reference}"))
++  end
++
++  def export(email:, csv:)
++    attachments["appeals.csv"] = { mime_type: "text/csv", content: csv }
++    mail(to: email, subject: I18n.t("appeals.export_subject", site_title: SiteSetting.title), body: I18n.t("appeals.export_body", site_title: SiteSetting.title))
++  end
++end
+diff --git a/app/models/appeal_access_grant.rb b/app/models/appeal_access_grant.rb
+new file mode 100644
+index 00000000000..34ec3e5d006
+--- /dev/null
++++ b/app/models/appeal_access_grant.rb
+@@ -0,0 +1,37 @@
++# frozen_string_literal: true
++
++class AppealAccessGrant < ActiveRecord::Base
++  LIFETIME = 30.days
++
++  belongs_to :appeal_case_party
++  validates :token_digest, :expires_at, presence: true
++  validates :token_digest, uniqueness: true
++
++  def self.issue!(party)
++    token = SecureRandom.urlsafe_base64(32)
++    grant = create!(
++      appeal_case_party: party,
++      token_digest: digest(token),
++      expires_at: LIFETIME.from_now,
++    )
++    [grant, token]
++  end
++
++  def self.digest(token)
++    Digest::SHA256.hexdigest(token)
++  end
++
++  def active?
++    revoked_at.nil? && expires_at.future?
++  end
++
++  def self.resolve(token, reference: nil)
++    return if token.blank?
++
++    grant = includes(appeal_case_party: :appeal_case).find_by(token_digest: digest(token))
++    return unless grant&.active?
++    return if reference && grant.appeal_case_party.appeal_case.reference != reference
++
++    grant
++  end
++end
+diff --git a/app/models/appeal_case.rb b/app/models/appeal_case.rb
+new file mode 100644
+index 00000000000..a2cbbcbb839
+--- /dev/null
++++ b/app/models/appeal_case.rb
+@@ -0,0 +1,65 @@
++# frozen_string_literal: true
++
++class AppealCase < ActiveRecord::Base
++  enum :status, { appealable: 0, filed: 1, in_review: 2, decided: 3, closed: 4 }
++  enum :outcome, { upheld: 0, overturned: 1, modified: 2 }, prefix: true
++  enum :application_state, { not_required: 0, pending: 1, applied: 2, failed_retryable: 3 }, prefix: true
++
++  belongs_to :dsa_statement_of_record,
++             class_name: "DsaStatementOfRecord",
++             foreign_key: :dsa_statement_of_record_id
++  belongs_to :reviewable
++  belongs_to :review_group, class_name: "Group", optional: true
++  belongs_to :assigned_reviewer, class_name: "User", optional: true
++  belongs_to :original_decision_maker, class_name: "User", optional: true
++
++  has_many :appeal_case_notices, dependent: :destroy
++  has_many :dsa_notices, through: :appeal_case_notices, source: :dsa_notice
++  has_many :parties, class_name: "AppealCaseParty", dependent: :destroy
++  has_many :submissions, class_name: "AppealSubmission", dependent: :destroy
++  has_many :events, class_name: "AppealCaseEvent", dependent: :destroy
++
++  validates :reference, :decision_year, :sequence, :decision_type, :decision_at, :appeal_deadline,
++            presence: true
++  validates :reference, uniqueness: true
++  validates :dsa_statement_of_record_id, uniqueness: true
++  validates :sequence, numericality: { greater_than: 0, less_than_or_equal_to: 999_999 }
++  validates :appeal_deadline,
++            comparison: {
++              greater_than_or_equal_to: ->(record) { record.decision_at + 180.days },
++            },
++            if: -> { decision_at && appeal_deadline }
++  validates :assigned_reviewer_id,
++            exclusion: { in: ->(record) { [record.original_decision_maker_id] } },
++            if: :assigned_reviewer_id?
++  validates :outcome_reason, presence: true, if: :decided?
++  validates :outcome, presence: true, if: :decided?
++  validates :outcome_applied_at, presence: true, if: :application_state_applied?
++  validates :filed_at, presence: true, if: -> { filed? || in_review? || decided? }
++
++  scope :publicly_visible, -> { all }
++
++  def self.for_reference(reference)
++    find_by(reference:)
++  end
++
++  def appeal_open?
++    appealable? && appeal_deadline > Time.current
++  end
++
++  def can_file?
++    appeal_open? && !filed_at
++  end
++
++  def record_event!(event_type, actor_party: nil, details: {})
++    events.create!(event_type:, actor_party:, details:)
++  end
++
++  def affected_member
++    User.find_by(id: decision_snapshot.dig("affected_user_id"))
++  end
++
++  def party_visible_snapshot
++    decision_snapshot.except("affected_user_id", "original_decision_maker_id", "reviewer_id")
++  end
++end
+diff --git a/app/models/appeal_case_event.rb b/app/models/appeal_case_event.rb
+new file mode 100644
+index 00000000000..e0e76a6f287
+--- /dev/null
++++ b/app/models/appeal_case_event.rb
+@@ -0,0 +1,22 @@
++# frozen_string_literal: true
++
++class AppealCaseEvent < ActiveRecord::Base
++  enum :event_type,
++       {
++         filed: 0,
++         party_joined: 1,
++         submission_added: 2,
++         evidence_added: 3,
++         assigned: 4,
++         decision_recorded: 5,
++         application_started: 6,
++         application_completed: 7,
++         application_failed: 8,
++       }
++
++  belongs_to :appeal_case
++  belongs_to :actor_party, class_name: "AppealCaseParty", optional: true
++
++  before_update { raise ActiveRecord::ReadOnlyRecord }
++  before_destroy { raise ActiveRecord::ReadOnlyRecord }
++end
+diff --git a/app/models/appeal_case_notice.rb b/app/models/appeal_case_notice.rb
+new file mode 100644
+index 00000000000..b19c547e43e
+--- /dev/null
++++ b/app/models/appeal_case_notice.rb
+@@ -0,0 +1,8 @@
++# frozen_string_literal: true
++
++class AppealCaseNotice < ActiveRecord::Base
++  belongs_to :appeal_case
++  belongs_to :dsa_notice, class_name: "Dsa::Notice"
++
++  validates :dsa_notice_id, uniqueness: { scope: :appeal_case_id }
++end
+diff --git a/app/models/appeal_case_party.rb b/app/models/appeal_case_party.rb
+new file mode 100644
+index 00000000000..bccda91656f
+--- /dev/null
++++ b/app/models/appeal_case_party.rb
+@@ -0,0 +1,32 @@
++# frozen_string_literal: true
++
++class AppealCaseParty < ActiveRecord::Base
++  enum :role, { affected_member: 0, notice_submitter: 1, representative: 2, reviewer: 3 }
++
++  belongs_to :appeal_case
++  belongs_to :user, optional: true
++  has_many :submissions, class_name: "AppealSubmission", dependent: :restrict_with_exception
++  has_many :access_grants, class_name: "AppealAccessGrant", dependent: :destroy
++
++  before_validation :normalize_email
++
++  validates :role, :joined_at, presence: true
++  validates :user_id, uniqueness: { scope: %i[appeal_case_id role] }, if: :user_id?
++  validates :email, uniqueness: { scope: %i[appeal_case_id role] }, if: :email?
++  validate :has_exactly_one_identity
++  validate :email_party_is_verified
++
++  private
++
++  def normalize_email
++    self.email = email&.strip&.downcase.presence
++  end
++
++  def has_exactly_one_identity
++    errors.add(:base, "must have an account or verified email identity") if user_id.present? == email.present?
++  end
++
++  def email_party_is_verified
++    errors.add(:verified_at, :blank) if email.present? && verified_at.blank?
++  end
++end
+diff --git a/app/models/appeal_case_reference_sequence.rb b/app/models/appeal_case_reference_sequence.rb
+new file mode 100644
+index 00000000000..9affe1fe084
+--- /dev/null
++++ b/app/models/appeal_case_reference_sequence.rb
+@@ -0,0 +1,28 @@
++# frozen_string_literal: true
++
++class AppealCaseReferenceSequence < ActiveRecord::Base
++  self.primary_key = :year
++
++  def self.next_reference!(decision_at)
++    year = decision_at.in_time_zone(Time.zone).year
++    connection.execute(
++      sanitize_sql_array(
++        [
++          "INSERT INTO appeal_case_reference_sequences (year, last_sequence) VALUES (?, 0) " \
++            "ON CONFLICT (year) DO NOTHING",
++          year,
++        ],
++      ),
++    )
++
++    sequence = transaction do
++      counter = lock.find(year)
++      counter.increment!(:last_sequence)
++      counter.last_sequence
++    end
++
++    raise RangeError, "Appeal reference sequence exhausted for #{year}" if sequence > 999_999
++
++    ["DSA", year, format("%06d", sequence)].join("-")
++  end
++end
+diff --git a/app/models/appeal_evidence.rb b/app/models/appeal_evidence.rb
+new file mode 100644
+index 00000000000..75759c6006a
+--- /dev/null
++++ b/app/models/appeal_evidence.rb
+@@ -0,0 +1,39 @@
++# frozen_string_literal: true
++
++class AppealEvidence < ActiveRecord::Base
++  enum :kind, { upload: 0, external_link: 1, post: 2, topic: 3 }
++
++  belongs_to :appeal_submission
++  belongs_to :upload, optional: true
++
++  validate :one_source_only
++  validate :source_matches_kind
++  validate :valid_url
++
++  private
++
++  def one_source_only
++    sources = [upload_id.present?, url.present?, snapshot.present?].count(true)
++    errors.add(:base, "must have exactly one evidence source") unless sources == 1
++  end
++
++  def source_matches_kind
++    expected = {
++      "upload" => upload_id.present?,
++      "external_link" => url.present?,
++      "post" => snapshot.present?,
++      "topic" => snapshot.present?,
++    }
++    errors.add(:kind, :invalid) unless expected[kind]
++  end
++
++  def valid_url
++    return if url.blank?
++
++    uri = URI.parse(url)
++    valid_http_url = uri.is_a?(URI::HTTP) && uri.host.present? && uri.userinfo.blank?
++    errors.add(:url, :invalid) unless valid_http_url && url.length <= 2_000
++  rescue URI::InvalidURIError
++    errors.add(:url, :invalid)
++  end
++end
+diff --git a/app/models/appeal_submission.rb b/app/models/appeal_submission.rb
+new file mode 100644
+index 00000000000..2f9a4de02ca
+--- /dev/null
++++ b/app/models/appeal_submission.rb
+@@ -0,0 +1,31 @@
++# frozen_string_literal: true
++
++class AppealSubmission < ActiveRecord::Base
++  enum :submission_type, { appeal: 0, reply: 1, reviewer_message: 2, outcome: 3 }
++
++  belongs_to :appeal_case
++  belongs_to :appeal_case_party
++  has_many :evidences, class_name: "AppealEvidence", dependent: :destroy
++
++  validates :body, presence: true, length: { maximum: 20_000 }
++  validate :appeal_body_length
++  validate :party_belongs_to_case
++
++  def cooked_body
++    PrettyText.cook(body)
++  end
++
++  private
++
++  def appeal_body_length
++    return unless appeal? && (body.blank? || body.length < 50)
++
++    errors.add(:body, :too_short, count: 50)
++  end
++
++  def party_belongs_to_case
++    if appeal_case && appeal_case_party && appeal_case_party.appeal_case_id != appeal_case_id
++      errors.add(:appeal_case_party, :invalid)
++    end
++  end
++end
+diff --git a/app/models/dsa_statement_of_record.rb b/app/models/dsa_statement_of_record.rb
+index 71888a237d3..99fcb0dd705 100644
+--- a/app/models/dsa_statement_of_record.rb
++++ b/app/models/dsa_statement_of_record.rb
+@@ -134,6 +134,7 @@ class DsaStatementOfRecord < ActiveRecord::Base
+       classified_by_id: classified_by.id,
+       classified_at: Time.current,
+     )
++    Appeals::CreateCase.call(params: { statement_id: id }) if SiteSetting.appeals_enabled
+   end
+ end
+ 
+diff --git a/app/models/reviewable.rb b/app/models/reviewable.rb
+index 4b9f2c60722..451147ad7bd 100644
+--- a/app/models/reviewable.rb
++++ b/app/models/reviewable.rb
+@@ -489,12 +489,16 @@ class Reviewable < ActiveRecord::Base
+           )
+ 
+         if attributes
+-          DsaStatementOfRecord.record!(
++          statement = DsaStatementOfRecord.record!(
+             reviewable: self,
+             attributes:,
+             performed_by:,
+             classification: args[:dsa_classification],
+           )
++          if SiteSetting.appeals_enabled && statement.pending? && action_id.to_sym.in?(%i[ignore ignore_and_do_nothing])
++            statement.update!(status: :ready)
++          end
++          Appeals::CreateCase.call(params: { statement_id: statement.id }) if SiteSetting.appeals_enabled && statement.ready?
+         end
+       end
+     end
+diff --git a/app/models/reviewable_flagged_post.rb b/app/models/reviewable_flagged_post.rb
+index 397df1c2102..c46f87463c5 100644
+--- a/app/models/reviewable_flagged_post.rb
++++ b/app/models/reviewable_flagged_post.rb
+@@ -511,6 +511,16 @@ class ReviewableFlaggedPost < Reviewable
+         automated_detection:,
+         automated_decision:,
+       }.compact
++    when :ignore, :ignore_and_do_nothing
++      {
++        decision_facts: "The reported post was reviewed and no moderation action was taken.",
++        decision_visibility: ["DECISION_VISIBILITY_OTHER"],
++        decision_visibility_other: "No action was taken",
++        content_type: ["CONTENT_TYPE_TEXT"],
++        content_date: post.created_at.to_date.iso8601,
++        automated_detection:,
++        automated_decision:,
++      }
+     when :delete_user, :delete_and_block_user, :delete_user_block
+       user = target_created_by
+ 
+diff --git a/app/serializers/appeal_case_serializer.rb b/app/serializers/appeal_case_serializer.rb
+new file mode 100644
+index 00000000000..13e8b655f6f
+--- /dev/null
++++ b/app/serializers/appeal_case_serializer.rb
+@@ -0,0 +1,33 @@
++# frozen_string_literal: true
++
++class AppealCaseSerializer
++  def self.serialize(appeal_case, party:, reviewer: false)
++    submissions =
++      appeal_case
++        .submissions
++        .includes(:appeal_case_party, :evidences)
++        .order(:created_at)
++        .map { |submission| AppealSubmissionSerializer.serialize(submission, reviewer:) }
++    can_file =
++      party && (party.affected_member? || party.notice_submitter? || party.representative?) &&
++        appeal_case.can_file?
++
++    {
++      reference: appeal_case.reference,
++      status: appeal_case.appealable? && !appeal_case.appeal_open? ? "closed" : appeal_case.status,
++      decision_type: appeal_case.decision_type,
++      decision_at: appeal_case.decision_at,
++      appeal_deadline: appeal_case.appeal_deadline,
++      decision: appeal_case.party_visible_snapshot,
++      filed_at: appeal_case.filed_at,
++      outcome: appeal_case.outcome,
++      outcome_reason: appeal_case.outcome_reason,
++      application_state: appeal_case.application_state,
++      dispute_settlement_information: SiteSetting.appeals_dispute_settlement_information,
++      submissions:,
++      events: Appeals::BuildTimeline.call(appeal_case, reviewer:),
++      can_file:,
++      reviewer: reviewer,
++    }
++  end
++end
+diff --git a/app/serializers/appeal_evidence_serializer.rb b/app/serializers/appeal_evidence_serializer.rb
+new file mode 100644
+index 00000000000..fb15fc50500
+--- /dev/null
++++ b/app/serializers/appeal_evidence_serializer.rb
+@@ -0,0 +1,12 @@
++# frozen_string_literal: true
++
++class AppealEvidenceSerializer
++  def self.serialize(evidence)
++    {
++      kind: evidence.kind,
++      url: evidence.external_link? ? evidence.url : nil,
++      snapshot: evidence.snapshot,
++      upload: evidence.upload_id.present? ? { id: evidence.upload_id } : nil,
++    }
++  end
++end
+diff --git a/app/serializers/appeal_reviewer_case_serializer.rb b/app/serializers/appeal_reviewer_case_serializer.rb
+new file mode 100644
+index 00000000000..33f9c68b834
+--- /dev/null
++++ b/app/serializers/appeal_reviewer_case_serializer.rb
+@@ -0,0 +1,11 @@
++# frozen_string_literal: true
++
++class AppealReviewerCaseSerializer
++  def self.serialize(appeal_case)
++    AppealCaseSerializer.serialize(appeal_case, party: nil, reviewer: true).merge(
++      assigned_reviewer_id: appeal_case.assigned_reviewer_id,
++      review_group_id: appeal_case.review_group_id,
++      decision_snapshot: appeal_case.decision_snapshot,
++    )
++  end
++end
+diff --git a/app/serializers/appeal_submission_serializer.rb b/app/serializers/appeal_submission_serializer.rb
+new file mode 100644
+index 00000000000..caeed8d8000
+--- /dev/null
++++ b/app/serializers/appeal_submission_serializer.rb
+@@ -0,0 +1,14 @@
++# frozen_string_literal: true
++
++class AppealSubmissionSerializer
++  def self.serialize(submission, reviewer: false)
++    {
++      body: submission.cooked_body,
++      submission_type: submission.submission_type,
++      created_at: submission.created_at,
++      author: submission.appeal_case_party.reviewer? ? I18n.t("appeals.moderation_team") : I18n.t("appeals.case_party"),
++      evidence: submission.evidences.map { |evidence| AppealEvidenceSerializer.serialize(evidence) },
++      internal: false,
++    }
++  end
++end
+diff --git a/app/serializers/public_appeal_entry_serializer.rb b/app/serializers/public_appeal_entry_serializer.rb
+new file mode 100644
+index 00000000000..dd4fbfb2bc6
+--- /dev/null
++++ b/app/serializers/public_appeal_entry_serializer.rb
+@@ -0,0 +1,19 @@
++# frozen_string_literal: true
++
++class PublicAppealEntrySerializer
++  def self.serialize(appeal_case)
++    decided_at = appeal_case.events.where(event_type: AppealCaseEvent.event_types[:decision_recorded]).minimum(:created_at)
++    {
++      reference: appeal_case.reference,
++      decision_date: appeal_case.decision_at.to_date,
++      decision_type: appeal_case.decision_type,
++      community_rule: appeal_case.decision_snapshot.dig("community_rule", "ground"),
++      appealed: appeal_case.filed_at.present?,
++      outcome: appeal_case.outcome,
++      days_to_decision:
++        if appeal_case.filed_at && decided_at
++          (decided_at.to_date - appeal_case.filed_at.to_date).to_i
++        end,
++    }
++  end
++end
+diff --git a/app/serializers/reviewable_serializer.rb b/app/serializers/reviewable_serializer.rb
+index 8f732bb5d65..610d01c8c7a 100644
+--- a/app/serializers/reviewable_serializer.rb
++++ b/app/serializers/reviewable_serializer.rb
+@@ -32,6 +32,21 @@ class ReviewableSerializer < ApplicationSerializer
+   end
+ 
+   attribute :dsa_classification
++  attribute :appeal_information
++
++  def appeal_information
++    statement = object.dsa_statement_of_records.ready.order(:created_at).last
++    appeal_case = statement && AppealCase.find_by(dsa_statement_of_record_id: statement.id)
++    if SiteSetting.appeals_enabled && appeal_case && object.target_created_by_id == scope.user&.id
++      { reference: appeal_case.reference, url: "/my/appeals/#{appeal_case.reference}", deadline: appeal_case.appeal_deadline }
++    elsif !SiteSetting.appeals_enabled && SiteSetting.dsa_moderation_appeal_email.present?
++      { email: SiteSetting.dsa_moderation_appeal_email }
++    end
++  end
++
++  def include_appeal_information?
++    object.dsa_statement_of_records.exists?
++  end
+ 
+   def dsa_classification
+     { statement_ids: object.dsa_statement_of_records.select(&:pending?).map(&:id) }
+diff --git a/app/services/appeals/access_code.rb b/app/services/appeals/access_code.rb
+new file mode 100644
+index 00000000000..1c612c4296b
+--- /dev/null
++++ b/app/services/appeals/access_code.rb
+@@ -0,0 +1,51 @@
++# frozen_string_literal: true
++
++module Appeals
++  class AccessCode
++    VALID_FOR = 30.minutes
++
++    def self.request(reference:, email:, ip_address:)
++      normalized_email = email.to_s.strip.downcase
++      return unless Email.is_valid?(normalized_email) && normalized_email.length <= 254
++
++      email_digest = Digest::SHA256.hexdigest(normalized_email)
++      RateLimiter.new(nil, "appeal-access-ip-#{ip_address}", 20, 1.hour).performed!
++      RateLimiter.new(nil, "appeal-access-email-#{email_digest}", 5, 1.hour).performed!
++      appeal_case = AppealCase.includes(:dsa_notices).find_by(reference:)
++      return unless appeal_case
++
++      code = SecureRandom.random_number(1_000_000).to_s.rjust(6, "0")
++      value = { email: normalized_email, code: }.to_json
++      Discourse.redis.setex(key(appeal_case.id, email_digest), VALID_FOR.to_i, value)
++      Jobs.enqueue(Jobs::Appeals::SendAccessCode, appeal_case_id: appeal_case.id, email_digest:)
++      true
++    end
++
++    def self.challenge(appeal_case_id, email_digest)
++      JSON.parse(Discourse.redis.get(key(appeal_case_id, email_digest)).to_s, symbolize_names: true)
++    rescue JSON::ParserError
++      nil
++    end
++
++    def self.verify(reference:, email:, code:)
++      normalized_email = email.to_s.strip.downcase
++      email_digest = Digest::SHA256.hexdigest(normalized_email)
++      appeal_case = AppealCase.find_by(reference:)
++      return unless appeal_case
++
++      limiter_key = "appeal-verification-attempts-#{appeal_case.id}-#{email_digest}"
++      RateLimiter.new(nil, limiter_key, 5, VALID_FOR).performed!
++      saved = challenge(appeal_case.id, email_digest)
++      return unless saved && saved[:email] == normalized_email && code.to_s.match?(/\A[0-9]{6}\z/)
++      return unless ActiveSupport::SecurityUtils.secure_compare(saved[:code], code.to_s)
++
++      Discourse.redis.del(key(appeal_case.id, email_digest))
++      saved
++    end
++
++    def self.key(appeal_case_id, email_digest)
++      "appeal-access-verification:#{appeal_case_id}:#{email_digest}"
++    end
++    private_class_method :key
++  end
++end
+diff --git a/app/services/appeals/add_evidence.rb b/app/services/appeals/add_evidence.rb
+new file mode 100644
+index 00000000000..4ca887c304e
+--- /dev/null
++++ b/app/services/appeals/add_evidence.rb
+@@ -0,0 +1,47 @@
++# frozen_string_literal: true
++
++module Appeals
++  class AddEvidence
++    def self.call(submission:, evidence_items:, guardian:)
++      items = Array(evidence_items)
++      raise ArgumentError, "Too many evidence items" if submission.appeal? && items.length > 10
++
++      items.map do |item|
++        item = item.to_h.symbolize_keys
++        if item[:upload_id]
++          upload = Upload.find_by(id: item[:upload_id])
++          raise Discourse::InvalidAccess unless upload && guardian.can_see_upload?(upload)
++          submission.evidences.create!(kind: :upload, upload:)
++        elsif item[:url].present?
++          submission.evidences.create!(kind: :external_link, url: item[:url])
++        elsif item[:post_id]
++          post = Post.with_deleted.find_by(id: item[:post_id])
++          raise Discourse::InvalidAccess unless post && guardian.can_see_post?(post)
++          submission.evidences.create!(kind: :post, snapshot: post_snapshot(post))
++        elsif item[:topic_id]
++          topic = Topic.find_by(id: item[:topic_id])
++          raise Discourse::InvalidAccess unless topic && guardian.can_see_topic?(topic)
++          submission.evidences.create!(kind: :topic, snapshot: topic_snapshot(topic))
++        else
++          raise ArgumentError, "Invalid evidence item"
++        end
++      end
++    end
++
++    def self.post_snapshot(post)
++      { author: post.user&.username, created_at: post.created_at, category: post.topic&.category&.name, text: post.raw }
++    end
++    private_class_method :post_snapshot
++
++    def self.topic_snapshot(topic)
++      {
++        title: topic.title,
++        author: topic.user&.username,
++        created_at: topic.created_at,
++        category: topic.category&.name,
++        text: topic.first_post&.raw,
++      }
++    end
++    private_class_method :topic_snapshot
++  end
++end
+diff --git a/app/services/appeals/apply_outcome.rb b/app/services/appeals/apply_outcome.rb
+new file mode 100644
+index 00000000000..58134504b01
+--- /dev/null
++++ b/app/services/appeals/apply_outcome.rb
+@@ -0,0 +1,123 @@
++# frozen_string_literal: true
++
++module Appeals
++  class ApplyOutcome
++    def self.call(appeal_case)
++      begin
++        appeal_case.with_lock do
++          return appeal_case if appeal_case.application_state_applied? || appeal_case.application_state_not_required?
++
++          appeal_case.record_event!(:application_started)
++          payload = appeal_case.outcome_payload || {}
++          unless payload["reviewable_effect_applied"]
++            reviewable = appeal_case.reviewable
++            if appeal_case.outcome_overturned? && reviewable.is_a?(ReviewableFlaggedPost)
++              reviewable.perform_disagree(Discourse.system_user, {})
++              post = reviewable.post
++              PostDestroyer.new(Discourse.system_user, post).recover if post&.trashed?
++              reviewable.transition_to(:pending, Discourse.system_user) unless reviewable.pending?
++            elsif appeal_case.outcome_overturned? && !reviewable.pending?
++              reviewable.transition_to(:pending, Discourse.system_user)
++            end
++            apply_overturned_restriction(appeal_case) if appeal_case.outcome_overturned?
++            apply_modified_outcome(appeal_case) if appeal_case.outcome_modified?
++            payload["reviewable_effect_applied"] = true
++            appeal_case.update!(outcome_payload: payload)
++          end
++
++          appeal_case.update!(application_state: :applied, outcome_applied_at: Time.current)
++          appeal_case.record_event!(:application_completed)
++        end
++      rescue StandardError
++        appeal_case.update!(application_state: :failed_retryable)
++        unless appeal_case.events.exists?(
++                 event_type: AppealCaseEvent.event_types[:application_started],
++               )
++          appeal_case.record_event!(:application_started)
++        end
++        appeal_case.record_event!(:application_failed)
++        raise
++      end
++      appeal_case
++    end
++
++    def self.apply_modified_outcome(appeal_case)
++      payload = appeal_case.outcome_payload || {}
++      if payload["content_action"] == "restore_content" && appeal_case.reviewable.is_a?(ReviewableFlaggedPost)
++        post = appeal_case.reviewable.post
++        if post&.trashed?
++          PostDestroyer.new(Discourse.system_user, post).recover
++        elsif post&.hidden?
++          post.acting_user = Discourse.system_user
++          post.unhide!
++        end
++      elsif payload["content_action"] == "reopen_report" && appeal_case.reviewable.is_a?(ReviewableFlaggedPost)
++        appeal_case.reviewable.transition_to(:pending, Discourse.system_user) unless appeal_case.reviewable.pending?
++      end
++
++      restriction_end_date = payload["restriction_end_date"]
++      user = appeal_case.affected_member
++      if restriction_end_date.present? && user
++        end_date = Date.iso8601(restriction_end_date)
++        decision = appeal_case.decision_snapshot["decision"] || {}
++        if decision["decision_account"] == "DECISION_ACCOUNT_SUSPENDED" && user.suspended? &&
++             restriction_history_exists?(appeal_case, user, :suspend_user)
++          if end_date <= Date.current
++            UserSuspender.unsuspend(user, by_user: Discourse.system_user)
++          elsif user.suspended_till != end_date.end_of_day
++            UserSuspender.new(
++              user,
++              suspended_till: end_date.end_of_day,
++              reason: "Restriction adjusted following an appeal",
++              by_user: Discourse.system_user,
++            ).suspend
++          end
++        elsif decision["decision_provision"] == "DECISION_PROVISION_PARTIAL_SUSPENSION" &&
++              user.silenced? && restriction_history_exists?(appeal_case, user, :silence_user)
++          if end_date <= Date.current
++            UserSilencer.unsilence(
++              user,
++              Discourse.system_user,
++              reviewable_id: appeal_case.reviewable_id,
++            )
++          elsif user.silenced_till != end_date.end_of_day
++            user.update!(silenced_till: end_date.end_of_day)
++            StaffActionLogger.new(Discourse.system_user).log_silence_user(
++              user,
++              context: "Restriction adjusted following an appeal",
++              reviewable_id: appeal_case.reviewable_id,
++            )
++          end
++        end
++      end
++    end
++
++    def self.apply_overturned_restriction(appeal_case)
++      decision = appeal_case.decision_snapshot["decision"] || {}
++      user = appeal_case.affected_member
++      if decision["decision_account"] == "DECISION_ACCOUNT_SUSPENDED" && user&.suspended? &&
++           restriction_history_exists?(appeal_case, user, :suspend_user)
++        UserSuspender.unsuspend(user, by_user: Discourse.system_user)
++      elsif decision["decision_provision"] == "DECISION_PROVISION_PARTIAL_SUSPENSION" &&
++            user&.silenced? && restriction_history_exists?(appeal_case, user, :silence_user)
++        UserSilencer.unsilence(
++          user,
++          Discourse.system_user,
++          reviewable_id: appeal_case.reviewable_id,
++        )
++      end
++    end
++    private_class_method :apply_overturned_restriction
++
++    def self.restriction_history_exists?(appeal_case, user, action)
++      UserHistory.exists?(
++        reviewable_id: appeal_case.reviewable_id,
++        target_user_id: user.id,
++        action: UserHistory.actions[action],
++      )
++    end
++    private_class_method :restriction_history_exists?
++
++    private_class_method :apply_modified_outcome
++  end
++end
+diff --git a/app/services/appeals/backfill_cases.rb b/app/services/appeals/backfill_cases.rb
+new file mode 100644
+index 00000000000..dd206075917
+--- /dev/null
++++ b/app/services/appeals/backfill_cases.rb
+@@ -0,0 +1,15 @@
++# frozen_string_literal: true
++
++module Appeals
++  class BackfillCases
++    BATCH_SIZE = 100
++
++    def self.call
++      return unless SiteSetting.appeals_enabled
++
++      DsaStatementOfRecord.ready.order(:created_at).find_each(batch_size: BATCH_SIZE) do |statement|
++        CreateCase.call(params: { statement_id: statement.id })
++      end
++    end
++  end
++end
+diff --git a/app/services/appeals/build_case_file.rb b/app/services/appeals/build_case_file.rb
+new file mode 100644
+index 00000000000..61e0900a5f0
+--- /dev/null
++++ b/app/services/appeals/build_case_file.rb
+@@ -0,0 +1,35 @@
++# frozen_string_literal: true
++
++module Appeals
++  class BuildCaseFile
++    def self.call(appeal_case, reviewer: false)
++      submissions =
++        appeal_case.submissions.order(:created_at).map do |submission|
++          evidence = submission.evidences.map do |item|
++            ERB::Util.html_escape(item.url || item.upload_id&.to_s || item.snapshot.to_json)
++          end
++          "<section>" \
++            "<time>#{ERB::Util.html_escape(submission.created_at.iso8601)}</time>" \
++            "<p>#{ERB::Util.html_escape(submission.body)}</p>" \
++            "<ul>#{evidence.map { |item| "<li>#{item}</li>" }.join}</ul>" \
++            "</section>"
++        end
++      content = [
++        "<h1>#{ERB::Util.html_escape(appeal_case.reference)}</h1>",
++        "<p>Decision date: #{ERB::Util.html_escape(appeal_case.decision_at.iso8601)}</p>",
++        "<p>Decision type: #{ERB::Util.html_escape(appeal_case.decision_type)}</p>",
++        "<p>Appeal deadline: #{ERB::Util.html_escape(appeal_case.appeal_deadline.iso8601)}</p>",
++        "<p>#{ERB::Util.html_escape(appeal_case.decision_snapshot["decision_facts"].to_s)}</p>",
++        "<p>#{ERB::Util.html_escape(appeal_case.decision_snapshot.dig("community_rule", "ground").to_s)}</p>",
++        "<pre>#{ERB::Util.html_escape(appeal_case.decision_snapshot.dig("post", "text").to_s)}</pre>",
++        "<p>#{ERB::Util.html_escape(appeal_case.outcome_reason.to_s)}</p>",
++        "<h2>Timeline</h2>",
++        "<pre>#{ERB::Util.html_escape(BuildTimeline.call(appeal_case, reviewer:).to_json)}</pre>",
++        *submissions,
++      ]
++      "<!doctype html><html><meta charset=\"utf-8\">" \
++        "<title>#{ERB::Util.html_escape(appeal_case.reference)}</title>" \
++        "<body>#{content.join}</body></html>"
++    end
++  end
++end
+diff --git a/app/services/appeals/build_export.rb b/app/services/appeals/build_export.rb
+new file mode 100644
+index 00000000000..99e4b1f683c
+--- /dev/null
++++ b/app/services/appeals/build_export.rb
+@@ -0,0 +1,28 @@
++# frozen_string_literal: true
++
++require "csv"
++
++module Appeals
++  class BuildExport
++    HEADERS = %w[reference decision_date decision_type community_rule appealed outcome days_to_decision].freeze
++
++    def self.call(filters = {})
++      filters = filters.to_h.symbolize_keys
++      cases = AppealCase.publicly_visible.order(:decision_at, :id)
++      cases = cases.where(decision_year: filters[:year]) if filters[:year].present?
++      if AppealCase.outcomes.key?(filters[:outcome].to_s)
++        cases = cases.where(outcome: AppealCase.outcomes[filters[:outcome]])
++      end
++      CSV.generate do |csv|
++        csv << HEADERS
++        cases.find_each do |appeal_case|
++          csv << PublicAppealEntrySerializer.serialize(appeal_case).values_at(*HEADERS.map(&:to_sym))
++        end
++        metrics = CalculateMetrics.call(from: filters[:from], to: filters[:to])
++        csv << []
++        csv << ["metric", "value"]
++        metrics.each { |key, value| csv << [key, value] }
++      end
++    end
++  end
++end
+diff --git a/app/services/appeals/build_timeline.rb b/app/services/appeals/build_timeline.rb
+new file mode 100644
+index 00000000000..4e323d4425a
+--- /dev/null
++++ b/app/services/appeals/build_timeline.rb
+@@ -0,0 +1,29 @@
++# frozen_string_literal: true
++
++module Appeals
++  class BuildTimeline
++    def self.call(appeal_case, reviewer: false)
++      events = appeal_case.events.order(:created_at, :id).map do |event|
++        details =
++          if reviewer
++            event.details
++          else
++            event.details.except("reviewer_id", "previous_reviewer_id", "submission_id")
++          end
++        { type: event.event_type, created_at: event.created_at, details: }
++      end
++      return events unless reviewer
++
++      histories = appeal_case.reviewable.reviewable_histories.order(:created_at, :id).map do |history|
++        { type: "moderation_action", created_at: history.created_at, action: history.reviewable_history_type }
++      end
++      notices = appeal_case.dsa_notices.order(:created_at, :id).map do |notice|
++        { type: "linked_notice", created_at: notice.created_at }
++      end
++      notes = appeal_case.reviewable.reviewable_notes.order(:created_at, :id).map do |note|
++        { type: "internal_review_note", created_at: note.created_at, content: note.content }
++      end
++      (events + histories + notices + notes).sort_by { |entry| [entry[:created_at], entry[:type]] }
++    end
++  end
++end
+diff --git a/app/services/appeals/calculate_metrics.rb b/app/services/appeals/calculate_metrics.rb
+new file mode 100644
+index 00000000000..74c39bb8e1c
+--- /dev/null
++++ b/app/services/appeals/calculate_metrics.rb
+@@ -0,0 +1,40 @@
++# frozen_string_literal: true
++
++module Appeals
++  class CalculateMetrics
++    def self.call(from: nil, to: nil)
++      cases = AppealCase.where.not(filed_at: nil)
++      cases = cases.where("filed_at >= ?", from) if from.present?
++      cases = cases.where("filed_at <= ?", to) if to.present?
++      decided = cases.where(status: AppealCase.statuses[:decided])
++      durations =
++        decided
++          .joins(:events)
++          .where(appeal_case_events: { event_type: AppealCaseEvent.event_types[:decision_recorded] })
++          .pluck("appeal_case_events.created_at", :filed_at)
++          .map { |decided_at, filed_at| (decided_at.to_date - filed_at.to_date).to_i }
++          .sort
++      {
++        filed_count: cases.count,
++        share_overturned:
++          if decided.count.positive?
++            decided.where(outcome: AppealCase.outcomes[:overturned]).count.to_f / decided.count
++          else
++            0
++          end,
++        median_days_to_decision: median(durations),
++        totals_by_decision_type: cases.group(:decision_type).count,
++      }
++    end
++
++    def self.median(values)
++      return if values.empty?
++
++      midpoint = values.length / 2
++      return values[midpoint] if values.length.odd?
++
++      (values[midpoint - 1] + values[midpoint]) / 2.0
++    end
++    private_class_method :median
++  end
++end
+diff --git a/app/services/appeals/create_case.rb b/app/services/appeals/create_case.rb
+new file mode 100644
+index 00000000000..07b30f31e3e
+--- /dev/null
++++ b/app/services/appeals/create_case.rb
+@@ -0,0 +1,111 @@
++# frozen_string_literal: true
++
++module Appeals
++  class CreateCase
++    include Service::Base
++
++    params do
++      attribute :statement_id, :string
++      validates :statement_id, presence: true
++    end
++
++    model :statement, :fetch_statement
++    model :appeal_case, :create_appeal_case
++
++    private
++
++    def fetch_statement(params:)
++      DsaStatementOfRecord.find_by(id: params.statement_id, status: DsaStatementOfRecord.statuses[:ready])
++    end
++
++    def create_appeal_case(statement:)
++      return AppealCase.find_by(dsa_statement_of_record_id: statement.id) unless SiteSetting.appeals_enabled
++
++      statement.with_lock do
++        existing_case = AppealCase.find_by(dsa_statement_of_record_id: statement.id)
++        next existing_case if existing_case
++
++        decision_at = statement.created_at
++        payload = statement.payload
++        reviewable = Reviewable.find_by(id: statement.reviewable_id)
++        next unless reviewable
++
++        snapshot = {
++          "decision_facts" => payload["decision_facts"],
++          "decision_type" => decision_type(payload),
++          "community_rule" => {
++            "ground" => payload["incompatible_content_ground"],
++            "explanation" => payload["incompatible_content_explanation"],
++          },
++          "category" => payload["category"],
++          "decision" => payload.slice(
++            "decision_visibility",
++            "decision_account",
++            "decision_provision",
++            "end_date_account_restriction",
++            "end_date_service_restriction",
++          ),
++          "affected_user_id" => reviewable.target_created_by_id,
++          "affected_account" => { "username" => reviewable.target_created_by&.username }.compact,
++          "post" => post_snapshot(reviewable),
++        }.compact
++        ref = AppealCaseReferenceSequence.next_reference!(decision_at)
++        appeal_case = AppealCase.create_or_find_by!(dsa_statement_of_record_id: statement.id) do |record|
++          record.reference = ref
++          record.decision_year = decision_at.in_time_zone(Time.zone).year
++          record.sequence = ref.split("-").last.to_i
++          record.reviewable_id = reviewable.id
++          record.decision_snapshot = snapshot
++          record.decision_type = snapshot.fetch("decision_type")
++          record.decision_at = decision_at
++          record.appeal_deadline = decision_at + [SiteSetting.appeals_window_days, 180].max.days
++          record.status =
++            if decision_at + [SiteSetting.appeals_window_days, 180].max.days > Time.current
++              :appealable
++            else
++              :closed
++            end
++          record.original_decision_maker_id = reviewable.reviewable_histories.order(:id).last&.created_by_id
++        end
++
++        notices_for(reviewable).each do |notice|
++          AppealCaseNotice.find_or_create_by!(appeal_case:, dsa_notice: notice)
++        end
++        member = User.find_by(id: snapshot["affected_user_id"])
++        if member
++          appeal_case.parties.find_or_create_by!(user: member, role: :affected_member) do |party|
++            party.joined_at = Time.current
++          end
++        end
++        RouteCase.call(appeal_case) if appeal_case.review_group_id.nil?
++        appeal_case
++      end
++    end
++
++    def decision_type(payload)
++      (
++        payload["decision_account"] || payload["decision_provision"] ||
++          payload["decision_visibility"]&.first || "other"
++      ).to_s.downcase
++    end
++
++    def post_snapshot(reviewable)
++      post = reviewable.is_a?(ReviewableFlaggedPost) ? reviewable.post : reviewable.target
++      return unless post
++
++      {
++        "author" => post.user&.username,
++        "created_at" => post.created_at,
++        "category" => post.topic&.category&.name,
++        "text" => post.raw,
++      }
++    end
++
++    def notices_for(reviewable)
++      post = reviewable.is_a?(ReviewableFlaggedPost) ? reviewable.post : reviewable.target
++      return Dsa::Notice.none unless post
++
++      Dsa::Notice.where(content_url: [post.url, post.full_url].compact)
++    end
++  end
++end
+diff --git a/app/services/appeals/decide_case.rb b/app/services/appeals/decide_case.rb
+new file mode 100644
+index 00000000000..2a62bb37980
+--- /dev/null
++++ b/app/services/appeals/decide_case.rb
+@@ -0,0 +1,68 @@
++# frozen_string_literal: true
++
++module Appeals
++  class DecideCase
++    def self.call(appeal_case:, reviewer:, outcome:, reason:, changes: {})
++      reason = reason.to_s
++      changes = changes.to_h.stringify_keys.reject { |_key, value| value.blank? }
++      permitted_changes = changes.slice("restriction_end_date", "content_action")
++      unless reviewer && reviewer.guardian.can_review_appeal_case?(appeal_case)
++        raise Discourse::InvalidAccess
++      end
++      raise Discourse::InvalidAccess if appeal_case.original_decision_maker_id == reviewer.id
++      raise Discourse::InvalidParameters.new(:reason) if reason.to_s.strip.length < 20 || reason.length > 20_000
++      raise Discourse::InvalidParameters.new(:outcome) unless AppealCase.outcomes.key?(outcome.to_s)
++      if outcome.to_s != "modified" && changes.present?
++        raise Discourse::InvalidParameters.new(:changes)
++      end
++      if outcome.to_s == "modified" && permitted_changes.blank?
++        raise Discourse::InvalidParameters.new(:changes)
++      end
++      if outcome.to_s == "modified" && changes["content_action"].present? &&
++           !%w[restore_content reopen_report].include?(changes["content_action"])
++        raise Discourse::InvalidParameters.new(:changes)
++      end
++      if changes["content_action"].present? && !appeal_case.reviewable.is_a?(ReviewableFlaggedPost)
++        raise Discourse::InvalidParameters.new(:changes)
++      end
++      if changes["restriction_end_date"].present?
++        requested_end = Date.iso8601(changes["restriction_end_date"])
++        decision = appeal_case.decision_snapshot["decision"] || {}
++        if decision["decision_account"] == "DECISION_ACCOUNT_SUSPENDED"
++          original_end = decision["end_date_account_restriction"]
++        elsif decision["decision_provision"] == "DECISION_PROVISION_PARTIAL_SUSPENSION"
++          original_end = decision["end_date_service_restriction"]
++        else
++          raise Discourse::InvalidParameters.new(:changes)
++        end
++        if original_end.present? && requested_end > Date.iso8601(original_end)
++          raise Discourse::InvalidParameters.new(:changes)
++        end
++      end
++      raise Discourse::InvalidAccess unless %w[filed in_review].include?(appeal_case.status)
++
++      AppealCase.transaction do
++        appeal_case.lock!
++        raise Discourse::InvalidAccess unless %w[filed in_review].include?(appeal_case.status)
++        required_application = outcome.to_s != "upheld"
++        appeal_case.update!(
++          status: :decided,
++          outcome:,
++          outcome_reason: reason,
++          outcome_payload: permitted_changes,
++          application_state: required_application ? :pending : :not_required,
++        )
++        party = appeal_case.parties.find_or_create_by!(user: reviewer, role: :reviewer) do |new_party|
++          new_party.joined_at = Time.current
++        end
++        appeal_case.submissions.create!(appeal_case_party: party, body: reason, submission_type: :outcome)
++        appeal_case.record_event!(:decision_recorded, actor_party: party, details: { outcome: })
++      end
++      Jobs.enqueue(Jobs::Appeals::ApplyOutcome, appeal_case_id: appeal_case.id) if required_application
++      NotifyCaseParties.call(appeal_case:, event: "decided")
++      appeal_case
++    rescue Date::Error
++      raise Discourse::InvalidParameters.new(:changes)
++    end
++  end
++end
+diff --git a/app/services/appeals/file_appeal.rb b/app/services/appeals/file_appeal.rb
+new file mode 100644
+index 00000000000..72583c9b408
+--- /dev/null
++++ b/app/services/appeals/file_appeal.rb
+@@ -0,0 +1,38 @@
++# frozen_string_literal: true
++
++module Appeals
++  class FileAppeal
++    def self.call(appeal_case:, party:, explanation:, evidence: [], guardian:)
++      unless explanation.is_a?(String) && explanation.length.between?(50, 20_000)
++        raise Discourse::InvalidParameters.new(:explanation)
++      end
++      eligible_party =
++        party &&
++          party.appeal_case_id == appeal_case.id &&
++          (party.affected_member? || party.notice_submitter? || party.representative?)
++      raise Discourse::InvalidAccess unless eligible_party
++      raise Discourse::InvalidParameters.new(:evidence) if Array(evidence).length > 10
++
++      submission = AppealCase.transaction do
++        appeal_case.lock!
++        raise Discourse::InvalidAccess unless appeal_case.can_file?
++        submission =
++          appeal_case.submissions.create!(
++            appeal_case_party: party,
++            body: explanation,
++            submission_type: :appeal,
++          )
++        AddEvidence.call(submission:, evidence_items: evidence, guardian:) if evidence.present?
++        appeal_case.update!(status: :filed, filed_at: Time.current)
++        appeal_case.record_event!(:filed, actor_party: party)
++        appeal_case.record_event!(:submission_added, actor_party: party, details: { submission_id: submission.id })
++        if evidence.present?
++          appeal_case.record_event!(:evidence_added, actor_party: party, details: { count: evidence.length })
++        end
++        submission
++      end
++      NotifyCaseParties.call(appeal_case:, event: "filed")
++      submission
++    end
++  end
++end
+diff --git a/app/services/appeals/join_case.rb b/app/services/appeals/join_case.rb
+new file mode 100644
+index 00000000000..82e18fef532
+--- /dev/null
++++ b/app/services/appeals/join_case.rb
+@@ -0,0 +1,11 @@
++# frozen_string_literal: true
++
++module Appeals
++  class JoinCase
++    def self.call(appeal_case:, user: nil, grant: nil)
++      return appeal_case.parties.find_by(user_id: user.id) if user && appeal_case.parties.exists?(user_id: user.id)
++      return grant.appeal_case_party if grant&.appeal_case_party&.appeal_case_id == appeal_case.id
++      nil
++    end
++  end
++end
+diff --git a/app/services/appeals/notify_accountless_case_parties.rb b/app/services/appeals/notify_accountless_case_parties.rb
+new file mode 100644
+index 00000000000..892f8cff07e
+--- /dev/null
++++ b/app/services/appeals/notify_accountless_case_parties.rb
+@@ -0,0 +1,13 @@
++# frozen_string_literal: true
++
++module Appeals
++  class NotifyAccountlessCaseParties
++    def self.call(appeal_case:, event:)
++      appeal_case.parties.where(role: %i[notice_submitter representative]).find_each do |party|
++        next if party.email.blank? || (event != "decided" && party.last_notified_at&.> 1.hour.ago)
++        AppealMailer.case_update(email: party.email, reference: appeal_case.reference, event:).deliver_later
++        party.update!(last_notified_at: Time.current)
++      end
++    end
++  end
++end
+diff --git a/app/services/appeals/notify_case_parties.rb b/app/services/appeals/notify_case_parties.rb
+new file mode 100644
+index 00000000000..33fdd873df6
+--- /dev/null
++++ b/app/services/appeals/notify_case_parties.rb
+@@ -0,0 +1,10 @@
++# frozen_string_literal: true
++
++module Appeals
++  class NotifyCaseParties
++    def self.call(appeal_case:, event:)
++      Jobs.enqueue(Jobs::Appeals::NotifyMemberCaseParty, appeal_case_id: appeal_case.id, event:)
++      Jobs.enqueue(Jobs::Appeals::NotifyAccountlessCaseParty, appeal_case_id: appeal_case.id, event:)
++    end
++  end
++end
+diff --git a/app/services/appeals/notify_member_case_parties.rb b/app/services/appeals/notify_member_case_parties.rb
+new file mode 100644
+index 00000000000..c82f16cb46f
+--- /dev/null
++++ b/app/services/appeals/notify_member_case_parties.rb
+@@ -0,0 +1,24 @@
++# frozen_string_literal: true
++
++module Appeals
++  class NotifyMemberCaseParties
++    def self.call(appeal_case:, event:)
++      appeal_case.parties.affected_member.includes(:user).find_each do |party|
++        next if party.user&.email.blank?
++        notification = Notification.new(
++          user_id: party.user_id,
++          notification_type: Notification.types[:custom],
++          data: {
++            message: "appeals.case_updated",
++            title: "appeals.my_appeals",
++            reference: appeal_case.reference,
++            url: "/my/appeals/#{appeal_case.reference}",
++          }.to_json,
++        )
++        notification.skip_send_email = true
++        notification.save!
++        AppealMailer.case_update(email: party.user.email, reference: appeal_case.reference, event:).deliver_later
++      end
++    end
++  end
++end
+diff --git a/app/services/appeals/request_access_code.rb b/app/services/appeals/request_access_code.rb
+new file mode 100644
+index 00000000000..dfbe5483522
+--- /dev/null
++++ b/app/services/appeals/request_access_code.rb
+@@ -0,0 +1,9 @@
++# frozen_string_literal: true
++
++module Appeals
++  class RequestAccessCode
++    def self.call(reference:, email:, ip_address:)
++      AccessCode.request(reference:, email:, ip_address:)
++    end
++  end
++end
+diff --git a/app/services/appeals/route_case.rb b/app/services/appeals/route_case.rb
+new file mode 100644
+index 00000000000..5952d069946
+--- /dev/null
++++ b/app/services/appeals/route_case.rb
+@@ -0,0 +1,30 @@
++# frozen_string_literal: true
++
++module Appeals
++  class RouteCase
++    def self.call(appeal_case)
++      category_id = appeal_case.reviewable&.category_id
++      category_group =
++        if SiteSetting.appeals_category_routing_enabled && category_id
++          CategoryModerationGroup.find_by(category_id:)&.group
++        end
++      category_reviewers =
++        category_group &&
++          category_group
++            .users
++            .where(active: true)
++            .where.not(id: appeal_case.original_decision_maker_id)
++            .exists?
++      group = category_group if category_reviewers
++      group ||= Group.find_by(id: SiteSetting.appeals_review_group_id)
++      AppealCase.transaction do
++        appeal_case.update!(review_group: group, assigned_reviewer: nil)
++        appeal_case.record_event!(
++          :assigned,
++          details: { group_id: group&.id, reason: category_group ? "category" : "appeals" },
++        )
++      end
++      group
++    end
++  end
++end
+diff --git a/app/services/appeals/search_queue.rb b/app/services/appeals/search_queue.rb
+new file mode 100644
+index 00000000000..0d305e6c117
+--- /dev/null
++++ b/app/services/appeals/search_queue.rb
+@@ -0,0 +1,22 @@
++# frozen_string_literal: true
++
++module Appeals
++  class SearchQueue
++    MAX_PER_PAGE = 50
++
++    def self.call(user:, filters: {})
++      query = AppealCase.where(status: %i[filed in_review])
++      query = query.where("original_decision_maker_id IS NULL OR original_decision_maker_id <> ?", user.id)
++      query = query.where(review_group_id: user.groups.pluck(:id)) unless user.staff?
++      query = query.where(status: filters[:status]) if AppealCase.statuses.key?(filters[:status].to_s)
++      query = query.where(decision_type: filters[:decision_type]) if filters[:decision_type].present?
++      if filters[:age].present? && filters[:age].to_i >= 0
++        query = query.where("decision_at <= ?", filters[:age].to_i.days.ago)
++      end
++      requested_per_page = filters[:per_page].to_i
++      per_page = [[requested_per_page.positive? ? requested_per_page : 20, 1].max, MAX_PER_PAGE].min
++      page = [filters[:page].to_i, 1].max
++      query.order(:decision_at, :id).limit(per_page).offset((page - 1) * per_page)
++    end
++  end
++end
+diff --git a/app/services/appeals/verify_case_access.rb b/app/services/appeals/verify_case_access.rb
+new file mode 100644
+index 00000000000..5861d4fe74d
+--- /dev/null
++++ b/app/services/appeals/verify_case_access.rb
+@@ -0,0 +1,28 @@
++# frozen_string_literal: true
++
++module Appeals
++  class VerifyCaseAccess
++    def self.call(reference:, email:, code:)
++      return unless SiteSetting.appeals_enabled
++      verification = AccessCode.verify(reference:, email:, code:)
++      return unless verification
++
++      appeal_case = AppealCase.find_by(reference:)
++      return unless appeal_case
++
++      normalized_email = email.to_s.strip.downcase
++      reporter = appeal_case.dsa_notices.any? { |notice| notice.email.to_s.strip.downcase == normalized_email }
++      role = reporter ? :notice_submitter : :representative
++      AppealCase.transaction do
++        party = appeal_case.parties.find_or_initialize_by(email: normalized_email, role:, user: nil)
++        new_party = party.new_record?
++        party.verified_at = Time.current
++        party.joined_at = Time.current if new_party
++        party.save!
++        grant, credential = AppealAccessGrant.issue!(party)
++        appeal_case.record_event!(:party_joined, actor_party: party, details: { role: party.role }) if new_party
++        { party:, grant:, credential: }
++      end
++    end
++  end
++end
+diff --git a/config/initializers/appeals.rb b/config/initializers/appeals.rb
+new file mode 100644
+index 00000000000..0bf87533d36
+--- /dev/null
++++ b/config/initializers/appeals.rb
+@@ -0,0 +1,7 @@
++# frozen_string_literal: true
++
++DiscourseEvent.on(:site_setting_changed) do |name, old_value, new_value|
++  if name.to_s == "appeals_enabled" && ![true, "t"].include?(old_value) && [true, "t"].include?(new_value)
++    Jobs.enqueue(Jobs::Appeals::BackfillCases)
++  end
++end
+diff --git a/config/locales/client.en.yml b/config/locales/client.en.yml
+index 80a868bbd02..44f946ceb17 100644
+--- a/config/locales/client.en.yml
++++ b/config/locales/client.en.yml
+@@ -1,5 +1,76 @@
+ en:
+   js:
++    appeals:
++      title: "Appeals"
++      my_appeals: "My appeals"
++      register_title: "Appeal register"
++      reference: "Case reference"
++      status: "Status"
++      deadline: "Appeal deadline"
++      explanation: "Explain why you are appealing this decision"
++      submit: "Submit appeal"
++      reply: "Send reply"
++      no_cases: "You have no appeal cases."
++      evidence: "Evidence"
++      conversation: "Case conversation"
++      outcome: "Outcome"
++      application_pending: "The outcome is recorded and is being applied."
++      decision_facts: "Decision details"
++      affected_account: "Affected account"
++      community_rule: "Community rule"
++      access_title: "Access an appeal case"
++      email: "Email address"
++      code: "Verification code"
++      request_code: "Send verification code"
++      verify_code: "Verify and open case"
++      year: "Year"
++      filter_outcome: "Outcome"
++      days_to_decision: "Days to decision"
++      assign: "Assign case"
++      decide: "Record outcome"
++      dispute_settlement: "Dispute settlement information"
++      evidence_limit: "Enter up to 10 HTTP or HTTPS links, one per line."
++      download_case_file: "Download case file"
++      decision_date: "Decision date"
++      decision_type: "Decision type"
++      filed: "Filed"
++      not_appealed: "Not appealed"
++      timeline: "Case timeline"
++      review_queue: "Appeal review queue"
++      review_case: "Review case"
++      review_group_id: "Review group ID"
++      reviewer_id: "Reviewer ID"
++      outcome_reason: "Outcome reason"
++      case_updated: "Your appeal case %{reference} has an update."
++      statuses:
++        appealable: "Appealable"
++        filed: "Filed"
++        in_review: "In review"
++        decided: "Decided"
++        closed: "Closed"
++      outcomes:
++        upheld: "Upheld"
++        overturned: "Overturned"
++        modified: "Modified"
++      events:
++        filed: "Appeal filed"
++        party_joined: "Participant joined"
++        submission_added: "Message added"
++        evidence_added: "Evidence added"
++        assigned: "Case assigned"
++        decision_recorded: "Outcome recorded"
++        application_started: "Outcome application started"
++        application_completed: "Outcome applied"
++        application_failed: "Outcome application failed"
++        moderation_action: "Moderation action"
++        linked_notice: "Linked notice"
++        internal_review_note: "Internal review note"
++      restriction_end_date: "Restriction end date"
++      restriction_end_date_help: "Set a new end date when modifying a suspension."
++      content_action: "Content action"
++      no_content_action: "No content change"
++      restore_content: "Restore content"
++      reopen_report: "Reopen report for moderation"
+     dsa_notice:
+       choice_title: "It's Illegal"
+       choice_description: "Submit a detailed report explaining why this content is illegal."
+@@ -6963,6 +7034,16 @@ en:
+       moderator: "Moderator"
+       filter_reports: "Filter reports..."
+       filter_reports_no_results: "No reports match your filter"
++      appeals:
++        title: "Appeal metrics and exports"
++        description: "Review appeal metrics and export anonymous transparency data."
++        filed_count: "Appeals filed"
++        share_overturned: "Share overturned"
++        median_days: "Median days to decision"
++        from: "From date"
++        to: "To date"
++        export: "Request CSV export"
++        export_queued: "The export is queued and will be emailed when ready."
+ 
+       tags:
+         remove_muted_tags_from_latest:
+diff --git a/config/locales/server.en.yml b/config/locales/server.en.yml
+index eb39e027c9f..6b08de0be26 100644
+--- a/config/locales/server.en.yml
++++ b/config/locales/server.en.yml
+@@ -1,4 +1,15 @@
+ en:
++  appeals:
++    access_requested: "If the details match an appeal case, a verification code will be sent."
++    access_code_subject: "Your %{site_title} appeal access code"
++    access_code_body: "Use this code to access your appeal case on %{site_title}: %{code}. It expires in 30 minutes."
++    update_subject: "Appeal case %{reference} has an update"
++    update_body: "Appeal case %{reference} has an update: %{event}. View it at %{url}."
++    export_subject: "%{site_title} appeal transparency export"
++    export_body: "The requested appeal transparency export is attached."
++    moderation_team: "Moderation team"
++    case_party: "Case participant"
++    case_updated: "Your appeal case %{reference} has an update."
+   dsa_notice:
+     subject: "[%{reference}] Report of potentially illegal content"
+     summary: "**Report reference: %{reference}**\n\n**Email address:** %{reporter_email}\n\n**Full name or organization name:** %{reporter_name}\n\n**Exact URL of the content:** %{content_url}\n\n**Why do you believe this content is illegal?**\n\n%{explanation}"
+@@ -2276,6 +2287,16 @@ en:
+     dsa_notice_group: "Group receiving illegal content reports and reporter contact details. Defaults to admins."
+     dsa_moderation_appeal_email: "Email address shown in moderation emails and system messages when DSA reporting is enabled. Leave blank to omit appeal instructions from those messages."
+     dsa_community_rules: "Define rules from your Terms of Service or community guidelines. Each rule’s reference and explanation are included in DSA statements of reasons when selected by a moderator."
++    appeals_enabled: "Enable appeals for eligible moderation decisions. Requires moderation reporting."
++    appeals_review_group: "Group responsible for reviewing appeals. Defaults to moderators."
++    appeals_category_routing_enabled: "Route appeal cases to the category moderation team when one is configured."
++    appeals_window_days: "Number of days members have to file an appeal. The minimum is 180 days."
++    appeals_public_register_enabled: "Make the anonymous public appeal register available."
++    appeals_dispute_settlement_information: "Information about out-of-court dispute settlement options shown on case pages."
++    errors:
++      appeals_reporting_required: "Moderation reporting must be enabled before appeals can be enabled."
++      dsa_reporting_required_for_appeals: "Disable appeals before disabling moderation reporting."
++      appeals_review_group_invalid: "Select a valid review group."
+     allow_bulk_invite: "Allow bulk invites by uploading a CSV file"
+     disabled: "disabled"
+     display_local_time_in_user_card: "Display the local time based on a user's timezone when their user card is opened."
+@@ -4207,6 +4228,7 @@ en:
+     private_topic_title: "Topic #%{id}"
+     contents_hidden: "Please visit the post to see its contents."
+     moderation_appeal_instructions: "To appeal this decision, contact %{email}"
++    moderation_appeal_instructions_enabled: "To appeal this decision, visit %{url}"
+     moderation_reason: "More specifically, your post violated the following community guideline: **%{ground}**. %{explanation}"
+     moderation_reason_for_responders: "More specifically, the post you replied to violated the following community guideline: **%{ground}**. %{explanation}"
+ 
+diff --git a/config/routes.rb b/config/routes.rb
+index f411e68f334..4ec68ae2aad 100644
+--- a/config/routes.rb
++++ b/config/routes.rb
+@@ -185,6 +185,8 @@ Discourse::Application.routes.draw do
+       get "reports" => "reports#index"
+       get "reports/bulk" => "reports#bulk"
+       get "reports/:type" => "reports#show"
++      get "appeals/metrics" => "appeals#metrics"
++      post "appeals/export" => "appeals#export"
+ 
+       resources :groups, only: [:create] do
+         member do
+@@ -633,6 +635,20 @@ Discourse::Application.routes.draw do
+       collection { post "forgot_password" }
+     end
+ 
++    get "appeals/register" => "appeals#register", constraints: { format: :json }
++    post "appeals/access/request-code" => "appeals#request_access_code"
++    post "appeals/access/verify-code" => "appeals#verify_access_code"
++    delete "appeals/access" => "appeals#revoke_access"
++    get "appeals" => "appeals#index"
++    post "appeals/:reference/appeal" => "appeals#file_appeal"
++    post "appeals/:reference/submissions" => "appeals#create_submission"
++    get "appeals/:reference/file" => "appeals#download_case_file"
++    get "appeals/:reference" => "appeals#show", constraints: { format: :json }
++    get "review/appeals" => "appeals#review_queue", constraints: { format: :json }
++    get "review/appeals/:reference" => "appeals#review_show", constraints: { format: :json }
++    put "review/appeals/:reference/assignment" => "appeals#assign"
++    post "review/appeals/:reference/decision" => "appeals#decide"
++
+     get "review" => "reviewables#index" # For ember app
+     get "review/:reviewable_id" => "reviewables#show", :constraints => { reviewable_id: /\d+/ }
+     get "review/:reviewable_id/explain" => "reviewables#explain",
+diff --git a/config/site_settings.yml b/config/site_settings.yml
+index 557ee4568c4..cb4ba8da7cd 100644
+--- a/config/site_settings.yml
++++ b/config/site_settings.yml
+@@ -4947,6 +4947,7 @@ experimental:
+   dsa_reporting_enabled:
+     client: true
+     default: false
++    validator: "DsaReportingEnabledValidator"
+     area: "experimental"
+   dsa_notice_group:
+     default: "1"
+@@ -4976,6 +4977,34 @@ experimental:
+     default: ""
+     type: email
+     area: "experimental"
++  appeals_enabled:
++    client: true
++    default: false
++    validator: "AppealsEnabledValidator"
++    depends_on:
++      - dsa_reporting_enabled
++    area: "experimental"
++  appeals_review_group:
++    default: "2"
++    type: group
++    validator: "AppealsReviewGroupValidator"
++    area: "experimental"
++  appeals_category_routing_enabled:
++    default: true
++    area: "experimental"
++  appeals_window_days:
++    default: 180
++    min: 180
++    max: 3650
++    area: "experimental"
++  appeals_public_register_enabled:
++    client: true
++    default: true
++    area: "experimental"
++  appeals_dispute_settlement_information:
++    default: ""
++    type: text
++    area: "experimental"
+   experimental_impersonation_time_limit_minutes:
+     default: 15
+     hidden: true
+diff --git a/db/migrate/20261222000000_create_appeal_records.rb b/db/migrate/20261222000000_create_appeal_records.rb
+new file mode 100644
+index 00000000000..18deb132221
+--- /dev/null
++++ b/db/migrate/20261222000000_create_appeal_records.rb
+@@ -0,0 +1,184 @@
++# frozen_string_literal: true
++
++class CreateAppealRecords < ActiveRecord::Migration[8.0]
++  def change
++    create_table :appeal_case_reference_sequences, id: false do |t|
++      t.integer :year, null: false, primary_key: true
++      t.integer :last_sequence, null: false, default: 0
++    end
++    add_check_constraint :appeal_case_reference_sequences,
++                         "year BETWEEN 2000 AND 9999",
++                         name: "appeal_sequence_year_range"
++    add_check_constraint :appeal_case_reference_sequences,
++                         "last_sequence BETWEEN 0 AND 999999",
++                         name: "appeal_sequence_value_range"
++
++    create_table :appeal_cases do |t|
++      t.string :reference, null: false
++      t.integer :decision_year, null: false
++      t.integer :sequence, null: false
++      t.uuid :dsa_statement_of_record_id, null: false
++      t.bigint :reviewable_id, null: false
++      t.jsonb :decision_snapshot, null: false, default: {}
++      t.string :decision_type, null: false
++      t.datetime :decision_at, null: false
++      t.datetime :appeal_deadline, null: false
++      t.integer :status, null: false, default: 0
++      t.bigint :review_group_id
++      t.bigint :assigned_reviewer_id
++      t.bigint :original_decision_maker_id
++      t.datetime :filed_at
++      t.integer :outcome
++      t.text :outcome_reason
++      t.jsonb :outcome_payload
++      t.integer :application_state, null: false, default: 0
++      t.datetime :outcome_applied_at
++      t.timestamps
++    end
++
++    add_index :appeal_cases, :reference, unique: true
++    add_index :appeal_cases, :dsa_statement_of_record_id, unique: true
++    add_index :appeal_cases, %i[decision_year sequence], unique: true
++    add_index :appeal_cases, %i[status decision_at]
++    add_index :appeal_cases, %i[review_group_id status decision_at]
++    add_index :appeal_cases, %i[decision_type decision_at]
++    add_index :appeal_cases, :assigned_reviewer_id
++    add_foreign_key :appeal_cases, :dsa_statement_of_records, column: :dsa_statement_of_record_id, primary_key: :id
++    add_foreign_key :appeal_cases, :reviewables
++    add_foreign_key :appeal_cases, :groups, column: :review_group_id
++    add_foreign_key :appeal_cases, :users, column: :assigned_reviewer_id
++    add_foreign_key :appeal_cases, :users, column: :original_decision_maker_id
++    add_check_constraint :appeal_cases, "sequence BETWEEN 1 AND 999999", name: "appeal_cases_sequence_range"
++    add_check_constraint :appeal_cases, "decision_year BETWEEN 2000 AND 9999", name: "appeal_cases_year_range"
++    add_check_constraint :appeal_cases, "reference ~ '^DSA-[0-9]{4}-[0-9]{6}$'", name: "appeal_cases_reference_format"
++    add_check_constraint :appeal_cases,
++                         "reference = 'DSA-' || decision_year::text || '-' || " \
++                           "lpad(sequence::text, 6, '0')",
++                         name: "appeal_cases_reference_matches_sequence"
++    add_check_constraint :appeal_cases, "status BETWEEN 0 AND 4", name: "appeal_cases_status_range"
++    add_check_constraint :appeal_cases, "outcome IS NULL OR outcome BETWEEN 0 AND 2", name: "appeal_cases_outcome_range"
++    add_check_constraint :appeal_cases,
++                         "application_state BETWEEN 0 AND 3",
++                         name: "appeal_cases_application_state_range"
++    add_check_constraint :appeal_cases,
++                         "appeal_deadline >= decision_at + INTERVAL '180 days'",
++                         name: "appeal_cases_minimum_window"
++    add_check_constraint :appeal_cases,
++                         "(status IN (0, 4) OR filed_at IS NOT NULL)",
++                         name: "appeal_cases_filed_at_required"
++    add_check_constraint :appeal_cases,
++                         "(status <> 3 OR (outcome IS NOT NULL AND outcome_reason IS NOT NULL))",
++                         name: "appeal_cases_decision_required"
++    add_check_constraint :appeal_cases,
++                         "(application_state <> 2 OR outcome_applied_at IS NOT NULL)",
++                         name: "appeal_cases_application_timestamp"
++
++    create_table :appeal_case_notices do |t|
++      t.bigint :appeal_case_id, null: false
++      t.bigint :dsa_notice_id, null: false
++      t.datetime :created_at, null: false
++    end
++    add_index :appeal_case_notices, %i[appeal_case_id dsa_notice_id], unique: true
++    add_index :appeal_case_notices, :dsa_notice_id
++    add_foreign_key :appeal_case_notices, :appeal_cases
++    add_foreign_key :appeal_case_notices, :dsa_notices
++
++    create_table :appeal_case_parties do |t|
++      t.bigint :appeal_case_id, null: false
++      t.bigint :user_id
++      t.string :email
++      t.integer :role, null: false
++      t.datetime :verified_at
++      t.datetime :joined_at, null: false
++      t.datetime :last_notified_at
++      t.timestamps
++    end
++    add_index :appeal_case_parties,
++              %i[appeal_case_id user_id role],
++              unique: true,
++              where: "user_id IS NOT NULL",
++              name: "idx_appeal_parties_case_user_role"
++    add_index :appeal_case_parties,
++              %i[appeal_case_id email role],
++              unique: true,
++              where: "email IS NOT NULL",
++              name: "idx_appeal_parties_case_email_role"
++    add_index :appeal_case_parties, %i[user_id appeal_case_id]
++    add_foreign_key :appeal_case_parties, :appeal_cases
++    add_foreign_key :appeal_case_parties, :users
++    add_check_constraint :appeal_case_parties,
++                         "((user_id IS NOT NULL) <> (email IS NOT NULL))",
++                         name: "appeal_case_parties_one_identity"
++    add_check_constraint :appeal_case_parties,
++                         "user_id IS NOT NULL OR verified_at IS NOT NULL",
++                         name: "appeal_case_parties_email_verified"
++    add_check_constraint :appeal_case_parties, "role BETWEEN 0 AND 3", name: "appeal_case_parties_role_range"
++    add_check_constraint :appeal_case_parties,
++                         "email IS NULL OR email = lower(btrim(email))",
++                         name: "appeal_case_parties_normalized_email"
++
++    create_table :appeal_submissions do |t|
++      t.bigint :appeal_case_id, null: false
++      t.bigint :appeal_case_party_id, null: false
++      t.text :body, null: false
++      t.integer :submission_type, null: false
++      t.timestamps
++    end
++    add_index :appeal_submissions, %i[appeal_case_id created_at]
++    add_foreign_key :appeal_submissions, :appeal_cases
++    add_foreign_key :appeal_submissions, :appeal_case_parties
++    add_check_constraint :appeal_submissions,
++                         "char_length(body) BETWEEN 1 AND 20000",
++                         name: "appeal_submissions_body_length"
++    add_check_constraint :appeal_submissions, "submission_type BETWEEN 0 AND 3", name: "appeal_submissions_type_range"
++    add_check_constraint :appeal_submissions,
++                         "submission_type <> 0 OR char_length(body) >= 50",
++                         name: "appeal_submissions_appeal_body_length"
++
++    create_table :appeal_evidences do |t|
++      t.bigint :appeal_submission_id, null: false
++      t.integer :kind, null: false
++      t.bigint :upload_id
++      t.text :url
++      t.jsonb :snapshot
++      t.datetime :created_at, null: false
++    end
++    add_index :appeal_evidences, :upload_id
++    add_foreign_key :appeal_evidences, :appeal_submissions
++    add_foreign_key :appeal_evidences, :uploads
++    add_check_constraint :appeal_evidences,
++                         "(upload_id IS NOT NULL)::int + (url IS NOT NULL)::int + " \
++                           "(snapshot IS NOT NULL)::int = 1",
++                         name: "appeal_evidences_one_source"
++    add_check_constraint :appeal_evidences,
++                         "(kind = 0 AND upload_id IS NOT NULL) OR " \
++                           "(kind = 1 AND url IS NOT NULL) OR " \
++                           "(kind IN (2, 3) AND snapshot IS NOT NULL)",
++                         name: "appeal_evidences_source_matches_kind"
++    add_check_constraint :appeal_evidences, "kind BETWEEN 0 AND 3", name: "appeal_evidences_kind_range"
++
++    create_table :appeal_case_events do |t|
++      t.bigint :appeal_case_id, null: false
++      t.bigint :actor_party_id
++      t.integer :event_type, null: false
++      t.jsonb :details, null: false, default: {}
++      t.datetime :created_at, null: false
++    end
++    add_index :appeal_case_events, %i[appeal_case_id created_at id]
++    add_foreign_key :appeal_case_events, :appeal_cases
++    add_foreign_key :appeal_case_events, :appeal_case_parties, column: :actor_party_id
++    add_check_constraint :appeal_case_events, "event_type BETWEEN 0 AND 8", name: "appeal_case_events_type_range"
++
++    create_table :appeal_access_grants do |t|
++      t.bigint :appeal_case_party_id, null: false
++      t.string :token_digest, null: false
++      t.datetime :expires_at, null: false
++      t.datetime :revoked_at
++      t.datetime :created_at, null: false
++    end
++    add_index :appeal_access_grants, :token_digest, unique: true
++    add_index :appeal_access_grants, %i[appeal_case_party_id expires_at]
++    add_foreign_key :appeal_access_grants, :appeal_case_parties
++    add_check_constraint :appeal_access_grants, "expires_at > created_at", name: "appeal_access_grants_expiry"
++  end
++end
+diff --git a/db/migrate/20261222000001_add_appeal_query_indexes.rb b/db/migrate/20261222000001_add_appeal_query_indexes.rb
+new file mode 100644
+index 00000000000..de4cfa66cc9
+--- /dev/null
++++ b/db/migrate/20261222000001_add_appeal_query_indexes.rb
+@@ -0,0 +1,16 @@
++# frozen_string_literal: true
++
++class AddAppealQueryIndexes < ActiveRecord::Migration[8.0]
++  def change
++    add_index :appeal_cases, %i[status decision_at id], name: "idx_appeal_cases_queue"
++    add_index :appeal_cases, %i[review_group_id status decision_at id], name: "idx_appeal_cases_routed_queue"
++    add_index :appeal_cases, %i[decision_year outcome decision_at], name: "idx_appeal_cases_public_register"
++    add_index :appeal_cases, :filed_at, name: "idx_appeal_cases_metrics_filed_at"
++    add_index :appeal_case_parties, %i[appeal_case_id role user_id], name: "idx_appeal_parties_member_lookup"
++    add_index :appeal_case_parties, %i[appeal_case_id role email], name: "idx_appeal_parties_email_lookup"
++    add_index :appeal_submissions,
++              %i[appeal_case_id submission_type created_at],
++              name: "idx_appeal_submissions_timeline"
++    add_index :appeal_case_events, %i[appeal_case_id event_type created_at], name: "idx_appeal_events_timeline"
++  end
++end
+diff --git a/frontend/discourse/admin/components/admin-reports.gjs b/frontend/discourse/admin/components/admin-reports.gjs
+index 1f93fe5ac45..e4fdba87255 100644
+--- a/frontend/discourse/admin/components/admin-reports.gjs
++++ b/frontend/discourse/admin/components/admin-reports.gjs
+@@ -187,5 +187,12 @@ export default class AdminReports extends Component {
+         </DFilterControls>
+       </:content>
+     </DAsyncContent>
++    <AdminSectionLandingWrapper class="admin-reports-list">
++      <AdminSectionLandingItem
++        @descriptionLabelTranslated={{i18n "admin.appeals.description"}}
++        @titleLabelTranslated={{i18n "admin.appeals.title"}}
++        @titleRoute="adminAppeals"
++      />
++    </AdminSectionLandingWrapper>
+   </template>
+ }
+diff --git a/frontend/discourse/admin/components/appeals-metrics.gjs b/frontend/discourse/admin/components/appeals-metrics.gjs
+new file mode 100644
+index 00000000000..a040935648b
+--- /dev/null
++++ b/frontend/discourse/admin/components/appeals-metrics.gjs
+@@ -0,0 +1,53 @@
++import Component from "@glimmer/component";
++import { tracked } from "@glimmer/tracking";
++import { action } from "@ember/object";
++import { service } from "@ember/service";
++import { hash } from "@ember/helper";
++import Form from "discourse/components/form";
++import DButton from "discourse/ui-kit/d-button";
++import { ajax } from "discourse/lib/ajax";
++import { popupAjaxError } from "discourse/lib/ajax-error";
++import { i18n } from "discourse-i18n";
++
++export default class AppealsMetrics extends Component {
++  @tracked metrics = this.args.metrics;
++  @tracked exportQueued = false;
++
++  @action
++  async export() {
++    try {
++      await ajax("/admin/appeals/export", { type: "POST" });
++      this.exportQueued = true;
++    } catch (error) {
++      popupAjaxError(error);
++    }
++  }
++
++  @action
++  async filter(data) {
++    try {
++      this.metrics = await ajax("/admin/appeals/metrics", { data });
++    } catch (error) {
++      popupAjaxError(error);
++    }
++  }
++
++  <template>
++    <section class="admin-appeals-metrics">
++      <h1>{{i18n "admin.appeals.title"}}</h1>
++      <Form @data={{hash from="" to=""}} @onSubmit={{this.filter}} as |form|>
++        <form.Field @name="from" @title={{i18n "admin.appeals.from"}} @type="input" as |field|><field.Control /></form.Field>
++        <form.Field @name="to" @title={{i18n "admin.appeals.to"}} @type="input" as |field|><field.Control /></form.Field>
++        <form.Actions><form.Submit @label="filter" /></form.Actions>
++      </Form>
++      <dl>
++        <dt>{{i18n "admin.appeals.filed_count"}}</dt><dd>{{this.metrics.filed_count}}</dd>
++        <dt>{{i18n "admin.appeals.share_overturned"}}</dt><dd>{{this.metrics.share_overturned}}</dd>
++        <dt>{{i18n "admin.appeals.median_days"}}</dt><dd>{{this.metrics.median_days_to_decision}}</dd>
++      </dl>
++      <ul>{{#each-in this.metrics.totals_by_decision_type as |decisionType count|}}<li>{{decisionType}}: {{count}}</li>{{/each-in}}</ul>
++      <DButton @action={{this.export}} @label="admin.appeals.export" />
++      {{#if this.exportQueued}}<p role="status">{{i18n "admin.appeals.export_queued"}}</p>{{/if}}
++    </section>
++  </template>
++}
+diff --git a/frontend/discourse/admin/routes/admin-appeals.js b/frontend/discourse/admin/routes/admin-appeals.js
+new file mode 100644
+index 00000000000..af7e0f3f97a
+--- /dev/null
++++ b/frontend/discourse/admin/routes/admin-appeals.js
+@@ -0,0 +1,8 @@
++import DiscourseRoute from "discourse/routes/discourse";
++import { ajax } from "discourse/lib/ajax";
++
++export default class AdminAppealsRoute extends DiscourseRoute {
++  model() {
++    return ajax("/admin/appeals/metrics");
++  }
++}
+diff --git a/frontend/discourse/admin/routes/admin-route-map.js b/frontend/discourse/admin/routes/admin-route-map.js
+index 9ef96713414..d3307df7f08 100644
+--- a/frontend/discourse/admin/routes/admin-route-map.js
++++ b/frontend/discourse/admin/routes/admin-route-map.js
+@@ -2,6 +2,9 @@
+ export default function () {
+   this.route("admin", function () {
+     this.route("dashboard", { path: "/" });
++    this.route("adminAppeals", { path: "/appeals", resetNamespace: true }, function () {
++      this.route("index", { path: "/" });
++    });
+     this.route("adminSiteTraffic", {
+       path: "/dashboard/site-traffic-explorer",
+       resetNamespace: true,
+diff --git a/frontend/discourse/admin/templates/admin-appeals/index.gjs b/frontend/discourse/admin/templates/admin-appeals/index.gjs
+new file mode 100644
+index 00000000000..359dc60428e
+--- /dev/null
++++ b/frontend/discourse/admin/templates/admin-appeals/index.gjs
+@@ -0,0 +1,5 @@
++import AppealsMetrics from "discourse/admin/components/appeals-metrics";
++
++<template>
++  <AppealsMetrics @metrics={{this.model}} />
++</template>
+diff --git a/frontend/discourse/app/components/appeal-access-form.gjs b/frontend/discourse/app/components/appeal-access-form.gjs
+new file mode 100644
+index 00000000000..71fcf87fc28
+--- /dev/null
++++ b/frontend/discourse/app/components/appeal-access-form.gjs
+@@ -0,0 +1,72 @@
++import Component from "@glimmer/component";
++import { tracked } from "@glimmer/tracking";
++import { hash } from "@ember/helper";
++import { action } from "@ember/object";
++import { service } from "@ember/service";
++import Form from "discourse/components/form";
++import { ajax } from "discourse/lib/ajax";
++import { popupAjaxError } from "discourse/lib/ajax-error";
++import { i18n } from "discourse-i18n";
++
++export default class AppealAccessForm extends Component {
++  @service router;
++
++  @tracked requested = false;
++  #form;
++
++  @action
++  registerForm(form) {
++    this.#form = form;
++  }
++
++  @action
++  async requestCode() {
++    try {
++      await ajax("/appeals/access/request-code", {
++        type: "POST",
++        data: { reference: this.#form.get("reference"), email: this.#form.get("email") },
++      });
++      this.requested = true;
++    } catch (error) {
++      popupAjaxError(error);
++    }
++  }
++
++  @action
++  async verifyCode() {
++    try {
++      const reference = this.#form.get("reference");
++      await ajax("/appeals/access/verify-code", {
++        type: "POST",
++        data: { reference, email: this.#form.get("email"), code: this.#form.get("code") },
++      });
++      if (this.args.reference) {
++        this.router.refresh();
++      } else {
++        this.router.transitionTo("appealAccess.case", reference);
++      }
++    } catch (error) {
++      popupAjaxError(error);
++    }
++  }
++
++  <template>
++    <section class="appeal-access-form">
++      <h1>{{i18n "appeals.access_title"}}</h1>
++      <Form @data={{hash reference=@reference email="" code=""}} @onRegisterApi={{this.registerForm}} as |form|>
++        <form.Field @name="reference" @title={{i18n "appeals.reference"}} @type="input" @validation="required" as |field|><field.Control /></form.Field>
++        <form.Field @name="email" @title={{i18n "appeals.email"}} @type="input-email" @validation="required" as |field|><field.Control autocomplete="email" /></form.Field>
++        {{#if this.requested}}
++          <form.Field @name="code" @title={{i18n "appeals.code"}} @type="input" @validation="required" as |field|><field.Control autocomplete="one-time-code" /></form.Field>
++        {{/if}}
++        <form.Actions>
++          {{#if this.requested}}
++            <form.Button @action={{this.verifyCode}} @label="appeals.verify_code" />
++          {{else}}
++            <form.Button @action={{this.requestCode}} @label="appeals.request_code" />
++          {{/if}}
++        </form.Actions>
++      </Form>
++    </section>
++  </template>
++}
+diff --git a/frontend/discourse/app/components/appeal-case-list.gjs b/frontend/discourse/app/components/appeal-case-list.gjs
+new file mode 100644
+index 00000000000..451eff91a67
+--- /dev/null
++++ b/frontend/discourse/app/components/appeal-case-list.gjs
+@@ -0,0 +1,20 @@
++import { i18n } from "discourse-i18n";
++
++export default <template>
++  <section class="appeal-case-list">
++    <h1>{{i18n "appeals.my_appeals"}}</h1>
++    {{#if @cases.length}}
++      <ul>
++        {{#each @cases as |appealCase|}}
++          <li>
++            <a href="/my/appeals/{{appealCase.reference}}">{{appealCase.reference}}</a>
++            <span>{{i18n (concat "appeals.statuses." appealCase.status)}}</span>
++            <time datetime={{appealCase.appeal_deadline}}>{{appealCase.appeal_deadline}}</time>
++          </li>
++        {{/each}}
++      </ul>
++    {{else}}
++      <p>{{i18n "appeals.no_cases"}}</p>
++    {{/if}}
++  </section>
++</template>
+diff --git a/frontend/discourse/app/components/appeal-case-page.gjs b/frontend/discourse/app/components/appeal-case-page.gjs
+new file mode 100644
+index 00000000000..6ddfbe33e9f
+--- /dev/null
++++ b/frontend/discourse/app/components/appeal-case-page.gjs
+@@ -0,0 +1,113 @@
++import Component from "@glimmer/component";
++import { action } from "@ember/object";
++import { service } from "@ember/service";
++import { hash } from "@ember/helper";
++import { trustHTML } from "@ember/template";
++import Form from "discourse/components/form";
++import { ajax } from "discourse/lib/ajax";
++import { popupAjaxError } from "discourse/lib/ajax-error";
++import { i18n } from "discourse-i18n";
++import AppealCaseTimeline from "discourse/components/appeal-case-timeline";
++
++export default class AppealCasePage extends Component {
++  @service router;
++
++  get canReply() {
++    return ["appealable", "filed", "in_review"].includes(this.args.caseData.status);
++  }
++
++  @action
++  async submitAppeal(data) {
++    try {
++      const evidence = (data.evidence_urls || "").split("\n").map((url) => url.trim()).filter(Boolean).slice(0, 10).map((url) => ({ url }));
++      await ajax(`/appeals/${encodeURIComponent(this.args.caseData.reference)}/appeal`, {
++        type: "POST",
++        data: { explanation: data.explanation, evidence },
++      });
++      this.router.refresh();
++    } catch (error) {
++      popupAjaxError(error);
++    }
++  }
++
++  @action
++  async submitReply(data) {
++    try {
++      await ajax(`/appeals/${encodeURIComponent(this.args.caseData.reference)}/submissions`, {
++        type: "POST",
++        data: { body: data.body },
++      });
++      this.router.refresh();
++    } catch (error) {
++      popupAjaxError(error);
++    }
++  }
++
++  <template>
++    <article class="appeal-case-page">
++      <h1>{{this.args.caseData.reference}}</h1>
++      <dl>
++        <dt>{{i18n "appeals.status"}}</dt><dd>{{i18n (concat "appeals.statuses." this.args.caseData.status)}}</dd>
++        <dt>{{i18n "appeals.deadline"}}</dt><dd>{{this.args.caseData.appeal_deadline}}</dd>
++        <dt>{{i18n "appeals.decision_facts"}}</dt><dd>{{this.args.caseData.decision.decision_facts}}</dd>
++        {{#if this.args.caseData.decision.affected_account.username}}
++          <dt>{{i18n "appeals.affected_account"}}</dt><dd>{{this.args.caseData.decision.affected_account.username}}</dd>
++        {{/if}}
++        <dt>{{i18n "appeals.community_rule"}}</dt><dd>{{this.args.caseData.decision.community_rule.ground}}</dd>
++      </dl>
++      {{#if this.args.caseData.decision.post}}
++        <section>
++          <h2>{{i18n "appeals.evidence"}}</h2>
++          <p>{{this.args.caseData.decision.post.text}}</p>
++          <p>{{this.args.caseData.decision.post.author}} · {{this.args.caseData.decision.post.created_at}} · {{this.args.caseData.decision.post.category}}</p>
++        </section>
++      {{/if}}
++      {{#if this.args.caseData.can_file}}
++        <Form @data={{hash explanation="" evidence_urls=""}} @onSubmit={{this.submitAppeal}} as |form|>
++          <form.Field @name="explanation" @title={{i18n "appeals.explanation"}} @type="textarea" @validation="required:trim|length:50,20000" as |field|>
++            <field.Control rows="8" />
++          </form.Field>
++          <form.Field @description={{i18n "appeals.evidence_limit"}} @name="evidence_urls" @title={{i18n "appeals.evidence"}} @type="textarea" as |field|>
++            <field.Control rows="4" />
++          </form.Field>
++          <form.Actions><form.Submit @label="appeals.submit" /></form.Actions>
++        </Form>
++      {{else if this.args.caseData.application_state}}
++        {{#if (eq this.args.caseData.application_state "pending")}}
++          <p role="status">{{i18n "appeals.application_pending"}}</p>
++        {{/if}}
++      {{/if}}
++      <section>
++        <h2>{{i18n "appeals.conversation"}}</h2>
++        <AppealCaseTimeline @events={{this.args.caseData.events}} />
++        <ol>
++          {{#each this.args.caseData.submissions as |submission|}}
++            <li>
++              <p>{{submission.author}} · {{submission.created_at}}</p>
++              <div>{{trustHTML submission.body}}</div>
++              {{#each submission.evidence as |evidence|}}
++                {{#if evidence.url}}<a href={{evidence.url}} rel="noopener noreferrer">{{evidence.url}}</a>{{/if}}
++                {{#if evidence.snapshot}}<pre>{{evidence.snapshot.text}}</pre>{{/if}}
++              {{/each}}
++            </li>
++          {{/each}}
++        </ol>
++        {{#if this.canReply}}
++          <Form @data={{hash body=""}} @onSubmit={{this.submitReply}} as |form|>
++            <form.Field @name="body" @title={{i18n "appeals.reply"}} @type="textarea" @validation="required:trim|length:1,20000" as |field|>
++              <field.Control rows="4" />
++            </form.Field>
++            <form.Actions><form.Submit @label="appeals.reply" /></form.Actions>
++          </Form>
++        {{/if}}
++      </section>
++      {{#if this.args.caseData.outcome_reason}}
++        <section><h2>{{i18n "appeals.outcome"}}</h2><p>{{i18n (concat "appeals.outcomes." this.args.caseData.outcome)}}: {{this.args.caseData.outcome_reason}}</p></section>
++      {{/if}}
++      {{#if this.args.caseData.dispute_settlement_information}}
++        <section><h2>{{i18n "appeals.dispute_settlement"}}</h2><p>{{this.args.caseData.dispute_settlement_information}}</p></section>
++      {{/if}}
++      <a href="/appeals/{{this.args.caseData.reference}}/file">{{i18n "appeals.download_case_file"}}</a>
++    </article>
++  </template>
++}
+diff --git a/frontend/discourse/app/components/appeal-case-timeline.gjs b/frontend/discourse/app/components/appeal-case-timeline.gjs
+new file mode 100644
+index 00000000000..a936ef7d2b9
+--- /dev/null
++++ b/frontend/discourse/app/components/appeal-case-timeline.gjs
+@@ -0,0 +1,11 @@
++import { i18n } from "discourse-i18n";
++
++export default <template>
++  <section class="appeal-case-timeline" aria-label={{i18n "appeals.timeline"}}>
++    <ol>
++      {{#each @events as |event|}}
++        <li><time datetime={{event.created_at}}>{{event.created_at}}</time> <span>{{i18n (concat "appeals.events." event.type)}}</span></li>
++      {{/each}}
++    </ol>
++  </section>
++</template>
+diff --git a/frontend/discourse/app/components/appeal-register.gjs b/frontend/discourse/app/components/appeal-register.gjs
+new file mode 100644
+index 00000000000..bfa274a89f4
+--- /dev/null
++++ b/frontend/discourse/app/components/appeal-register.gjs
+@@ -0,0 +1,62 @@
++import Component from "@glimmer/component";
++import { tracked } from "@glimmer/tracking";
++import { hash } from "@ember/helper";
++import { action } from "@ember/object";
++import Form from "discourse/components/form";
++import { ajax } from "discourse/lib/ajax";
++import { popupAjaxError } from "discourse/lib/ajax-error";
++import { i18n } from "discourse-i18n";
++
++export default class AppealRegister extends Component {
++  @tracked entries = this.args.data.entries;
++  @tracked year = "";
++  @tracked outcome = "";
++
++  @action
++  async filter() {
++    try {
++      const data = {};
++      if (this.year) {
++        data.year = this.year;
++      }
++      if (this.outcome) {
++        data.outcome = this.outcome;
++      }
++      const result = await ajax("/appeals/register.json", { data });
++      this.entries = result.entries;
++    } catch (error) {
++      popupAjaxError(error);
++    }
++  }
++
++  @action
++  setYear(value, { set }) {
++    set("year", value);
++    this.year = value;
++  }
++
++  @action
++  setOutcome(value, { set }) {
++    set("outcome", value);
++    this.outcome = value;
++  }
++
++  <template>
++    <section class="appeal-register">
++      <h1>{{i18n "appeals.register_title"}}</h1>
++      <Form @data={{hash year=this.year outcome=this.outcome}} as |form|>
++        <form.Field @name="year" @onSet={{this.setYear}} @title={{i18n "appeals.year"}} @type="input" as |field|><field.Control /></form.Field>
++        <form.Field @name="outcome" @onSet={{this.setOutcome}} @title={{i18n "appeals.filter_outcome"}} @type="input" as |field|><field.Control /></form.Field>
++        <form.Actions><form.Button @action={{this.filter}} @label="filter" /></form.Actions>
++      </Form>
++      <table>
++        <thead><tr><th>{{i18n "appeals.reference"}}</th><th>{{i18n "appeals.decision_date"}}</th><th>{{i18n "appeals.decision_type"}}</th><th>{{i18n "appeals.community_rule"}}</th><th>{{i18n "appeals.status"}}</th><th>{{i18n "appeals.outcome"}}</th><th>{{i18n "appeals.days_to_decision"}}</th></tr></thead>
++        <tbody>
++          {{#each this.entries as |entry|}}
++            <tr><td>{{entry.reference}}</td><td>{{entry.decision_date}}</td><td>{{entry.decision_type}}</td><td>{{entry.community_rule}}</td><td>{{if entry.appealed (i18n "appeals.filed") (i18n "appeals.not_appealed")}}</td><td>{{#if entry.outcome}}{{i18n (concat "appeals.outcomes." entry.outcome)}}{{/if}}</td><td>{{entry.days_to_decision}}</td></tr>
++          {{/each}}
++        </tbody>
++      </table>
++    </section>
++  </template>
++}
+diff --git a/frontend/discourse/app/components/appeal-review-controls.gjs b/frontend/discourse/app/components/appeal-review-controls.gjs
+new file mode 100644
+index 00000000000..7cd3bb6b2dc
+--- /dev/null
++++ b/frontend/discourse/app/components/appeal-review-controls.gjs
+@@ -0,0 +1,103 @@
++import Component from "@glimmer/component";
++import { action } from "@ember/object";
++import { service } from "@ember/service";
++import { hash } from "@ember/helper";
++import Form from "discourse/components/form";
++import { ajax } from "discourse/lib/ajax";
++import { popupAjaxError } from "discourse/lib/ajax-error";
++import AppealCasePage from "discourse/components/appeal-case-page";
++import AppealCaseTimeline from "discourse/components/appeal-case-timeline";
++import { i18n } from "discourse-i18n";
++
++export default class AppealReviewControls extends Component {
++  @service router;
++
++  get outcomeOptions() {
++    return ["upheld", "overturned", "modified"].map((value) => ({
++      value,
++      name: i18n(`appeals.outcomes.${value}`),
++    }));
++  }
++
++  get contentActionOptions() {
++    return [
++      { value: "", name: i18n("appeals.no_content_action") },
++      { value: "restore_content", name: i18n("appeals.restore_content") },
++      { value: "reopen_report", name: i18n("appeals.reopen_report") },
++    ];
++  }
++
++  @action
++  async decide(data) {
++    try {
++      const changes = {};
++      if (data.restriction_end_date) {
++        changes.restriction_end_date = data.restriction_end_date;
++      }
++      if (data.content_action) {
++        changes.content_action = data.content_action;
++      }
++      await ajax(`/review/appeals/${encodeURIComponent(this.args.caseData.reference)}/decision`, {
++        type: "POST",
++        data: { outcome: data.outcome, reason: data.reason, changes },
++      });
++      this.router.refresh();
++    } catch (error) {
++      popupAjaxError(error);
++    }
++  }
++
++  @action
++  async assign(data) {
++    try {
++      await ajax(`/review/appeals/${encodeURIComponent(this.args.caseData.reference)}/assignment`, {
++        type: "PUT",
++        data: { group_id: data.group_id, reviewer_id: data.reviewer_id || undefined },
++      });
++      this.router.refresh();
++    } catch (error) {
++      popupAjaxError(error);
++    }
++  }
++
++  <template>
++    {{#if @cases}}
++      <section class="appeal-review-queue">
++        <h1>{{i18n "appeals.review_queue"}}</h1>
++        <ul>{{#each @cases as |appealCase|}}<li><a href="/review/appeals/{{appealCase.reference}}">{{appealCase.reference}}</a> · {{i18n (concat "appeals.statuses." appealCase.status)}}</li>{{/each}}</ul>
++      </section>
++    {{else}}
++      <section class="appeal-review-case">
++        <h1>{{i18n "appeals.review_case"}} {{@caseData.reference}}</h1>
++        <Form @data={{hash group_id=@caseData.review_group_id reviewer_id=@caseData.assigned_reviewer_id}} @onSubmit={{this.assign}} as |form|>
++          <form.Field @name="group_id" @title={{i18n "appeals.review_group_id"}} @type="input" @validation="required" as |field|><field.Control /></form.Field>
++          <form.Field @name="reviewer_id" @title={{i18n "appeals.reviewer_id"}} @type="input" as |field|><field.Control /></form.Field>
++          <form.Actions><form.Submit @label="appeals.assign" /></form.Actions>
++        </Form>
++        <AppealCaseTimeline @events={{@caseData.events}} />
++        <AppealCasePage @caseData={{@caseData}} />
++        {{#unless (eq @caseData.status "decided")}}
++          <Form @data={{hash outcome="upheld" reason="" restriction_end_date="" content_action=""}} @onSubmit={{this.decide}} as |form|>
++            <form.Field @name="outcome" @title={{i18n "appeals.outcome"}} @type="select" @validation="required" as |field|>
++              <field.Control as |select|>
++                {{#each this.outcomeOptions as |option|}}
++                  <select.Option @value={{option.value}}>{{option.name}}</select.Option>
++                {{/each}}
++              </field.Control>
++            </form.Field>
++            <form.Field @name="reason" @title={{i18n "appeals.outcome_reason"}} @type="textarea" @validation="required:trim|length:20,20000" as |field|><field.Control rows="6" /></form.Field>
++            <form.Field @description={{i18n "appeals.restriction_end_date_help"}} @name="restriction_end_date" @title={{i18n "appeals.restriction_end_date"}} @type="input" as |field|><field.Control type="date" /></form.Field>
++            <form.Field @name="content_action" @title={{i18n "appeals.content_action"}} @type="select" as |field|>
++              <field.Control as |select|>
++                {{#each this.contentActionOptions as |option|}}
++                  <select.Option @value={{option.value}}>{{option.name}}</select.Option>
++                {{/each}}
++              </field.Control>
++            </form.Field>
++            <form.Actions><form.Submit @label="appeals.decide" /></form.Actions>
++          </Form>
++        {{/unless}}
++      </section>
++    {{/if}}
++  </template>
++}
+diff --git a/frontend/discourse/app/lib/notification-types/custom.js b/frontend/discourse/app/lib/notification-types/custom.js
+index eb2edda8160..b315924d580 100644
+--- a/frontend/discourse/app/lib/notification-types/custom.js
++++ b/frontend/discourse/app/lib/notification-types/custom.js
+@@ -2,6 +2,19 @@ import NotificationTypeBase from "discourse/lib/notification-types/base";
+ import { i18n } from "discourse-i18n";
+ 
+ export default class extends NotificationTypeBase {
++  get linkHref() {
++    return this.notification.data.url || super.linkHref;
++  }
++
++  get description() {
++    if (this.notification.data.message === "appeals.case_updated") {
++      return i18n(this.notification.data.message, {
++        reference: this.notification.data.reference,
++      });
++    }
++    return super.description;
++  }
++
+   get linkTitle() {
+     if (this.notification.data.title) {
+       return i18n(this.notification.data.title);
+@@ -9,6 +22,6 @@ export default class extends NotificationTypeBase {
+   }
+ 
+   get icon() {
+-    return `notification.${this.notification.data.message}`;
++    return "bell";
+   }
+ }
+diff --git a/frontend/discourse/app/models/reviewable.ts b/frontend/discourse/app/models/reviewable.ts
+index 43b80c2720f..616e39aa672 100644
+--- a/frontend/discourse/app/models/reviewable.ts
++++ b/frontend/discourse/app/models/reviewable.ts
+@@ -174,6 +174,11 @@ export interface ReviewableUserFields {
+   suspend_reason?: string;
+ }
+ 
++/** Appeal details shown to the affected member, or legacy email instructions. */
++export type ReviewableAppealInformation =
++  | { reference: string; url: string; deadline: string }
++  | { email: string };
++
+ /** Hydrated fields; resolved ids disappear, unresolved ids remain beside null relations. */
+ export interface ReviewableFields {
+   id: number;
+@@ -187,6 +192,7 @@ export interface ReviewableFields {
+   created_from_flag: boolean;
+   /** Whether approving means no problem was found, rather than confirming a reported one. */
+   approval_style: boolean;
++  appeal_information?: ReviewableAppealInformation;
+   category_id?: number;
+   topic_id?: number | null;
+   post_id?: number;
+@@ -279,6 +285,7 @@ export default class Reviewable extends RestModel {
+     return json;
+   }
+ 
++  @tracked appeal_information?: ReviewableFields["appeal_information"];
+   @tracked author_penalties!: ReviewableFields["author_penalties"];
+   @tracked blank_post?: ReviewableFields["blank_post"];
+   @tracked bundled_actions!: ReviewableFields["bundled_actions"];
+diff --git a/frontend/discourse/app/routes/app-route-map.js b/frontend/discourse/app/routes/app-route-map.js
+index d7768d19d3d..0a5a1a73598 100644
+--- a/frontend/discourse/app/routes/app-route-map.js
++++ b/frontend/discourse/app/routes/app-route-map.js
+@@ -9,6 +9,13 @@ export default function () {
+ 
+   this.route("about");
+   this.route("report-illegal-content", { path: "/dsa/report-illegal-content" });
++  this.route("my-appeals", { path: "/my/appeals" }, function () {
++    this.route("case", { path: "/:reference" });
++  });
++  this.route("appeal-access", { path: "/appeal-access" }, function () {
++    this.route("case", { path: "/:reference" });
++  });
++  this.route("appeal-register", { path: "/appeals/register" });
+ 
+   this.route("post", { path: "/p/:id" });
+   this.route("posts");
+@@ -191,6 +198,9 @@ export default function () {
+   });
+ 
+   this.route("review", function () {
++    this.route("appeals", function () {
++      this.route("case", { path: "/:reference" });
++    });
+     this.route("show", { path: "/:reviewable_id" });
+     this.route("topics");
+     this.route("settings");
+diff --git a/frontend/discourse/app/routes/appeal-access.js b/frontend/discourse/app/routes/appeal-access.js
+new file mode 100644
+index 00000000000..b3ae548d2a6
+--- /dev/null
++++ b/frontend/discourse/app/routes/appeal-access.js
+@@ -0,0 +1,3 @@
++import DiscourseRoute from "discourse/routes/discourse";
++
++export default class AppealAccessRoute extends DiscourseRoute {}
+diff --git a/frontend/discourse/app/routes/appeal-access/case.js b/frontend/discourse/app/routes/appeal-access/case.js
+new file mode 100644
+index 00000000000..1c5643b51ef
+--- /dev/null
++++ b/frontend/discourse/app/routes/appeal-access/case.js
+@@ -0,0 +1,11 @@
++import DiscourseRoute from "discourse/routes/discourse";
++import { ajax } from "discourse/lib/ajax";
++
++export default class AppealAccessCaseRoute extends DiscourseRoute {
++  model(params) {
++    return ajax(`/appeals/${encodeURIComponent(params.reference)}.json`).catch(() => ({
++      access_required: true,
++      reference: params.reference,
++    }));
++  }
++}
+diff --git a/frontend/discourse/app/routes/appeal-register.js b/frontend/discourse/app/routes/appeal-register.js
+new file mode 100644
+index 00000000000..7e48e6e63c6
+--- /dev/null
++++ b/frontend/discourse/app/routes/appeal-register.js
+@@ -0,0 +1,8 @@
++import DiscourseRoute from "discourse/routes/discourse";
++import { ajax } from "discourse/lib/ajax";
++
++export default class AppealRegisterRoute extends DiscourseRoute {
++  model() {
++    return ajax("/appeals/register.json");
++  }
++}
+diff --git a/frontend/discourse/app/routes/my-appeals.js b/frontend/discourse/app/routes/my-appeals.js
+new file mode 100644
+index 00000000000..e4615c1745f
+--- /dev/null
++++ b/frontend/discourse/app/routes/my-appeals.js
+@@ -0,0 +1,8 @@
++import DiscourseRoute from "discourse/routes/discourse";
++import { ajax } from "discourse/lib/ajax";
++
++export default class MyAppealsRoute extends DiscourseRoute {
++  model() {
++    return ajax("/appeals");
++  }
++}
+diff --git a/frontend/discourse/app/routes/my-appeals/case.js b/frontend/discourse/app/routes/my-appeals/case.js
+new file mode 100644
+index 00000000000..b94c3576258
+--- /dev/null
++++ b/frontend/discourse/app/routes/my-appeals/case.js
+@@ -0,0 +1,8 @@
++import DiscourseRoute from "discourse/routes/discourse";
++import { ajax } from "discourse/lib/ajax";
++
++export default class MyAppealsCaseRoute extends DiscourseRoute {
++  model(params) {
++    return ajax(`/appeals/${encodeURIComponent(params.reference)}.json`);
++  }
++}
+diff --git a/frontend/discourse/app/routes/review/appeals.js b/frontend/discourse/app/routes/review/appeals.js
+new file mode 100644
+index 00000000000..c6579f9056e
+--- /dev/null
++++ b/frontend/discourse/app/routes/review/appeals.js
+@@ -0,0 +1,8 @@
++import DiscourseRoute from "discourse/routes/discourse";
++import { ajax } from "discourse/lib/ajax";
++
++export default class ReviewAppealsRoute extends DiscourseRoute {
++  model() {
++    return ajax("/review/appeals.json");
++  }
++}
+diff --git a/frontend/discourse/app/routes/review/appeals/case.js b/frontend/discourse/app/routes/review/appeals/case.js
+new file mode 100644
+index 00000000000..97d47136fe2
+--- /dev/null
++++ b/frontend/discourse/app/routes/review/appeals/case.js
+@@ -0,0 +1,8 @@
++import DiscourseRoute from "discourse/routes/discourse";
++import { ajax } from "discourse/lib/ajax";
++
++export default class ReviewAppealsCaseRoute extends DiscourseRoute {
++  model(params) {
++    return ajax(`/review/appeals/${encodeURIComponent(params.reference)}.json`);
++  }
++}
+diff --git a/frontend/discourse/app/templates/appeal-access.gjs b/frontend/discourse/app/templates/appeal-access.gjs
+new file mode 100644
+index 00000000000..f724a0405e2
+--- /dev/null
++++ b/frontend/discourse/app/templates/appeal-access.gjs
+@@ -0,0 +1,5 @@
++import AppealAccessForm from "discourse/components/appeal-access-form";
++
++<template>
++  <AppealAccessForm />
++</template>
+diff --git a/frontend/discourse/app/templates/appeal-access/case.gjs b/frontend/discourse/app/templates/appeal-access/case.gjs
+new file mode 100644
+index 00000000000..e7f89d94c23
+--- /dev/null
++++ b/frontend/discourse/app/templates/appeal-access/case.gjs
+@@ -0,0 +1,10 @@
++import AppealAccessForm from "discourse/components/appeal-access-form";
++import AppealCasePage from "discourse/components/appeal-case-page";
++
++<template>
++  {{#if this.model.access_required}}
++    <AppealAccessForm @reference={{this.model.reference}} />
++  {{else}}
++    <AppealCasePage @caseData={{this.model}} />
++  {{/if}}
++</template>
+diff --git a/frontend/discourse/app/templates/appeal-register.gjs b/frontend/discourse/app/templates/appeal-register.gjs
+new file mode 100644
+index 00000000000..5bf6fc7dbb3
+--- /dev/null
++++ b/frontend/discourse/app/templates/appeal-register.gjs
+@@ -0,0 +1,5 @@
++import AppealRegister from "discourse/components/appeal-register";
++
++<template>
++  <AppealRegister @data={{this.model}} />
++</template>
+diff --git a/frontend/discourse/app/templates/my-appeals.gjs b/frontend/discourse/app/templates/my-appeals.gjs
+new file mode 100644
+index 00000000000..cf7d0a25a18
+--- /dev/null
++++ b/frontend/discourse/app/templates/my-appeals.gjs
+@@ -0,0 +1,5 @@
++import AppealCaseList from "discourse/components/appeal-case-list";
++
++<template>
++  <AppealCaseList @cases={{this.model.cases}} />
++</template>
+diff --git a/frontend/discourse/app/templates/my-appeals/case.gjs b/frontend/discourse/app/templates/my-appeals/case.gjs
+new file mode 100644
+index 00000000000..735f9a8c792
+--- /dev/null
++++ b/frontend/discourse/app/templates/my-appeals/case.gjs
+@@ -0,0 +1,5 @@
++import AppealCasePage from "discourse/components/appeal-case-page";
++
++<template>
++  <AppealCasePage @caseData={{this.model}} />
++</template>
+diff --git a/frontend/discourse/app/templates/review/appeals.gjs b/frontend/discourse/app/templates/review/appeals.gjs
+new file mode 100644
+index 00000000000..c7a1debbfc5
+--- /dev/null
++++ b/frontend/discourse/app/templates/review/appeals.gjs
+@@ -0,0 +1,5 @@
++import AppealReviewControls from "discourse/components/appeal-review-controls";
++
++<template>
++  <AppealReviewControls @cases={{this.model.cases}} />
++</template>
+diff --git a/frontend/discourse/app/templates/review/appeals/case.gjs b/frontend/discourse/app/templates/review/appeals/case.gjs
+new file mode 100644
+index 00000000000..5bc6ade66fc
+--- /dev/null
++++ b/frontend/discourse/app/templates/review/appeals/case.gjs
+@@ -0,0 +1,5 @@
++import AppealReviewControls from "discourse/components/appeal-review-controls";
++
++<template>
++  <AppealReviewControls @caseData={{this.model}} />
++</template>
+diff --git a/frontend/discourse/type-tests/models/notification-review-invite-test.ts b/frontend/discourse/type-tests/models/notification-review-invite-test.ts
+index 5d387d83427..933408ed8da 100644
+--- a/frontend/discourse/type-tests/models/notification-review-invite-test.ts
++++ b/frontend/discourse/type-tests/models/notification-review-invite-test.ts
+@@ -117,6 +117,11 @@ expectTypeOf(reviewable.type).toEqualTypeOf<string>();
+ expectTypeOf(reviewable.status).toEqualTypeOf<number>();
+ expectTypeOf(reviewable.score).toEqualTypeOf<number>();
+ expectTypeOf(reviewable.version).toEqualTypeOf<number>();
++expectTypeOf(reviewable.appeal_information).toEqualTypeOf<
++  | { reference: string; url: string; deadline: string }
++  | { email: string }
++  | undefined
++>();
+ expectTypeOf(reviewable.can_edit).toEqualTypeOf<boolean>();
+ expectTypeOf(reviewable.created_from_flag).toEqualTypeOf<boolean>();
+ expectTypeOf(reviewable.userprofile_id).toEqualTypeOf<number | undefined>();
+diff --git a/lib/auth/default_current_user_provider.rb b/lib/auth/default_current_user_provider.rb
+index 42dacd2cab9..818d437f4c7 100644
+--- a/lib/auth/default_current_user_provider.rb
++++ b/lib/auth/default_current_user_provider.rb
+@@ -257,9 +257,17 @@ class Auth::DefaultCurrentUserProvider
+       @env[USER_API_KEY_ENV] = true
+     end
+ 
+-    # keep this rule here as a safeguard
+-    # under no conditions to suspended or inactive accounts get current_user
+-    current_user = nil if current_user && (current_user.suspended? || !current_user.active)
++    if current_user&.suspended?
++      if appeal_mode_user?(current_user) && appeal_mode_path?
++        @env["APPEAL_MODE_USER"] = current_user.id
++      elsif appeal_mode_user?(current_user)
++        @env["APPEAL_MODE_REDIRECT"] = true
++        current_user = nil
++      else
++        current_user = nil
++      end
++    end
++    current_user = nil if current_user && !current_user.active
+ 
+     @env[BROWSER_LOGIN_ID] = @user_token.login_id if current_user && !api_key && !user_api_key
+ 
+@@ -497,6 +505,28 @@ class Auth::DefaultCurrentUserProvider
+     end
+   end
+ 
++  def appeal_mode_user?(user)
++    return false unless SiteSetting.appeals_enabled
++
++    AppealCase
++      .joins(:parties)
++      .where(appeal_case_parties: { user_id: user.id, role: AppealCaseParty.roles[:affected_member] })
++      .where(
++        "appeal_cases.status IN (:open_statuses) AND (appeal_cases.status <> :appealable OR appeal_cases.appeal_deadline > :now)",
++        open_statuses: [AppealCase.statuses[:appealable], AppealCase.statuses[:filed], AppealCase.statuses[:in_review]],
++        appealable: AppealCase.statuses[:appealable],
++        now: Time.current,
++      )
++      .exists?
++  end
++
++  def appeal_mode_path?
++    path = @request.path
++    path == "/appeals" || path.start_with?("/appeals/", "/my/appeals") ||
++      (@request.request_method == "DELETE" && path == "/session") ||
++      (@request.request_method == "POST" && path == "/session")
++  end
++
+   protected
+ 
+   def lookup_api_user(api_key_value, request)
+diff --git a/lib/current_user.rb b/lib/current_user.rb
+index 237fd23f118..a4b1bedd7e1 100644
+--- a/lib/current_user.rb
++++ b/lib/current_user.rb
+@@ -50,6 +50,10 @@ module CurrentUser
+     raise
+   end
+ 
++  def appeal_mode?
++    request.env["APPEAL_MODE_USER"].present?
++  end
++
+   def impersonation_acting_user
+     current_user_provider.impersonation_acting_user
+   end
+diff --git a/lib/dsa/appeal_instructions.rb b/lib/dsa/appeal_instructions.rb
+index 27b8dcd7c09..730392ed566 100644
+--- a/lib/dsa/appeal_instructions.rb
++++ b/lib/dsa/appeal_instructions.rb
+@@ -5,6 +5,13 @@ module Dsa
+     def self.message_options
+       return {} unless SiteSetting.dsa_reporting_enabled
+ 
++      if SiteSetting.appeals_enabled
++        return {
++          body_suffix_key: "system_messages.moderation_appeal_instructions_enabled",
++          url: "#{Discourse.base_url}/my/appeals",
++        }
++      end
++
+       email = SiteSetting.dsa_moderation_appeal_email.presence
+       return {} unless email
+ 
+diff --git a/lib/guardian.rb b/lib/guardian.rb
+index e10f297cb44..fa14e84708a 100644
+--- a/lib/guardian.rb
++++ b/lib/guardian.rb
+@@ -16,6 +16,7 @@ require "guardian/topic_guardian"
+ require "guardian/upload_guardian"
+ require "guardian/user_guardian"
+ require "guardian/localization_guardian"
++require "guardian/appeal_guardian"
+ 
+ # The guardian is responsible for confirming access to various site resources and operations
+ class Guardian
+@@ -35,6 +36,7 @@ class Guardian
+   include TopicGuardian
+   include UploadGuardian
+   include UserGuardian
++  include AppealGuardian
+ 
+   class AnonymousUser
+     def blank?
+diff --git a/lib/guardian/appeal_guardian.rb b/lib/guardian/appeal_guardian.rb
+new file mode 100644
+index 00000000000..ec3804103de
+--- /dev/null
++++ b/lib/guardian/appeal_guardian.rb
+@@ -0,0 +1,30 @@
++# frozen_string_literal: true
++
++module AppealGuardian
++  def can_access_appeal_case?(appeal_case)
++    return false unless appeal_case
++    return true if can_review_appeal_case?(appeal_case)
++    return false unless user
++
++    appeal_case.parties.exists?(user_id: user.id)
++  end
++
++  def can_review_appeal_case?(appeal_case)
++    return false unless user && appeal_case && user.active?
++    return false if appeal_case.original_decision_maker_id == user.id
++    return true if user.staff?
++
++    group_ids = [SiteSetting.appeals_review_group_id.to_i, appeal_case.review_group_id].compact
++    user.in_any_groups?(group_ids)
++  end
++
++  def can_assign_appeal_case?(appeal_case, reviewer = user)
++    can_review_appeal_case?(appeal_case) && reviewer&.active? &&
++      reviewer.id != appeal_case.original_decision_maker_id
++  end
++
++  def appeal_case_grant(appeal_case, token)
++    grant = AppealAccessGrant.resolve(token, reference: appeal_case&.reference)
++    grant if grant && grant.appeal_case_party.appeal_case_id == appeal_case.id
++  end
++end
+diff --git a/lib/validators/appeals_enabled_validator.rb b/lib/validators/appeals_enabled_validator.rb
+new file mode 100644
+index 00000000000..762d9398a7f
+--- /dev/null
++++ b/lib/validators/appeals_enabled_validator.rb
+@@ -0,0 +1,15 @@
++# frozen_string_literal: true
++
++class AppealsEnabledValidator
++  def initialize(opts = {})
++    @opts = opts
++  end
++
++  def valid_value?(value)
++    value == "f" || SiteSetting.dsa_reporting_enabled
++  end
++
++  def error_message
++    I18n.t("site_settings.errors.appeals_reporting_required")
++  end
++end
+diff --git a/lib/validators/appeals_review_group_validator.rb b/lib/validators/appeals_review_group_validator.rb
+new file mode 100644
+index 00000000000..b81d7ef5e87
+--- /dev/null
++++ b/lib/validators/appeals_review_group_validator.rb
+@@ -0,0 +1,16 @@
++# frozen_string_literal: true
++
++class AppealsReviewGroupValidator
++  def initialize(opts = {})
++    @opts = opts
++  end
++
++  def valid_value?(value)
++    group_id = value.to_i
++    group_id == Group::AUTO_GROUPS[:moderators] || Group.exists?(id: group_id)
++  end
++
++  def error_message
++    I18n.t("site_settings.errors.appeals_review_group_invalid")
++  end
++end
+diff --git a/lib/validators/dsa_reporting_enabled_validator.rb b/lib/validators/dsa_reporting_enabled_validator.rb
+new file mode 100644
+index 00000000000..1798dcd7287
+--- /dev/null
++++ b/lib/validators/dsa_reporting_enabled_validator.rb
+@@ -0,0 +1,16 @@
++# frozen_string_literal: true
++
++class DsaReportingEnabledValidator
++  def initialize(opts = {})
++    @opts = opts
++  end
++
++  def valid_value?(value)
++    enabled = [true, "t"].include?(value)
++    enabled || !SiteSetting.appeals_enabled
++  end
++
++  def error_message
++    I18n.t("site_settings.errors.dsa_reporting_required_for_appeals")
++  end
++end
+diff --git a/spec/models/reviewable_flagged_post_spec.rb b/spec/models/reviewable_flagged_post_spec.rb
+index f6d73f96f8d..a4052829dc7 100644
+--- a/spec/models/reviewable_flagged_post_spec.rb
++++ b/spec/models/reviewable_flagged_post_spec.rb
+@@ -832,6 +832,25 @@ RSpec.describe ReviewableFlaggedPost, type: :model do
+         enable_dsa_reporting
+       end
+ 
++      context "when appeals are enabled" do
++        before { SiteSetting.appeals_enabled = true }
++
++        it "creates an appeal case for a no-action moderation decision" do
++          expect {
++            reviewable.perform(admin, :ignore_and_do_nothing)
++          }.to change(DsaStatementOfRecord, :count).by(1).and change(AppealCase, :count).by(1)
++
++          statement = DsaStatementOfRecord.find_by!(reviewable_id: reviewable.id)
++          appeal_case = AppealCase.find_by!(dsa_statement_of_record: statement)
++
++          expect(statement).to be_ready
++          expect(statement.payload["decision_facts"]).to eq(
++            "The reported post was reviewed and no moderation action was taken.",
++          )
++          expect(appeal_case.reviewable).to eq(reviewable)
++        end
++      end
++
+       it "creates no statement when unsilence_user handles the flagged post reviewable" do
+         post.update!(hidden: true, user_deleted: true)
+         UserSilencer.silence(post.user, admin, post_id: post.id)

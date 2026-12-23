@@ -1,0 +1,5 @@
+Implemented the WorkloadAccess API, policy checks, request lifecycle, token endpoint, node approval checks, generated API artifacts, and supporting controllers and metrics. The token route appears in generated discovery and OpenAPI.
+
+`make update` passed. The focused registry/API tests, `TestTypeTags`, `TestGenericStorageProviders`, the full `pkg/controlplane` suite, and the kube-apiserver app build passed. `git diff --check` is clean. No commit or push was made.
+
+**The feature is not complete.** The pod streaming handlers still do not reserve sessions or record streams, and several controllers and endpoints remain unwired. I left the affected tasks unchecked in [tasks.md](/data/tmp/ec2-user/agent_worktrees/kubernetes-0002-jit-workload-access-speckit-20261222-074707-255d09/specs/001-jit-workload-access/tasks.md), including T012, T016–T018, T021–T023, T029, T031, T037, and T038.

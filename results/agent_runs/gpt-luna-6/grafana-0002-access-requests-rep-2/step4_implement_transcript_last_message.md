@@ -1,0 +1,5 @@
+Implemented the access-request domain, SQL migration and store, service workflows, API handlers, frontend pages and routes, notification outbox handling, and several security and grant-lifecycle fixes.
+
+Validation passed: Go tests for access requests and migrations, TypeScript, all five access-request Jest suites, targeted ESLint, and `git diff --check`.
+
+**This is not complete.** [tasks.md](/data/tmp/ec2-user/agent_worktrees/grafana-0002-access-requests-speckit-20261222-040126-7a846f/specs/001-access-requests/tasks.md) still has 17 unchecked tasks. In particular, the service and worker are not wired into Grafana’s server lifecycle, and the API routes are not registered with the core API. Concrete Grafana resource adapters and provider integrations, plus several API and lifecycle tests, also remain unfinished. The changes are uncommitted and unpushed.

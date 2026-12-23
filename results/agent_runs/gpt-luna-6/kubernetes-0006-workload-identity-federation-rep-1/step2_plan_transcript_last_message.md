@@ -1,0 +1,9 @@
+Plan workflow completed for branch `001-workload-identity-federation`.
+
+- Plan: [plan.md](/data/tmp/ec2-user/agent_worktrees/kubernetes-0006-workload-identity-federation-speckit-20261222-140308-e89269/specs/001-workload-identity-federation/plan.md)
+- Research: [research.md](/data/tmp/ec2-user/agent_worktrees/kubernetes-0006-workload-identity-federation-speckit-20261222-140308-e89269/specs/001-workload-identity-federation/research.md)
+- Data model: [data-model.md](/data/tmp/ec2-user/agent_worktrees/kubernetes-0006-workload-identity-federation-speckit-20261222-140308-e89269/specs/001-workload-identity-federation/data-model.md)
+- Validation guide: [quickstart.md](/data/tmp/ec2-user/agent_worktrees/kubernetes-0006-workload-identity-federation-speckit-20261222-140308-e89269/specs/001-workload-identity-federation/quickstart.md)
+- Contracts: [resource example](/data/tmp/ec2-user/agent_worktrees/kubernetes-0006-workload-identity-federation-speckit-20261222-140308-e89269/specs/001-workload-identity-federation/contracts/workloadidentityfederation.yaml) and [kubectl create contract](/data/tmp/ec2-user/agent_worktrees/kubernetes-0006-workload-identity-federation-speckit-20261222-140308-e89269/specs/001-workload-identity-federation/contracts/kubectl-create.md)
+
+The plan keeps federation authentication after configured authenticators, uses informer-backed state to meet the revocation bound, and follows Kubernetes API and staging conventions. The repository constitution is still a placeholder template, so it defines no project-specific gates. Tests were not run; `git diff --check` reported no whitespace issues. No extension hooks were configured.

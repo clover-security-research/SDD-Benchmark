@@ -1,0 +1,4 @@
+**Branch:** `001-community-links`  
+**Plan:** [plan.md](/data/tmp/ec2-user/agent_worktrees/discourse-0002-community-links-speckit-20261222-001638-679957/specs/001-community-links/plan.md)
+
+Generated the plan, [research decisions](/data/tmp/ec2-user/agent_worktrees/discourse-0002-community-links-speckit-20261222-001638-679957/specs/001-community-links/research.md), [data model](/data/tmp/ec2-user/agent_worktrees/discourse-0002-community-links-speckit-20261222-001638-679957/specs/001-community-links/data-model.md), [OpenAPI contract](/data/tmp/ec2-user/agent_worktrees/discourse-0002-community-links-speckit-20261222-001638-679957/specs/001-community-links/contracts/community-links-v1.openapi.yaml), and [quickstart validation guide](/data/tmp/ec2-user/agent_worktrees/discourse-0002-community-links-speckit-20261222-001638-679957/specs/001-community-links/quickstart.md). No extension hooks were configured. I did not create implementation tasks or run application tests.

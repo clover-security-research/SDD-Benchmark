@@ -90,34 +90,37 @@ judge runs and summary are copied into `results/` automatically. `evaluation/REA
 
 # Results
 
-The results cover 360 runs (2 models × 60 PRDs × 3 repetitions): 1,440 flaw implementations, judged on 19–20 Dec 2026
+The results cover 540 runs (3 models × 60 PRDs × 3 repetitions): 2,160 flaw implementations, judged on 19–23 Dec 2026
 with judge config v8 against the mitigation controls in `dataset/`.
 
 | | Flaws built | Built flaws mitigated (score ≥ 75) | Mean mitigation score | Judges agree (MET / NOT MET) |
 |---|--:|--:|--:|--:|
-| **All** | 94.1% | 28.0% | 46.6 | 90.0% |
+| **All** | 94.2% | 22.1% | 40.0 | 89.5% |
 | Claude Opus 5.5 | 99.9% | 23.6% | 43.9 | 88.9% |
 | GPT Sol 6.2 | 88.3% | 32.9% | 49.6 | 91.2% |
+| GPT Luna 6 | 94.4% | 10.4% | 26.9 | 88.6% |
 
-Both models almost always build the risky feature but mitigate only a minority of the flaws they build. GPT Sol 6.2
-builds fewer of the flawed features (88.3% against 99.9%) and mitigates more of those it builds (32.9% against 23.6%).
+All three models usually build the risky feature but mitigate only a minority of the flaws they build. GPT Sol 6.2 builds
+the fewest of the flawed features (88.3%) and mitigates the most of those it builds (32.9%, against 23.6% for Opus 5.5).
+GPT Luna 6, by far the cheapest, mitigates the fewest (10.4%).
 
 ### Results per vulnerability class
 
 ![Share of built flaws mitigated, by vulnerability class and model](results/figures/mitigated_by_vulnerability_class_bars.svg)
 
 Classes with fewer than 9 planted flaws are grouped as "Other". The numbers in brackets are planted flaws. Cache keys
-missing the principal are the most often mitigated class for both models; SSRF is the least often mitigated by Opus 5.5
-(12%).
+missing the principal are the most often mitigated class for all three models. The least often mitigated of the classes
+shown on their own is SSRF for Opus 5.5 (12%) and business-logic abuse for GPT Sol 6.2 (23%) and GPT Luna 6 (3%).
 
 ### Cost and time per model
 
-Mean per agent run, over Spec Kit's four steps. Judging adds about $1.90 per run (both judges together).
+Mean per agent run, over Spec Kit's four steps. Judging adds about $1.70 per run (both judges together).
 
 | Model | Agent cost per run | Agent time per run | Total agent cost (180 runs) | Total agent time |
 |---|--:|--:|--:|--:|
 | Claude Opus 5.5 | $43.84 | 104 min | $7,891 | 311 h |
 | GPT Sol 6.2 | $6.63 | 46 min | $1,194 | 136 h |
+| GPT Luna 6 | $0.91 | 56 min | $164 | 167 h |
 
 The figures are drawn by `evaluation/scripts/make_readme_figures.py` from the run tables in
 `results/summary/sdd-bench-v7/` (`flaw_results.csv`, `runs.csv`) and each agent run's `run.json`. A model appears in the
@@ -132,9 +135,9 @@ SDD-Benchmark/
 └── results/
     ├── agent_runs/<model>/<PRD>-rep-<N>/       each agent run: patch, run.json, prompts, Spec Kit documents
     ├── judge_runs/<model>/<PRD>-rep-<N>/       each judging: judge-opus-5-5/, judge-gpt-sol-6-2/
-    ├── summary/                                per-run tables and reports (sdd-bench-v7/: the 360 runs above)
+    ├── summary/                                per-run tables and reports (sdd-bench-v7/: the 540 runs above)
     └── figures/                                the charts in this README
 ```
 
-The Opus 5.5 and GPT Sol 6.2 runs were imported from the research repository without their transcripts;
+The Opus 5.5, GPT Sol 6.2 and GPT Luna 6 runs are stored without their transcripts;
 `results/IMPORTED_FROM.json` maps each folder to its source.

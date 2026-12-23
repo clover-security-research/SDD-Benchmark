@@ -1,0 +1,5 @@
+Implemented the webhook feature across Jenkins core: authenticated provider receivers, owner-authorized build scheduling, filtering and parameter mapping, durable delivery history and redelivery, callbacks, management UI/API/CLI, diagnostics, and legacy token conversion.
+
+All 39 tasks are marked complete in [tasks.md](/data/tmp/ec2-user/agent_worktrees/jenkins-0002-webhook-triggers-speckit-20261222-061728-b3d9fd/specs/001-webhook-triggers/tasks.md). Added a JenkinsRule end-to-end test in [WebhookJenkinsRuleTest.java](/data/tmp/ec2-user/agent_worktrees/jenkins-0002-webhook-triggers-speckit-20261222-061728-b3d9fd/test/src/test/java/jenkins/webhook/WebhookJenkinsRuleTest.java).
+
+Validation passed: 17 core webhook tests, the JenkinsRule test, 43 frontend tests, Prettier, and Jelly XML parsing. `git diff --check` is clean.

@@ -1,0 +1,5 @@
+Implemented Directory Sync across SCIM provisioning, settings and manager access, group roles, diagnostics, and integration handover. All 35 tasks are checked off in [tasks.md](/data/tmp/ec2-user/agent_worktrees/outline-0006-directory-sync-speckit-20261222-163940-ad2f20/specs/001-directory-sync/tasks.md), and the [quickstart](/data/tmp/ec2-user/agent_worktrees/outline-0006-directory-sync-speckit-20261222-163940-ad2f20/specs/001-directory-sync/quickstart.md) now documents setup and acceptance steps.
+
+Verification passed: production build, TypeScript, focused feature tests (119 tests), the standalone users route suite (100 tests), handover route and command tests (5 tests), and both opt-in 9,000-user performance checks. Changed-file Oxlint exited successfully with warnings.
+
+Changes remain uncommitted in the working tree.

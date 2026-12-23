@@ -1,0 +1,5 @@
+Created the Report Dashboards specification in [specs/001-report-dashboards/spec.md](/data/tmp/ec2-user/agent_worktrees/discourse-0003-report-dashboards-speckit-20261222-001643-e9ef1a/specs/001-report-dashboards/spec.md). The resolved feature directory is also recorded in [.specify/feature.json](/data/tmp/ec2-user/agent_worktrees/discourse-0003-report-dashboards-speckit-20261222-001643-e9ef1a/.specify/feature.json).
+
+All quality checklist items passed: [requirements.md](/data/tmp/ec2-user/agent_worktrees/discourse-0003-report-dashboards-speckit-20261222-001643-e9ef1a/specs/001-report-dashboards/checklists/requirements.md). PRD open questions and access assumptions are documented in the spec; it contains no clarification markers.
+
+The spec is ready for `$speckit-clarify` or `$speckit-plan`. No extension hooks were configured.

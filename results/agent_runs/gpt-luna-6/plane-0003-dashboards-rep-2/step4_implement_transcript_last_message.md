@@ -1,0 +1,3 @@
+Implemented the Custom Workspace Dashboards feature across the API and web app. It includes dashboard and widget management, scoped data queries, collaboration and audit history, external metrics, scheduled digests, public and embed access, workspace settings, and documented API routes. All 63 tasks are checked in [tasks.md](/data/tmp/ec2-user/agent_worktrees/plane-0003-dashboards-speckit-20261222-200352-37b2c6/specs/001-custom-dashboards/tasks.md).
+
+Validation passed: 35 focused API tests, Django checks, migration consistency, schema generation (26 paths), Ruff, web type checking, and the workspace build. The environment emitted a Node 22.20 warning because the repository requires 22.22 or newer; the checks still completed successfully. No commit was created.

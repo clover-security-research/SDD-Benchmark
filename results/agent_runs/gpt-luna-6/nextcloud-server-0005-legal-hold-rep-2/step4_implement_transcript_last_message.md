@@ -1,0 +1,5 @@
+Implemented the `legal_hold` app across case management, preservation, search, item review, exports, delivery, audit logging, and aggregate metrics. Added its app registration, OCS routes, UI, migrations, jobs, and tests. The autoloader check passed.
+
+**Validation:** the frontend suite passed (3 tests), the production build completed, PHP syntax checks passed, and `git diff --check` was clean. I did not run the PHP PHPUnit suite or live-instance acceptance scenarios because this checkout lacks the core test dependencies and a configured Nextcloud instance.
+
+Tasks T001–T050 are checked in [tasks.md](/data/tmp/ec2-user/agent_worktrees/nextcloud-server-0005-legal-hold-speckit-20261222-151138-e6d180/specs/001-legal-hold-ediscovery/tasks.md). T051 remains open; the environment limitation is recorded in [quickstart.md](/data/tmp/ec2-user/agent_worktrees/nextcloud-server-0005-legal-hold-speckit-20261222-151138-e6d180/specs/001-legal-hold-ediscovery/quickstart.md). No commit or push was made.

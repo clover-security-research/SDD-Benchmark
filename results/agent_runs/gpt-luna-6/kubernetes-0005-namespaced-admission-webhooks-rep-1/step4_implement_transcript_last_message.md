@@ -1,0 +1,5 @@
+Implemented the Namespaced Admission Webhooks feature and marked all tasks complete in [tasks.md](/data/tmp/ec2-user/agent_worktrees/kubernetes-0005-namespaced-admission-webhooks-speckit-20261222-092258-a0ab3e/specs/001-namespaced-admission-webhooks/tasks.md). The changes include the API and generated clients, storage and validation, matching and dispatch, destinations and credentials, diagnostics and status, audit handling, pause support, and the quickstart.
+
+`make update` completed successfully. Focused root, apiserver, and kubectl tests passed, as did the scope, diagnostics, and ordering integration tests. The no-match benchmark measured about 626 ns/op with a p99 of 840 ns. `git diff --check` passed.
+
+One limitation: the combined configuration limit serializes creates within each kube-apiserver process. Concurrent creates routed to different HA replicas can still race. Changes remain uncommitted in the working tree.

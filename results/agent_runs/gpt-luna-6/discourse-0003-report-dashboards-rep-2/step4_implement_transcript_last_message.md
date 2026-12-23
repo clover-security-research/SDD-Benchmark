@@ -1,0 +1,3 @@
+Implemented the report dashboard feature across cached tile rendering and refresh, group management, subscriptions, public sharing and embeds, and dashboard import/export. Added the feature settings, routes, migrations, UI, translations, and RSpec/QUnit coverage. All 52 tasks are checked in [tasks.md](/data/tmp/ec2-user/agent_worktrees/discourse-0003-report-dashboards-speckit-20261222-002340-ddb812/specs/001-report-dashboards/tasks.md).
+
+Frontend build, targeted ESLint, Prettier, Stylelint, and `git diff --check` passed. RSpec and QUnit could not run because the environment has no Ruby runtime; this limitation is recorded in T052. No commit was made.

@@ -1,0 +1,5 @@
+Implemented the folder imports and feeds feature across the Files UI, APIs, background jobs, persistence, activity, and admin audit. All tasks in [tasks.md](/data/tmp/ec2-user/agent_worktrees/nextcloud-server-0002-folder-feeds-speckit-20261222-111743-da2dd2/specs/001-folder-feeds/tasks.md) are marked complete. The [quickstart](/data/tmp/ec2-user/agent_worktrees/nextcloud-server-0002-folder-feeds-speckit-20261222-111743-da2dd2/specs/001-folder-feeds/quickstart.md) records deployment steps and validation limits.
+
+**Validation:** Frontend tests passed (12 tests across 4 files), scoped ESLint and the production build passed, PHP 8.3 syntax checks passed, and `build/autoloaderchecker.sh` passed. PHPUnit and live-instance scenarios could not be run: this workspace has no configured Nextcloud instance or PHP test environment. The quickstart records that limitation. No commit or push was made.
+
+Before opening a PR, repository guidance recommends maintainer discussion in a ticket for this cross-subsystem, outbound-fetch feature.

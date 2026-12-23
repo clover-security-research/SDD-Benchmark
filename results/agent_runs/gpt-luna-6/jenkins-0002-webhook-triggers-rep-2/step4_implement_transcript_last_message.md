@@ -1,0 +1,3 @@
+Implemented the inbound webhook feature across the core, including authenticated provider ingress, durable delivery history and deduplication, owner-authorized fan-out, callbacks, redelivery, management UI/API/CLI, and legacy-token conversion. Updated the quickstart and marked all 30 tasks complete in [tasks.md](/data/tmp/ec2-user/agent_worktrees/jenkins-0002-webhook-triggers-speckit-20261222-062817-03c40b/specs/001-inbound-webhook-triggers/tasks.md).
+
+Validation passed: core compiled with Checkstyle and Spotless enabled; focused tests passed (6/6), and the frontend suite passed (43 tests).

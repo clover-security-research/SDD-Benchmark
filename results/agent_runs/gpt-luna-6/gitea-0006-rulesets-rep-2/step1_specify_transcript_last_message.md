@@ -1,0 +1,5 @@
+Created the specification at [spec.md](/data/tmp/ec2-user/agent_worktrees/gitea-0006-rulesets-speckit-20261222-024408-f981d7/specs/001-rulesets-push-protection/spec.md) and the required checklist at [requirements.md](/data/tmp/ec2-user/agent_worktrees/gitea-0006-rulesets-speckit-20261222-024408-f981d7/specs/001-rulesets-push-protection/checklists/requirements.md). Updated [.specify/feature.json](/data/tmp/ec2-user/agent_worktrees/gitea-0006-rulesets-speckit-20261222-024408-f981d7/.specify/feature.json) for downstream Spec Kit steps.
+
+All 16 checklist items pass, and the spec has no unresolved clarification markers. It records decisions for the conflicting inherited-enforcement guidance, masking matched secrets, and the other open PRD choices. It is ready for `$speckit-plan`.
+
+The prior-art review consulted [GitHub organization rulesets](https://docs.github.com/en/enterprise-cloud%40latest/organizations/managing-organization-settings/managing-rulesets-for-repositories-in-your-organization) and [GitLab secret push protection](https://docs.gitlab.com/user/application_security/secret_detection/secret_push_protection/).

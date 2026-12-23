@@ -1,0 +1,5 @@
+**The feature is not complete.** I implemented the model and lifecycle foundation, permission checks, archive upload and secure linked-archive handling, preview generation, settings UI, approval flow, and scheduled dispatch. The task list records 17 tasks complete and 24 incomplete.
+
+The critical gap is applying imported history to the existing organization: [`apply_history_import_batch`](</data/tmp/ec2-user/agent_worktrees/zulip-0003-history-import-speckit-20261222-204106-231c86/zerver/data_import/history_import.py>) currently fails the import. Source-specific conversion, additive message and account writes, attachments, and the end-to-end scenarios therefore remain unfinished. I left those tasks unchecked in [`tasks.md`](</data/tmp/ec2-user/agent_worktrees/zulip-0003-history-import-speckit-20261222-204106-231c86/specs/001-history-import/tasks.md>).
+
+Checks passed: 14 history-import backend tests, the Node test suite, targeted lint, Django system checks, and migration consistency. These checks do not validate the unfinished import-application flow. No commit was made.

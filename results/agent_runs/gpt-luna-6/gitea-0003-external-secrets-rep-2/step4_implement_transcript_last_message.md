@@ -1,0 +1,5 @@
+Implemented the Actions external-secrets feature and marked all 19 tasks complete in [tasks.md](/data/tmp/ec2-user/agent_worktrees/gitea-0003-external-secrets-speckit-20261222-014310-802b17/specs/001-actions-external-secrets/tasks.md).
+
+The implementation adds Vault and AWS providers, owner-managed connections and policies, job-time resolution, caching, lease cleanup, audit events, and organization settings/API support. The companion documentation update is prepared as [a patch](/data/tmp/ec2-user/agent_worktrees/gitea-0003-external-secrets-speckit-20261222-014310-802b17/specs/001-actions-external-secrets/companion-config-cheat-sheet.patch); I did not commit or push it.
+
+**Validation passed:** `make build`, `make lint-go`, `make lint-js`, `make lint-templates`, `make swagger-validate`, and focused Go tests. `make swagger-check` and `make openapi3-check` report differences from `HEAD` because the generated API specs remain uncommitted in the working tree.

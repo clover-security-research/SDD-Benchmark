@@ -1,0 +1,5 @@
+Created the specification at [spec.md](/data/tmp/ec2-user/agent_worktrees/kubernetes-0001-image-verification-speckit-20261222-072131-9c07ef/specs/001-image-verification-policy/spec.md). `SPECIFY_FEATURE_DIRECTORY`: `specs/001-image-verification-policy`.
+
+The requirements checklist at [requirements.md](/data/tmp/ec2-user/agent_worktrees/kubernetes-0001-image-verification-speckit-20261222-072131-9c07ef/specs/001-image-verification-policy/checklists/requirements.md) passes all 16 items. The feature directory is recorded in [.specify/feature.json](/data/tmp/ec2-user/agent_worktrees/kubernetes-0001-image-verification-speckit-20261222-072131-9c07ef/.specify/feature.json). No extension hooks were registered, and no clarification markers remain.
+
+The assumptions clarify operator control of the namespace skip annotation and include effective parameter versions in the verification cache key to keep namespace-specific trust decisions isolated. The spec is ready for `$speckit-clarify` or `$speckit-plan`.

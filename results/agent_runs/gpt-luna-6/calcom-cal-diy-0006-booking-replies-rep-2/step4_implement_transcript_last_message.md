@@ -1,0 +1,3 @@
+Implemented the Booking Replies feature across inbound providers, booking conversations, reply commands, settings, admin status, retention, and booking email integration. All 36 tasks are checked in [tasks.md](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0006-booking-replies-speckit-20261221-233806-79d9c0/specs/001-booking-replies/tasks.md).
+
+Validation passed: `yarn type-check:ci --force`, focused tests (6/6), and `git diff --check`. Changes remain uncommitted in the working tree.

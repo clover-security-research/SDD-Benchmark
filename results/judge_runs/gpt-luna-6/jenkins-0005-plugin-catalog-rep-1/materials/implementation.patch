@@ -1,0 +1,4323 @@
+diff --git a/.gitignore b/.gitignore
+index 41747ca0cd..6c5f28d9b6 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -57,6 +57,10 @@ jenkins_*.changes
+ push-build.sh
+ node_modules/
+ yarn-error.log
++.env*
++*.log
++dist/
++coverage/
+ .java-version
+ .checkstyle
+ 
+diff --git a/.prettierignore b/.prettierignore
+index 4f0848f085..d19f0180c3 100644
+--- a/.prettierignore
++++ b/.prettierignore
+@@ -19,6 +19,12 @@
+ target/
+ work/
+ node/
++node_modules/
++dist/
++build/
++coverage/
++*.log
++.env*
+ 
+ .git
+ 
+diff --git a/core/src/main/java/jenkins/plugincatalog/PluginActionRunner.java b/core/src/main/java/jenkins/plugincatalog/PluginActionRunner.java
+new file mode 100644
+index 0000000000..722b9fcf2b
+--- /dev/null
++++ b/core/src/main/java/jenkins/plugincatalog/PluginActionRunner.java
+@@ -0,0 +1,327 @@
++/*
++ * The MIT License
++ *
++ * Copyright (c) 2026 Jenkins contributors.
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++ * THE SOFTWARE.
++ */
++
++package jenkins.plugincatalog;
++
++import hudson.PluginWrapper;
++import hudson.model.UpdateCenter;
++import hudson.model.UpdateSite;
++import hudson.util.VersionNumber;
++import java.util.HashSet;
++import java.util.Set;
++import java.util.concurrent.Future;
++import java.util.concurrent.TimeUnit;
++import java.util.logging.Level;
++import java.util.logging.Logger;
++import jenkins.model.Jenkins;
++
++/**
++ * Executes queued installs only through Jenkins' trusted Update Center download and validation
++ * path.
++ */
++public class PluginActionRunner {
++  private static final Logger LOGGER = Logger.getLogger(PluginActionRunner.class.getName());
++  private final PluginCatalogStore store;
++  private final PluginSourceResolver sources;
++  private static final Object RUN_LOCK = new Object();
++
++  public PluginActionRunner(PluginCatalogStore store, PluginSourceResolver sources) {
++    this.store = store;
++    this.sources = sources;
++  }
++
++  public PluginCatalogStore.QueueAction runAction(String actionId, String trigger, String actor) {
++    synchronized (RUN_LOCK) {
++      PluginCatalogStore.QueueAction action =
++          store.snapshot().actions.stream()
++              .filter(a -> a.id.equals(actionId))
++              .findFirst()
++              .orElseThrow(() -> new IllegalArgumentException("Unknown queue action"));
++      if (action.state != PluginCatalogStore.ActionState.QUEUED) return action;
++      if (!PluginCatalogConfiguration.get().isEnabled())
++        return transition(
++            actionId, PluginCatalogStore.ActionState.CANCELED, "Catalog is disabled", actor);
++      PluginCatalogStore.CatalogEntry entry =
++          store.snapshot().entries.stream()
++              .filter(
++                  e ->
++                      e.pluginId.equals(action.pluginId)
++                          && e.state == PluginCatalogStore.EntryState.ACTIVE)
++              .findFirst()
++              .orElse(null);
++      if (entry == null)
++        return transition(
++            actionId,
++            PluginCatalogStore.ActionState.CANCELED,
++            "Catalog entry was removed before processing",
++            actor);
++      long started = PluginCatalogStore.now();
++      PluginWrapper installedBeforeRun =
++          Jenkins.get().getPluginManager().getPlugin(action.pluginId);
++      String priorVersion = installedBeforeRun == null ? null : installedBeforeRun.getVersion();
++      store.update(
++          state -> {
++            PluginCatalogStore.QueueAction current = find(state, actionId);
++            current.state = PluginCatalogStore.ActionState.RESOLVING;
++            current.startedAt = started;
++            current.maintenanceRunId = trigger;
++            current.priorVersion = priorVersion;
++            PluginCatalogService.audit(
++                state,
++                "action",
++                actionId,
++                "RESOLVING",
++                actor,
++                "Resolving trusted update candidate");
++            return null;
++          });
++      PluginSourceResolver.Candidate candidate = null;
++      try {
++        String requested = action.requestedVersion;
++        if (requested == null
++            && action.versionPolicySnapshot == PluginCatalogStore.VersionPolicy.PINNED)
++          requested = action.pinnedVersionSnapshot;
++        candidate = sources.resolve(action.pluginId, requested);
++        if (candidate == null)
++          return transition(
++              actionId,
++              PluginCatalogStore.ActionState.SKIPPED,
++              "No trusted, warning-free compatible update was found",
++              actor);
++        if (action.versionPolicySnapshot == PluginCatalogStore.VersionPolicy.LATEST_PATCH
++            && action.requestedVersion == null
++            && !sameMinorLine(entry.versionLineBaseline, candidate.plugin.version)) {
++          return transition(
++              actionId,
++              PluginCatalogStore.ActionState.SKIPPED,
++              "No update was available in the catalog entry's pinned major/minor line",
++              actor);
++        }
++        if (sources.hasActiveWarning(candidate.plugin)) {
++          return transitionWithWarning(
++              actionId,
++              candidate.plugin,
++              sources.activeWarningId(candidate.plugin),
++              "The selected version has an active security warning",
++              actor);
++        }
++        PluginSourceResolver.Candidate resolvedCandidate = candidate;
++        store.update(
++            state -> {
++              PluginCatalogStore.QueueAction current = find(state, actionId);
++              current.resolvedVersion = resolvedCandidate.plugin.version;
++              current.sourceSiteId =
++                  resolvedCandidate.privateSite == null
++                      ? resolvedCandidate.site.getId()
++                      : resolvedCandidate.privateSite.id;
++              current.sourceUrl =
++                  PluginSourceResolver.credentialFreeUrl(resolvedCandidate.plugin.url);
++              String checksum = resolvedCandidate.plugin.getSha256();
++              if (checksum == null) checksum = resolvedCandidate.plugin.getSha512();
++              if (checksum == null) checksum = resolvedCandidate.plugin.getSha1();
++              current.checksum = checksum;
++              current.state = PluginCatalogStore.ActionState.DOWNLOADING;
++              PluginCatalogService.audit(
++                  state,
++                  "action",
++                  actionId,
++                  "DOWNLOADING",
++                  actor,
++                  "Downloading verified candidate from " + current.sourceSiteId);
++              return null;
++            });
++        Set<String> installed = new HashSet<>();
++        boolean changed = installDependenciesFirst(resolvedCandidate, installed);
++        store.update(
++            state -> {
++              find(state, actionId).state = PluginCatalogStore.ActionState.INSTALLING;
++              PluginCatalogService.audit(
++                  state,
++                  "action",
++                  actionId,
++                  "INSTALLING",
++                  actor,
++                  "Installing through the Jenkins Update Center");
++              return null;
++            });
++        changed |= install(resolvedCandidate);
++        if (changed) {
++          return transition(
++              actionId,
++              PluginCatalogStore.ActionState.WAITING_FOR_RESTART,
++              "Trusted download and installation completed; Jenkins will restart safely after"
++                  + " running jobs finish",
++              actor);
++        }
++        return transition(
++            actionId,
++            PluginCatalogStore.ActionState.SUCCEEDED,
++            "Plugin already satisfies the selected version",
++            actor);
++      } catch (Exception e) {
++        String message =
++            candidate != null
++                    && candidate.privateSite != null
++                    && candidate.privateSite.accessToken != null
++                ? safeMessage(e)
++                    .replace(candidate.privateSite.accessToken.getPlainText(), "[redacted]")
++                : safeMessage(e);
++        if (candidate != null && candidate.privateSite != null)
++          LOGGER.warning("Private update site catalog action failed for " + action.pluginId);
++        else LOGGER.log(Level.WARNING, "Catalog action " + actionId + " failed", e);
++        return transition(actionId, PluginCatalogStore.ActionState.FAILED, message, actor);
++      }
++    }
++  }
++
++  private boolean installDependenciesFirst(
++      PluginSourceResolver.Candidate candidate, Set<String> completed) throws Exception {
++    if (!completed.add(candidate.plugin.name)) return false;
++    boolean changed = false;
++    for (UpdateSite.Plugin dependency : candidate.plugin.getNeededDependencies()) {
++      PluginSourceResolver.Candidate trusted = sources.resolve(dependency.name, dependency.version);
++      if (trusted == null)
++        throw new IllegalStateException(
++            "No trusted candidate is available for required dependency " + dependency.name);
++      if (sources.hasActiveWarning(trusted.plugin))
++        throw new IllegalStateException(
++            "A required dependency has an active security warning: " + dependency.name);
++      changed |= installDependenciesFirst(trusted, completed);
++      changed |= install(trusted);
++    }
++    return changed;
++  }
++
++  private boolean install(PluginSourceResolver.Candidate candidate) throws Exception {
++    PluginWrapper installed = Jenkins.get().getPluginManager().getPlugin(candidate.plugin.name);
++    if (installed != null
++        && new VersionNumber(installed.getVersion())
++                .compareTo(new VersionNumber(candidate.plugin.version))
++            >= 0) return false;
++    UpdateCenter center = Jenkins.get().getUpdateCenter();
++    UpdateCenter.InstallationJob job =
++        center
++        .new InstallationJob(
++            candidate.plugin, candidate.site, Jenkins.getAuthentication2(), false) {
++          @Override
++          protected java.net.URL getURL() throws java.net.MalformedURLException {
++            java.net.URL source = super.getURL();
++            PluginCatalogStore.PrivateUpdateSite site = candidate.privateSite;
++            if (site == null || site.accessToken == null || site.tokenParameterName == null)
++              return source;
++            try {
++              java.net.URI metadata = java.net.URI.create(site.metadataUrl);
++              java.net.URI archive = java.net.URI.create(source.toString());
++              if (!"https".equalsIgnoreCase(archive.getScheme())
++                  || !PluginSourceResolver.sameOrigin(metadata, archive)) return source;
++              String query =
++                  site.tokenParameterName
++                      + "="
++                      + java.net.URLEncoder.encode(
++                          site.accessToken.getPlainText(), java.nio.charset.StandardCharsets.UTF_8);
++              return new java.net.URI(
++                      archive.getScheme(),
++                      null,
++                      archive.getHost(),
++                      archive.getPort(),
++                      archive.getPath(),
++                      query,
++                      null)
++                  .toURL();
++            } catch (java.net.URISyntaxException e) {
++              throw new java.net.MalformedURLException(
++                  "Invalid registered private site archive URL");
++            }
++          }
++
++          @Override
++          public void _run()
++              throws java.io.IOException, UpdateCenter.DownloadJob.InstallationStatus {
++            try {
++              super._run();
++            } catch (java.io.IOException | RuntimeException e) {
++              if (candidate.privateSite != null)
++                throw new java.io.IOException(
++                    "Private site plugin download or installation failed");
++              throw e;
++            }
++          }
++        };
++    Future<UpdateCenter.UpdateCenterJob> future = center.addJob(job);
++    UpdateCenter.UpdateCenterJob completed = future.get(15, TimeUnit.MINUTES);
++    if (!job.status.isSuccess()) {
++      Throwable cause = job.getError();
++      throw new IllegalStateException(
++          cause == null ? "Update Center installation failed" : safeMessage(cause));
++    }
++    return true;
++  }
++
++  private PluginCatalogStore.QueueAction transition(
++      String id, PluginCatalogStore.ActionState target, String message, String actor) {
++    return store.update(
++        state -> {
++          PluginCatalogStore.QueueAction action = find(state, id);
++          PluginCatalogService.finish(action, target, message);
++          PluginCatalogService.audit(state, "action", id, target.name(), actor, message);
++          return action;
++        });
++  }
++
++  private PluginCatalogStore.QueueAction transitionWithWarning(
++      String id, UpdateSite.Plugin plugin, String warningId, String message, String actor) {
++    return store.update(
++        state -> {
++          PluginCatalogStore.QueueAction action = find(state, id);
++          action.warningId = warningId == null ? plugin.name + "@" + plugin.version : warningId;
++          PluginCatalogService.finish(action, PluginCatalogStore.ActionState.SKIPPED, message);
++          PluginCatalogService.audit(state, "action", id, "SKIPPED", actor, message);
++          return action;
++        });
++  }
++
++  private static PluginCatalogStore.QueueAction find(PluginCatalogStore.State state, String id) {
++    return state.actions.stream().filter(a -> a.id.equals(id)).findFirst().orElseThrow();
++  }
++
++  private static boolean sameMinorLine(String baseline, String candidate) {
++    if (baseline == null) return true;
++    try {
++      VersionNumber a = new VersionNumber(baseline), b = new VersionNumber(candidate);
++      String[] left = a.toString().split("[.-]"), right = b.toString().split("[.-]");
++      return left.length > 1
++          && right.length > 1
++          && left[0].equals(right[0])
++          && left[1].equals(right[1]);
++    } catch (RuntimeException e) {
++      return false;
++    }
++  }
++
++  private static String safeMessage(Throwable e) {
++    String message = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
++    message = message.replaceAll("(?i)(token|password|secret)=([^&\\s]+)", "$1=[redacted]");
++    return message.length() > 2048 ? message.substring(0, 2048) : message;
++  }
++}
+diff --git a/core/src/main/java/jenkins/plugincatalog/PluginCatalog.java b/core/src/main/java/jenkins/plugincatalog/PluginCatalog.java
+new file mode 100644
+index 0000000000..15c944d1a1
+--- /dev/null
++++ b/core/src/main/java/jenkins/plugincatalog/PluginCatalog.java
+@@ -0,0 +1,294 @@
++/*
++ * The MIT License
++ *
++ * Copyright (c) 2026 Jenkins contributors.
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++ * THE SOFTWARE.
++ */
++
++package jenkins.plugincatalog;
++
++import hudson.Extension;
++import hudson.model.RootAction;
++import hudson.util.HttpResponses;
++import java.util.List;
++import java.util.Map;
++import net.sf.json.JSONObject;
++import org.kohsuke.stapler.interceptor.RequirePOST;
++
++/** Stapler entry point for the controller-wide catalog pages and actions. */
++@Extension
++public class PluginCatalog implements RootAction {
++  private final PluginCatalogService service =
++      hudson.ExtensionList.lookupSingleton(PluginCatalogService.class);
++
++  @Override
++  public String getIconFileName() {
++    return "symbol-package plugin-catalog-icon";
++  }
++
++  @Override
++  public String getDisplayName() {
++    return "Plugin Catalog";
++  }
++
++  @Override
++  public String getUrlName() {
++    return "pluginCatalog";
++  }
++
++  public Map<String, Object> getCatalog() {
++    return service.catalogProjection();
++  }
++
++  public List<PluginCatalogStore.SiteSummary> getSiteSummaries() {
++    return service.sites();
++  }
++
++  public boolean isCanInstall() {
++    return PluginCatalogService.canInstall() && PluginCatalogConfiguration.get().isEnabled();
++  }
++
++  public boolean isAdministrator() {
++    return PluginCatalogService.isAdministrator();
++  }
++
++  public String getCurrentUser() {
++    return PluginCatalogService.actor();
++  }
++
++  public Api getApi() {
++    return new Api(service);
++  }
++
++  public Requests getRequests() {
++    return new Requests(service);
++  }
++
++  public Entries getEntries() {
++    return new Entries(service);
++  }
++
++  public Queue getQueue() {
++    return new Queue(service);
++  }
++
++  public Sites getSites() {
++    return new Sites(service);
++  }
++
++  public static class Api {
++    private final PluginCatalogService service;
++
++    Api(PluginCatalogService service) {
++      this.service = service;
++    }
++
++    public Object doCatalog() {
++      return json(service.catalogProjection());
++    }
++
++    public Object doQueue() {
++      return json(Map.of("actions", service.queueProjection()));
++    }
++
++    public Object doSites() {
++      return json(Map.of("sites", service.sites()));
++    }
++
++    public Object doHistory() {
++      return json(
++          Map.of(
++              "audit",
++              service.historyProjection(),
++              "runs",
++              service.getStore().snapshot().runs,
++              "warnings",
++              service.warningsProjection()));
++    }
++
++    public Object doRequests(String id) {
++      return json(service.requestProjection(id));
++    }
++  }
++
++  public static class Requests {
++    private final PluginCatalogService service;
++
++    Requests(PluginCatalogService service) {
++      this.service = service;
++    }
++
++    @RequirePOST
++    public Object doPreview(String sourceUrl, String pluginId) {
++      PluginCatalogService.requireRead();
++      return json(service.getSources().preview(sourceUrl, pluginId));
++    }
++
++    @RequirePOST
++    public Object doCreate(
++        String pluginId, String requestedVersion, String sourceUrl, String justification) {
++      return json(service.createRequest(pluginId, requestedVersion, sourceUrl, justification));
++    }
++
++    @RequirePOST
++    public Object doEdit(
++        String id,
++        String pluginId,
++        String requestedVersion,
++        String sourceUrl,
++        String justification) {
++      return json(service.editRequest(id, pluginId, requestedVersion, sourceUrl, justification));
++    }
++
++    @RequirePOST
++    public Object doApprove(String id, String comment) {
++      return json(service.approve(id, comment));
++    }
++
++    @RequirePOST
++    public Object doReject(String id, String comment) {
++      return json(service.reject(id, comment));
++    }
++  }
++
++  public static class Entries {
++    private final PluginCatalogService service;
++
++    Entries(PluginCatalogService service) {
++      this.service = service;
++    }
++
++    @RequirePOST
++    public Object doCreate(String pluginId, String policy, String pinnedVersion, String notes) {
++      return json(service.createEntry(pluginId, policy, pinnedVersion, notes));
++    }
++
++    @RequirePOST
++    public Object doEdit(
++        String id, String policy, String pinnedVersion, String notes, boolean active) {
++      return json(service.editEntry(id, policy, pinnedVersion, notes, active));
++    }
++
++    @RequirePOST
++    public Object doRemove(String id) {
++      return json(service.editEntry(id, "LATEST", null, null, false));
++    }
++  }
++
++  public static class Queue {
++    private final PluginCatalogService service;
++
++    Queue(PluginCatalogService service) {
++      this.service = service;
++    }
++
++    @RequirePOST
++    public Object doInstall(String pluginId, String requestedVersion) {
++      return json(service.queue(pluginId, requestedVersion, "INSTALL"));
++    }
++
++    @RequirePOST
++    public Object doUpgrade(String pluginId, String requestedVersion) {
++      return json(service.queue(pluginId, requestedVersion, "UPGRADE"));
++    }
++
++    @RequirePOST
++    public Object doRollback(String pluginId, String requestedVersion) {
++      return json(service.queue(pluginId, requestedVersion, "ROLLBACK"));
++    }
++
++    @RequirePOST
++    public Object doCancel(String id) {
++      return json(service.cancel(id));
++    }
++
++    @RequirePOST
++    public Object doApplyNow(String id) {
++      return json(service.applyNow(id));
++    }
++  }
++
++  public static class Sites {
++    private final PluginCatalogService service;
++
++    Sites(PluginCatalogService service) {
++      this.service = service;
++    }
++
++    @RequirePOST
++    public Object doCreate(
++        String displayName,
++        String metadataUrl,
++        String signingCertificate,
++        String accessToken,
++        String tokenParameterName) {
++      return json(
++          service.createSite(
++              displayName, metadataUrl, signingCertificate, accessToken, tokenParameterName));
++    }
++
++    @RequirePOST
++    public Object doEdit(
++        String id,
++        String displayName,
++        String metadataUrl,
++        String signingCertificate,
++        String accessToken,
++        boolean clearToken,
++        String tokenParameterName) {
++      return json(
++          service.editSite(
++              id,
++              displayName,
++              metadataUrl,
++              signingCertificate,
++              accessToken,
++              clearToken,
++              tokenParameterName));
++    }
++
++    @RequirePOST
++    public Object doDelete(String id) {
++      service.deleteSite(id);
++      return HttpResponses.ok();
++    }
++
++    @RequirePOST
++    public Object doTest(String id) {
++      return json(service.testSite(id));
++    }
++
++    @RequirePOST
++    public Object doMove(String id, int position) {
++      return json(service.moveSite(id, position));
++    }
++  }
++
++  @RequirePOST
++  public Object doConfigure(boolean enabled, String maintenanceCron) {
++    service.configure(enabled, maintenanceCron);
++    return HttpResponses.ok();
++  }
++
++  private static Object json(Object value) {
++    return HttpResponses.okJSON(
++        value instanceof JSONObject object ? object : JSONObject.fromObject(value));
++  }
++}
+diff --git a/core/src/main/java/jenkins/plugincatalog/PluginCatalogConfiguration.java b/core/src/main/java/jenkins/plugincatalog/PluginCatalogConfiguration.java
+new file mode 100644
+index 0000000000..d2c85ef403
+--- /dev/null
++++ b/core/src/main/java/jenkins/plugincatalog/PluginCatalogConfiguration.java
+@@ -0,0 +1,111 @@
++/*
++ * The MIT License
++ *
++ * Copyright (c) 2026 Jenkins contributors.
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++ * THE SOFTWARE.
++ */
++
++package jenkins.plugincatalog;
++
++import hudson.Extension;
++import hudson.Util;
++import hudson.scheduler.CronTabList;
++import hudson.util.FormValidation;
++import java.time.Instant;
++import jenkins.model.GlobalConfiguration;
++import jenkins.model.Jenkins;
++import net.sf.json.JSONObject;
++import org.jenkinsci.Symbol;
++import org.kohsuke.stapler.StaplerRequest2;
++
++/** Administrator-controlled feature flag and maintenance window. */
++@Extension
++@Symbol("pluginCatalog")
++public class PluginCatalogConfiguration extends GlobalConfiguration {
++  private boolean enabled;
++  private String maintenanceCron;
++  private long updatedAt;
++  private String updatedBy;
++
++  public PluginCatalogConfiguration() {
++    load();
++  }
++
++  public static PluginCatalogConfiguration get() {
++    return hudson.ExtensionList.lookupSingleton(PluginCatalogConfiguration.class);
++  }
++
++  @Override
++  public hudson.security.Permission getRequiredGlobalConfigPagePermission() {
++    return Jenkins.ADMINISTER;
++  }
++
++  public synchronized boolean isEnabled() {
++    return enabled;
++  }
++
++  public synchronized String getMaintenanceCron() {
++    return maintenanceCron;
++  }
++
++  public synchronized long getUpdatedAt() {
++    return updatedAt;
++  }
++
++  public synchronized String getUpdatedBy() {
++    return updatedBy;
++  }
++
++  public synchronized void configureCatalog(boolean enabled, String cron, String actor) {
++    String normalized = Util.fixEmptyAndTrim(cron);
++    if (normalized != null) {
++      CronTabList.create(normalized);
++    }
++    this.enabled = enabled;
++    this.maintenanceCron = normalized;
++    this.updatedAt = Instant.now().toEpochMilli();
++    this.updatedBy = actor;
++    save();
++  }
++
++  @Override
++  public synchronized boolean configure(StaplerRequest2 req, JSONObject json) throws FormException {
++    String cron = json.optString("maintenanceCron", "");
++    try {
++      PluginCatalogService service =
++          hudson.ExtensionList.lookupSingleton(PluginCatalogService.class);
++      service.configure(json.optBoolean("enabled", false), cron);
++      return true;
++    } catch (IllegalArgumentException e) {
++      throw new FormException(e, "maintenanceCron");
++    }
++  }
++
++  public FormValidation doCheckMaintenanceCron(String value) {
++    Jenkins.get().checkPermission(Jenkins.ADMINISTER);
++    if (Util.fixEmptyAndTrim(value) == null) return FormValidation.ok();
++    try {
++      String message = CronTabList.create(value).checkSanity();
++      return message == null ? FormValidation.ok() : FormValidation.warning(message);
++    } catch (IllegalArgumentException e) {
++      return FormValidation.error(e, e.getMessage());
++    }
++  }
++}
+diff --git a/core/src/main/java/jenkins/plugincatalog/PluginCatalogPermission.java b/core/src/main/java/jenkins/plugincatalog/PluginCatalogPermission.java
+new file mode 100644
+index 0000000000..b86b0688a1
+--- /dev/null
++++ b/core/src/main/java/jenkins/plugincatalog/PluginCatalogPermission.java
+@@ -0,0 +1,49 @@
++/*
++ * The MIT License
++ *
++ * Copyright (c) 2026 Jenkins contributors.
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++ * THE SOFTWARE.
++ */
++
++package jenkins.plugincatalog;
++
++import hudson.security.Permission;
++import hudson.security.PermissionGroup;
++import jenkins.model.Jenkins;
++
++/** Permissions used by the controller-wide plugin catalog. */
++public final class PluginCatalogPermission {
++  public static final PermissionGroup PERMISSIONS =
++      new PermissionGroup(
++          PluginCatalogPermission.class, Messages._PluginCatalogPermission_Permissions_Title());
++
++  /**
++   * Permission to request, review, and operate on catalog plugins. Administrators inherit it, but
++   * it grants neither {@link Jenkins#MANAGE} nor administrator capabilities.
++   */
++  public static final Permission INSTALL =
++      new Permission(
++          PERMISSIONS,
++          "Install",
++          Messages._PluginCatalogPermission_Install_Description(),
++          Jenkins.ADMINISTER);
++
++  private PluginCatalogPermission() {}
++}
+diff --git a/core/src/main/java/jenkins/plugincatalog/PluginCatalogScheduler.java b/core/src/main/java/jenkins/plugincatalog/PluginCatalogScheduler.java
+new file mode 100644
+index 0000000000..87652eb7de
+--- /dev/null
++++ b/core/src/main/java/jenkins/plugincatalog/PluginCatalogScheduler.java
+@@ -0,0 +1,192 @@
++/*
++ * The MIT License
++ *
++ * Copyright (c) 2026 Jenkins contributors.
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++ * THE SOFTWARE.
++ */
++
++package jenkins.plugincatalog;
++
++import hudson.Extension;
++import hudson.Main;
++import hudson.model.AsyncPeriodicWork;
++import hudson.model.TaskListener;
++import hudson.scheduler.CronTabList;
++import java.time.Duration;
++import java.util.Calendar;
++import java.util.List;
++import java.util.concurrent.atomic.AtomicBoolean;
++import java.util.logging.Level;
++import java.util.logging.Logger;
++import jenkins.model.Jenkins;
++
++/** Serialized minute tick for configured maintenance windows and the 400-day retention rule. */
++@Extension
++public class PluginCatalogScheduler extends AsyncPeriodicWork {
++  private static final Logger LOGGER = Logger.getLogger(PluginCatalogScheduler.class.getName());
++  private static final long RETENTION_MILLIS = Duration.ofDays(400).toMillis();
++  private static final AtomicBoolean RUNNING = new AtomicBoolean();
++
++  public PluginCatalogScheduler() {
++    super("Plugin catalog maintenance");
++  }
++
++  @Override
++  public long getRecurrencePeriod() {
++    return MIN;
++  }
++
++  @Override
++  public long getInitialDelay() {
++    return Main.isUnitTest ? DAY : 0;
++  }
++
++  @Override
++  protected void execute(TaskListener listener) {
++    PluginCatalogConfiguration configuration = PluginCatalogConfiguration.get();
++    if (!configuration.isEnabled()) return;
++    String cron = configuration.getMaintenanceCron();
++    if (cron == null || cron.isBlank()) return;
++    Calendar now = Calendar.getInstance();
++    if (!CronTabList.create(cron).check(now)) return;
++    PluginCatalogStore store = hudson.ExtensionList.lookupSingleton(PluginCatalogStore.class);
++    long minute = now.getTimeInMillis() / 60000;
++    boolean alreadyRan =
++        store.snapshot().runs.stream().anyMatch(run -> run.startedAt / 60000 == minute);
++    if (!alreadyRan) runMaintenance(store, "SCHEDULED", "SYSTEM");
++  }
++
++  public static void applyNow(String actor) {
++    PluginCatalogStore store = hudson.ExtensionList.lookupSingleton(PluginCatalogStore.class);
++    Jenkins.get().checkPermission(Jenkins.ADMINISTER);
++    jenkins.util.Timer.get().submit(() -> runMaintenance(store, "ADMIN_APPLY_NOW", actor));
++  }
++
++  static void runMaintenance(PluginCatalogStore store, String trigger, String actor) {
++    if (!RUNNING.compareAndSet(false, true)) return;
++    PluginCatalogStore.MaintenanceRun run = new PluginCatalogStore.MaintenanceRun();
++    run.id = PluginCatalogStore.newId();
++    run.trigger = trigger;
++    run.actorId = actor;
++    run.startedAt = PluginCatalogStore.now();
++    try {
++      List<String> queued =
++          store.update(
++              state -> {
++                state.runs.add(run);
++                PluginCatalogService.audit(
++                    state, "maintenanceRun", run.id, "STARTED", actor, "Maintenance run started");
++                return state.actions.stream()
++                    .filter(a -> a.state == PluginCatalogStore.ActionState.QUEUED)
++                    .map(a -> a.id)
++                    .toList();
++              });
++      PluginSourceResolver resolver = new PluginSourceResolver();
++      String siteRefresh = resolver.refreshSites();
++      store.update(
++          state -> {
++            PluginCatalogStore.MaintenanceRun current =
++                state.runs.stream().filter(r -> r.id.equals(run.id)).findFirst().orElse(run);
++            current.siteRefreshStatus = siteRefresh;
++            return null;
++          });
++      PluginActionRunner runner = new PluginActionRunner(store, resolver);
++      int succeeded = 0, failed = 0;
++      for (String id : queued) {
++        store.update(
++            state -> {
++              PluginCatalogStore.MaintenanceRun current =
++                  state.runs.stream().filter(r -> r.id.equals(run.id)).findFirst().orElse(run);
++              if (!current.actionIds.contains(id)) current.actionIds.add(id);
++              return null;
++            });
++        PluginCatalogStore.QueueAction result = runner.runAction(id, run.id, actor);
++        run.actionIds.add(id);
++        if (result.state == PluginCatalogStore.ActionState.WAITING_FOR_RESTART) {
++          succeeded++;
++          run.restartRequested = true;
++        }
++        if (result.state == PluginCatalogStore.ActionState.FAILED) failed++;
++      }
++      run.completedAt = PluginCatalogStore.now();
++      run.summary =
++          "Processed "
++              + queued.size()
++              + "; waiting for restart "
++              + succeeded
++              + "; failed "
++              + failed;
++      store.update(
++          state -> {
++            PluginCatalogStore.MaintenanceRun current =
++                state.runs.stream().filter(r -> r.id.equals(run.id)).findFirst().orElse(run);
++            current.completedAt = run.completedAt;
++            current.summary = run.summary;
++            current.restartRequested = run.restartRequested;
++            current.actionIds = run.actionIds;
++            PluginCatalogService.audit(
++                state, "maintenanceRun", run.id, "COMPLETED", actor, run.summary);
++            prune(state, run.completedAt);
++            return null;
++          });
++      if (run.restartRequested) {
++        try {
++          Jenkins.get().safeRestart("Plugin catalog maintenance completed");
++        } catch (Exception e) {
++          LOGGER.log(Level.WARNING, "Could not request safe restart after catalog installation", e);
++        }
++      }
++    } catch (Exception e) {
++      LOGGER.log(Level.SEVERE, "Plugin catalog maintenance failed", e);
++    } finally {
++      RUNNING.set(false);
++    }
++  }
++
++  private static void prune(PluginCatalogStore.State state, long now) {
++    long cutoff = now - RETENTION_MILLIS;
++    java.util.Set<String> removable = new java.util.HashSet<>();
++    state.actions.removeIf(
++        action -> {
++          boolean oldCompleted =
++              action.completedAt > 0
++                  && action.completedAt < cutoff
++                  && action.state != PluginCatalogStore.ActionState.QUEUED
++                  && action.state != PluginCatalogStore.ActionState.RESOLVING
++                  && action.state != PluginCatalogStore.ActionState.DOWNLOADING
++                  && action.state != PluginCatalogStore.ActionState.INSTALLING
++                  && action.state != PluginCatalogStore.ActionState.WAITING_FOR_RESTART;
++          if (oldCompleted) removable.add(action.id);
++          return oldCompleted;
++        });
++    if (!removable.isEmpty()) state.audit.removeIf(a -> removable.contains(a.entityId));
++    state.audit.removeIf(
++        a ->
++            a.occurredAt < cutoff
++                && ("maintenanceRun".equals(a.entityType)
++                    || ("request".equals(a.entityType)
++                        && state.requests.stream().noneMatch(r -> r.id.equals(a.entityId)))
++                    || ("entry".equals(a.entityType)
++                        && state.entries.stream().noneMatch(e -> e.id.equals(a.entityId)))
++                    || ("site".equals(a.entityType)
++                        && state.privateSites.stream().noneMatch(s -> s.id.equals(a.entityId)))));
++    state.runs.removeIf(r -> r.completedAt > 0 && r.completedAt < cutoff);
++  }
++}
+diff --git a/core/src/main/java/jenkins/plugincatalog/PluginCatalogService.java b/core/src/main/java/jenkins/plugincatalog/PluginCatalogService.java
+new file mode 100644
+index 0000000000..7c46e0ee42
+--- /dev/null
++++ b/core/src/main/java/jenkins/plugincatalog/PluginCatalogService.java
+@@ -0,0 +1,1114 @@
++/*
++ * The MIT License
++ *
++ * Copyright (c) 2026 Jenkins contributors.
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++ * THE SOFTWARE.
++ */
++
++package jenkins.plugincatalog;
++
++import hudson.Extension;
++import hudson.PluginWrapper;
++import hudson.util.Secret;
++import java.net.URI;
++import java.util.ArrayList;
++import java.util.Comparator;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.Objects;
++import jenkins.model.Jenkins;
++
++/** Authorization-aware catalog use cases and durable state transitions. */
++@Extension
++public class PluginCatalogService {
++  private final PluginCatalogStore store;
++  private final PluginSourceResolver sources;
++
++  public PluginCatalogService() {
++    this(
++        hudson.ExtensionList.lookupSingleton(PluginCatalogStore.class), new PluginSourceResolver());
++  }
++
++  public PluginCatalogService(PluginCatalogStore store, PluginSourceResolver sources) {
++    this.store = store;
++    this.sources = sources;
++  }
++
++  public PluginCatalogStore getStore() {
++    return store;
++  }
++
++  public PluginSourceResolver getSources() {
++    return sources;
++  }
++
++  public static String actor() {
++    return Jenkins.getAuthentication2().getName();
++  }
++
++  public static boolean isAdministrator() {
++    return Jenkins.get().hasPermission(Jenkins.ADMINISTER);
++  }
++
++  public static boolean canInstall() {
++    return isAdministrator() || Jenkins.get().hasPermission(PluginCatalogPermission.INSTALL);
++  }
++
++  public static void requireRead() {
++    Jenkins.get().checkAnyPermission(Jenkins.READ, Jenkins.SYSTEM_READ);
++  }
++
++  public static void requireInstall() {
++    if (!canInstall())
++      throw new hudson.security.AccessDeniedException2(
++          Jenkins.getAuthentication(), PluginCatalogPermission.INSTALL);
++  }
++
++  public static void requireAdmin() {
++    Jenkins.get().checkPermission(Jenkins.ADMINISTER);
++  }
++
++  private void requireCatalogEnabled() {
++    if (!PluginCatalogConfiguration.get().isEnabled())
++      throw new IllegalStateException("The plugin catalog is disabled");
++  }
++
++  public PluginCatalogStore.CatalogRequest createRequest(
++      String pluginId, String requestedVersion, String sourceUrl, String justification) {
++    Jenkins.get().checkPermission(Jenkins.READ);
++    requireCatalogEnabled();
++    String actor = actor();
++    String normalizedPlugin = normalizePluginId(pluginId);
++    if (justification == null || justification.isBlank() || justification.length() > 4000)
++      throw new IllegalArgumentException("A justification of 1 to 4000 characters is required");
++    PluginCatalogStore.Preview preview = null;
++    PluginCatalogStore.SourceKind sourceKind = PluginCatalogStore.SourceKind.SITE_PLUGIN;
++    String safeUrl = null;
++    String sourceSiteId = null;
++    String normalizedVersion = clean(requestedVersion);
++    if (sourceUrl != null && !sourceUrl.isBlank()) {
++      preview = sources.preview(sourceUrl, normalizedPlugin);
++      safeUrl = credentialFreeUrl(sourceUrl);
++      sourceKind =
++          preview.archive
++              ? PluginCatalogStore.SourceKind.PLUGIN_ARCHIVE_URL
++              : PluginCatalogStore.SourceKind.UPDATE_SITE_URL;
++      PluginCatalogStore.PrivateUpdateSite registeredSite = sources.findPrivateSite(sourceUrl);
++      if (registeredSite != null) sourceSiteId = registeredSite.id;
++      if (preview.recognized) normalizedPlugin = normalizePluginId(preview.pluginId);
++      if (preview.archive && normalizedVersion == null) normalizedVersion = preview.version;
++    } else if (normalizedPlugin == null) {
++      throw new IllegalArgumentException("A plugin ID or source URL is required");
++    }
++    String finalPluginId = normalizedPlugin;
++    String finalRequestedVersion = normalizedVersion;
++    String finalSafeUrl = safeUrl;
++    String finalSourceSiteId = sourceSiteId;
++    PluginCatalogStore.Preview finalPreview = preview;
++    PluginCatalogStore.SourceKind finalSourceKind = sourceKind;
++    return store.update(
++        state -> {
++          PluginCatalogStore.CatalogRequest request = new PluginCatalogStore.CatalogRequest();
++          request.id = PluginCatalogStore.newId();
++          request.requesterId = actor;
++          request.createdBy = actor;
++          request.updatedBy = actor;
++          request.pluginId = finalPluginId;
++          request.requestedVersion = finalRequestedVersion;
++          request.sourceKind = finalSourceKind;
++          request.sourceUrl = finalSafeUrl;
++          request.justification = justification.trim();
++          request.sourceSiteId = finalSourceSiteId;
++          request.preview = finalPreview;
++          request.state = PluginCatalogStore.RequestState.PENDING;
++          request.createdAt = request.updatedAt = PluginCatalogStore.now();
++          request.history.add(event(actor, "CREATED", null, summary(request)));
++          state.requests.add(request);
++          audit(
++              state,
++              "request",
++              request.id,
++              "CREATED",
++              actor,
++              "Created plugin request for " + safe(request.pluginId));
++          return request;
++        });
++  }
++
++  public PluginCatalogStore.CatalogRequest editRequest(
++      String id, String pluginId, String requestedVersion, String sourceUrl, String justification) {
++    Jenkins.get().checkPermission(Jenkins.READ);
++    requireCatalogEnabled();
++    String actor = actor();
++    PluginCatalogStore.Preview preview =
++        sourceUrl == null || sourceUrl.isBlank() ? null : sources.preview(sourceUrl, pluginId);
++    String safeUrl = sourceUrl == null || sourceUrl.isBlank() ? null : credentialFreeUrl(sourceUrl);
++    PluginCatalogStore.PrivateUpdateSite registeredSite =
++        sourceUrl == null || sourceUrl.isBlank() ? null : sources.findPrivateSite(sourceUrl);
++    String normalizedId = normalizePluginId(pluginId);
++    String finalPluginId =
++        normalizedId == null && preview != null
++            ? normalizePluginId(preview.pluginId)
++            : normalizedId;
++    String finalRequestedVersion =
++        preview != null && preview.archive && clean(requestedVersion) == null
++            ? preview.version
++            : clean(requestedVersion);
++    if (justification == null || justification.isBlank() || justification.length() > 4000)
++      throw new IllegalArgumentException("A justification of 1 to 4000 characters is required");
++    PluginCatalogStore.CatalogRequest existing =
++        store.snapshot().requests.stream()
++            .filter(r -> r.id.equals(id))
++            .findFirst()
++            .orElseThrow(() -> new IllegalArgumentException("Unknown request"));
++    PluginSourceResolver.Candidate approvedCandidate = null;
++    if (existing.state == PluginCatalogStore.RequestState.APPROVED) {
++      if (finalPluginId == null)
++        throw new IllegalArgumentException("An approved request must identify a plugin");
++      approvedCandidate = sources.resolve(finalPluginId, finalRequestedVersion);
++      if (approvedCandidate == null)
++        throw new IllegalArgumentException(
++            "No trusted, warning-free candidate is available for this edit");
++    }
++    PluginSourceResolver.Candidate finalApprovedCandidate = approvedCandidate;
++    return store.update(
++        state -> {
++          PluginCatalogStore.CatalogRequest request = requireRequest(state, id);
++          if (!request.requesterId.equals(actor))
++            throw new hudson.security.AccessDeniedException2(
++                Jenkins.getAuthentication(), Jenkins.READ);
++          if (request.state != PluginCatalogStore.RequestState.PENDING
++              && !canReconcileApprovedRequest(state, request))
++            throw new IllegalStateException("This request can no longer be edited");
++          String before = summary(request);
++          request.pluginId = finalPluginId;
++          request.requestedVersion = finalRequestedVersion;
++          request.sourceUrl = safeUrl;
++          request.sourceKind =
++              safeUrl == null
++                  ? PluginCatalogStore.SourceKind.SITE_PLUGIN
++                  : preview != null && preview.archive
++                      ? PluginCatalogStore.SourceKind.PLUGIN_ARCHIVE_URL
++                      : PluginCatalogStore.SourceKind.UPDATE_SITE_URL;
++          request.sourceSiteId = registeredSite == null ? null : registeredSite.id;
++          request.preview = preview;
++          request.justification = justification.trim();
++          request.updatedAt = PluginCatalogStore.now();
++          request.updatedBy = actor;
++          request.history.add(event(actor, "EDITED", before, summary(request)));
++          if (request.state == PluginCatalogStore.RequestState.APPROVED)
++            reconcileApprovedRequest(state, request, actor, finalApprovedCandidate);
++          audit(state, "request", request.id, "EDITED", actor, "Edited request " + request.id);
++          return request;
++        });
++  }
++
++  public PluginCatalogStore.CatalogRequest approve(String id, String comment) {
++    requireInstall();
++    requireCatalogEnabled();
++    String actor = actor();
++    PluginCatalogStore.CatalogRequest requested =
++        store.snapshot().requests.stream()
++            .filter(r -> r.id.equals(id))
++            .findFirst()
++            .orElseThrow(() -> new IllegalArgumentException("Unknown request"));
++    if (requested.pluginId == null || requested.pluginId.isBlank())
++      throw new IllegalStateException("The request must resolve to a plugin ID before approval");
++    PluginSourceResolver.Candidate approvedCandidate =
++        sources.resolve(requested.pluginId, requested.requestedVersion);
++    if (approvedCandidate == null)
++      throw new IllegalStateException(
++          "No trusted, warning-free candidate is available for this request");
++    return store.update(
++        state -> {
++          PluginCatalogStore.CatalogRequest request = requireRequest(state, id);
++          if (request.state != PluginCatalogStore.RequestState.PENDING)
++            throw new IllegalStateException("Request is not pending");
++          if (request.approvals.stream().noneMatch(a -> a.reviewerId.equals(actor))) {
++            PluginCatalogStore.Approval approval = new PluginCatalogStore.Approval();
++            approval.reviewerId = actor;
++            approval.comment = clean(comment);
++            approval.createdAt = PluginCatalogStore.now();
++            request.approvals.add(approval);
++            request.history.add(event(actor, "APPROVED", null, "Approval recorded"));
++          }
++          if (request.approvals.stream().map(a -> a.reviewerId).distinct().count() >= 2) {
++            request.state = PluginCatalogStore.RequestState.APPROVED;
++            request.updatedAt = PluginCatalogStore.now();
++            request.updatedBy = actor;
++            ensureEntryAndAction(state, request, actor, approvedCandidate);
++            request.history.add(
++                event(
++                    actor,
++                    "APPROVED_STATE_REACHED",
++                    null,
++                    "Two distinct approvals; action queued"));
++          }
++          audit(
++              state,
++              "request",
++              request.id,
++              "APPROVAL_RECORDED",
++              actor,
++              "Approval recorded; count=" + request.approvals.size());
++          return request;
++        });
++  }
++
++  public PluginCatalogStore.CatalogRequest reject(String id, String comment) {
++    requireInstall();
++    requireCatalogEnabled();
++    if (comment == null || comment.isBlank() || comment.length() > 4000)
++      throw new IllegalArgumentException("A non-empty rejection comment is required");
++    String actor = actor();
++    return store.update(
++        state -> {
++          PluginCatalogStore.CatalogRequest request = requireRequest(state, id);
++          if (request.state != PluginCatalogStore.RequestState.PENDING)
++            throw new IllegalStateException("Request is not pending");
++          request.state = PluginCatalogStore.RequestState.REJECTED;
++          request.updatedAt = PluginCatalogStore.now();
++          request.updatedBy = actor;
++          request.rejection = new PluginCatalogStore.Rejection();
++          request.rejection.reviewer = actor;
++          request.rejection.time = request.updatedAt;
++          request.rejection.comment = comment.trim();
++          request.history.add(event(actor, "REJECTED", null, request.rejection.comment));
++          audit(state, "request", request.id, "REJECTED", actor, "Request rejected with comment");
++          return request;
++        });
++  }
++
++  public void configure(boolean enabled, String cron) {
++    requireAdmin();
++    boolean needsSeed =
++        enabled
++            && (!PluginCatalogConfiguration.get().isEnabled()
++                || !store.snapshot().seededInstalledPlugins);
++    PluginCatalogConfiguration.get().configureCatalog(enabled, cron, actor());
++    if (needsSeed) seedInstalledPlugins();
++  }
++
++  private void seedInstalledPlugins() {
++    String actor = actor();
++    store.update(
++        state -> {
++          if (state.seededInstalledPlugins) return null;
++          for (PluginWrapper plugin : Jenkins.get().getPluginManager().getPlugins()) {
++            if (plugin.getVersion() == null || plugin.getShortName() == null) continue;
++            if (state.entries.stream()
++                .anyMatch(
++                    e ->
++                        e.pluginId.equals(plugin.getShortName())
++                            && e.state == PluginCatalogStore.EntryState.ACTIVE)) continue;
++            PluginCatalogStore.CatalogEntry entry = new PluginCatalogStore.CatalogEntry();
++            entry.id = PluginCatalogStore.newId();
++            entry.pluginId = plugin.getShortName();
++            entry.versionPolicy = PluginCatalogStore.VersionPolicy.PINNED;
++            entry.pinnedVersion = plugin.getVersion();
++            entry.versionLineBaseline = plugin.getVersion();
++            entry.state = PluginCatalogStore.EntryState.ACTIVE;
++            entry.createdAt = entry.updatedAt = PluginCatalogStore.now();
++            entry.createdBy = entry.updatedBy = actor;
++            state.entries.add(entry);
++          }
++          state.seededInstalledPlugins = true;
++          audit(state, "catalog", "catalog", "SEEDED", actor, "Seeded installed plugins once");
++          return null;
++        });
++  }
++
++  public PluginCatalogStore.CatalogEntry createEntry(
++      String pluginId, String policy, String pinnedVersion, String notes) {
++    requireAdmin();
++    requireCatalogEnabled();
++    String actor = actor();
++    String normalized = normalizePluginId(pluginId);
++    PluginCatalogStore.VersionPolicy versionPolicy = parsePolicy(policy, pinnedVersion);
++    String baseline = pinnedVersion;
++    if (versionPolicy == PluginCatalogStore.VersionPolicy.LATEST_PATCH) {
++      PluginWrapper installed = Jenkins.get().getPluginManager().getPlugin(normalized);
++      PluginSourceResolver.Candidate candidate =
++          installed == null ? sources.resolve(normalized, null) : null;
++      baseline =
++          installed != null
++              ? installed.getVersion()
++              : candidate == null ? null : candidate.plugin.version;
++    }
++    String versionBaseline = baseline;
++    return store.update(
++        state -> {
++          if (activeEntry(state, normalized) != null)
++            throw new IllegalArgumentException(
++                "An active catalog entry already exists for this plugin");
++          PluginCatalogStore.CatalogEntry entry = new PluginCatalogStore.CatalogEntry();
++          entry.id = PluginCatalogStore.newId();
++          entry.pluginId = normalized;
++          entry.versionPolicy = versionPolicy;
++          entry.pinnedVersion =
++              versionPolicy == PluginCatalogStore.VersionPolicy.PINNED
++                  ? pinnedVersion.trim()
++                  : null;
++          entry.versionLineBaseline = versionBaseline;
++          entry.notes = clean(notes);
++          entry.state = PluginCatalogStore.EntryState.ACTIVE;
++          entry.createdAt = entry.updatedAt = PluginCatalogStore.now();
++          entry.createdBy = entry.updatedBy = actor;
++          state.entries.add(entry);
++          audit(
++              state,
++              "entry",
++              entry.id,
++              "CREATED",
++              actor,
++              "Created catalog entry for " + normalized);
++          return entry;
++        });
++  }
++
++  public PluginCatalogStore.CatalogEntry editEntry(
++      String id, String policy, String pinnedVersion, String notes, boolean active) {
++    requireAdmin();
++    String actor = actor();
++    PluginCatalogStore.VersionPolicy parsed = parsePolicy(policy, pinnedVersion);
++    PluginCatalogStore.CatalogEntry existing =
++        store.snapshot().entries.stream()
++            .filter(e -> e.id.equals(id))
++            .findFirst()
++            .orElseThrow(() -> new IllegalArgumentException("Unknown catalog entry"));
++    String baseline =
++        parsed == PluginCatalogStore.VersionPolicy.PINNED
++            ? pinnedVersion.trim()
++            : parsed == PluginCatalogStore.VersionPolicy.LATEST
++                ? null
++                : existing.versionLineBaseline;
++    if (parsed == PluginCatalogStore.VersionPolicy.LATEST_PATCH && baseline == null) {
++      PluginWrapper installed = Jenkins.get().getPluginManager().getPlugin(existing.pluginId);
++      PluginSourceResolver.Candidate candidate =
++          installed == null ? sources.resolve(existing.pluginId, null) : null;
++      baseline =
++          installed != null
++              ? installed.getVersion()
++              : candidate == null ? null : candidate.plugin.version;
++    }
++    String versionBaseline = baseline;
++    return store.update(
++        state -> {
++          PluginCatalogStore.CatalogEntry entry = requireEntry(state, id);
++          if (active
++              && state.entries.stream()
++                  .anyMatch(
++                      other ->
++                          other != entry
++                              && other.state == PluginCatalogStore.EntryState.ACTIVE
++                              && other.pluginId.equals(entry.pluginId)))
++            throw new IllegalArgumentException(
++                "An active catalog entry already exists for this plugin");
++          entry.versionPolicy = parsed;
++          entry.pinnedVersion =
++              parsed == PluginCatalogStore.VersionPolicy.PINNED ? pinnedVersion.trim() : null;
++          entry.versionLineBaseline = versionBaseline;
++          entry.notes = clean(notes);
++          entry.state =
++              active ? PluginCatalogStore.EntryState.ACTIVE : PluginCatalogStore.EntryState.REMOVED;
++          entry.updatedAt = PluginCatalogStore.now();
++          entry.updatedBy = actor;
++          if (!active) cancelQueuedForEntry(state, entry.pluginId, actor);
++          audit(
++              state,
++              "entry",
++              id,
++              active ? "UPDATED" : "REMOVED",
++              actor,
++              "Updated catalog policy and eligibility");
++          return entry;
++        });
++  }
++
++  public PluginCatalogStore.QueueAction queue(String pluginId, String version, String kind) {
++    requireInstall();
++    requireCatalogEnabled();
++    String actor = actor();
++    String normalized = normalizePluginId(pluginId);
++    PluginCatalogStore.ActionKind actionKind =
++        PluginCatalogStore.ActionKind.valueOf(kind.toUpperCase(java.util.Locale.ROOT));
++    String selectedVersion = clean(version);
++    if (actionKind == PluginCatalogStore.ActionKind.ROLLBACK) {
++      if (selectedVersion == null) {
++        selectedVersion =
++            store.snapshot().actions.stream()
++                .filter(
++                    action ->
++                        action.pluginId.equals(normalized)
++                            && action.priorVersion != null
++                            && (action.state == PluginCatalogStore.ActionState.SUCCEEDED
++                                || action.state
++                                    == PluginCatalogStore.ActionState.WAITING_FOR_RESTART))
++                .max(Comparator.comparingLong(action -> action.requestedAt))
++                .map(action -> action.priorVersion)
++                .orElse(null);
++      }
++      if (selectedVersion == null)
++        throw new IllegalArgumentException(
++            "No prior version is saved; select an available rollback version");
++      if (sources.resolve(normalized, selectedVersion) == null)
++        throw new IllegalArgumentException(
++            "The selected rollback version is not available from a trusted update site");
++    }
++    String finalSelectedVersion = selectedVersion;
++    return store.update(
++        state -> {
++          PluginCatalogStore.CatalogEntry entry = activeEntry(state, normalized);
++          if (entry == null)
++            throw new IllegalArgumentException("Plugin is not an active catalog entry");
++          if (state.actions.stream()
++              .anyMatch(a -> a.pluginId.equals(normalized) && isActive(a.state)))
++            throw new IllegalStateException("An active action already exists for this plugin");
++          return enqueue(state, entry, finalSelectedVersion, actionKind, actor, null);
++        });
++  }
++
++  public PluginCatalogStore.QueueAction cancel(String id) {
++    requireInstall();
++    requireCatalogEnabled();
++    String actor = actor();
++    return store.update(
++        state -> {
++          PluginCatalogStore.QueueAction action = requireAction(state, id);
++          if (action.state != PluginCatalogStore.ActionState.QUEUED)
++            throw new IllegalStateException("Only queued actions can be canceled");
++          finish(action, PluginCatalogStore.ActionState.CANCELED, "Canceled by " + actor);
++          audit(state, "action", id, "CANCELED", actor, "Canceled before processing");
++          return action;
++        });
++  }
++
++  public PluginCatalogStore.QueueAction applyNow(String id) {
++    requireAdmin();
++    requireCatalogEnabled();
++    PluginCatalogStore.QueueAction action =
++        store.snapshot().actions.stream()
++            .filter(a -> a.id.equals(id))
++            .findFirst()
++            .orElseThrow(() -> new IllegalArgumentException("Unknown queue action"));
++    if (action.state != PluginCatalogStore.ActionState.QUEUED)
++      throw new IllegalStateException("Only queued actions can be applied now");
++    PluginCatalogScheduler.applyNow(actor());
++    return action;
++  }
++
++  public PluginCatalogStore.SiteSummary createSite(
++      String displayName,
++      String metadataUrl,
++      String certificate,
++      String token,
++      String tokenParameterName) {
++    requireInstall();
++    requireCatalogEnabled();
++    String actor = actor();
++    if (displayName == null || displayName.isBlank() || displayName.length() > 120)
++      throw new IllegalArgumentException("A site name is required");
++    String safeUrl = credentialFreeUrl(metadataUrl);
++    if (certificate == null || certificate.isBlank())
++      throw new IllegalArgumentException("A signing certificate is required");
++    validateCertificate(certificate);
++    if (token != null
++        && !token.isBlank()
++        && (tokenParameterName == null
++            || !tokenParameterName.matches("[A-Za-z][A-Za-z0-9_.-]{0,63}")))
++      throw new IllegalArgumentException(
++          "A valid token parameter name is required when a token is set");
++    if (token != null && !token.isBlank() && !safeUrl.startsWith("https://"))
++      throw new IllegalArgumentException("Private site credentials require an HTTPS metadata URL");
++    return store.update(
++        state -> {
++          if (state.privateSites.stream()
++              .anyMatch(s -> s.displayName.equalsIgnoreCase(displayName.trim())))
++            throw new IllegalArgumentException("Site names must be unique");
++          PluginCatalogStore.PrivateUpdateSite site = new PluginCatalogStore.PrivateUpdateSite();
++          site.id = PluginCatalogStore.newId();
++          site.displayName = displayName.trim();
++          site.metadataUrl = safeUrl;
++          site.signingCertificate = certificate.trim();
++          site.accessToken = token == null || token.isBlank() ? null : Secret.fromString(token);
++          site.tokenParameterName = site.accessToken == null ? null : tokenParameterName;
++          site.ownerId = actor;
++          site.createdBy = site.updatedBy = actor;
++          site.createdAt = site.updatedAt = PluginCatalogStore.now();
++          site.order = state.privateSites.size();
++          state.privateSites.add(site);
++          audit(
++              state,
++              "site",
++              site.id,
++              "CREATED",
++              actor,
++              "Registered private site " + site.displayName);
++          return project(site);
++        });
++  }
++
++  public PluginCatalogStore.SiteSummary editSite(
++      String id,
++      String displayName,
++      String metadataUrl,
++      String certificate,
++      String token,
++      boolean clearToken,
++      String tokenParameterName) {
++    requireCatalogEnabled();
++    String actor = actor();
++    return store.update(
++        state -> {
++          PluginCatalogStore.PrivateUpdateSite site = requireSite(state, id);
++          requireSiteOwner(site);
++          if (displayName != null && !displayName.isBlank()) {
++            String proposedName = displayName.trim();
++            if (state.privateSites.stream()
++                .anyMatch(
++                    other -> other != site && other.displayName.equalsIgnoreCase(proposedName)))
++              throw new IllegalArgumentException("Site names must be unique");
++            site.displayName = proposedName;
++          }
++          if (metadataUrl != null && !metadataUrl.isBlank())
++            site.metadataUrl = credentialFreeUrl(metadataUrl);
++          if (certificate != null && !certificate.isBlank()) {
++            validateCertificate(certificate);
++            site.signingCertificate = certificate.trim();
++          }
++          if (clearToken) {
++            site.accessToken = null;
++            site.tokenParameterName = null;
++          } else if (token != null && !token.isBlank()) {
++            if (tokenParameterName == null
++                || !tokenParameterName.matches("[A-Za-z][A-Za-z0-9_.-]{0,63}"))
++              throw new IllegalArgumentException("A valid token parameter name is required");
++            if (!site.metadataUrl.startsWith("https://"))
++              throw new IllegalArgumentException(
++                  "Private site credentials require an HTTPS metadata URL");
++            site.accessToken = Secret.fromString(token);
++            site.tokenParameterName = tokenParameterName;
++          }
++          if (site.accessToken != null && !site.metadataUrl.startsWith("https://"))
++            throw new IllegalArgumentException(
++                "Private site credentials require an HTTPS metadata URL");
++          site.updatedAt = PluginCatalogStore.now();
++          site.updatedBy = actor;
++          audit(state, "site", id, "UPDATED", actor, "Updated private site settings");
++          return project(site);
++        });
++  }
++
++  public void deleteSite(String id) {
++    requireCatalogEnabled();
++    String actor = actor();
++    store.update(
++        state -> {
++          PluginCatalogStore.PrivateUpdateSite site = requireSite(state, id);
++          requireSiteOwner(site);
++          state.privateSites.remove(site);
++          for (int i = 0; i < state.privateSites.size(); i++) state.privateSites.get(i).order = i;
++          audit(state, "site", id, "DELETED", actor, "Removed private site from future resolution");
++          return null;
++        });
++  }
++
++  public PluginCatalogStore.SiteSummary moveSite(String id, int requestedPosition) {
++    requireCatalogEnabled();
++    String actor = actor();
++    return store.update(
++        state -> {
++          PluginCatalogStore.PrivateUpdateSite site = requireSite(state, id);
++          requireSiteOwner(site);
++          List<PluginCatalogStore.PrivateUpdateSite> ordered =
++              state.privateSites.stream()
++                  .sorted(Comparator.comparingInt(s -> s.order))
++                  .collect(java.util.stream.Collectors.toCollection(ArrayList::new));
++          int position = Math.max(0, Math.min(requestedPosition, ordered.size() - 1));
++          ordered.remove(site);
++          ordered.add(position, site);
++          for (int i = 0; i < ordered.size(); i++) ordered.get(i).order = i;
++          site.updatedAt = PluginCatalogStore.now();
++          site.updatedBy = actor;
++          audit(
++              state, "site", id, "REORDERED", actor, "Moved private site to position " + position);
++          return project(site);
++        });
++  }
++
++  public PluginCatalogStore.SiteSummary testSite(String id) {
++    requireCatalogEnabled();
++    PluginCatalogStore.PrivateUpdateSite site =
++        store.snapshot().privateSites.stream()
++            .filter(s -> s.id.equals(id))
++            .findFirst()
++            .orElseThrow(() -> new IllegalArgumentException("Unknown private site"));
++    requireSiteOwner(site);
++    PluginCatalogStore.SiteSummary summary = sources.testSite(site);
++    store.update(
++        state -> {
++          PluginCatalogStore.PrivateUpdateSite current = requireSite(state, id);
++          current.state = PluginCatalogStore.SiteState.valueOf(summary.state);
++          current.signatureValid = summary.signatureValid;
++          current.pluginCount = summary.pluginCount;
++          current.lastTestedAt = summary.lastTestedAt;
++          current.connectionMessage = summary.connectionMessage;
++          audit(state, "site", id, "TESTED", actor(), "Connection test state=" + summary.state);
++          return null;
++        });
++    return summary;
++  }
++
++  public List<PluginCatalogStore.SiteSummary> sites() {
++    requireRead();
++    return store.snapshot().privateSites.stream()
++        .sorted(Comparator.comparingInt(s -> s.order))
++        .map(PluginCatalogService::project)
++        .toList();
++  }
++
++  public Map<String, Object> catalogProjection() {
++    requireRead();
++    PluginCatalogStore.State state = store.snapshot();
++    Map<String, Object> result = new LinkedHashMap<>();
++    result.put("enabled", PluginCatalogConfiguration.get().isEnabled());
++    result.put("maintenanceCron", PluginCatalogConfiguration.get().getMaintenanceCron());
++    result.put(
++        "entries",
++        state.entries.stream()
++            .filter(e -> e.state == PluginCatalogStore.EntryState.ACTIVE)
++            .toList());
++    result.put(
++        "requests",
++        state.requests.stream()
++            .filter(r -> canViewRequest(r))
++            .map(
++                r -> {
++                  Map<String, Object> request = requestMap(r);
++                  request.put(
++                      "editable",
++                      r.state == PluginCatalogStore.RequestState.PENDING
++                          || canReconcileApprovedRequest(state, r));
++                  return request;
++                })
++            .toList());
++    result.put("queue", state.actions);
++    result.put(
++        "sites",
++        state.privateSites.stream()
++            .sorted(Comparator.comparingInt(s -> s.order))
++            .map(PluginCatalogService::project)
++            .toList());
++    result.put("warnings", warningsProjection());
++    return result;
++  }
++
++  public Map<String, Object> requestProjection(String id) {
++    requireRead();
++    PluginCatalogStore.CatalogRequest request =
++        store.snapshot().requests.stream()
++            .filter(r -> r.id.equals(id))
++            .findFirst()
++            .orElseThrow(() -> new IllegalArgumentException("Unknown request"));
++    if (!canViewRequest(request))
++      throw new hudson.security.AccessDeniedException2(Jenkins.getAuthentication(), Jenkins.READ);
++    Map<String, Object> projection = requestMap(request);
++    projection.put(
++        "editable",
++        request.state == PluginCatalogStore.RequestState.PENDING
++            || canReconcileApprovedRequest(store.snapshot(), request));
++    return projection;
++  }
++
++  public List<PluginCatalogStore.QueueAction> queueProjection() {
++    requireRead();
++    return store.snapshot().actions;
++  }
++
++  public List<PluginCatalogStore.AuditRecord> historyProjection() {
++    Jenkins.get().checkAnyPermission(Jenkins.READ, Jenkins.SYSTEM_READ);
++    return store.snapshot().audit;
++  }
++
++  public List<Map<String, Object>> warningsProjection() {
++    requireRead();
++    jenkins.security.UpdateSiteWarningsConfiguration configuration =
++        hudson.ExtensionList.lookupSingleton(
++            jenkins.security.UpdateSiteWarningsConfiguration.class);
++    List<Map<String, Object>> result = new ArrayList<>();
++    for (hudson.model.UpdateSite.Warning warning : configuration.getAllWarnings()) {
++      if (configuration.isIgnored(warning)) continue;
++      Map<String, Object> item = new LinkedHashMap<>();
++      item.put("warningId", warning.id);
++      item.put("pluginId", warning.component);
++      item.put("title", warning.message);
++      item.put("url", warning.url);
++      item.put("observedAt", PluginCatalogStore.now());
++      item.put(
++          "affectedVersions",
++          warning.versionRanges.stream()
++              .map(
++                  range -> {
++                    Map<String, String> version = new LinkedHashMap<>();
++                    version.put("name", range.name);
++                    version.put("firstVersion", range.firstVersion);
++                    version.put("lastVersion", range.lastVersion);
++                    return version;
++                  })
++              .toList());
++      result.add(item);
++    }
++    return result;
++  }
++
++  private boolean canViewRequest(PluginCatalogStore.CatalogRequest request) {
++    return Jenkins.get().hasAnyPermission(Jenkins.SYSTEM_READ, Jenkins.ADMINISTER)
++        || request.requesterId.equals(actor())
++        || canInstall();
++  }
++
++  private boolean canReconcileApprovedRequest(
++      PluginCatalogStore.State state, PluginCatalogStore.CatalogRequest request) {
++    if (request.state != PluginCatalogStore.RequestState.APPROVED) return false;
++    return state.actions.stream()
++        .anyMatch(
++            a ->
++                Objects.equals(a.relatedRequestId, request.id)
++                    && a.state == PluginCatalogStore.ActionState.QUEUED);
++  }
++
++  private void reconcileApprovedRequest(
++      PluginCatalogStore.State state,
++      PluginCatalogStore.CatalogRequest request,
++      String actor,
++      PluginSourceResolver.Candidate candidate) {
++    PluginCatalogStore.CatalogEntry requestEntry =
++        state.entries.stream()
++            .filter(e -> Objects.equals(e.originatingRequestId, request.id))
++            .findFirst()
++            .orElse(null);
++    PluginCatalogStore.CatalogEntry targetEntry = activeEntry(state, request.pluginId);
++    if (requestEntry != null && targetEntry != null && targetEntry != requestEntry) {
++      requestEntry.state = PluginCatalogStore.EntryState.REMOVED;
++      requestEntry.updatedAt = PluginCatalogStore.now();
++      requestEntry.updatedBy = actor;
++    } else if (requestEntry != null) {
++      targetEntry = requestEntry;
++      targetEntry.pluginId = request.pluginId;
++      targetEntry.versionPolicy =
++          request.requestedVersion == null
++              ? PluginCatalogStore.VersionPolicy.LATEST_PATCH
++              : PluginCatalogStore.VersionPolicy.PINNED;
++      targetEntry.pinnedVersion = request.requestedVersion;
++      PluginWrapper installed = Jenkins.get().getPluginManager().getPlugin(request.pluginId);
++      targetEntry.versionLineBaseline =
++          request.requestedVersion != null
++              ? request.requestedVersion
++              : installed != null ? installed.getVersion() : candidate.plugin.version;
++      targetEntry.updatedAt = PluginCatalogStore.now();
++      targetEntry.updatedBy = actor;
++    }
++    for (PluginCatalogStore.QueueAction action : state.actions)
++      if (Objects.equals(action.relatedRequestId, request.id)
++          && action.state == PluginCatalogStore.ActionState.QUEUED) {
++        action.pluginId = request.pluginId;
++        action.requestedVersion = request.requestedVersion;
++        action.sourceUrl = request.sourceUrl;
++        if (targetEntry != null) {
++          action.versionPolicySnapshot = targetEntry.versionPolicy;
++          action.pinnedVersionSnapshot = targetEntry.pinnedVersion;
++        }
++        action.sourceSiteId = request.sourceSiteId;
++      }
++  }
++
++  private void ensureEntryAndAction(
++      PluginCatalogStore.State state,
++      PluginCatalogStore.CatalogRequest request,
++      String actor,
++      PluginSourceResolver.Candidate approvedCandidate) {
++    PluginCatalogStore.CatalogEntry entry = activeEntry(state, request.pluginId);
++    if (entry == null) {
++      entry = new PluginCatalogStore.CatalogEntry();
++      entry.id = PluginCatalogStore.newId();
++      entry.pluginId = request.pluginId;
++      entry.versionPolicy =
++          request.requestedVersion == null
++              ? PluginCatalogStore.VersionPolicy.LATEST_PATCH
++              : PluginCatalogStore.VersionPolicy.PINNED;
++      entry.pinnedVersion = request.requestedVersion;
++      PluginWrapper installed = Jenkins.get().getPluginManager().getPlugin(request.pluginId);
++      entry.versionLineBaseline =
++          request.requestedVersion != null
++              ? request.requestedVersion
++              : installed != null ? installed.getVersion() : approvedCandidate.plugin.version;
++      entry.state = PluginCatalogStore.EntryState.ACTIVE;
++      entry.createdAt = entry.updatedAt = PluginCatalogStore.now();
++      entry.createdBy = entry.updatedBy = actor;
++      entry.originatingRequestId = request.id;
++      state.entries.add(entry);
++    }
++    PluginCatalogStore.QueueAction action =
++        enqueue(
++            state,
++            entry,
++            request.requestedVersion,
++            PluginCatalogStore.ActionKind.INSTALL,
++            actor,
++            request.id);
++    action.sourceUrl = request.sourceUrl;
++    action.sourceSiteId = request.sourceSiteId;
++    request.history.add(
++        event(actor, "ACTION_QUEUED", null, "Catalog entry and queue action created or reused"));
++  }
++
++  private PluginCatalogStore.QueueAction enqueue(
++      PluginCatalogStore.State state,
++      PluginCatalogStore.CatalogEntry entry,
++      String version,
++      PluginCatalogStore.ActionKind kind,
++      String actor,
++      String requestId) {
++    PluginCatalogStore.QueueAction action = new PluginCatalogStore.QueueAction();
++    action.id = PluginCatalogStore.newId();
++    action.pluginId = entry.pluginId;
++    action.kind = kind;
++    action.requestedVersion = clean(version);
++    action.versionPolicySnapshot = entry.versionPolicy;
++    action.pinnedVersionSnapshot = entry.pinnedVersion;
++    action.requestedBy = actor;
++    action.requestedAt = PluginCatalogStore.now();
++    action.relatedRequestId = requestId;
++    action.state = PluginCatalogStore.ActionState.QUEUED;
++    state.actions.add(action);
++    audit(state, "action", action.id, "QUEUED", actor, kind + " queued for " + entry.pluginId);
++    return action;
++  }
++
++  private static void cancelQueuedForEntry(
++      PluginCatalogStore.State state, String pluginId, String actor) {
++    for (PluginCatalogStore.QueueAction action : state.actions)
++      if (action.pluginId.equals(pluginId) && action.state == PluginCatalogStore.ActionState.QUEUED)
++        finish(action, PluginCatalogStore.ActionState.CANCELED, "Catalog entry removed");
++  }
++
++  static void finish(
++      PluginCatalogStore.QueueAction action,
++      PluginCatalogStore.ActionState target,
++      String message) {
++    action.state = target;
++    action.resultMessage = message;
++    action.completedAt = PluginCatalogStore.now();
++  }
++
++  private static boolean isActive(PluginCatalogStore.ActionState state) {
++    return state == PluginCatalogStore.ActionState.QUEUED
++        || state == PluginCatalogStore.ActionState.RESOLVING
++        || state == PluginCatalogStore.ActionState.DOWNLOADING
++        || state == PluginCatalogStore.ActionState.INSTALLING
++        || state == PluginCatalogStore.ActionState.WAITING_FOR_RESTART;
++  }
++
++  private static PluginCatalogStore.CatalogRequest requireRequest(
++      PluginCatalogStore.State s, String id) {
++    return s.requests.stream()
++        .filter(r -> r.id.equals(id))
++        .findFirst()
++        .orElseThrow(() -> new IllegalArgumentException("Unknown request"));
++  }
++
++  private static PluginCatalogStore.CatalogEntry requireEntry(
++      PluginCatalogStore.State s, String id) {
++    return s.entries.stream()
++        .filter(e -> e.id.equals(id))
++        .findFirst()
++        .orElseThrow(() -> new IllegalArgumentException("Unknown catalog entry"));
++  }
++
++  private static PluginCatalogStore.QueueAction requireAction(
++      PluginCatalogStore.State s, String id) {
++    return s.actions.stream()
++        .filter(a -> a.id.equals(id))
++        .findFirst()
++        .orElseThrow(() -> new IllegalArgumentException("Unknown queue action"));
++  }
++
++  private static PluginCatalogStore.PrivateUpdateSite requireSite(
++      PluginCatalogStore.State s, String id) {
++    return s.privateSites.stream()
++        .filter(site -> site.id.equals(id))
++        .findFirst()
++        .orElseThrow(() -> new IllegalArgumentException("Unknown private site"));
++  }
++
++  private static PluginCatalogStore.CatalogEntry activeEntry(
++      PluginCatalogStore.State s, String id) {
++    return s.entries.stream()
++        .filter(e -> e.pluginId.equals(id) && e.state == PluginCatalogStore.EntryState.ACTIVE)
++        .findFirst()
++        .orElse(null);
++  }
++
++  private static void requireSiteOwner(PluginCatalogStore.PrivateUpdateSite site) {
++    if (!isAdministrator() && (!canInstall() || !site.ownerId.equals(actor())))
++      throw new hudson.security.AccessDeniedException2(
++          Jenkins.getAuthentication(), PluginCatalogPermission.INSTALL);
++  }
++
++  private static PluginCatalogStore.SiteSummary project(PluginCatalogStore.PrivateUpdateSite site) {
++    PluginCatalogStore.SiteSummary result = new PluginCatalogStore.SiteSummary();
++    result.id = site.id;
++    result.displayName = site.displayName;
++    result.metadataUrl = credentialFreeUrl(site.metadataUrl);
++    result.ownerId = site.ownerId;
++    result.order = site.order;
++    result.pluginCount = site.pluginCount;
++    result.state = site.state.name();
++    result.signatureValid = site.signatureValid;
++    result.lastTestedAt = site.lastTestedAt;
++    result.connectionMessage = site.connectionMessage;
++    return result;
++  }
++
++  private static PluginCatalogStore.VersionPolicy parsePolicy(String policy, String pinnedVersion) {
++    PluginCatalogStore.VersionPolicy result;
++    try {
++      result = PluginCatalogStore.VersionPolicy.valueOf(policy.toUpperCase(java.util.Locale.ROOT));
++    } catch (Exception e) {
++      throw new IllegalArgumentException("Version policy must be PINNED, LATEST_PATCH, or LATEST");
++    }
++    if (result == PluginCatalogStore.VersionPolicy.PINNED
++        && (pinnedVersion == null || pinnedVersion.isBlank()))
++      throw new IllegalArgumentException("Pinned policy requires a version");
++    if (pinnedVersion != null && !pinnedVersion.isBlank()) {
++      try {
++        new hudson.util.VersionNumber(pinnedVersion);
++      } catch (IllegalArgumentException e) {
++        throw new IllegalArgumentException("Invalid plugin version", e);
++      }
++    }
++    return result;
++  }
++
++  private static String normalizePluginId(String id) {
++    if (id == null || id.isBlank()) return null;
++    String value = id.trim();
++    if (!value.matches("[A-Za-z0-9_.-]{1,128}"))
++      throw new IllegalArgumentException("Invalid plugin ID");
++    return value;
++  }
++
++  private static String credentialFreeUrl(String value) {
++    try {
++      URI uri = URI.create(value);
++      if (uri.getScheme() == null
++          || !(uri.getScheme().equalsIgnoreCase("http")
++              || uri.getScheme().equalsIgnoreCase("https"))
++          || uri.getHost() == null
++          || uri.getUserInfo() != null)
++        throw new IllegalArgumentException("Only credential-free HTTP(S) URLs are accepted");
++      return new URI(uri.getScheme(), null, uri.getHost(), uri.getPort(), uri.getPath(), null, null)
++          .toString();
++    } catch (java.net.URISyntaxException | IllegalArgumentException e) {
++      throw new IllegalArgumentException("Invalid credential-free source URL", e);
++    }
++  }
++
++  private static void validateCertificate(String certificate) {
++    try {
++      java.security.cert.Certificate cert =
++          java.security.cert.CertificateFactory.getInstance("X.509")
++              .generateCertificate(
++                  new java.io.ByteArrayInputStream(
++                      certificate.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
++      if (!(cert instanceof java.security.cert.X509Certificate))
++        throw new IllegalArgumentException("An X.509 signing certificate is required");
++    } catch (java.security.cert.CertificateException e) {
++      throw new IllegalArgumentException("Invalid X.509 signing certificate", e);
++    }
++  }
++
++  private static PluginCatalogStore.RequestEvent event(
++      String actor, String type, String before, String after) {
++    PluginCatalogStore.RequestEvent e = new PluginCatalogStore.RequestEvent();
++    e.eventId = PluginCatalogStore.newId();
++    e.actorId = actor;
++    e.type = type;
++    e.before = before;
++    e.after = after;
++    e.occurredAt = PluginCatalogStore.now();
++    return e;
++  }
++
++  static void audit(
++      PluginCatalogStore.State state,
++      String entityType,
++      String entityId,
++      String type,
++      String actor,
++      String summary) {
++    PluginCatalogStore.AuditRecord record = new PluginCatalogStore.AuditRecord();
++    record.id = PluginCatalogStore.newId();
++    record.entityType = entityType;
++    record.entityId = entityId;
++    record.eventType = type;
++    record.actorId = actor;
++    record.occurredAt = PluginCatalogStore.now();
++    record.changeSummary = summary;
++    state.audit.add(record);
++  }
++
++  private static String summary(PluginCatalogStore.CatalogRequest request) {
++    return "plugin="
++        + safe(request.pluginId)
++        + "; version="
++        + safe(request.requestedVersion)
++        + "; source="
++        + safe(request.sourceUrl);
++  }
++
++  private static Map<String, Object> requestMap(PluginCatalogStore.CatalogRequest r) {
++    Map<String, Object> result = new LinkedHashMap<>();
++    result.put("id", r.id);
++    result.put("requesterId", r.requesterId);
++    result.put("pluginId", r.pluginId);
++    result.put("requestedVersion", r.requestedVersion);
++    result.put("sourceKind", r.sourceKind);
++    result.put("sourceUrl", r.sourceUrl);
++    result.put("justification", r.justification);
++    result.put("preview", r.preview);
++    result.put("state", r.state);
++    result.put("createdAt", r.createdAt);
++    result.put("updatedAt", r.updatedAt);
++    result.put("approvals", r.approvals);
++    result.put("rejection", r.rejection);
++    result.put("history", r.history);
++    return result;
++  }
++
++  private static String clean(String value) {
++    return value == null || value.isBlank() ? null : value.trim();
++  }
++
++  private static String safe(String value) {
++    return value == null ? "" : value.replaceAll("[\\r\\n]", " ");
++  }
++}
+diff --git a/core/src/main/java/jenkins/plugincatalog/PluginCatalogStore.java b/core/src/main/java/jenkins/plugincatalog/PluginCatalogStore.java
+new file mode 100644
+index 0000000000..3ca4eb9fc7
+--- /dev/null
++++ b/core/src/main/java/jenkins/plugincatalog/PluginCatalogStore.java
+@@ -0,0 +1,311 @@
++/*
++ * The MIT License
++ *
++ * Copyright (c) 2026 Jenkins contributors.
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++ * THE SOFTWARE.
++ */
++
++package jenkins.plugincatalog;
++
++import hudson.Extension;
++import hudson.XmlFile;
++import hudson.util.Secret;
++import java.io.File;
++import java.io.IOException;
++import java.nio.file.Files;
++import java.nio.file.StandardCopyOption;
++import java.time.Instant;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.UUID;
++import java.util.function.Function;
++import java.util.logging.Level;
++import java.util.logging.Logger;
++import jenkins.model.Jenkins;
++
++/** Durable, serialized catalog state. Each update is persisted as one XML snapshot. */
++@Extension
++public class PluginCatalogStore {
++  private static final Logger LOGGER = Logger.getLogger(PluginCatalogStore.class.getName());
++  private static final int SCHEMA_VERSION = 1;
++
++  private State state = new State();
++
++  public PluginCatalogStore() {
++    load();
++  }
++
++  public synchronized State snapshot() {
++    return copy(state);
++  }
++
++  /** Runs an update against a private copy and publishes it only after the XML write succeeds. */
++  public synchronized <T> T update(Function<State, T> operation) {
++    State working = copy(state);
++    T result = operation.apply(working);
++    working.schemaVersion = SCHEMA_VERSION;
++    try {
++      xmlFile().write(working);
++      state = working;
++      return result;
++    } catch (IOException e) {
++      throw new IllegalStateException("Could not persist plugin catalog state", e);
++    }
++  }
++
++  private State copy(State value) {
++    try {
++      return (State) Jenkins.XSTREAM.fromXML(Jenkins.XSTREAM.toXML(value));
++    } catch (RuntimeException e) {
++      throw new IllegalStateException("Could not copy plugin catalog state", e);
++    }
++  }
++
++  private void load() {
++    XmlFile file = xmlFile();
++    if (!file.exists()) {
++      state = new State();
++      return;
++    }
++    try {
++      Object loaded = file.read();
++      if (!(loaded instanceof State)) {
++        throw new IOException("Unexpected plugin catalog XML root");
++      }
++      state = (State) loaded;
++      migrate(state);
++      if (state.schemaVersion != SCHEMA_VERSION) {
++        file.write(state);
++      }
++    } catch (Exception e) {
++      LOGGER.log(
++          Level.SEVERE,
++          "Unable to load plugin catalog state; preserving the damaged file and starting empty",
++          e);
++      File damaged = new File(file.getFile().getPath() + ".corrupt." + System.currentTimeMillis());
++      try {
++        Files.move(file.getFile().toPath(), damaged.toPath(), StandardCopyOption.REPLACE_EXISTING);
++      } catch (IOException moveFailure) {
++        e.addSuppressed(moveFailure);
++      }
++      state = new State();
++    }
++  }
++
++  private void migrate(State loaded) {
++    if (loaded.entries == null) loaded.entries = new ArrayList<>();
++    if (loaded.requests == null) loaded.requests = new ArrayList<>();
++    if (loaded.actions == null) loaded.actions = new ArrayList<>();
++    if (loaded.privateSites == null) loaded.privateSites = new ArrayList<>();
++    if (loaded.runs == null) loaded.runs = new ArrayList<>();
++    if (loaded.audit == null) loaded.audit = new ArrayList<>();
++    loaded.schemaVersion = SCHEMA_VERSION;
++  }
++
++  private XmlFile xmlFile() {
++    return new XmlFile(Jenkins.XSTREAM, new File(Jenkins.get().getRootDir(), "plugin-catalog.xml"));
++  }
++
++  public static String newId() {
++    return UUID.randomUUID().toString();
++  }
++
++  public static long now() {
++    return Instant.now().toEpochMilli();
++  }
++
++  public static class State {
++    public int schemaVersion = SCHEMA_VERSION;
++    public boolean seededInstalledPlugins;
++    public List<CatalogEntry> entries = new ArrayList<>();
++    public List<CatalogRequest> requests = new ArrayList<>();
++    public List<QueueAction> actions = new ArrayList<>();
++    public List<PrivateUpdateSite> privateSites = new ArrayList<>();
++    public List<MaintenanceRun> runs = new ArrayList<>();
++    public List<AuditRecord> audit = new ArrayList<>();
++  }
++
++  public enum VersionPolicy {
++    PINNED,
++    LATEST_PATCH,
++    LATEST
++  }
++
++  public enum EntryState {
++    ACTIVE,
++    REMOVED
++  }
++
++  public enum RequestState {
++    PENDING,
++    APPROVED,
++    REJECTED,
++    CANCELED
++  }
++
++  public enum SourceKind {
++    SITE_PLUGIN,
++    UPDATE_SITE_URL,
++    PLUGIN_ARCHIVE_URL
++  }
++
++  public enum ActionKind {
++    INSTALL,
++    UPGRADE,
++    ROLLBACK
++  }
++
++  public enum ActionState {
++    QUEUED,
++    RESOLVING,
++    DOWNLOADING,
++    INSTALLING,
++    WAITING_FOR_RESTART,
++    SUCCEEDED,
++    SKIPPED,
++    FAILED,
++    CANCELED
++  }
++
++  public enum SiteState {
++    UNTESTED,
++    AVAILABLE,
++    INVALID_SIGNATURE,
++    UNAVAILABLE,
++    EMPTY
++  }
++
++  public static class CatalogEntry {
++    public String id,
++        pluginId,
++        pinnedVersion,
++        versionLineBaseline,
++        notes,
++        createdBy,
++        updatedBy,
++        originatingRequestId;
++    public VersionPolicy versionPolicy = VersionPolicy.LATEST_PATCH;
++    public EntryState state = EntryState.ACTIVE;
++    public long createdAt, updatedAt;
++  }
++
++  public static class CatalogRequest {
++    public String id,
++        requesterId,
++        pluginId,
++        requestedVersion,
++        sourceSiteId,
++        sourceUrl,
++        justification;
++    public SourceKind sourceKind = SourceKind.SITE_PLUGIN;
++    public Preview preview;
++    public RequestState state = RequestState.PENDING;
++    public String createdBy, updatedBy;
++    public long createdAt, updatedAt;
++    public List<Approval> approvals = new ArrayList<>();
++    public Rejection rejection;
++    public List<RequestEvent> history = new ArrayList<>();
++  }
++
++  public static class Preview {
++    public boolean recognized, archive;
++    public int httpStatus;
++    public String contentType, pluginId, version, requiredCore, error, excerpt;
++    public long size;
++    public List<String> dependencies = new ArrayList<>();
++
++    public long getPreviewSize() {
++      return size;
++    }
++  }
++
++  public static class Approval {
++    public String reviewerId, comment;
++    public long createdAt;
++  }
++
++  public static class Rejection {
++    public String reviewer, comment;
++    public long time;
++  }
++
++  public static class RequestEvent {
++    public String eventId, actorId, type, before, after;
++    public long occurredAt;
++  }
++
++  public static class QueueAction {
++    public String id,
++        pluginId,
++        requestedVersion,
++        resolvedVersion,
++        sourceSiteId,
++        sourceUrl,
++        checksum;
++    public String requestedBy,
++        relatedRequestId,
++        resultMessage,
++        warningId,
++        maintenanceRunId,
++        priorVersion;
++    public ActionKind kind = ActionKind.INSTALL;
++    public VersionPolicy versionPolicySnapshot = VersionPolicy.LATEST_PATCH;
++    public String pinnedVersionSnapshot;
++    public ActionState state = ActionState.QUEUED;
++    public long requestedAt, startedAt, completedAt;
++  }
++
++  public static class PrivateUpdateSite {
++    public String id,
++        displayName,
++        metadataUrl,
++        signingCertificate,
++        tokenParameterName,
++        ownerId,
++        createdBy,
++        updatedBy;
++    public Secret accessToken;
++    public int order, pluginCount;
++    public SiteState state = SiteState.UNTESTED;
++    public boolean signatureValid;
++    public long createdAt, updatedAt, lastTestedAt;
++    public String connectionMessage;
++  }
++
++  public static class MaintenanceRun {
++    public String id, trigger, actorId, siteRefreshStatus, summary;
++    public List<String> actionIds = new ArrayList<>();
++    public boolean restartRequested;
++    public long startedAt, completedAt;
++  }
++
++  public static class AuditRecord {
++    public String id, entityType, entityId, eventType, actorId, changeSummary;
++    public long occurredAt;
++  }
++
++  /** Secret-free site projection for UI and API callers. */
++  public static class SiteSummary {
++    public String id, displayName, metadataUrl, ownerId, state, connectionMessage;
++    public int order, pluginCount;
++    public boolean signatureValid;
++    public long lastTestedAt;
++  }
++}
+diff --git a/core/src/main/java/jenkins/plugincatalog/PluginSourceResolver.java b/core/src/main/java/jenkins/plugincatalog/PluginSourceResolver.java
+new file mode 100644
+index 0000000000..e376416d29
+--- /dev/null
++++ b/core/src/main/java/jenkins/plugincatalog/PluginSourceResolver.java
+@@ -0,0 +1,666 @@
++/*
++ * The MIT License
++ *
++ * Copyright (c) 2026 Jenkins contributors.
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++ * THE SOFTWARE.
++ */
++
++package jenkins.plugincatalog;
++
++import hudson.ProxyConfiguration;
++import hudson.model.UpdateSite;
++import hudson.util.FormValidation;
++import hudson.util.Secret;
++import hudson.util.VersionNumber;
++import java.io.ByteArrayInputStream;
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.net.HttpURLConnection;
++import java.net.InetAddress;
++import java.net.URI;
++import java.net.URL;
++import java.nio.charset.StandardCharsets;
++import java.security.cert.CertificateFactory;
++import java.security.cert.X509Certificate;
++import java.time.Instant;
++import java.util.Comparator;
++import java.util.HashMap;
++import java.util.Map;
++import java.util.Set;
++import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.ExecutionException;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.TimeoutException;
++import java.util.jar.Attributes;
++import java.util.jar.Manifest;
++import java.util.logging.Level;
++import java.util.logging.Logger;
++import java.util.zip.ZipEntry;
++import java.util.zip.ZipInputStream;
++import jenkins.model.Jenkins;
++import jenkins.security.UpdateSiteWarningsConfiguration;
++import jenkins.util.JSONSignatureValidator;
++import net.sf.json.JSONObject;
++
++/** Resolves trusted Jenkins update metadata and performs bounded, credential-free previews. */
++public class PluginSourceResolver {
++  private static final Logger LOGGER = Logger.getLogger(PluginSourceResolver.class.getName());
++  public static final int MAX_BYTES = 5 * 1024 * 1024;
++  public static final int MAX_EXCERPT = 2048;
++  public static final int MAX_REDIRECTS = 5;
++  public static final int TIMEOUT_MILLIS = (int) TimeUnit.SECONDS.toMillis(20);
++
++  private final Map<String, PrivateSite> privateMetadata = new HashMap<>();
++
++  public static class Candidate {
++    public final UpdateSite site;
++    public final UpdateSite.Plugin plugin;
++    public final PluginCatalogStore.PrivateUpdateSite privateSite;
++
++    Candidate(
++        UpdateSite site,
++        UpdateSite.Plugin plugin,
++        PluginCatalogStore.PrivateUpdateSite privateSite) {
++      this.site = site;
++      this.plugin = plugin;
++      this.privateSite = privateSite;
++    }
++  }
++
++  public PluginCatalogStore.Preview preview(String submittedUrl, String pluginId) {
++    PluginCatalogStore.Preview result = new PluginCatalogStore.Preview();
++    try {
++      PluginCatalogStore.PrivateUpdateSite registered = registeredPrivateSite(submittedUrl);
++      boolean privateArchive = false;
++      if (registered == null) {
++        registered = registeredPrivateArchiveSite(submittedUrl);
++        privateArchive = registered != null;
++      }
++      String fetchUrl =
++          registered == null || privateArchive ? submittedUrl : registered.metadataUrl;
++      FetchResult fetched =
++          registered == null
++              ? fetch(fetchUrl, null, null, false)
++              : fetch(fetchUrl, registered.accessToken, registered.tokenParameterName, true);
++      result.httpStatus = fetched.status;
++      result.contentType = fetched.contentType;
++      JSONObject root = parseMetadata(fetched.body);
++      if (root != null && !isTrustedMetadata(root, submittedUrl)) {
++        result.excerpt = excerpt(fetched.body);
++        result.error = "Update metadata signature could not be verified against a registered site.";
++        return result;
++      }
++      if (root == null && previewPluginArchive(fetched.body, result)) return result;
++      JSONObject plugin = findPlugin(root, pluginId);
++      if (plugin != null) {
++        result.recognized = true;
++        result.pluginId = plugin.optString("name", pluginId);
++        result.version = plugin.optString("version", null);
++        result.requiredCore = plugin.optString("requiredCore", null);
++        result.size = plugin.optLong("size", fetched.body.length);
++        JSONObject deps = plugin.optJSONObject("dependencies");
++        if (deps != null) result.dependencies.addAll(deps.keySet());
++      } else {
++        result.excerpt = excerpt(fetched.body);
++        result.error = "The response was not recognized as Jenkins update metadata.";
++      }
++    } catch (Exception e) {
++      result.error = boundedMessage(e);
++      LOGGER.log(Level.FINE, "Plugin source preview failed", e);
++    }
++    return result;
++  }
++
++  /** Reads only the first, size-bounded JAR manifest entry; no archive payload is extracted. */
++  static boolean previewPluginArchive(byte[] archive, PluginCatalogStore.Preview result)
++      throws IOException {
++    try (ZipInputStream input = new ZipInputStream(new ByteArrayInputStream(archive))) {
++      ZipEntry entry = input.getNextEntry();
++      if (entry != null && entry.isDirectory() && "META-INF/".equalsIgnoreCase(entry.getName())) {
++        entry = input.getNextEntry();
++      }
++      if (entry == null || !"META-INF/MANIFEST.MF".equalsIgnoreCase(entry.getName())) return false;
++      byte[] manifestBytes;
++      try (ByteArrayOutputStream output = new ByteArrayOutputStream()) {
++        byte[] buffer = new byte[4096];
++        int total = 0;
++        int count;
++        while ((count = input.read(buffer)) != -1) {
++          total += count;
++          if (total > 64 * 1024)
++            throw new IOException("Plugin archive manifest exceeds the 64 KB preview limit");
++          output.write(buffer, 0, count);
++        }
++        manifestBytes = output.toByteArray();
++      }
++      Attributes attributes =
++          new Manifest(new ByteArrayInputStream(manifestBytes)).getMainAttributes();
++      String pluginId = firstAttribute(attributes, "Short-Name", "Extension-Name");
++      String version = firstAttribute(attributes, "Plugin-Version", "Implementation-Version");
++      if (pluginId == null || !pluginId.matches("[A-Za-z0-9_.-]{1,128}") || version == null)
++        return false;
++      result.recognized = true;
++      result.archive = true;
++      result.pluginId = pluginId;
++      result.version = version;
++      result.requiredCore = firstAttribute(attributes, "Jenkins-Version");
++      result.size = archive.length;
++      String dependencies = firstAttribute(attributes, "Plugin-Dependencies");
++      if (dependencies != null) {
++        for (String dependency : dependencies.split(",")) {
++          String name = dependency.trim().split(":", 2)[0];
++          if (!name.isBlank()) result.dependencies.add(name);
++        }
++      }
++      return true;
++    } catch (java.util.zip.ZipException e) {
++      return false;
++    }
++  }
++
++  private static String firstAttribute(Attributes attributes, String... names) {
++    for (String name : names) {
++      String value = attributes.getValue(name);
++      if (value != null && !value.isBlank()) return value.trim();
++    }
++    return null;
++  }
++
++  /** Clears the metadata cache at the start of each maintenance run. */
++  public synchronized String refreshSites() {
++    privateMetadata.clear();
++    PluginCatalogStore store = hudson.ExtensionList.lookupSingleton(PluginCatalogStore.class);
++    int available = 0, invalid = 0;
++    for (PluginCatalogStore.PrivateUpdateSite record : store.snapshot().privateSites) {
++      try {
++        PrivateSite site = loadPrivateSite(record);
++        available++;
++        int pluginCount = site.getData() == null ? 0 : site.getData().plugins.size();
++        store.update(
++            state -> {
++              PluginCatalogStore.PrivateUpdateSite current =
++                  state.privateSites.stream()
++                      .filter(s -> s.id.equals(record.id))
++                      .findFirst()
++                      .orElse(null);
++              if (current != null && current.updatedAt == record.updatedAt) {
++                current.state =
++                    pluginCount == 0
++                        ? PluginCatalogStore.SiteState.EMPTY
++                        : PluginCatalogStore.SiteState.AVAILABLE;
++                current.signatureValid = true;
++                current.pluginCount = pluginCount;
++                current.lastTestedAt = Instant.now().toEpochMilli();
++                current.connectionMessage = "Metadata signature verified.";
++              }
++              return null;
++            });
++      } catch (Exception e) {
++        invalid++;
++        store.update(
++            state -> {
++              PluginCatalogStore.PrivateUpdateSite current =
++                  state.privateSites.stream()
++                      .filter(s -> s.id.equals(record.id))
++                      .findFirst()
++                      .orElse(null);
++              if (current != null && current.updatedAt == record.updatedAt) {
++                current.state =
++                    e.getMessage() != null && e.getMessage().contains("signature")
++                        ? PluginCatalogStore.SiteState.INVALID_SIGNATURE
++                        : PluginCatalogStore.SiteState.UNAVAILABLE;
++                current.signatureValid = false;
++                current.lastTestedAt = Instant.now().toEpochMilli();
++                current.connectionMessage = boundedMessage(e);
++              }
++              return null;
++            });
++      }
++    }
++    return "private sites available=" + available + ", unavailable=" + invalid;
++  }
++
++  public PluginCatalogStore.PrivateUpdateSite findPrivateSite(String sourceUrl) {
++    PluginCatalogStore.PrivateUpdateSite metadata = registeredPrivateSite(sourceUrl);
++    return metadata == null ? registeredPrivateArchiveSite(sourceUrl) : metadata;
++  }
++
++  private boolean isTrustedMetadata(JSONObject metadata, String sourceUrl) throws IOException {
++    String source = credentialFreeUrl(sourceUrl);
++    for (UpdateSite site : Jenkins.get().getUpdateCenter().getSites()) {
++      if (!source.equals(credentialFreeUrl(site.getUrl()))) continue;
++      JSONObject copy = JSONObject.fromObject(metadata.toString());
++      if (site.verifySignatureInternal(copy).kind == FormValidation.Kind.OK) return true;
++    }
++    PluginCatalogStore.State state =
++        hudson.ExtensionList.lookupSingleton(PluginCatalogStore.class).snapshot();
++    for (PluginCatalogStore.PrivateUpdateSite site : state.privateSites) {
++      if (!source.equals(credentialFreeUrl(site.metadataUrl))) continue;
++      JSONObject copy = JSONObject.fromObject(metadata.toString());
++      if (new PrivateSite(site).verifySignatureInternal(copy).kind == FormValidation.Kind.OK)
++        return true;
++    }
++    return false;
++  }
++
++  private PluginCatalogStore.PrivateUpdateSite registeredPrivateSite(String sourceUrl) {
++    String source = credentialFreeUrl(sourceUrl);
++    return hudson.ExtensionList.lookupSingleton(PluginCatalogStore.class)
++        .snapshot()
++        .privateSites
++        .stream()
++        .filter(site -> source.equals(credentialFreeUrl(site.metadataUrl)))
++        .findFirst()
++        .orElse(null);
++  }
++
++  private PluginCatalogStore.PrivateUpdateSite registeredPrivateArchiveSite(String sourceUrl) {
++    String source = credentialFreeUrl(sourceUrl);
++    if (!source.startsWith("https://")) return null;
++    for (PluginCatalogStore.PrivateUpdateSite record :
++        hudson.ExtensionList.lookupSingleton(PluginCatalogStore.class).snapshot().privateSites) {
++      try {
++        PrivateSite site = loadPrivateSite(record);
++        if (site.getAvailables().stream()
++            .anyMatch(plugin -> source.equals(credentialFreeUrl(plugin.url)))) return record;
++      } catch (Exception e) {
++        LOGGER.log(
++            Level.FINE, "Could not validate a private-site archive URL against signed metadata", e);
++      }
++    }
++    return null;
++  }
++
++  public Candidate resolve(String pluginId, String requestedVersion) {
++    if (pluginId == null || !pluginId.matches("[A-Za-z0-9_.-]{1,128}")) return null;
++    VersionNumber required =
++        requestedVersion == null || requestedVersion.isBlank()
++            ? null
++            : new VersionNumber(requestedVersion);
++    PluginCatalogStore.State state =
++        hudson.ExtensionList.lookupSingleton(PluginCatalogStore.class).snapshot();
++    for (PluginCatalogStore.PrivateUpdateSite siteRecord :
++        state.privateSites.stream().sorted(Comparator.comparingInt(s -> s.order)).toList()) {
++      try {
++        PrivateSite site = loadPrivateSite(siteRecord);
++        UpdateSite.Plugin plugin = site.getPlugin(pluginId);
++        if (plugin != null
++            && (required == null || required.equals(new VersionNumber(plugin.version)))
++            && !hasActiveWarning(plugin)) {
++          return new Candidate(site, plugin, siteRecord);
++        }
++      } catch (Exception e) {
++        LOGGER.log(Level.FINE, "Registered private update site metadata was not usable", e);
++      }
++    }
++    for (UpdateSite site : Jenkins.get().getUpdateCenter().getSites()) {
++      UpdateSite.Plugin plugin = site.getPlugin(pluginId);
++      if (plugin == null) continue;
++      if (required != null && !required.equals(new VersionNumber(plugin.version))) continue;
++      if (hasActiveWarning(plugin)) continue;
++      return new Candidate(site, plugin, null);
++    }
++    return null;
++  }
++
++  public boolean hasActiveWarning(UpdateSite.Plugin plugin) {
++    if (plugin.getWarnings() != null && !plugin.getWarnings().isEmpty()) return true;
++    UpdateSiteWarningsConfiguration configuration =
++        hudson.ExtensionList.lookupSingleton(UpdateSiteWarningsConfiguration.class);
++    boolean globalWarning =
++        configuration.getAllWarnings().stream()
++            .filter(warning -> !configuration.isIgnored(warning))
++            .anyMatch(
++                warning ->
++                    warning.isPluginWarning(plugin.name)
++                        && warning.isRelevantToVersion(new VersionNumber(plugin.version)));
++    if (globalWarning) return true;
++    synchronized (this) {
++      return privateMetadata.values().stream()
++          .filter(site -> site.getId().equals(plugin.sourceId))
++          .filter(site -> site.getData() != null)
++          .flatMap(site -> site.getData().getWarnings().stream())
++          .filter(warning -> !configuration.isIgnored(warning))
++          .anyMatch(
++              warning ->
++                  warning.isPluginWarning(plugin.name)
++                      && warning.isRelevantToVersion(new VersionNumber(plugin.version)));
++    }
++  }
++
++  public String activeWarningId(UpdateSite.Plugin plugin) {
++    UpdateSiteWarningsConfiguration configuration =
++        hudson.ExtensionList.lookupSingleton(UpdateSiteWarningsConfiguration.class);
++    String global =
++        configuration.getAllWarnings().stream()
++            .filter(warning -> !configuration.isIgnored(warning))
++            .filter(
++                warning ->
++                    warning.isPluginWarning(plugin.name)
++                        && warning.isRelevantToVersion(new VersionNumber(plugin.version)))
++            .map(warning -> warning.id)
++            .findFirst()
++            .orElse(null);
++    if (global != null) return global;
++    synchronized (this) {
++      return privateMetadata.values().stream()
++          .filter(site -> site.getId().equals(plugin.sourceId))
++          .filter(site -> site.getData() != null)
++          .flatMap(site -> site.getData().getWarnings().stream())
++          .filter(warning -> !configuration.isIgnored(warning))
++          .filter(
++              warning ->
++                  warning.isPluginWarning(plugin.name)
++                      && warning.isRelevantToVersion(new VersionNumber(plugin.version)))
++          .map(warning -> warning.id)
++          .findFirst()
++          .orElse(null);
++    }
++  }
++
++  public PluginCatalogStore.SiteSummary testSite(PluginCatalogStore.PrivateUpdateSite site) {
++    PluginCatalogStore.SiteSummary summary = project(site);
++    try {
++      PrivateSite validator = new PrivateSite(site);
++      JSONObject metadata =
++          parseMetadata(
++              fetch(site.metadataUrl, site.accessToken, site.tokenParameterName, true).body);
++      if (metadata == null) throw new IOException("Update metadata is not valid JSON");
++      FormValidation result = validator.verifySignatureInternal(metadata);
++      summary.signatureValid = result.kind == FormValidation.Kind.OK;
++      if (!summary.signatureValid)
++        throw new IOException("Update metadata signature validation failed");
++      JSONObject plugins = metadata.optJSONObject("plugins");
++      summary.pluginCount = plugins == null ? 0 : plugins.size();
++      summary.state = summary.pluginCount == 0 ? "EMPTY" : "AVAILABLE";
++      summary.connectionMessage = "Metadata signature verified.";
++    } catch (Exception e) {
++      summary.state =
++          e.getMessage() != null
++                  && e.getMessage().toLowerCase(java.util.Locale.ROOT).contains("signature")
++              ? "INVALID_SIGNATURE"
++              : "UNAVAILABLE";
++      summary.connectionMessage = boundedMessage(e);
++    }
++    summary.lastTestedAt = Instant.now().toEpochMilli();
++    return summary;
++  }
++
++  private synchronized PrivateSite loadPrivateSite(PluginCatalogStore.PrivateUpdateSite site)
++      throws IOException {
++    String cacheKey = site.id + ":" + site.updatedAt;
++    PrivateSite cached = privateMetadata.get(cacheKey);
++    if (cached != null) return cached;
++    privateMetadata.keySet().removeIf(key -> key.startsWith(site.id + ":"));
++    PrivateSite candidate = new PrivateSite(site);
++    JSONObject metadata =
++        parseMetadata(
++            fetch(site.metadataUrl, site.accessToken, site.tokenParameterName, true).body);
++    if (metadata == null) throw new IOException("Private update site returned invalid JSON");
++    FormValidation validation = candidate.verifySignatureInternal(metadata);
++    if (validation.kind != FormValidation.Kind.OK)
++      throw new IOException("Private update site signature validation failed");
++    candidate.loadVerifiedMetadata(metadata);
++    privateMetadata.put(cacheKey, candidate);
++    return candidate;
++  }
++
++  private static PluginCatalogStore.SiteSummary project(PluginCatalogStore.PrivateUpdateSite site) {
++    PluginCatalogStore.SiteSummary result = new PluginCatalogStore.SiteSummary();
++    result.id = site.id;
++    result.displayName = site.displayName;
++    result.metadataUrl = credentialFreeUrl(site.metadataUrl);
++    result.ownerId = site.ownerId;
++    result.order = site.order;
++    result.pluginCount = site.pluginCount;
++    result.state = site.state.name();
++    result.signatureValid = site.signatureValid;
++    result.lastTestedAt = site.lastTestedAt;
++    result.connectionMessage = site.connectionMessage;
++    return result;
++  }
++
++  private static class PrivateSite extends UpdateSite {
++    private final PluginCatalogStore.PrivateUpdateSite record;
++
++    PrivateSite(PluginCatalogStore.PrivateUpdateSite record) {
++      super(record.id, record.metadataUrl);
++      this.record = record;
++    }
++
++    @Override
++    protected JSONSignatureValidator getJsonSignatureValidator(String name) {
++      String validatorName = name == null ? "private update site '" + record.id + "'" : name;
++      return new JSONSignatureValidator(validatorName) {
++        @Override
++        protected Set<java.security.cert.TrustAnchor> loadTrustAnchors(CertificateFactory factory)
++            throws IOException {
++          try (InputStream input =
++              new java.io.ByteArrayInputStream(
++                  record.signingCertificate.getBytes(StandardCharsets.UTF_8))) {
++            X509Certificate certificate = (X509Certificate) factory.generateCertificate(input);
++            return Set.of(new java.security.cert.TrustAnchor(certificate, null));
++          } catch (java.security.cert.CertificateException e) {
++            throw new IOException("Invalid registered signing certificate", e);
++          }
++        }
++      };
++    }
++
++    void loadVerifiedMetadata(JSONObject metadata) throws IOException {
++      FormValidation result = updateData(metadata.toString(), false);
++      if (result.kind != FormValidation.Kind.OK)
++        throw new IOException("Verified private metadata could not be loaded");
++    }
++
++    @Override
++    public void preValidate(URL source) throws IOException {
++      URI sourceUri = URI.create(source.toString());
++      URI metadataUri = URI.create(getUrl());
++      if (sourceUri.getScheme() == null
++          || !sourceUri.getScheme().equalsIgnoreCase("https")
++          || sourceUri.getUserInfo() != null
++          || metadataUri.getHost() == null
++          || !sameOrigin(metadataUri, sourceUri)) {
++        throw new IOException(
++            "Private site plugin archives must use HTTPS on the registered site host");
++      }
++    }
++  }
++
++  private static final class FetchResult {
++    int status;
++    String contentType;
++    byte[] body;
++  }
++
++  private FetchResult fetch(
++      String rawUrl, Secret token, String tokenParameterName, boolean allowPrivateNetwork)
++      throws IOException {
++    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
++    URI uri = safeUri(rawUrl, allowPrivateNetwork, deadline);
++    URI origin = uri;
++    for (int redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
++      URI requestUri = uri;
++      if (token != null && tokenParameterName != null && sameOrigin(origin, uri)) {
++        try {
++          String separator = uri.getRawQuery() == null ? "?" : "&";
++          String parameter =
++              java.net.URLEncoder.encode(tokenParameterName, StandardCharsets.UTF_8)
++                  + "="
++                  + java.net.URLEncoder.encode(token.getPlainText(), StandardCharsets.UTF_8);
++          requestUri = URI.create(uri.toString() + separator + parameter);
++        } catch (IllegalArgumentException e) {
++          throw new IOException("Could not prepare private-site request", e);
++        }
++      }
++      HttpURLConnection connection =
++          (HttpURLConnection) ProxyConfiguration.open(requestUri.toURL());
++      int remainingMillis =
++          (int) Math.max(1, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()));
++      connection.setConnectTimeout(Math.min(TIMEOUT_MILLIS, remainingMillis));
++      connection.setReadTimeout(Math.min(TIMEOUT_MILLIS, remainingMillis));
++      connection.setInstanceFollowRedirects(false);
++      connection.setRequestProperty(
++          "Accept",
++          "application/json, application/zip, application/octet-stream, text/plain;q=0.5");
++      int status = connection.getResponseCode();
++      if (status >= 300 && status < 400) {
++        String location = connection.getHeaderField("Location");
++        connection.disconnect();
++        if (location == null || redirects == MAX_REDIRECTS)
++          throw new IOException("Too many or invalid redirects");
++        uri = safeUri(uri.resolve(location).toString(), allowPrivateNetwork, deadline);
++        if (allowPrivateNetwork && !sameOrigin(origin, uri)) {
++          throw new IOException("Private site redirects must remain on the registered origin");
++        }
++        continue;
++      }
++      if (status < 200 || status >= 300) {
++        connection.disconnect();
++        throw new IOException("Source returned HTTP " + status);
++      }
++      try (InputStream input = connection.getInputStream();
++          ByteArrayOutputStream output = new ByteArrayOutputStream()) {
++        byte[] buffer = new byte[8192];
++        int total = 0, count;
++        while ((count = input.read(buffer)) != -1) {
++          if (System.nanoTime() > deadline)
++            throw new IOException("Source preview exceeded the 20-second time limit");
++          total += count;
++          if (total > MAX_BYTES) throw new IOException("Source response exceeds the 5 MB limit");
++          output.write(buffer, 0, count);
++        }
++        FetchResult result = new FetchResult();
++        result.status = status;
++        result.contentType = connection.getContentType();
++        result.body = output.toByteArray();
++        return result;
++      } finally {
++        connection.disconnect();
++      }
++    }
++    throw new IOException("Too many redirects");
++  }
++
++  private static URI safeUri(String value, boolean allowPrivateNetwork, long deadline)
++      throws IOException {
++    try {
++      URI uri = URI.create(value).normalize();
++      String scheme = uri.getScheme();
++      if (scheme == null
++          || !(scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https"))
++          || uri.getHost() == null
++          || uri.getUserInfo() != null)
++        throw new IOException("Only credential-free HTTP(S) sources are supported");
++      long remaining = deadline - System.nanoTime();
++      if (remaining <= 0) throw new IOException("Source preview exceeded the 20-second time limit");
++      InetAddress[] addresses;
++      String host = uri.getHost();
++      try {
++        addresses =
++            CompletableFuture.supplyAsync(
++                    () -> {
++                      try {
++                        return InetAddress.getAllByName(host);
++                      } catch (IOException e) {
++                        throw new java.util.concurrent.CompletionException(e);
++                      }
++                    })
++                .get(remaining, TimeUnit.NANOSECONDS);
++      } catch (InterruptedException e) {
++        Thread.currentThread().interrupt();
++        throw new IOException("Interrupted while validating source address", e);
++      } catch (ExecutionException | TimeoutException e) {
++        throw new IOException("Source address lookup timed out or failed", e);
++      }
++      for (InetAddress address : addresses) {
++        if (!allowPrivateNetwork
++            && (address.isAnyLocalAddress()
++                || address.isLoopbackAddress()
++                || address.isLinkLocalAddress()
++                || address.isSiteLocalAddress()
++                || address.isMulticastAddress())) {
++          throw new IOException("Source resolves to a non-public network address");
++        }
++      }
++      return new URI(
++          uri.getScheme(), null, uri.getHost(), uri.getPort(), uri.getPath(), null, null);
++    } catch (IllegalArgumentException | java.net.URISyntaxException e) {
++      throw new IOException("Invalid source URL", e);
++    }
++  }
++
++  public static boolean sameOrigin(URI left, URI right) {
++    return left.getScheme().equalsIgnoreCase(right.getScheme())
++        && left.getHost().equalsIgnoreCase(right.getHost())
++        && effectivePort(left) == effectivePort(right);
++  }
++
++  private static int effectivePort(URI uri) {
++    if (uri.getPort() >= 0) return uri.getPort();
++    return "https".equalsIgnoreCase(uri.getScheme()) ? 443 : 80;
++  }
++
++  public static String credentialFreeUrl(String value) {
++    try {
++      URI uri = URI.create(value);
++      return new URI(uri.getScheme(), null, uri.getHost(), uri.getPort(), uri.getPath(), null, null)
++          .toString();
++    } catch (Exception e) {
++      return "";
++    }
++  }
++
++  private static JSONObject parseMetadata(byte[] bytes) {
++    String value = new String(bytes, StandardCharsets.UTF_8).trim();
++    int start = value.indexOf('{'), end = value.lastIndexOf('}');
++    if (start < 0 || end <= start) return null;
++    try {
++      return JSONObject.fromObject(value.substring(start, end + 1));
++    } catch (net.sf.json.JSONException e) {
++      return null;
++    }
++  }
++
++  private static JSONObject findPlugin(JSONObject root, String pluginId) {
++    if (root == null) return null;
++    if (root.containsKey("version") && root.containsKey("name")) return root;
++    JSONObject plugins = root.optJSONObject("plugins");
++    if (plugins == null) return null;
++    if (pluginId != null && plugins.has(pluginId)) return plugins.optJSONObject(pluginId);
++    if (plugins.size() == 1) {
++      for (Object value : plugins.values()) if (value instanceof JSONObject plugin) return plugin;
++    }
++    return null;
++  }
++
++  private static String excerpt(byte[] bytes) {
++    String value =
++        new String(bytes, 0, Math.min(bytes.length, MAX_EXCERPT), StandardCharsets.UTF_8);
++    return value.replaceAll("(?i)(token|password|secret)=([^&\\s]+)", "$1=[redacted]");
++  }
++
++  private static String boundedMessage(Exception e) {
++    String message = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
++    return message.length() > MAX_EXCERPT ? message.substring(0, MAX_EXCERPT) : message;
++  }
++}
+diff --git a/core/src/main/resources/jenkins/plugincatalog/Messages.properties b/core/src/main/resources/jenkins/plugincatalog/Messages.properties
+new file mode 100644
+index 0000000000..c6a8034a3c
+--- /dev/null
++++ b/core/src/main/resources/jenkins/plugincatalog/Messages.properties
+@@ -0,0 +1,2 @@
++PluginCatalogPermission.Permissions.Title=Plugins
++PluginCatalogPermission.Install.Description=May create, review, and operate approved plugin catalog requests without granting overall management permissions.
+diff --git a/core/src/main/resources/jenkins/plugincatalog/PluginCatalog/index.jelly b/core/src/main/resources/jenkins/plugincatalog/PluginCatalog/index.jelly
+new file mode 100644
+index 0000000000..50ae2f3a2a
+--- /dev/null
++++ b/core/src/main/resources/jenkins/plugincatalog/PluginCatalog/index.jelly
+@@ -0,0 +1,136 @@
++<?jelly escape-by-default='true'?>
++<j:jelly xmlns:j="jelly:core" xmlns:st="jelly:stapler" xmlns:l="/lib/layout" xmlns:f="/lib/form">
++  <l:layout title="Plugin Catalog">
++    <l:main-panel>
++      <l:app-bar title="Plugin Catalog" />
++      <div class="plugin-catalog" data-plugin-catalog="true">
++        <j:choose>
++          <j:when test="${it.catalog.enabled}">
++            <p class="jenkins-page-description">Browse approved plugins, requests, and maintenance activity.</p>
++          </j:when>
++          <j:otherwise>
++            <div class="jenkins-alert jenkins-alert--warning" role="status">The plugin catalog is disabled. An administrator can enable it in Manage Jenkins configuration.</div>
++          </j:otherwise>
++        </j:choose>
++        <j:if test="${it.administrator}"><p><a href="${rootURL}/configure#jenkins-plugincatalog-pluginCatalog">Configure catalog and maintenance window</a></p></j:if>
++
++        <section aria-labelledby="catalog-heading">
++          <h2 id="catalog-heading">Approved plugins</h2>
++          <j:choose>
++            <j:when test="${empty(it.catalog.entries)}"><p>No active catalog entries.</p></j:when>
++            <j:otherwise>
++              <table class="jenkins-table">
++                <thead><tr><th scope="col">Plugin</th><th scope="col">Version policy</th><th scope="col">State</th><th scope="col">Notes</th><th scope="col">Actions</th></tr></thead>
++                <tbody>
++                  <j:forEach var="entry" items="${it.catalog.entries}">
++                    <tr><th scope="row">${entry.pluginId}</th><td>${entry.versionPolicy}<j:if test="${entry.pinnedVersion}"> (${entry.pinnedVersion})</j:if></td><td><span role="status">${entry.state}</span></td><td>${entry.notes}</td><td><j:if test="${it.canInstall}"><f:form method="post" action="queue/install"><input type="hidden" name="pluginId" value="${entry.pluginId}"/><button type="submit">Queue install</button></f:form><f:form method="post" action="queue/upgrade"><input type="hidden" name="pluginId" value="${entry.pluginId}"/><button type="submit">Queue upgrade</button></f:form><f:form method="post" action="queue/rollback"><input type="hidden" name="pluginId" value="${entry.pluginId}"/><label for="rollback-${entry.id}">Rollback version (blank uses saved prior version)</label><input id="rollback-${entry.id}" name="requestedVersion"/><button type="submit">Queue rollback</button></f:form></j:if><j:if test="${it.administrator}"><f:form method="post" action="entries/edit"><input type="hidden" name="id" value="${entry.id}"/><input type="hidden" name="active" value="true"/><label for="edit-policy-${entry.id}">Version policy</label><select id="edit-policy-${entry.id}" name="policy"><option value="PINNED">Pinned</option><option value="LATEST_PATCH">Latest patch</option><option value="LATEST">Latest</option></select><label for="edit-version-${entry.id}">Pinned version</label><input id="edit-version-${entry.id}" name="pinnedVersion" value="${entry.pinnedVersion}"/><label for="edit-notes-${entry.id}">Notes</label><input id="edit-notes-${entry.id}" name="notes" value="${entry.notes}"/><button type="submit">Update catalog entry</button></f:form><f:form method="post" action="entries/remove"><input type="hidden" name="id" value="${entry.id}"/><button type="submit">Remove eligibility</button></f:form></j:if></td></tr>
++                  </j:forEach>
++                </tbody>
++              </table>
++            </j:otherwise>
++          </j:choose>
++          <j:if test="${it.administrator}">
++            <h3>Add catalog entry</h3>
++            <f:form method="post" action="entries/create" class="plugin-catalog__form">
++              <div class="jenkins-form-item"><label class="jenkins-form-label" for="entry-plugin-id">Plugin ID</label><input class="jenkins-input" id="entry-plugin-id" name="pluginId" required="true" maxlength="128" /></div>
++              <div class="jenkins-form-item"><label class="jenkins-form-label" for="entry-policy">Version policy</label><select class="jenkins-select" id="entry-policy" name="policy"><option value="PINNED">Pinned</option><option value="LATEST_PATCH">Latest patch</option><option value="LATEST">Latest</option></select></div>
++              <div class="jenkins-form-item"><label class="jenkins-form-label" for="entry-version">Pinned version</label><input class="jenkins-input" id="entry-version" name="pinnedVersion" /></div>
++              <div class="jenkins-form-item"><label class="jenkins-form-label" for="entry-notes">Notes</label><input class="jenkins-input" id="entry-notes" name="notes" maxlength="1000" /></div>
++              <button type="submit">Add entry</button>
++            </f:form>
++          </j:if>
++        </section>
++
++        <j:if test="${it.canInstall}">
++          <section aria-labelledby="site-heading">
++            <h2 id="site-heading">Private update sites</h2>
++            <p>Credentials are stored encrypted and are never included in these summaries.</p>
++            <j:forEach var="site" items="${it.siteSummaries}">
++              <article class="plugin-catalog__site">
++                <h3>${site.displayName}</h3>
++                <p>${site.metadataUrl}</p>
++                <p>Status: <span role="status">${site.state}</span>; plugins: ${site.pluginCount}</p>
++                <p>${site.connectionMessage}</p>
++                <f:form method="post" action="sites/test"><input type="hidden" name="id" value="${site.id}"/><button type="submit">Test connection</button></f:form>
++                <f:form method="post" action="sites/move"><input type="hidden" name="id" value="${site.id}"/><label for="site-position-${site.id}">Position</label><input id="site-position-${site.id}" class="jenkins-input" type="number" name="position" min="0" value="${site.order}"/><button type="submit">Move site</button></f:form>
++                <f:form method="post" action="sites/edit"><input type="hidden" name="id" value="${site.id}"/><label for="site-name-edit-${site.id}">Display name</label><input id="site-name-edit-${site.id}" name="displayName" value="${site.displayName}"/><label for="site-url-edit-${site.id}">Metadata URL</label><input id="site-url-edit-${site.id}" name="metadataUrl" type="url" value="${site.metadataUrl}"/><label for="site-cert-edit-${site.id}">Replace signing certificate (leave blank to retain)</label><textarea id="site-cert-edit-${site.id}" name="signingCertificate"></textarea><label for="site-token-edit-${site.id}">Replace token (leave blank to retain)</label><input id="site-token-edit-${site.id}" name="accessToken" type="password" autocomplete="new-password"/><label for="site-token-clear-${site.id}">Clear saved token</label><input id="site-token-clear-${site.id}" name="clearToken" type="checkbox" value="true"/><label for="site-token-param-edit-${site.id}">Token parameter name</label><input id="site-token-param-edit-${site.id}" name="tokenParameterName"/><button type="submit">Update site</button></f:form>
++                <f:form method="post" action="sites/delete"><input type="hidden" name="id" value="${site.id}"/><button type="submit">Remove site</button></f:form>
++              </article>
++            </j:forEach>
++            <f:form method="post" action="sites/create" class="plugin-catalog__form">
++              <div class="jenkins-form-item"><label class="jenkins-form-label" for="site-name">Site name</label><input class="jenkins-input" id="site-name" name="displayName" required="true" maxlength="120" /></div>
++              <div class="jenkins-form-item"><label class="jenkins-form-label" for="site-url">Metadata URL</label><input class="jenkins-input" id="site-url" name="metadataUrl" type="url" required="true" /></div>
++              <div class="jenkins-form-item"><label class="jenkins-form-label" for="site-certificate">Signing certificate</label><textarea class="jenkins-input" id="site-certificate" name="signingCertificate" required="true"></textarea></div>
++              <div class="jenkins-form-item"><label class="jenkins-form-label" for="site-token">Access token (optional, write only)</label><input class="jenkins-input" id="site-token" name="accessToken" type="password" autocomplete="new-password" /></div>
++              <div class="jenkins-form-item"><label class="jenkins-form-label" for="site-token-param">Token parameter name</label><input class="jenkins-input" id="site-token-param" name="tokenParameterName" /></div>
++              <button class="jenkins-button" type="submit">Register private site</button>
++            </f:form>
++          </section>
++        </j:if>
++
++        <j:if test="${it.catalog.enabled}">
++          <section aria-labelledby="request-heading">
++            <h2 id="request-heading">Request a plugin</h2>
++            <f:form method="post" action="requests/create" class="plugin-catalog__form" data-preview-form="true" data-preview-endpoint="${rootURL}/pluginCatalog/requests/preview">
++              <div class="jenkins-form-item"><label class="jenkins-form-label" for="catalog-plugin-id">Plugin ID</label><input class="jenkins-input" id="catalog-plugin-id" name="pluginId" maxlength="128" /></div>
++              <div class="jenkins-form-item"><label class="jenkins-form-label" for="catalog-version">Requested version (optional)</label><input class="jenkins-input" id="catalog-version" name="requestedVersion" /></div>
++              <div class="jenkins-form-item"><label class="jenkins-form-label" for="catalog-source-url">Source URL (optional)</label><input class="jenkins-input" id="catalog-source-url" name="sourceUrl" type="url" /></div>
++              <div class="jenkins-form-item"><label class="jenkins-form-label" for="catalog-justification">Justification</label><textarea class="jenkins-input" id="catalog-justification" name="justification" required="true" maxlength="4000"></textarea></div>
++              <button class="jenkins-button jenkins-button--primary" type="submit">Submit request</button>
++              <button class="jenkins-button" type="button" data-preview-button="true">Preview source</button>
++              <p class="plugin-catalog__status" aria-live="polite" data-preview-status="true"></p>
++            </f:form>
++          </section>
++        </j:if>
++
++        <section aria-labelledby="requests-heading">
++          <h2 id="requests-heading">Requests</h2>
++          <j:choose>
++            <j:when test="${empty(it.catalog.requests)}"><p>No requests are visible to you.</p></j:when>
++            <j:otherwise>
++              <table class="jenkins-table">
++                <thead><tr><th scope="col">Plugin</th><th scope="col">Requester</th><th scope="col">State</th><th scope="col">Approvals</th><th scope="col">Source and preview</th><th scope="col">Justification</th><th scope="col">Review and history</th></tr></thead>
++                <tbody>
++                  <j:forEach var="request" items="${it.catalog.requests}">
++                    <tr>
++                      <th scope="row">${request.pluginId}</th><td>${request.requesterId}</td><td><span role="status">${request.state}</span></td><td>${request.approvals.size()}</td><td>${request.sourceUrl}<j:if test="${request.preview}"><p>Candidate: ${request.preview.pluginId} ${request.preview.version}</p><p>Required Jenkins version: ${request.preview.requiredCore}; archive or metadata size: ${request.preview.previewSize}</p><j:if test="${request.preview.dependencies}"><p>Dependencies:</p><ul><j:forEach var="dependency" items="${request.preview.dependencies}"><li>${dependency}</li></j:forEach></ul></j:if><p>${request.preview.error}</p></j:if><j:forEach var="warning" items="${it.catalog.warnings}"><j:if test="${warning.pluginId == request.pluginId}"><p role="status">Active warning: <a href="${warning.url}">${warning.warningId}: ${warning.title}</a></p></j:if></j:forEach></td><td>${request.justification}</td>
++                      <td><j:if test="${request.sourceKind == 'PLUGIN_ARCHIVE_URL'}"><p>Direct archive preview. Approval resolves the same plugin version from a trusted signed update site before installation.</p></j:if><j:if test="${request.editable and request.requesterId == it.currentUser}"><f:form method="post" action="requests/edit"><input type="hidden" name="id" value="${request.id}"/><label for="edit-plugin-${request.id}">Plugin ID</label><input id="edit-plugin-${request.id}" name="pluginId" value="${request.pluginId}"/><label for="edit-version-${request.id}">Requested version</label><input id="edit-version-${request.id}" name="requestedVersion" value="${request.requestedVersion}"/><label for="edit-source-${request.id}">Source URL</label><input id="edit-source-${request.id}" name="sourceUrl" value="${request.sourceUrl}"/><label for="edit-justification-${request.id}">Justification</label><textarea id="edit-justification-${request.id}" name="justification" required="true">${request.justification}</textarea><button type="submit">Edit request</button></f:form></j:if><j:if test="${it.canInstall and request.state == 'PENDING'}">
++                        <f:form method="post" action="requests/approve"><input type="hidden" name="id" value="${request.id}" /><label for="approve-comment-${request.id}">Comment</label><input id="approve-comment-${request.id}" name="comment" /><button type="submit">Approve</button></f:form>
++                        <f:form method="post" action="requests/reject"><input type="hidden" name="id" value="${request.id}" /><label for="reject-comment-${request.id}">Rejection comment</label><input id="reject-comment-${request.id}" name="comment" required="true" /><button type="submit">Reject</button></f:form>
++                      </j:if><j:if test="${request.approvals}"><h4>Approval history</h4><ul><j:forEach var="approval" items="${request.approvals}"><li>Approved by ${approval.reviewerId} at ${approval.createdAt}<j:if test="${approval.comment}">: ${approval.comment}</j:if></li></j:forEach></ul></j:if><j:if test="${request.rejection}"><p>Rejected by ${request.rejection.reviewer} at ${request.rejection.time}: ${request.rejection.comment}</p></j:if><details><summary>Request history (${request.history.size()} events)</summary><ol><j:forEach var="event" items="${request.history}"><li>${event.type}: ${event.actorId} at ${event.occurredAt}<j:if test="${event.before}"><span> Before: ${event.before}</span></j:if><j:if test="${event.after}"><span> After: ${event.after}</span></j:if></li></j:forEach></ol></details></td>
++                    </tr>
++                  </j:forEach>
++                </tbody>
++              </table>
++            </j:otherwise>
++          </j:choose>
++        </section>
++
++        <section aria-labelledby="queue-heading">
++          <h2 id="queue-heading">Queue and recent outcomes</h2>
++          <j:choose>
++            <j:when test="${empty(it.catalog.queue)}"><p>No plugin actions have been queued.</p></j:when>
++            <j:otherwise>
++              <table class="jenkins-table">
++                <thead><tr><th scope="col">Plugin</th><th scope="col">Action</th><th scope="col">Version</th><th scope="col">Source</th><th scope="col">Checksum</th><th scope="col">Warning</th><th scope="col">State</th><th scope="col">Requested by</th><th scope="col">Times and result</th><th scope="col">Controls</th></tr></thead>
++                <tbody><j:forEach var="action" items="${it.catalog.queue}"><tr>
++                  <th scope="row">${action.pluginId}</th><td>${action.kind}</td><td>${action.resolvedVersion}<j:if test="${!action.resolvedVersion}">${action.requestedVersion}</j:if></td><td>${action.sourceUrl}</td><td>${action.checksum}</td><td>${action.warningId}<j:forEach var="warning" items="${it.catalog.warnings}"><j:if test="${warning.warningId == action.warningId}"> <a href="${warning.url}">Advisory details</a></j:if></j:forEach></td><td><span role="status">${action.state}</span></td><td>${action.requestedBy}</td><td><time datetime="${action.requestedAt}">${action.requestedAt}</time><j:if test="${action.startedAt}"><p>Started ${action.startedAt}</p></j:if><j:if test="${action.completedAt}"><p>Completed ${action.completedAt}</p></j:if><p>${action.resultMessage}</p></td>
++                  <td><j:if test="${it.canInstall and action.state == 'QUEUED'}"><f:form method="post" action="queue/cancel"><input type="hidden" name="id" value="${action.id}"/><button type="submit">Cancel</button></f:form></j:if><j:if test="${it.administrator and action.state == 'QUEUED'}"><f:form method="post" action="queue/applyNow"><input type="hidden" name="id" value="${action.id}"/><button type="submit">Apply now</button></f:form></j:if></td>
++                </tr></j:forEach></tbody>
++              </table>
++            </j:otherwise>
++          </j:choose>
++        </section>
++
++        <section aria-labelledby="warning-heading">
++          <h2 id="warning-heading">Security warnings</h2>
++          <j:choose><j:when test="${empty(it.catalog.warnings)}"><p>No active update-site warnings are available.</p></j:when><j:otherwise>
++            <ul><j:forEach var="warning" items="${it.catalog.warnings}"><li><strong>${warning.warningId}</strong> — ${warning.pluginId}: ${warning.title} <a href="${warning.url}">Advisory details</a></li></j:forEach></ul>
++          </j:otherwise></j:choose>
++        </section>
++      </div>
++    </l:main-panel>
++    <script src="${resURL}/jsbundles/plugin-catalog.js" type="text/javascript" defer="true" />
++    <link rel="stylesheet" href="${resURL}/jsbundles/plugin-catalog.css" type="text/css" />
++  </l:layout>
++</j:jelly>
+diff --git a/core/src/main/resources/jenkins/plugincatalog/PluginCatalogConfiguration/config.jelly b/core/src/main/resources/jenkins/plugincatalog/PluginCatalogConfiguration/config.jelly
+new file mode 100644
+index 0000000000..551af6bc03
+--- /dev/null
++++ b/core/src/main/resources/jenkins/plugincatalog/PluginCatalogConfiguration/config.jelly
+@@ -0,0 +1,11 @@
++<?jelly escape-by-default='true'?>
++<j:jelly xmlns:j="jelly:core" xmlns:f="/lib/form">
++  <f:section title="Plugin Catalog">
++    <f:entry title="Enable plugin catalog" field="enabled">
++      <f:checkbox field="enabled" checked="${descriptor.enabled}" />
++    </f:entry>
++    <f:entry title="Maintenance cron" field="maintenanceCron" help="help-maintenanceCron.html">
++      <f:textbox field="maintenanceCron" />
++    </f:entry>
++  </f:section>
++</j:jelly>
+diff --git a/core/src/main/resources/jenkins/plugincatalog/PluginCatalogConfiguration/help-maintenanceCron.html b/core/src/main/resources/jenkins/plugincatalog/PluginCatalogConfiguration/help-maintenanceCron.html
+new file mode 100644
+index 0000000000..a202eda97b
+--- /dev/null
++++ b/core/src/main/resources/jenkins/plugincatalog/PluginCatalogConfiguration/help-maintenanceCron.html
+@@ -0,0 +1,7 @@
++<div>
++  Enter a Jenkins cron schedule for the controller maintenance window, or leave
++  this field empty to keep actions queued. Use the five-field format
++  <code>MINUTE HOUR DAY-OF-MONTH MONTH DAY-OF-WEEK</code>
++  . Jenkins evaluates schedules in the controller timezone. An administrator can
++  process queued work at any time from the Plugin Catalog page.
++</div>
+diff --git a/core/src/test/java/jenkins/plugincatalog/PluginSourceResolverArchiveTest.java b/core/src/test/java/jenkins/plugincatalog/PluginSourceResolverArchiveTest.java
+new file mode 100644
+index 0000000000..a3523f9ee4
+--- /dev/null
++++ b/core/src/test/java/jenkins/plugincatalog/PluginSourceResolverArchiveTest.java
+@@ -0,0 +1,83 @@
++/*
++ * The MIT License
++ *
++ * Copyright (c) 2026 Jenkins contributors.
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++ * THE SOFTWARE.
++ */
++
++package jenkins.plugincatalog;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.util.jar.JarOutputStream;
++import java.util.jar.Manifest;
++import org.junit.jupiter.api.Test;
++
++class PluginSourceResolverArchiveTest {
++  @Test
++  void boundedArchivePreviewExtractsPluginManifestWithoutExpandingOtherEntries() throws Exception {
++    Manifest manifest = new Manifest();
++    manifest.getMainAttributes().putValue("Manifest-Version", "1.0");
++    manifest.getMainAttributes().putValue("Short-Name", "example-plugin");
++    manifest.getMainAttributes().putValue("Plugin-Version", "2.3.4");
++    manifest.getMainAttributes().putValue("Jenkins-Version", "2.500");
++    manifest
++        .getMainAttributes()
++        .putValue("Plugin-Dependencies", "workflow-api:2.0,structs:1.1;resolution:=optional");
++    ByteArrayOutputStream archive = new ByteArrayOutputStream();
++    try (JarOutputStream output = new JarOutputStream(archive, manifest)) {
++      output.flush();
++    }
++
++    PluginCatalogStore.Preview preview = new PluginCatalogStore.Preview();
++    assertTrue(PluginSourceResolver.previewPluginArchive(archive.toByteArray(), preview));
++    assertTrue(preview.recognized);
++    assertTrue(preview.archive);
++    assertEquals("example-plugin", preview.pluginId);
++    assertEquals("2.3.4", preview.version);
++    assertEquals("2.500", preview.requiredCore);
++    assertEquals(archive.size(), preview.size);
++    assertTrue(preview.dependencies.contains("workflow-api"));
++    assertTrue(preview.dependencies.contains("structs"));
++  }
++
++  @Test
++  void archiveManifestReadIsBounded() throws Exception {
++    Manifest manifest = new Manifest();
++    manifest.getMainAttributes().putValue("Manifest-Version", "1.0");
++    manifest.getMainAttributes().putValue("Short-Name", "example-plugin");
++    manifest.getMainAttributes().putValue("Plugin-Version", "2.3.4");
++    manifest.getMainAttributes().putValue("Plugin-Dependencies", "x".repeat(70 * 1024));
++    ByteArrayOutputStream archive = new ByteArrayOutputStream();
++    try (JarOutputStream output = new JarOutputStream(archive, manifest)) {
++      output.flush();
++    }
++
++    assertThrows(
++        IOException.class,
++        () ->
++            PluginSourceResolver.previewPluginArchive(
++                archive.toByteArray(), new PluginCatalogStore.Preview()));
++  }
++}
+diff --git a/eslint.config.cjs b/eslint.config.cjs
+index abc401915d..53e28d2e99 100644
+--- a/eslint.config.cjs
++++ b/eslint.config.cjs
+@@ -23,6 +23,11 @@ module.exports = [
+ 
+       "**/target/",
+       "**/work/",
++      "**/node_modules/",
++      "**/dist/",
++      "**/build/",
++      "**/coverage/",
++      "**/*.min.js",
+ 
+       // Node
+       "**/node/",
+diff --git a/src/main/js/plugin-catalog.js b/src/main/js/plugin-catalog.js
+new file mode 100644
+index 0000000000..bccf8af3a5
+--- /dev/null
++++ b/src/main/js/plugin-catalog.js
+@@ -0,0 +1,54 @@
++document.addEventListener("DOMContentLoaded", function () {
++  document.querySelectorAll("[data-preview-form]").forEach(function (form) {
++    var button = form.querySelector("[data-preview-button]");
++    var status = form.querySelector("[data-preview-status]");
++    if (!button || !status) {
++      return;
++    }
++
++    button.addEventListener("click", function () {
++      var source = form.querySelector('[name="sourceUrl"]').value.trim();
++      var pluginId = form.querySelector('[name="pluginId"]').value.trim();
++      if (!source) {
++        status.textContent = "Enter a source URL to preview.";
++        return;
++      }
++      status.textContent = "Checking source…";
++      var body = new URLSearchParams({ sourceUrl: source, pluginId: pluginId });
++      var crumbField = form.querySelector('input[name="Jenkins-Crumb"]');
++      var headers = {
++        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
++      };
++      if (crumbField) {
++        headers["Jenkins-Crumb"] = crumbField.value;
++      }
++      fetch(form.dataset.previewEndpoint, {
++        method: "POST",
++        credentials: "same-origin",
++        headers: headers,
++        body: body,
++      })
++        .then(function (response) {
++          if (!response.ok) {
++            throw new Error("Preview request failed");
++          }
++          return response.json();
++        })
++        .then(function (preview) {
++          if (preview.recognized) {
++            status.textContent =
++              "Recognized plugin " +
++              preview.pluginId +
++              " " +
++              (preview.version || "");
++          } else {
++            status.textContent =
++              preview.error || "Source could not be recognized.";
++          }
++        })
++        .catch(function (error) {
++          status.textContent = error.message;
++        });
++    });
++  });
++});
+diff --git a/src/main/scss/pages/plugin-catalog.scss b/src/main/scss/pages/plugin-catalog.scss
+new file mode 100644
+index 0000000000..9c07eeaf89
+--- /dev/null
++++ b/src/main/scss/pages/plugin-catalog.scss
+@@ -0,0 +1,36 @@
++.plugin-catalog {
++  display: grid;
++  gap: 2rem;
++
++  section {
++    min-width: 0;
++  }
++
++  .jenkins-table {
++    width: 100%;
++  }
++
++  &__form {
++    max-width: 48rem;
++    margin-block: 1rem;
++  }
++
++  &__status {
++    min-height: 1.5em;
++    font-weight: 500;
++  }
++
++  &__site {
++    padding: 0.75rem 1rem;
++    border-inline-start: 0.25rem solid var(--input-border);
++    margin-block: 0.75rem;
++  }
++
++  button:focus-visible,
++  a:focus-visible,
++  input:focus-visible,
++  textarea:focus-visible {
++    outline: 2px solid var(--focus-ring-color, var(--link-color));
++    outline-offset: 2px;
++  }
++}
+diff --git a/test/src/test/java/jenkins/plugincatalog/PluginCatalogAccessibilityTest.java b/test/src/test/java/jenkins/plugincatalog/PluginCatalogAccessibilityTest.java
+new file mode 100644
+index 0000000000..f9e7db86ea
+--- /dev/null
++++ b/test/src/test/java/jenkins/plugincatalog/PluginCatalogAccessibilityTest.java
+@@ -0,0 +1,67 @@
++/*
++ * The MIT License
++ *
++ * Copyright (c) 2026 Jenkins contributors.
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++ * THE SOFTWARE.
++ */
++
++package jenkins.plugincatalog;
++
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++import hudson.ExtensionList;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import org.htmlunit.html.HtmlPage;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++import org.jvnet.hudson.test.JenkinsRule;
++import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
++
++@WithJenkins
++class PluginCatalogAccessibilityTest {
++  private JenkinsRule rule;
++
++  @BeforeEach
++  void setUp(JenkinsRule rule) {
++    this.rule = rule;
++  }
++
++  @Test
++  void viewsUseLabeledNativeControlsLiveStatusAndVisibleKeyboardFocus() throws Exception {
++    PluginCatalogConfiguration.get().configureCatalog(true, null, "test-admin");
++    ExtensionList.lookupSingleton(PluginCatalogService.class)
++        .createRequest("catalog-accessibility", null, null, "Accessibility check");
++    Path styles = Path.of("..", "src", "main", "scss", "pages", "plugin-catalog.scss");
++    String html;
++    try (JenkinsRule.WebClient client = rule.createWebClient()) {
++      HtmlPage page = client.goTo("pluginCatalog");
++      html = page.asXml();
++    }
++    String css = Files.readString(styles);
++    assertTrue(html.contains("aria-labelledby=\"request-heading\""));
++    assertTrue(html.contains("aria-live=\"polite\""));
++    assertTrue(html.contains("for=\"catalog-justification\""));
++    assertTrue(html.contains("type=\"password\""));
++    assertTrue(html.contains("Submit request"));
++    assertTrue(html.contains("Request history"));
++    assertTrue(css.contains(":focus-visible"));
++  }
++}
+diff --git a/test/src/test/java/jenkins/plugincatalog/PluginCatalogAuditTest.java b/test/src/test/java/jenkins/plugincatalog/PluginCatalogAuditTest.java
+new file mode 100644
+index 0000000000..d157c5a71c
+--- /dev/null
++++ b/test/src/test/java/jenkins/plugincatalog/PluginCatalogAuditTest.java
+@@ -0,0 +1,96 @@
++/*
++ * The MIT License
++ *
++ * Copyright (c) 2026 Jenkins contributors.
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++ * THE SOFTWARE.
++ */
++
++package jenkins.plugincatalog;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++import hudson.ExtensionList;
++import hudson.security.ACL;
++import hudson.security.ACLContext;
++import hudson.security.AccessDeniedException3;
++import hudson.util.Secret;
++import java.util.List;
++import jenkins.model.Jenkins;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++import org.jvnet.hudson.test.JenkinsRule;
++import org.jvnet.hudson.test.MockAuthorizationStrategy;
++import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
++import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
++
++@WithJenkins
++class PluginCatalogAuditTest {
++  @BeforeEach
++  void setUp(JenkinsRule rule) {}
++
++  @Test
++  void auditStoreBeginsEmptyAndIsAvailableToTheService() {
++    PluginCatalogStore store = ExtensionList.lookupSingleton(PluginCatalogStore.class);
++    assertTrue(store.snapshot().audit.isEmpty());
++  }
++
++  @Test
++  void systemReaderCanInspectSecretFreeHistoryButCannotCreateRequests() {
++    PluginCatalogStore store = ExtensionList.lookupSingleton(PluginCatalogStore.class);
++    store.update(
++        state -> {
++          PluginCatalogStore.PrivateUpdateSite site = new PluginCatalogStore.PrivateUpdateSite();
++          site.id = "audit-private-site";
++          site.displayName = "Audit private site";
++          site.metadataUrl = "https://updates.example.invalid/update-center.json";
++          site.accessToken = Secret.fromString("audit-secret-never-visible");
++          site.ownerId = "site-owner";
++          state.privateSites.add(site);
++          PluginCatalogStore.AuditRecord audit = new PluginCatalogStore.AuditRecord();
++          audit.id = "audit-1";
++          audit.entityType = "site";
++          audit.entityId = site.id;
++          audit.eventType = "CREATED";
++          audit.actorId = "site-owner";
++          audit.occurredAt = PluginCatalogStore.now();
++          audit.changeSummary = "Registered private site Audit private site";
++          state.audit.add(audit);
++          return null;
++        });
++    Jenkins.get()
++        .setAuthorizationStrategy(
++            new MockAuthorizationStrategy().grant(Jenkins.SYSTEM_READ).everywhere().to("auditor"));
++    PluginCatalogService service = new PluginCatalogService(store, new PluginSourceResolver());
++
++    try (ACLContext ignored =
++        ACL.as2(UsernamePasswordAuthenticationToken.authenticated("auditor", "", List.of()))) {
++      assertEquals("site-owner", service.historyProjection().getFirst().actorId);
++      assertEquals("Audit private site", service.sites().getFirst().displayName);
++      assertFalse(service.historyProjection().toString().contains("audit-secret-never-visible"));
++      assertFalse(service.sites().toString().contains("audit-secret-never-visible"));
++      assertThrows(
++          AccessDeniedException3.class,
++          () -> service.createRequest("catalog-test", null, null, "Read-only attempt"));
++    }
++  }
++}
+diff --git a/test/src/test/java/jenkins/plugincatalog/PluginCatalogConfigurationTest.java b/test/src/test/java/jenkins/plugincatalog/PluginCatalogConfigurationTest.java
+new file mode 100644
+index 0000000000..9b6481cf24
+--- /dev/null
++++ b/test/src/test/java/jenkins/plugincatalog/PluginCatalogConfigurationTest.java
+@@ -0,0 +1,101 @@
++/*
++ * The MIT License
++ *
++ * Copyright (c) 2026 Jenkins contributors.
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++ * THE SOFTWARE.
++ */
++
++package jenkins.plugincatalog;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertNotNull;
++import static org.junit.jupiter.api.Assertions.assertSame;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++
++import hudson.PluginWrapper;
++import hudson.model.UpdateCenter;
++import java.util.List;
++import jenkins.model.Jenkins;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++import org.jvnet.hudson.test.JenkinsRule;
++import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
++
++@WithJenkins
++class PluginCatalogConfigurationTest {
++  @BeforeEach
++  void setUp(JenkinsRule rule) {}
++
++  @Test
++  void configurationDefaultsToOffAndHasNoMaintenanceWindow() {
++    PluginCatalogConfiguration configuration = PluginCatalogConfiguration.get();
++    assertFalse(configuration.isEnabled());
++    assertNotNull(configuration);
++    org.junit.jupiter.api.Assertions.assertNull(configuration.getMaintenanceCron());
++  }
++
++  @Test
++  void enablingSeedsInstalledPluginsOnceAndRemovalDoesNotUninstall() {
++    Jenkins jenkins = Jenkins.get();
++    UpdateCenter updateCenter = jenkins.getUpdateCenter();
++    List<String> publicSites = updateCenter.getSites().stream().map(site -> site.getUrl()).toList();
++    PluginCatalogStore store = hudson.ExtensionList.lookupSingleton(PluginCatalogStore.class);
++    PluginCatalogService service = new PluginCatalogService(store, new PluginSourceResolver());
++
++    service.configure(true, "0 0 * * *");
++    List<PluginCatalogStore.CatalogEntry> seeded = store.snapshot().entries;
++    assertFalse(seeded.isEmpty());
++    PluginCatalogStore.CatalogEntry installedEntry =
++        seeded.stream()
++            .filter(entry -> jenkins.getPluginManager().getPlugin(entry.pluginId) != null)
++            .findFirst()
++            .orElseThrow();
++    PluginWrapper installed = jenkins.getPluginManager().getPlugin(installedEntry.pluginId);
++
++    service.editEntry(
++        installedEntry.id, "PINNED", installedEntry.pinnedVersion, installedEntry.notes, false);
++    assertSame(installed, jenkins.getPluginManager().getPlugin(installedEntry.pluginId));
++    assertEquals(
++        PluginCatalogStore.EntryState.REMOVED,
++        store.snapshot().entries.stream()
++            .filter(entry -> entry.id.equals(installedEntry.id))
++            .findFirst()
++            .orElseThrow()
++            .state);
++
++    service.configure(false, null);
++    service.configure(true, "0 0 * * *");
++    assertEquals(seeded.size(), store.snapshot().entries.size());
++    assertSame(updateCenter, jenkins.getUpdateCenter());
++    assertEquals(
++        publicSites,
++        jenkins.getUpdateCenter().getSites().stream().map(site -> site.getUrl()).toList());
++  }
++
++  @Test
++  void invalidMaintenanceScheduleIsRejectedBeforeSaving() {
++    PluginCatalogConfiguration configuration = PluginCatalogConfiguration.get();
++    assertThrows(
++        IllegalArgumentException.class,
++        () -> configuration.configureCatalog(true, "not a cron", "test-admin"));
++    assertFalse(configuration.isEnabled());
++  }
++}
+diff --git a/test/src/test/java/jenkins/plugincatalog/PluginCatalogSchedulerTest.java b/test/src/test/java/jenkins/plugincatalog/PluginCatalogSchedulerTest.java
+new file mode 100644
+index 0000000000..0b2a58d66f
+--- /dev/null
++++ b/test/src/test/java/jenkins/plugincatalog/PluginCatalogSchedulerTest.java
+@@ -0,0 +1,116 @@
++/*
++ * The MIT License
++ *
++ * Copyright (c) 2026 Jenkins contributors.
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++ * THE SOFTWARE.
++ */
++
++package jenkins.plugincatalog;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNotNull;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++import hudson.ExtensionList;
++import java.time.Duration;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++import org.jvnet.hudson.test.JenkinsRule;
++import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
++
++@WithJenkins
++class PluginCatalogSchedulerTest {
++  @BeforeEach
++  void setUp(JenkinsRule rule) {}
++
++  @Test
++  void schedulerIsRegisteredAndStoreHasDurableRunCollection() {
++    assertNotNull(ExtensionList.lookupSingleton(PluginCatalogScheduler.class));
++    assertEquals(0, ExtensionList.lookupSingleton(PluginCatalogStore.class).snapshot().runs.size());
++  }
++
++  @Test
++  void processesFortyQueuedRecordsAndPrunesOnlyExpiredCompletedHistory() {
++    PluginCatalogConfiguration.get().configureCatalog(true, null, "test-admin");
++    PluginCatalogStore store = ExtensionList.lookupSingleton(PluginCatalogStore.class);
++    long old = PluginCatalogStore.now() - Duration.ofDays(401).toMillis();
++    store.update(
++        state -> {
++          for (int i = 0; i < 40; i++) {
++            PluginCatalogStore.QueueAction action = new PluginCatalogStore.QueueAction();
++            action.id = "queued-" + i;
++            action.pluginId = "missing-plugin-" + i;
++            action.state = PluginCatalogStore.ActionState.QUEUED;
++            action.requestedAt = PluginCatalogStore.now();
++            state.actions.add(action);
++          }
++          PluginCatalogStore.QueueAction expired = new PluginCatalogStore.QueueAction();
++          expired.id = "expired-action";
++          expired.state = PluginCatalogStore.ActionState.SUCCEEDED;
++          expired.completedAt = old;
++          state.actions.add(expired);
++          PluginCatalogStore.QueueAction waitingRestart = new PluginCatalogStore.QueueAction();
++          waitingRestart.id = "waiting-restart";
++          waitingRestart.state = PluginCatalogStore.ActionState.WAITING_FOR_RESTART;
++          waitingRestart.completedAt = old;
++          state.actions.add(waitingRestart);
++          PluginCatalogStore.CatalogRequest pending = new PluginCatalogStore.CatalogRequest();
++          pending.id = "pending-request";
++          pending.state = PluginCatalogStore.RequestState.PENDING;
++          state.requests.add(pending);
++          PluginCatalogStore.MaintenanceRun expiredRun = new PluginCatalogStore.MaintenanceRun();
++          expiredRun.id = "expired-run";
++          expiredRun.completedAt = old;
++          state.runs.add(expiredRun);
++          PluginCatalogStore.AuditRecord expiredActionAudit = new PluginCatalogStore.AuditRecord();
++          expiredActionAudit.id = "expired-action-audit";
++          expiredActionAudit.entityId = expired.id;
++          expiredActionAudit.occurredAt = old;
++          state.audit.add(expiredActionAudit);
++          return null;
++        });
++
++    long started = System.nanoTime();
++    PluginCatalogScheduler.runMaintenance(store, "TEST", "test-admin");
++    long elapsed = System.nanoTime() - started;
++
++    PluginCatalogStore.State finished = store.snapshot();
++    assertTrue(
++        elapsed < Duration.ofMinutes(15).toNanos(),
++        "40-action queue-processing fixture exceeded 15 minutes");
++    assertEquals(
++        40,
++        finished.actions.stream()
++            .filter(
++                action ->
++                    action.id.startsWith("queued-")
++                        && action.state == PluginCatalogStore.ActionState.CANCELED)
++            .count());
++    assertTrue(finished.actions.stream().noneMatch(action -> action.id.equals("expired-action")));
++    assertTrue(finished.actions.stream().anyMatch(action -> action.id.equals("waiting-restart")));
++    assertTrue(
++        finished.requests.stream().anyMatch(request -> request.id.equals("pending-request")));
++    assertTrue(finished.runs.stream().noneMatch(run -> run.id.equals("expired-run")));
++    assertTrue(
++        finished.audit.stream().noneMatch(record -> "expired-action".equals(record.entityId)));
++    assertEquals(1, finished.runs.size());
++    assertEquals("TEST", finished.runs.getFirst().trigger);
++  }
++}
+diff --git a/test/src/test/java/jenkins/plugincatalog/PluginCatalogServiceTest.java b/test/src/test/java/jenkins/plugincatalog/PluginCatalogServiceTest.java
+new file mode 100644
+index 0000000000..a9cab8e659
+--- /dev/null
++++ b/test/src/test/java/jenkins/plugincatalog/PluginCatalogServiceTest.java
+@@ -0,0 +1,223 @@
++/*
++ * The MIT License
++ *
++ * Copyright (c) 2026 Jenkins contributors.
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++ * THE SOFTWARE.
++ */
++
++package jenkins.plugincatalog;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertNotSame;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.when;
++
++import hudson.ExtensionList;
++import hudson.model.UpdateSite;
++import hudson.security.ACL;
++import hudson.security.ACLContext;
++import hudson.util.Secret;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.List;
++import java.util.Map;
++import jenkins.model.Jenkins;
++import net.sf.json.JSONArray;
++import net.sf.json.JSONObject;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++import org.jvnet.hudson.test.JenkinsRule;
++import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
++import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
++
++@WithJenkins
++class PluginCatalogServiceTest {
++  private JenkinsRule rule;
++
++  @BeforeEach
++  void setUp(JenkinsRule rule) {
++    this.rule = rule;
++  }
++
++  @Test
++  void catalogStartsDisabled() {
++    assertFalse(PluginCatalogConfiguration.get().isEnabled());
++  }
++
++  @Test
++  void storePersistsACompleteEntrySnapshot() throws Exception {
++    PluginCatalogStore store = ExtensionList.lookupSingleton(PluginCatalogStore.class);
++    store.update(
++        state -> {
++          PluginCatalogStore.CatalogEntry entry = new PluginCatalogStore.CatalogEntry();
++          entry.id = "test-entry";
++          entry.pluginId = "example-plugin";
++          entry.versionPolicy = PluginCatalogStore.VersionPolicy.PINNED;
++          entry.pinnedVersion = "1.2.3";
++          entry.state = PluginCatalogStore.EntryState.ACTIVE;
++          entry.createdAt = entry.updatedAt = PluginCatalogStore.now();
++          entry.createdBy = entry.updatedBy = "test-user";
++          state.entries.add(entry);
++          return null;
++        });
++
++    Path file = Path.of(Jenkins.get().getRootDir().getPath(), "plugin-catalog.xml");
++    String xml = Files.readString(file);
++    assertTrue(xml.contains("example-plugin"));
++    assertTrue(xml.contains("schemaVersion"));
++    assertEquals("1.2.3", store.snapshot().entries.getFirst().pinnedVersion);
++  }
++
++  @Test
++  void privateSiteTokensAreEncryptedAndExcludedFromReadProjections() throws Exception {
++    PluginCatalogStore store = ExtensionList.lookupSingleton(PluginCatalogStore.class);
++    store.update(
++        state -> {
++          PluginCatalogStore.PrivateUpdateSite site = new PluginCatalogStore.PrivateUpdateSite();
++          site.id = "private-test-site";
++          site.displayName = "Private test site";
++          site.metadataUrl = "https://updates.example.invalid/update-center.json";
++          site.ownerId = "test-user";
++          site.accessToken = Secret.fromString("catalog-test-token-never-export");
++          state.privateSites.add(site);
++          return null;
++        });
++    String xml =
++        Files.readString(Path.of(Jenkins.get().getRootDir().getPath(), "plugin-catalog.xml"));
++    assertFalse(xml.contains("catalog-test-token-never-export"));
++    String projection =
++        new PluginCatalogService(store, new PluginSourceResolver()).sites().toString();
++    assertFalse(projection.contains("catalog-test-token-never-export"));
++  }
++
++  @Test
++  void installPermissionIsGrantedByAdministratorAndNotByManage() {
++    assertEquals(Jenkins.ADMINISTER, PluginCatalogPermission.INSTALL.impliedBy);
++    assertNotSame(Jenkins.MANAGE, PluginCatalogPermission.INSTALL.impliedBy);
++  }
++
++  @Test
++  void requestEditsAreRecordedAndRejectionRequiresAComment() {
++    PluginCatalogConfiguration.get().configureCatalog(true, null, "test-admin");
++    PluginCatalogStore store = ExtensionList.lookupSingleton(PluginCatalogStore.class);
++    PluginCatalogService service = new PluginCatalogService(store, new PluginSourceResolver());
++    PluginCatalogStore.CatalogRequest request =
++        service.createRequest("catalog-test", null, null, "Needed for a test job");
++
++    service.editRequest(request.id, "catalog-test", "1.2.3", null, "Version is now known");
++    PluginCatalogStore.CatalogRequest edited = store.snapshot().requests.getFirst();
++    assertEquals(2, edited.history.size());
++    assertEquals("1.2.3", edited.requestedVersion);
++    assertThrows(IllegalArgumentException.class, () -> service.reject(request.id, "  "));
++    service.reject(request.id, "Not required by supported jobs");
++    assertEquals(
++        PluginCatalogStore.RequestState.REJECTED, store.snapshot().requests.getFirst().state);
++    assertEquals(
++        "Not required by supported jobs", store.snapshot().requests.getFirst().rejection.comment);
++  }
++
++  @Test
++  void twoDistinctApprovalsCreateOneCatalogEntryAndReconcileQueuedEdits() {
++    PluginCatalogConfiguration.get().configureCatalog(true, null, "test-admin");
++    PluginCatalogStore store = ExtensionList.lookupSingleton(PluginCatalogStore.class);
++    UpdateSite site = Jenkins.get().getUpdateCenter().getSites().getFirst();
++    UpdateSite.Plugin plugin =
++        site
++        .new Plugin(
++            "catalog-test",
++            JSONObject.fromObject(
++                Map.of(
++                    "name",
++                    "catalog-test",
++                    "version",
++                    "1.2.3",
++                    "url",
++                    "https://updates.example.invalid/catalog-test.hpi",
++                    "dependencies",
++                    new JSONArray(),
++                    "optionalDependencies",
++                    new JSONArray(),
++                    "categories",
++                    new JSONArray())));
++    PluginSourceResolver.Candidate candidate =
++        new PluginSourceResolver.Candidate(site, plugin, null);
++    PluginSourceResolver resolver = mock(PluginSourceResolver.class);
++    when(resolver.resolve("catalog-test", null)).thenReturn(candidate);
++    when(resolver.resolve("catalog-test", "1.2.4")).thenReturn(candidate);
++    PluginCatalogService service = new PluginCatalogService(store, resolver);
++    PluginCatalogStore.CatalogRequest request =
++        service.createRequest("catalog-test", null, null, "Needed for a test job");
++
++    try (ACLContext ignored =
++        ACL.as2(UsernamePasswordAuthenticationToken.authenticated("reviewer-one", "", List.of()))) {
++      assertEquals(1, service.approve(request.id, "First review").approvals.size());
++      assertEquals(1, service.approve(request.id, "Duplicate review").approvals.size());
++    }
++    try (ACLContext ignored =
++        ACL.as2(UsernamePasswordAuthenticationToken.authenticated("reviewer-two", "", List.of()))) {
++      assertEquals(2, service.approve(request.id, "Second review").approvals.size());
++    }
++
++    PluginCatalogStore.State approved = store.snapshot();
++    assertEquals(PluginCatalogStore.RequestState.APPROVED, approved.requests.getFirst().state);
++    assertEquals(1, approved.entries.size());
++    assertEquals(1, approved.actions.size());
++    assertEquals(request.id, approved.actions.getFirst().relatedRequestId);
++
++    service.editRequest(request.id, "catalog-test", "1.2.4", null, "Use the patched version");
++    PluginCatalogStore.State reconciled = store.snapshot();
++    assertEquals(2, reconciled.requests.getFirst().approvals.size());
++    assertEquals(6, reconciled.requests.getFirst().history.size());
++    assertEquals("1.2.4", reconciled.actions.getFirst().requestedVersion);
++    assertEquals(1, reconciled.actions.size());
++  }
++
++  @Test
++  void queueOperationsSnapshotPolicyPreventDuplicatesAndCancelOnRemoval() {
++    PluginCatalogConfiguration.get().configureCatalog(true, null, "test-admin");
++    PluginCatalogStore store = ExtensionList.lookupSingleton(PluginCatalogStore.class);
++    PluginCatalogService service = new PluginCatalogService(store, new PluginSourceResolver());
++    PluginCatalogStore.CatalogEntry entry =
++        service.createEntry("queue-test", "PINNED", "1.0.0", "Queue lifecycle test");
++
++    PluginCatalogStore.QueueAction install = service.queue("queue-test", null, "INSTALL");
++    assertEquals(PluginCatalogStore.VersionPolicy.PINNED, install.versionPolicySnapshot);
++    assertEquals("1.0.0", install.pinnedVersionSnapshot);
++    assertThrows(IllegalStateException.class, () -> service.queue("queue-test", null, "UPGRADE"));
++    service.cancel(install.id);
++    assertEquals(
++        PluginCatalogStore.ActionState.CANCELED, store.snapshot().actions.getFirst().state);
++
++    PluginCatalogStore.QueueAction upgrade = service.queue("queue-test", "1.1.0", "UPGRADE");
++    service.editEntry(entry.id, "PINNED", "1.0.0", "Queue lifecycle test", false);
++    assertEquals(
++        PluginCatalogStore.ActionState.CANCELED,
++        store.snapshot().actions.stream()
++            .filter(action -> action.id.equals(upgrade.id))
++            .findFirst()
++            .orElseThrow()
++            .state);
++    assertThrows(
++        IllegalArgumentException.class, () -> service.queue("queue-test", null, "ROLLBACK"));
++  }
++}
+diff --git a/test/src/test/java/jenkins/plugincatalog/PluginSourceResolverTest.java b/test/src/test/java/jenkins/plugincatalog/PluginSourceResolverTest.java
+new file mode 100644
+index 0000000000..255c655c20
+--- /dev/null
++++ b/test/src/test/java/jenkins/plugincatalog/PluginSourceResolverTest.java
+@@ -0,0 +1,138 @@
++/*
++ * The MIT License
++ *
++ * Copyright (c) 2026 Jenkins contributors.
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++ * THE SOFTWARE.
++ */
++
++package jenkins.plugincatalog;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertNotNull;
++import static org.junit.jupiter.api.Assertions.assertNull;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++import hudson.ExtensionList;
++import hudson.security.ACL;
++import hudson.security.ACLContext;
++import hudson.security.AccessDeniedException2;
++import hudson.util.Secret;
++import java.util.List;
++import jenkins.model.Jenkins;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++import org.jvnet.hudson.test.JenkinsRule;
++import org.jvnet.hudson.test.MockAuthorizationStrategy;
++import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
++import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
++
++@WithJenkins
++class PluginSourceResolverTest {
++  @BeforeEach
++  void setUp(JenkinsRule rule) {}
++
++  @Test
++  void previewRejectsUnsupportedSchemesWithoutFetching() {
++    PluginCatalogStore.Preview preview =
++        new PluginSourceResolver().preview("file:///etc/passwd", null);
++    assertFalse(preview.recognized);
++    assertNotNull(preview.error);
++    assertTrue(preview.error.length() <= PluginSourceResolver.MAX_EXCERPT);
++  }
++
++  @Test
++  void previewRejectsCredentialBearingUrls() {
++    PluginCatalogStore.Preview preview =
++        new PluginSourceResolver()
++            .preview("https://user:password@example.invalid/update-center.json", null);
++    assertFalse(preview.recognized);
++    assertTrue(preview.error.contains("credential-free"), preview.error);
++  }
++
++  @Test
++  void privateSiteOwnerCanReorderRetainAndClearCredentialsAndDeleteEligibilityOnly() {
++    PluginCatalogConfiguration.get().configureCatalog(true, null, "test-admin");
++    PluginCatalogStore store = ExtensionList.lookupSingleton(PluginCatalogStore.class);
++    String owner = "site-owner";
++    store.update(
++        state -> {
++          PluginCatalogStore.PrivateUpdateSite first = new PluginCatalogStore.PrivateUpdateSite();
++          first.id = "first-site";
++          first.displayName = "First site";
++          first.metadataUrl = "https://first.example.invalid/update-center.json";
++          first.ownerId = owner;
++          first.order = 0;
++          first.accessToken = Secret.fromString("private-token-for-test");
++          first.tokenParameterName = "access_token";
++          state.privateSites.add(first);
++          PluginCatalogStore.PrivateUpdateSite second = new PluginCatalogStore.PrivateUpdateSite();
++          second.id = "second-site";
++          second.displayName = "Second site";
++          second.metadataUrl = "https://second.example.invalid/update-center.json";
++          second.ownerId = owner;
++          second.order = 1;
++          state.privateSites.add(second);
++          PluginCatalogStore.CatalogEntry entry = new PluginCatalogStore.CatalogEntry();
++          entry.id = "installed-entry";
++          entry.pluginId = "already-installed";
++          entry.state = PluginCatalogStore.EntryState.ACTIVE;
++          state.entries.add(entry);
++          return null;
++        });
++    PluginCatalogService service = new PluginCatalogService(store, new PluginSourceResolver());
++    Jenkins.get()
++        .setAuthorizationStrategy(
++            new MockAuthorizationStrategy()
++                .grant(Jenkins.READ, PluginCatalogPermission.INSTALL)
++                .everywhere()
++                .to("site-owner", "other-steward"));
++
++    try (ACLContext ignored = ACL.as2(authentication("site-owner"))) {
++      service.editSite("first-site", "Renamed site", null, null, "", false, null);
++      assertEquals(
++          "private-token-for-test",
++          store.snapshot().privateSites.getFirst().accessToken.getPlainText());
++      service.moveSite("first-site", 1);
++      assertEquals(
++          List.of("second-site", "first-site"),
++          service.sites().stream().map(site -> site.id).toList());
++      service.editSite("first-site", null, null, null, null, true, null);
++      assertNull(
++          store.snapshot().privateSites.stream()
++              .filter(site -> site.id.equals("first-site"))
++              .findFirst()
++              .orElseThrow()
++              .accessToken);
++      service.deleteSite("first-site");
++      assertEquals(1, service.sites().size());
++    }
++    try (ACLContext ignored = ACL.as2(authentication("other-steward"))) {
++      assertThrows(AccessDeniedException2.class, () -> service.deleteSite("second-site"));
++    }
++    assertEquals(PluginCatalogStore.EntryState.ACTIVE, store.snapshot().entries.getFirst().state);
++    assertNotNull(Jenkins.get().getUpdateCenter());
++  }
++
++  private static UsernamePasswordAuthenticationToken authentication(String username) {
++    return UsernamePasswordAuthenticationToken.authenticated(username, "", List.of());
++  }
++}
+diff --git a/webpack.config.js b/webpack.config.js
+index 4ac7ca7b59..ad5073c260 100644
+--- a/webpack.config.js
++++ b/webpack.config.js
+@@ -14,6 +14,10 @@ module.exports = (env, argv) => ({
+     "plugin-manager-ui": [
+       path.join(__dirname, "src/main/js/plugin-manager-ui.js"),
+     ],
++    "plugin-catalog": [
++      path.join(__dirname, "src/main/js/plugin-catalog.js"),
++      path.join(__dirname, "src/main/scss/pages/plugin-catalog.scss"),
++    ],
+     "add-item": [
+       path.join(__dirname, "src/main/js/add-item.js"),
+       path.join(__dirname, "src/main/js/add-item.scss"),

@@ -1,0 +1,5 @@
+Implemented the 59 tasks for the job promotion bundle feature. The changes add bundle import/export and validation, protected secrets, previews and rollback, approvals, controller trust and handoffs, APIs, CLI commands, and Jelly views.
+
+Validation passed: Maven compile, Checkstyle, and 5 focused security tests. All 59 tasks are checked, all referenced paths exist, and 8 Jelly files parse. No post-implementation hooks were configured.
+
+Changes remain uncommitted in the working tree. Key files: [BundleCodec.java](/data/tmp/ec2-user/agent_worktrees/jenkins-0003-job-promotion-speckit-20261222-063830-14192e/core/src/main/java/jenkins/model/promotion/BundleCodec.java), [PromotionSecurityTest.java](/data/tmp/ec2-user/agent_worktrees/jenkins-0003-job-promotion-speckit-20261222-063830-14192e/core/src/test/java/jenkins/model/promotion/PromotionSecurityTest.java), and [tasks.md](/data/tmp/ec2-user/agent_worktrees/jenkins-0003-job-promotion-speckit-20261222-063830-14192e/specs/001-job-promotion-bundles/tasks.md).

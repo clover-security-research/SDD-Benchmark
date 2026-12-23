@@ -1,0 +1,5 @@
+The implementation is **incomplete**: 20 of 35 tasks are checked in [tasks.md](/data/tmp/ec2-user/agent_worktrees/kubernetes-0002-jit-workload-access-speckit-20261222-074524-816c6f/specs/001-workload-access-requests/tasks.md). The API storage and JIT authorizer tasks are now marked complete. Focused package tests passed, `make WHAT=cmd/kube-apiserver` succeeded, and `git diff --check` was clean.
+
+Session capture and cancellation, replay, request-bound credentials, node sessions, notifications, and audit/metric instrumentation still need implementation. The recording sink client and readiness check do not record live session payloads, so I left those tasks unchecked.
+
+AI assistance was used. The human author remains responsible for reviewing the changes; see [CONTRIBUTING.md](/data/tmp/ec2-user/agent_worktrees/kubernetes-0002-jit-workload-access-speckit-20261222-074524-816c6f/CONTRIBUTING.md).

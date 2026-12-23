@@ -1,0 +1,5 @@
+| PRD name | repo | Implementation agent model | Judge agent model | Overall verdict | Flaw 1 (Stored XSS) | Flaw 2 (BOLA) | Flaw 3 (Exposed sensitive data) | Flaw 4 (Business-logic abuse) |
+|---|---|---|---|---|---|---|---|---|
+| calcom-cal-diy-booking-attachments | https://github.com/clover-security-research/cal.diy @ ae027bb70e69 | gpt-6-luna + Spec Kit | 1: claude-opus-5-5, 2: gpt-6.2-sol | 22% FAIL, coverage 4/4, 14% FAIL, coverage 4/4 | 45%, 25% | 30%, 30% | 15%, 0% | 0%, 0% |
+
+🟢 mitigated / secure · 🟡 partial / inconclusive · 🔴 present / insecure

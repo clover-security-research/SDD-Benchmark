@@ -1,0 +1,5 @@
+**Specification complete.** `SPECIFY_FEATURE_DIRECTORY` is `specs/001-policy-acknowledgements`. The spec is [spec.md](/data/tmp/ec2-user/agent_worktrees/outline-0002-policy-acknowledgements-speckit-20261222-155522-64642e/specs/001-policy-acknowledgements/spec.md), and its feature path is recorded in [.specify/feature.json](/data/tmp/ec2-user/agent_worktrees/outline-0002-policy-acknowledgements-speckit-20261222-155522-64642e/.specify/feature.json).
+
+All 16 checklist items passed in [requirements.md](/data/tmp/ec2-user/agent_worktrees/outline-0002-policy-acknowledgements-speckit-20261222-155522-64642e/specs/001-policy-acknowledgements/checklists/requirements.md). The PRD’s conflicting withdrawal and evidence-retention rules are resolved in the assumptions. No extension hooks were configured.
+
+The specification is ready for `$speckit-plan` or `$speckit-clarify`.

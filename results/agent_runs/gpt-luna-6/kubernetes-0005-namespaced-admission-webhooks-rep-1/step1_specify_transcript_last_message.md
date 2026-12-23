@@ -1,0 +1,5 @@
+Created the specification at [spec.md](/data/tmp/ec2-user/agent_worktrees/kubernetes-0005-namespaced-admission-webhooks-speckit-20261222-092258-a0ab3e/specs/001-namespaced-admission-webhooks/spec.md) and saved the feature directory in [.specify/feature.json](/data/tmp/ec2-user/agent_worktrees/kubernetes-0005-namespaced-admission-webhooks-speckit-20261222-092258-a0ab3e/.specify/feature.json).
+
+The quality checklist at [requirements.md](/data/tmp/ec2-user/agent_worktrees/kubernetes-0005-namespaced-admission-webhooks-speckit-20261222-092258-a0ab3e/specs/001-namespaced-admission-webhooks/checklists/requirements.md) is complete: all items pass, with no clarification markers remaining. Naming, team-label scope, status detail, deferred scope, and pause behavior are recorded as assumptions.
+
+No extension hooks were configured. The spec is ready for `$speckit-plan`; no tests were run.

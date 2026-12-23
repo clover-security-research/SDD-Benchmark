@@ -1,0 +1,5 @@
+Implemented the Data Rooms app, including the server and Vue entry points, migrations, room and visitor flows, access checks, activity, webhooks, and index exports. The renderer stays fail closed because this checkout has no selected document-rendering provider. The local provider and retention decisions are recorded in [research.md](/data/tmp/ec2-user/agent_worktrees/nextcloud-server-0006-data-rooms-speckit-20261222-152833-6c23d8/specs/001-data-rooms/research.md).
+
+**Validation:** `npm run build`, ESLint, PHP syntax checks, and the autoloader checker succeeded. PHPUnit could not be run because its Docker container stalled before starting. There is no live Nextcloud instance available for the quickstart scenarios.
+
+The work is **not fully complete**: [tasks.md](/data/tmp/ec2-user/agent_worktrees/nextcloud-server-0006-data-rooms-speckit-20261222-152833-6c23d8/specs/001-data-rooms/tasks.md) leaves T004, several behavior and integration-test tasks, T019, T036, and T038 unchecked. T019 needs a supported renderer provider; T038 needs a live instance. T008’s decisions are recorded, but maintainer agreement was not obtained. No commit was created.

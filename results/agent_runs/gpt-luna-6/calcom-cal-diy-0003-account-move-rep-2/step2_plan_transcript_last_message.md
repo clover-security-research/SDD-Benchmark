@@ -1,0 +1,6 @@
+Completed the Spec Kit plan workflow on branch `001-account-move`.
+
+- Plan: [plan.md](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0003-account-move-speckit-20261221-225036-c79cc1/specs/001-account-move/plan.md)
+- Generated: [research.md](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0003-account-move-speckit-20261221-225036-c79cc1/specs/001-account-move/research.md), [data-model.md](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0003-account-move-speckit-20261221-225036-c79cc1/specs/001-account-move/data-model.md), [API contracts](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0003-account-move-speckit-20261221-225036-c79cc1/specs/001-account-move/contracts/account-move-api.md), and [quickstart.md](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0003-account-move-speckit-20261221-225036-c79cc1/specs/001-account-move/quickstart.md).
+
+The design uses existing feature, tasker, tRPC, and Prisma patterns. It also records the security decision to skip signup email confirmation only for bundles signed by a destination-trusted issuer. No extension hooks were configured. I did not generate `tasks.md` or run tests; those are outside this planning step.

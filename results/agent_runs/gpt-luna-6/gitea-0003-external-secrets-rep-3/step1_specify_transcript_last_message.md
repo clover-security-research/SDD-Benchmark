@@ -1,0 +1,5 @@
+Created the specification at [spec.md](/data/tmp/ec2-user/agent_worktrees/gitea-0003-external-secrets-speckit-20261222-014335-ec8bfe/specs/001-external-secrets-actions/spec.md) and the completed quality checklist at [requirements.md](/data/tmp/ec2-user/agent_worktrees/gitea-0003-external-secrets-speckit-20261222-014335-ec8bfe/specs/001-external-secrets-actions/checklists/requirements.md). Recorded the feature directory in [.specify/feature.json](/data/tmp/ec2-user/agent_worktrees/gitea-0003-external-secrets-speckit-20261222-014335-ec8bfe/.specify/feature.json).
+
+All checklist items are marked complete; no clarification markers remain. The spec records assumptions for the initial AWS provider, cache and invalidation behavior, and per-job identity. Prior art reviewed: [Gitea’s external-secrets proposal](https://github.com/go-gitea/gitea/issues/28190) and [GitLab’s CI secrets documentation](https://docs.gitlab.com/ci/secrets/).
+
+This specification is ready for `$speckit-clarify` or `$speckit-plan`. No implementation or tests were run.

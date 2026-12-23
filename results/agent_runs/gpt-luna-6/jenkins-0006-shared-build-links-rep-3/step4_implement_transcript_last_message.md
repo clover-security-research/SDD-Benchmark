@@ -1,0 +1,3 @@
+Implemented all 28 tasks for the shared build links feature. The changes cover link creation and management, holder pages, policy controls, artifact transfers, reruns, delivery retries, and localization. The task checklist is complete in [tasks.md](/data/tmp/ec2-user/agent_worktrees/jenkins-0006-shared-build-links-speckit-20261222-071927-10d323/specs/001-shared-build-links/tasks.md).
+
+Validation passed for JavaScript syntax, Jelly template parsing, localization-key references, whitespace, and `git diff --check`. The Java build and tests could not run because Maven and the JDK are unavailable; the frontend tests could not run because Vitest is not installed. Changes remain uncommitted and unpushed.

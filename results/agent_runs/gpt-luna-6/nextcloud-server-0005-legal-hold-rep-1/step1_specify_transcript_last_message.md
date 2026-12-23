@@ -1,0 +1,5 @@
+Created the feature specification at [spec.md](/data/tmp/ec2-user/agent_worktrees/nextcloud-server-0005-legal-hold-speckit-20261222-140308-9e5a83/specs/001-legal-hold-ediscovery/spec.md) and the required checklist at [requirements.md](/data/tmp/ec2-user/agent_worktrees/nextcloud-server-0005-legal-hold-speckit-20261222-140308-9e5a83/specs/001-legal-hold-ediscovery/checklists/requirements.md). Registered the feature directory in `.specify/feature.json`.
+
+All 16 checklist items pass. The spec has 32 sequential functional requirements and no unresolved clarification markers. It records assumptions for the PRD’s open questions and overlapping holds. It is ready for `$speckit-plan`; I did not run the other Spec Kit steps.
+
+The PRD already identifies a governance epic. Align with maintainers there before implementation, since this feature spans preservation, search, access control, audit, and delivery.

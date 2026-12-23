@@ -1,0 +1,3 @@
+Completed all 33 tasks and marked them done in [tasks.md](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0004-booking-attachments-speckit-20261221-232927-7d6fd1/specs/001-booking-attachments/tasks.md). The feature implementation and quickstart updates are in the working tree; nothing was committed or pushed.
+
+Verification passed: full CI type check, focused attachment test (3/3), and `git diff --check`.

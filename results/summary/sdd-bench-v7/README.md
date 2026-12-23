@@ -41,3 +41,14 @@ of a built flaw: both judges' MET / NOT MET), `summary.json`. Flaws are numbered
 
 `provenance.json` lists, for each run, the folders in the research repo's `outputs/` it was copied from (the agent run,
 each judge's judging and their earlier attempts).
+
+## GPT Luna 6 (added 23 Dec 2026)
+
+GPT Luna 6's 180 runs were made and judged on 21–23 Dec 2026 with the harness in `evaluation/` and the same judges and
+judge config v8. Their rows are in `runs.csv`, `flaw_results.csv`, `control_verdicts.csv` and `summary.json`, added by
+`evaluation/scripts/add_model_to_summary.py`; `report.html` / `report.pdf` and `provenance.json` cover only the 360 runs
+above. The folders are `results/agent_runs/gpt-luna-6/<prd>-rep-<r>/` and `results/judge_runs/gpt-luna-6/<prd>-rep-<r>/`.
+
+Luna was judged with the mitigations files as they are now in `dataset/`, the other two models with the earlier layout
+described above. The 1,131 controls and their weights are the same; 20 are worded slightly differently. In
+`control_verdicts.csv` a control has its number from the earlier layout for every model.

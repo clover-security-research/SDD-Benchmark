@@ -1,0 +1,8 @@
+Generated [tasks.md](/data/tmp/ec2-user/agent_worktrees/gitea-0004-apps-speckit-20261222-020729-cbb4a6/specs/001-gitea-apps/tasks.md). No other Spec Kit artifacts were changed, and no extension hooks were registered.
+
+- **Total:** 63 tasks, with sequential IDs and no checklist-format or file-path validation failures.
+- **Per story:** US1: 9; US2: 8; US3: 9; US4: 9; US5: 6; US6: 6; US7: 7.
+- **Parallel work:** US1 and US3 can start in parallel after Foundation. The task list also marks parallel tasks within stories: US1: 2; US2: 2; US3: 3; US4: 2; US5: 1; US6: 1; US7: 2.
+- **Independent checks:** US1 registration, keys, and bot identity; US2 manifest preview and one-time exchange; US3 installation permissions and lifecycle; US4 credential scope across supported transports; US5 user access and attribution; US6 signed deliveries and retries; US7 admin controls, repository checks, and OAuth2 compatibility.
+- **MVP scope:** US1 alone provides an initial registration MVP. US1 + US3 + US4 form the first end-to-end Apps workflow.
+- **Prior-art check:** GitHub documents scoped installation and user tokens; GitLab documents outbound request filtering for webhooks. [GitHub Apps best practices](https://docs.github.com/en/apps/creating-github-apps/about-creating-github-apps/best-practices-for-creating-a-github-app), [GitLab outbound request filtering](https://docs.gitlab.com/security/webhooks/).

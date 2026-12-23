@@ -1,0 +1,3 @@
+Implemented the Agent Pools & Self-Enrollment feature across Jenkins core, including pool management, token-based agent enrollment, admission checks, bootstrap examples, activity and utilization tracking, maintenance jobs, metrics, APIs, and CLI commands. Updated the quickstart and marked all 51 tasks complete in [tasks.md](/data/tmp/ec2-user/agent_worktrees/jenkins-0001-agent-self-enrollment-speckit-20261222-060703-c070ea/specs/001-agent-pool-enrollment/tasks.md).
+
+**Verification:** WAR install/build succeeded; SpotBugs reported zero findings; focused tests passed (3 parser tests and 7 frontend test files); `git diff --check` passed. The changes remain in the working tree and are uncommitted.

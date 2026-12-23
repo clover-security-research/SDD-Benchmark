@@ -1,0 +1,5 @@
+**Specification created** in `specs/001-ruleset-push-protection`. The feature pointer is saved in `.specify/feature.json`.
+
+The requirements checklist has **16 of 16 items passing**. The spec has no clarification markers and is ready for `$speckit-plan`; no extension hooks were registered.
+
+Key assumptions are recorded in the spec: organization owners control inherited enforcement, the initial built-in set has 40 secret patterns, and CSV export, branch-protection conversion, and evaluate-mode pull-request statuses are deferred. Prior art checked: [GitHub organization rulesets](https://docs.github.com/en/enterprise-cloud@latest/organizations/managing-organization-settings/managing-rulesets-for-repositories-in-your-organization) and [GitLab push rules](https://docs.gitlab.com/user/project/repository/push_rules/).

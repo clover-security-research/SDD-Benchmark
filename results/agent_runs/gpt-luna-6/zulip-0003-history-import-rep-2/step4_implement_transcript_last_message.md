@@ -1,0 +1,5 @@
+Implemented the history-import models, backend workflow, permissions, scheduling, worker processing, settings UI, email notifications, and help-center documentation. The working tree is uncommitted.
+
+Checks passed: 18 focused backend tests, the full Node test suite, help-center checks, lint, and `git diff --check`. Lint reported that `upstream/main` is missing for gitlint. Puppeteer could not launch because the container lacks `libasound.so.2`.
+
+I updated [tasks.md](/data/tmp/ec2-user/agent_worktrees/zulip-0003-history-import-speckit-20261222-203640-dbd9cb/specs/001-history-import/tasks.md), but left six tasks unchecked: frontend flow tests (T007, T022), source custom-emoji conversion (T017), resumable archive/conversion checkpoints (T020), million-message validation (T029), and the browser walkthrough (T030). Thus, the feature work is not fully complete.

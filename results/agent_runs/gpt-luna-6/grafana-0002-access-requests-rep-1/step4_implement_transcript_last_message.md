@@ -1,0 +1,5 @@
+**The feature is not complete:** nine tasks remain unchecked in [tasks.md](/data/tmp/ec2-user/agent_worktrees/grafana-0002-access-requests-speckit-20261222-034358-e0a0fa/specs/001-access-requests/tasks.md). I’m leaving them unchecked rather than claiming unfinished work is done.
+
+I wired the service into Grafana, added resource and team context resolution, policy inheritance and authorization, per-organization settings, and updated the quickstart. The remaining work centers on production grant-source adapters, lifecycle worker and on-call provider registration, and verifying the end-to-end scenarios. Removing access through ordinary permission setters could also remove access assigned independently during a grant; I left that behavior unimplemented.
+
+Checks passed: focused Go tests, Wire package compilation and generation, Grafana binary build, `pnpm typecheck`, the RequestPage Jest test, and `git diff --check`. No commit or push was made.

@@ -1,0 +1,3 @@
+Completed all 51 tasks and marked them in [tasks.md](/data/tmp/ec2-user/agent_worktrees/gitea-0004-apps-speckit-20261222-014338-5b9ac2/specs/001-gitea-apps/tasks.md). The implementation covers app registration, installation, credentials, permissions, OAuth authorization, event delivery, administration, and their integration and E2E test coverage.
+
+`make build`, `make lint-go`, `make lint-js`, `make lint-templates`, and the focused app integration suite passed. The Chromium E2E run could not launch because this host lacks `libnspr4.so`. Changes remain uncommitted in the working tree.

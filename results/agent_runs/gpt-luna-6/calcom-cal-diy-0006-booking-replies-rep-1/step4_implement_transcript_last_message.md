@@ -1,0 +1,3 @@
+Implemented the Booking Replies feature across persistence, provider webhooks, safe matching, conversation relay, booking commands, settings, admin status, and retention cleanup. All 38 tasks are marked complete in [tasks.md](/data/tmp/ec2-user/agent_worktrees/calcom-cal-diy-0006-booking-replies-speckit-20261221-233804-2c51c3/specs/001-booking-replies/tasks.md).
+
+Validation passed: full type-check (9/9 tasks), Prisma schema validation, Biome lint, and 5 focused tests. Formatting checks passed for the new and smaller files; a full check still reports existing formatting drift in the large booking views, which I left untouched to avoid broad unrelated changes. Changes remain uncommitted.

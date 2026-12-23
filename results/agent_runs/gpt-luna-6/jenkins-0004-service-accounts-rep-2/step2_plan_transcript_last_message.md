@@ -1,0 +1,8 @@
+Completed the Spec Kit planning step for feature branch `001-service-account-access`.
+
+- Plan: [plan.md](/data/tmp/ec2-user/agent_worktrees/jenkins-0004-service-accounts-speckit-20261222-065641-494251/specs/001-service-account-access/plan.md)
+- Generated [research.md](/data/tmp/ec2-user/agent_worktrees/jenkins-0004-service-accounts-speckit-20261222-065641-494251/specs/001-service-account-access/research.md), [data-model.md](/data/tmp/ec2-user/agent_worktrees/jenkins-0004-service-accounts-speckit-20261222-065641-494251/specs/001-service-account-access/data-model.md), [quickstart.md](/data/tmp/ec2-user/agent_worktrees/jenkins-0004-service-accounts-speckit-20261222-065641-494251/specs/001-service-account-access/quickstart.md), and [the exchange OpenAPI contract](/data/tmp/ec2-user/agent_worktrees/jenkins-0004-service-accounts-speckit-20261222-065641-494251/specs/001-service-account-access/contracts/service-account-exchange.openapi.yaml).
+
+Research records the repository findings and decisions, with references to the [GitHub OIDC](https://docs.github.com/en/actions/reference/security/oidc), [GitLab ID token](https://docs.gitlab.com/ci/secrets/id_token_authentication/), and [Nimbus JWT/JWK](https://connect2id.com/products/nimbus-jose-jwt/examples/validating-jwt-access-tokens) documentation.
+
+No extension hooks were registered, so none ran. The constitution is still an unfilled template. `git diff --check` passed; tests were not run.

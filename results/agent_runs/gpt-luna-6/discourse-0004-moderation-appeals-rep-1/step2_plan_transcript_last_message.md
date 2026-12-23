@@ -1,0 +1,5 @@
+Completed the Spec Kit planning step for feature branch `001-moderation-appeals`.
+
+Created [plan.md](/data/tmp/ec2-user/agent_worktrees/discourse-0004-moderation-appeals-speckit-20261222-003028-ff38e5/specs/001-moderation-appeals/plan.md), [research.md](/data/tmp/ec2-user/agent_worktrees/discourse-0004-moderation-appeals-speckit-20261222-003028-ff38e5/specs/001-moderation-appeals/research.md), [data-model.md](/data/tmp/ec2-user/agent_worktrees/discourse-0004-moderation-appeals-speckit-20261222-003028-ff38e5/specs/001-moderation-appeals/data-model.md), [quickstart.md](/data/tmp/ec2-user/agent_worktrees/discourse-0004-moderation-appeals-speckit-20261222-003028-ff38e5/specs/001-moderation-appeals/quickstart.md), and the [API contract](/data/tmp/ec2-user/agent_worktrees/discourse-0004-moderation-appeals-speckit-20261222-003028-ff38e5/specs/001-moderation-appeals/contracts/appeals-api.md).
+
+No extension hooks were configured. Whitespace checks passed; tests were not run. `tasks.md` was left for the separate Spec Kit tasks step.

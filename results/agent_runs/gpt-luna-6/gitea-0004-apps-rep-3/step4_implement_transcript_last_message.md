@@ -1,0 +1,3 @@
+The app feature is implemented and verified, but **T047 remains incomplete**. User credentials preserve the user as the acting identity and carry an app ID during the request; created commits, issues, comments, releases, and reviews do not persist and display that app attribution. I left the task unchecked rather than claim it was done.
+
+`GOEXPERIMENT=jsonv2 make build`, the focused integration group, Go lint, JS/template lint, and `git diff --check` passed. Browser tests could not run because the environment lacks Chromium’s `libnspr4.so`. Changes remain uncommitted and unpushed.

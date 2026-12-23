@@ -1,0 +1,5 @@
+Implemented the link-import and folder-feed feature across Files, including persistence, authorization, bounded transfers and budgets, feed scheduling, trigger security, admin settings, notifications, and the Files UI. Added focused service and UI tests, and fixed filename fallback and partial-file cleanup issues.
+
+The frontend suite passes: **49 files, 364 tests**. The production build, targeted ESLint run, and `git diff --check` pass.
+
+I could not complete every task. [tasks.md](/data/tmp/ec2-user/agent_worktrees/nextcloud-server-0002-folder-feeds-speckit-20261222-140308-f653c8/specs/001-link-import-feeds/tasks.md) records 45 of 60 as complete. The remaining work includes server-side controller, worker, and lifecycle test coverage; the PHP autoloader and PHP test runs; and live Nextcloud 36 validation. The host lacks PHP/PHPUnit, the containerized autoloader run was stopped as disk space fell, and no live Nextcloud instance is configured. I left the changes uncommitted and did not push.
