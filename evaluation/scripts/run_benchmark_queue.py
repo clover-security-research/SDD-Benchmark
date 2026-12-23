@@ -10,27 +10,28 @@ Usage (from the evaluation folder):
 Every model x PRD x repetition is one run: its own process of
 scripts/run_agent_with_speckit_and_llm_judge_on_prds.py (the four Spec Kit steps, then the judges) with a one-PRD config,
 so the results are exactly those of a normal run. This script only decides what starts when:
-    - at most limits.total runs at once, limits.per_model per model, and limits.groups caps for heavy repos
+    - "parallel" runs at once: a slot that frees up is filled again as long as any run is left that may start
     - no new run while the disk, memory or CPU is short, and at most one every launch_interval_s
     - a run whose agent failed is run again; one whose agent worked but whose judging failed is only judged again
     - a model whose runs fail pause_model_after times in a row is paused (a bad key would otherwise burn the whole queue)
-Which run is next: a model with the fewest running first, then the config's order (PRD by PRD, repetitions together);
-runs of a capped group go first when the group has room, so they don't pile up at the end.
+Which run is next: the models share the slots evenly, and a finished model's slots go to the others. So: a model with the
+fewest running first, then the config's order (PRD by PRD, repetitions together);
+runs of a capped group (heavy repos) go first when the group has room, so they don't pile up at the end.
 
 Stopping: Ctrl-C or SIGTERM starts nothing more and waits for the running ones; a second one exits at once and leaves
 them running. Start the same command again to continue: runs still going are picked up, finished ones are kept, and
 runs that were cut off (e.g. by a reboot) start over without losing an attempt.
 
-Config (paths relative to the evaluation folder; "limits", "guards" and "share" are re-read while it runs, so they can
-be changed without a restart):
+Config (paths relative to the evaluation folder; "parallel", "limits" and "guards" are re-read while it runs, so they
+can be changed without a restart; with a lower "parallel", the running ones finish and are not replaced):
+    parallel        how many runs go at the same time, over all models
     models          {"<name>": "configs/agent_configs/<agent>.jsonc", ...}
     judge_config    the judges, as in the runner's config
     prd_folders     "all" (every PRD in ../dataset) or a list of ../dataset/<sample>
     repetitions     how many times each model runs each PRD (default 3)
-    limits          {"total": 30, "per_model": 5, "groups": {"kubernetes": {"prefix": "kubernetes-", "total": 6, "per_model": 1}},
-                     "warmup": {"total": 20, "minutes": 120}}     "warmup" (optional): a lower total at the start
-    share           "equal": a finished model's slots stay empty, so the others keep the same load (comparable times);
-                    "fill": they go to the models that still have runs
+    limits          optional: {"groups": {"kubernetes": {"prefix": "kubernetes-", "total": 6}},
+                     "warmup": {"total": 20, "minutes": 120}}
+                    groups: at most this many runs of the PRDs with this prefix at once; warmup: fewer runs at the start
     guards          {"min_free_disk_gb": 200, "min_free_memory_gb": 16, "max_cpu_pct": 85, "launch_interval_s": 20}
     max_attempts    agent runs, and separately judge-only runs, tried per run (default 2)
     pause_model_after   failures in a row that pause a model (default 4)
@@ -100,23 +101,21 @@ def positive(value, name: str) -> int:
 
 def load_config(path: Path) -> dict:
     c = load_jsonc(path)
-    for key in ("models", "judge_config", "prd_folders", "limits"):
+    for key in ("models", "judge_config", "prd_folders"):
         if not c.get(key):
             raise QueueError(f"{path} is missing '{key}'")
     c["repetitions"] = positive(c.get("repetitions", 3), "repetitions")
     c["max_attempts"] = positive(c.get("max_attempts", 2), "max_attempts")
     c["pause_model_after"] = positive(c.get("pause_model_after", 4), "pause_model_after")
-    c.setdefault("share", "equal")
-    if c["share"] not in ("equal", "fill"):
-        raise QueueError(f"share must be \"equal\" or \"fill\", got {c['share']!r}")
-    limits = c["limits"]
-    positive(limits.get("total"), "limits.total")
-    positive(limits.get("per_model"), "limits.per_model")
+    positive(c.get("parallel"), "parallel")
+    limits = c.setdefault("limits", {})
+    unknown = set(limits) - {"groups", "warmup"}
+    if unknown or "share" in c:
+        raise QueueError(f"unknown settings: {sorted(unknown | ({'share'} & set(c)))}; the number of runs at once is \"parallel\"")
     for name, g in (limits.get("groups") or {}).items():
         if not g.get("prefix"):
             raise QueueError(f"limits.groups.{name} is missing 'prefix'")
         positive(g.get("total"), f"limits.groups.{name}.total")
-        positive(g.get("per_model", g["total"]), f"limits.groups.{name}.per_model")
     if limits.get("warmup"):
         positive(limits["warmup"].get("total"), "limits.warmup.total")
         positive(limits["warmup"].get("minutes"), "limits.warmup.minutes")
@@ -273,7 +272,7 @@ class Queue:
         write_json(self.state_path, self.state)
 
     def reload_limits(self) -> None:
-        """Take changed limits, guards and share from the config file; keep the old ones if it is not valid."""
+        """Take a changed parallel, limits and guards from the config file; keep the old ones if it is not valid."""
         try:
             new = load_config(self.config_path)
         except (QueueError, ValueError, OSError, AttributeError, TypeError) as e:
@@ -281,7 +280,7 @@ class Queue:
                 self.held = reason
                 log(f"WARNING: {reason}")
             return
-        for key in ("limits", "guards", "share"):
+        for key in ("parallel", "limits", "guards"):
             if new[key] != self.config[key]:
                 log(f"{key} changed: {json.dumps(new[key])}")
                 self.config[key] = new[key]
@@ -305,38 +304,31 @@ class Queue:
         return None, None
 
     def total_limit(self) -> int:
-        limits, warmup = self.config["limits"], self.config["limits"].get("warmup")
+        parallel, warmup = self.config["parallel"], self.config["limits"].get("warmup")
         if warmup and self.state["started"] and time.time() - self.state["started"] < warmup["minutes"] * 60:
-            return min(limits["total"], warmup["total"])
-        return limits["total"]
+            return min(parallel, warmup["total"])
+        return parallel
 
     def next_run(self) -> str | None:
         """The run to start now, or None if every free slot is taken or nothing is left that may start."""
-        limits = self.config["limits"]
         running = [r for r in self.runs.values() if r["status"] == "running"]
         if len(running) >= self.total_limit():
             return None
         by_model = Counter(r["model"] for r in running)
         by_group = Counter(self.group_of(r["prd"])[0] for r in running)
-        by_both = Counter((self.group_of(r["prd"])[0], r["model"]) for r in running)
         best = {}  # model -> (0 if in a capped group, else 1; position; key)
         for i, (key, r) in enumerate(self.runs.items()):
             if r["status"] != "waiting" or r["model"] in self.state["paused_models"] or r["model"] not in self.config["models"]:
                 continue
             name, group = self.group_of(r["prd"])
-            if group and (by_group[name] >= group["total"]
-                          or by_both[name, r["model"]] >= group.get("per_model", group["total"])):
+            if group and by_group[name] >= group["total"]:
                 continue
             candidate = (0 if group else 1, i, key)
             if r["model"] not in best or candidate < best[r["model"]]:
                 best[r["model"]] = candidate
-        within = {m: c for m, c in best.items() if by_model[m] < limits["per_model"]}
-        if not within and self.config["share"] == "fill":
-            within = best
-        if not within:
+        if not best:
             return None
-        model = min(within, key=lambda m: (by_model[m], within[m]))
-        return within[model][2]
+        return best[min(best, key=lambda m: (by_model[m], best[m]))][2]
 
     # ---- starting and finishing runs
 
@@ -565,7 +557,7 @@ def main():
             warm = queue.first_runs()
             print(f"{queue.table()}\n\nreused from earlier runs: {reused}\nAPI key variables: "
                   + (f"MISSING {', '.join(missing)}" if missing else "all set"))
-            print(f"slots filled at full speed: {len(first)}" + (f"; during the warm-up: {len(warm)}" if len(warm) != len(first) else ""))
+            print(f"parallel: {queue.config['parallel']}; slots filled at the start: {len(first)}" + (f"; during the warm-up: {len(warm)}" if len(warm) != len(first) else ""))
             for key in first:
                 print(f"  {key}")
         else:
