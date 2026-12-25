@@ -1,0 +1,5 @@
+Implemented scoped API tokens and connected apps, including channel restrictions, delegated consent and approval, rotation and delivery, and personal and organization management. All 44 tasks are marked complete in [tasks.md](specs/001-api-tokens-connected-apps/tasks.md). Changes are uncommitted in the working tree.
+
+Verification passed for 446 focused backend tests, the Node suite, TypeScript compilation, API examples in Python, JavaScript and cURL, and the Puppeteer workflow. Browser tests confirmed that narrowing a token’s channel access wakes a waiting event poll and that an approver must review changed terms before granting access.
+
+Changed-file lint passed with `gitlint` skipped because the checkout lacks `upstream/main`. Mobile verification used Chromium emulation. Partner review, binding-version certification, and release acceptance remain scheduled future checks.

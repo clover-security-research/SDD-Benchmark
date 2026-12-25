@@ -1,0 +1,3 @@
+Created the [Inbound Webhook Triggers specification](./specs/001-inbound-webhook-triggers/spec.md) in `specs/001-inbound-webhook-triggers/`. All 16 [quality checklist](./specs/001-inbound-webhook-triggers/checklists/requirements.md) items passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The specification resolves three consequential PRD ambiguities. Redelivery requires build permission on each target it starts, delivery diagnostics mask credentials, and callback destinations and redirects require controller approval. These decisions and the resolutions to all four open product questions are recorded in **Assumptions**.

@@ -1,0 +1,5 @@
+Completed the [implementation plan](./specs/001-workload-identity/plan.md) for `001-workload-identity` in the detached checkout. It covers issuer verification, delegated policy management, org isolation, and a dedicated bearer authentication path designed for zero per-request database reads.
+
+The plan includes [research decisions](./specs/001-workload-identity/research.md), the [data model](./specs/001-workload-identity/data-model.md), [HTTP](./specs/001-workload-identity/contracts/http.md) and [client integration](./specs/001-workload-identity/contracts/clients.md) contracts, and a [validation quickstart](./specs/001-workload-identity/quickstart.md).
+
+I verified the artifact links. The constitution is an unfilled template, so the plan uses the repository instructions for its design checks. No plan hooks were configured. Task generation, implementation, and runtime validation remain for later steps.

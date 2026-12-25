@@ -1,0 +1,20 @@
+# Catalog data model
+
+Use immutable snapshots with UTC instants and stable IDs. Persist schema version, monotonic counters, configuration, requests, entries, actions, runs and pending events together in plugin-catalog/state.xml via atomic XmlFile replacement. Publish after successful write. Keep verified metadata caches separate and rebuild on invalidation. Never serialize live jobs or authentication objects.
+
+| Record | Fields and invariants |
+| --- | --- |
+| Controller | enabled defaults false, imported flag, optional controller-local cron, last fired minute, ordered unique site IDs, active run and restart intent. Reject timezone directives. |
+| Entry | Unique manifest short name, generation, policy, exact pin or major.minor baseline, notes, contributor, added time, optional request and approved vendor descriptor. Exact pins compare literal versions. Unparseable patch lines hold the reviewed version for admin selection. |
+| Site | Stable ID, kind, name, URL, owner ID, created time, order, PEM, optional Secret and parameter default token, trust generation. Legacy references retain UpdateCenter identity. Conversion records converting admin as owner. Tombstone deleted origins referenced by work. |
+| Release | Plugin ID, version, origin ID and generation or protected vendor URL, artifact URL, size, required core, dependency IDs with minimum versions and optional flags, published hashes, reviewed digest and advisory links. Validate IDs before filesystem use. |
+| Request | Sequential ID, requester, filed time, pending/approved/rejected, append-only revisions and decisions, closed time, optional action ID. Revision stores number, actor, time, reason, single selection, requested version, pin choice, source and preview snapshot. Decision stores canonical voter ID, revision seen, vote, comment and time. |
+| Action | Stable ID, entry generation, request and parent links, run ID, requested target, resolved release, initiator, execution actor, operation, status, detail, timestamps and digest as in [contract](contracts/catalog.md). Dependencies share actions within a run. |
+| Run | ID, trigger, actor, scheduled/start/finish times, action IDs, refresh results, restart requested and ready times, build wait and summary. |
+| Event | Sequence, UTC time, actor, originating user, entity IDs, event type, sanitized change and result. Automated actor SYSTEM remains distinct from initiator. |
+
+## Transitions
+
+- Filing creates pending revision 1. URL edits invalidate readiness until the matching preview completes. Preserve votes across all edits. Reject stale submissions and closed edits. Deduplicate votes by account including self-votes. A commented rejection closes immediately. Under the writer lock the second distinct approval closes once, creates a missing entry and one action keyed by request ID. Existing policy wins. Record a policy conflict as failed work. A changed reviewed artifact fails execution and requires a new request and preview since closed decisions are immutable.
+- Queued → running → installed, failed, skipped or cancelled. Record completion even for preflight failures. Pause queued work while disabled. Persist intended digest before replacement. After interruption reconcile on-disk identity and digest before retrying untouched work, flag ambiguous changes for review. Resume outstanding restart intent only if the controller has not already restarted. Confirm loaded versions on startup and expose load failures.
+- Expire terminal rows at completion plus 400 days, including from JSON. Keep request decisions and audit chronology independently. Drain committed events in sequence to the catalog logger and JENKINS_HOME/plugin-catalog/audit.log, retry by event ID after failure. Include toggles, entry and site mutations and moves, submissions, edits, votes, queueing, run boundaries and operation outcomes. Log each download at INFO with ID, version and sanitized URL. Protect secret-bearing URL components with Secret and redact before persistence in diagnostics or audit.

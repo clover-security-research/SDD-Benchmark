@@ -1,0 +1,17 @@
+# Independent integrity witness
+
+The operator provisions an append-only witness for the instance under a separate administrator, storage account and backup policy. Provide a small Go reference receiver using the existing Go toolchain and an independently deployed durable store. A loopback fixture exercises the protocol in integration tests. A database administrator for Gitea must have no credentials for replacing the receiver, rewriting receipts, changing the verifier's trusted endpoint or resetting its instance identity. Provision that identity and TLS trust outside the audit database. Give the Gitea writer append and read access, and the reviewer independent read-only access. Use verified mutual TLS, bounded timeouts and direct egress-policy checked connections.
+
+## Commit protocol
+
+| Operation | Contract |
+| --- | --- |
+| GET /v1/instances/{id}/head | Return the last durable witness position and commitment, including any outstanding preparation. An empty head is valid only at externally provisioned genesis. |
+| POST /v1/instances/{id}/entries | Compare the expected witness position and previous commitment, atomically append and durably acknowledge one record. Fields include format version, epoch, event sequence, operation ID, kind, previous commitment and material digest. Return the immutable position and receipt. Identical retries return the original receipt. Conflicting reuse or head mismatch returns 409. |
+| GET /v1/instances/{id}/entries?after={position} | Read ordered receipts with bounded pagination up to a supplied head position for reproducible verification. Include genesis, mode transitions, prepares, confirmations and recovery adjudications. |
+
+Use the standard Go SHA-256 implementation and a versioned deterministic encoding. Commit exact stored canonical UTF-8 event bytes plus ordered audience IDs and their projected bytes. Length-prefix each component and include the format version, instance, epoch, sequence and previous digest. Store and re-read the same bytes throughout the epoch, validating indexed fields against the decoded material. Witness only digests and structural identifiers. Include test vectors with equal timestamps, different audience orders and escaped text.
+
+A prepare must reach durable witness storage before the local event transaction commits. Confirm only after observing the committed local operation and matching digest. An interrupted confirmation retries by operation ID. An ambiguous or orphaned prepare freezes the head and is reported independently. Recovery requires the independent operator to inspect transaction/effect evidence and append an adjudication before opening a successor epoch. Preserve the discrepancy in reports even if operations resume. Never establish a fresh head from a restored Gitea database alone.
+
+Witness coverage boundaries even for a transition to unchained collection. During an unchained interval report that interval as unverified. Verification pins an independently read head and checks its entire sequence against local events, manifests and coverage markers. Recompute material digests, compare sequences and projections, and report unmatched tails, reordered rows, missing interior events, insertions and altered fields. Witness an exact expiry manifest before deletion and confirm its matching committed cleanup transaction. Only items in a confirmed manifest count as authorized expiry. An unavailable witness yields an incomplete report and blocks new chained commits.

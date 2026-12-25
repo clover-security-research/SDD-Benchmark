@@ -1,0 +1,22 @@
+# Persistence and transitions
+
+Use Sequelize CLI migrations with UUID primary keys, timestamps, teamId on every tenant row, team-qualified foreign keys and indexed lookups. Replace JSON values on edits. Retain nullable actor IDs or historical identifiers independently of account deletion.
+
+| Record | Fields and invariants |
+|---|---|
+| BackupSettings | Unique teamId, enabled (default true where eligible), managersEnabled (true), timeZone (validated IANA, UTC fallback), encrypted signing key generated once. Keep enrollment operator-controlled. Preserve key on disable and include it in operator database recovery procedures. |
+| BackupDestination | creatorId, name, provider, endpoint, region, bucket, prefix, pathStyle, identityMode, encrypted key pair or approved identity reference, credentialVersion, revision, lastCheckAt and sanitized step results. Restrict deletion while referenced. |
+| BackupSchedule | creatorId, destinationId, name, immutable initial slug with UUID suffix, optional prefix, canonical folder, scope (all or selected), frequency, local time, weekday, includeAttachments default true, retention integer 1–365, paused, revision, nextRunAt indexed, failureCount. Unique live folder across schedules using approved storage namespace, bucket and exact normalized path. Recompute under lock on destination changes. |
+| BackupSelection | Unique scheduleId and collectionId. Preserve IDs after deletion to distinguish stale selections. Index collectionId for overview. Resolve all from active team collections with ownerId null. Ignore stale members with admin warning and fail empty resolved scope. |
+| BackupCoverage | Unique collectionId per team, lastSuccessAt updated monotonically for actual included IDs. Intersect with current schedule coverage on read. |
+| BackupRun | kind, nullable scheduleId, occurrenceAt, origin, actorId, config revisions, status, lease token and expiry, startedAt, finishedAt, archiveId, safe path, bytes, reason, cleanup result. Restore adds staged handle or object version, sourceId, targetId, mode, verification, totals, processed counts, omissions and resultId. Index team/schedule/time and terminal expiry. |
+| BackupArchive | Immutable team, schedule ID/name snapshot, destination namespace, bucket, folder, exact key, version/ETag, size, signed time, collection IDs, ownership state and cleanup status. Unique location and object version. Retain beyond run expiry and schedule deletion. |
+| RecoveryStage | Random handle, team, actor, private storage locator, byte count, digest, expiry and consuming run. Workers share protected staging storage. Expire abandoned uploads and release after terminal processing. |
+
+## Consistency
+
+- Lock destination before dependent schedules for edits and admission. Use NO_KEY_UPDATE for non-key writes scoped to target model. Reject routing changes during active transfers. Lock and merge selection deltas against current rows. Time or zone edits recalculate nextRunAt.
+- Sweep indexed due rows in batches. Under schedule lock recheck eligibility, consume occurrence and advance cursor atomically. Unique (scheduleId, occurrenceAt) for automatic attempts and partial unique scheduleId for queued/running backups. Paused → skipped. Busy → coalesce with outstanding run. Manual requests leave cursor unchanged.
+- Queue after commit by run ID with nonfatal dispatch and sweep reconciliation. Queued → running via atomic claim. Renew bounded leases, fence stale workers before side effects and reconcile exact signed object after interrupted upload before retry. Persist intended key and digest before upload. Terminal updates compare lease and prior state. Never replay a committed restore.
+- Running → complete or failed, also partial for restore omissions. Record verification pending → verified, legacy or rejected. In one transaction commit content and restore outcome, or backup ledger, coverage and streak. Failures increment, skips preserve, success resets. At transition to three enqueue deduplicated email and in-app alerts for current admins and active creator, recheck recipients at send. Prune terminal runs after 90 days independently of archives.
+- After success serialize retention with folder edits. Count only completed owned rows for current schedule and folder. Delete oldest excess by exact stored identity. Stop on mismatch or failure, record warning and retry safely. Never purge on schedule removal.

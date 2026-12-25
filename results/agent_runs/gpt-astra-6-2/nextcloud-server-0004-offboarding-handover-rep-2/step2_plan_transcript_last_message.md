@@ -1,0 +1,5 @@
+Created the [technical implementation plan](specs/001-offboarding-handover/plan.md) for `001-offboarding-handover` on the detached Git checkout. It covers live preview privacy, recoverable execution of all eight cutoff steps, share preservation, and HR reconciliation.
+
+Supporting artifacts include the [research decisions](specs/001-offboarding-handover/research.md), [data model](specs/001-offboarding-handover/data-model.md), [participant and operator interfaces](specs/001-offboarding-handover/contracts/interfaces.md), [cutoff contract](specs/001-offboarding-handover/contracts/cutoff.md), [HR contract](specs/001-offboarding-handover/contracts/hr.md), and [validation guide](specs/001-offboarding-handover/quickstart.md).
+
+The project constitution contains only template text, so the plan uses the repository’s contribution and testing requirements as its review gates. All local document links were verified. Runtime validation is documented for the implementation phase.

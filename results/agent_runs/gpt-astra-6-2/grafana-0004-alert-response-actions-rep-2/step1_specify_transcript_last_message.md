@@ -1,0 +1,5 @@
+Created the [Alert Response Actions specification](./specs/001-alert-response-actions/spec.md) in `specs/001-alert-response-actions/`. It covers four user journeys, 24 functional requirements, and five measurable success criteria. All 16 [quality checklist items](./specs/001-alert-response-actions/checklists/requirements.md) passed. No clarification markers remain.
+
+The specification records four product decisions: defer the preset gallery to GA consideration, retain Teams link buttons, default run-on-resolve to off, and show last-run status on rule detail only. It also resolves conflicting PRD language by requiring Editor-equivalent authority for manual runs, applying approvals to live tests, and masking credentials in run history and curl exports.
+
+The specification is ready for `$speckit-plan`.

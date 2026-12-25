@@ -1,0 +1,5 @@
+Completed the [technical implementation plan](specs/001-service-accounts/plan.md) for `001-service-accounts`. Spec Kit resolved that feature identifier from the repository configuration. The Git checkout remains at detached HEAD.
+
+The plan places authorization and credential handling in Jenkins core, with a bundled adapter for folder configuration. Design choices and alternatives are recorded in [research.md](specs/001-service-accounts/research.md).
+
+Phase 1 also produced the [data model](specs/001-service-accounts/data-model.md), [interface contract](specs/001-service-accounts/contracts/service-accounts.md), and [quickstart validation guide](specs/001-service-accounts/quickstart.md). The guide covers revocation, restart, CLI authentication, concurrency, and latency for verification after implementation.

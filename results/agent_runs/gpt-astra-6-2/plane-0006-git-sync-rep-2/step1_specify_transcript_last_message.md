@@ -1,0 +1,5 @@
+Created the [Git Sync specification](./specs/001-git-sync/spec.md) in `specs/001-git-sync/`. It covers six user journeys, 29 functional requirements, and seven measurable success criteria. All 16 [quality checklist](./specs/001-git-sync/checklists/requirements.md) items passed. The specification is ready for `$speckit-plan`.
+
+The specification records decisions for all five PRD open questions. Closing without merge leaves state unchanged by default. Draft PRs are hidden by default but can be shown. Custom branch templates are deferred to v1.1. Commit history survives unlinking indefinitely. Summary comments collapse when they list more than ten items.
+
+It also records how to handle shared repositories: each participating workspace maintains its own PR summary, and cross-project state changes require a mapping authorized by the work item’s project. No clarification markers remain.

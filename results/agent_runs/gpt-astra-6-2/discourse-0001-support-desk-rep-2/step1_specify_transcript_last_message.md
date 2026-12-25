@@ -1,0 +1,3 @@
+Created the [Support Desk specification](./specs/001-support-desk/spec.md) in `specs/001-support-desk/`. All 16 items in the [requirements checklist](./specs/001-support-desk/checklists/requirements.md) passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The spec resolves the PRD’s transcript conflict by giving customers a public-only PDF and authorized staff a complete export that includes internal notes. It also records the decisions to lock prefixes after the first ticket, show agents their own CSAT and leads their desk’s breakdown, include Closed tickets in portal history, and measure SLA time around the clock.

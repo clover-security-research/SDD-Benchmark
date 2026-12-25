@@ -1,0 +1,5 @@
+Created the [Legal Hold and eDiscovery specification](./specs/001-legal-hold-ediscovery/spec.md) in `specs/001-legal-hold-ediscovery/`. All 16 items in the [quality checklist](./specs/001-legal-hold-ediscovery/checklists/requirements.md) passed. The specification is ready for `$speckit-plan`.
+
+The specification records decisions for all four open PRD questions: reminders continue during absences, exports use CSV load files, closed cases remain read-only until explicitly deleted, and the interface uses **Case** while retaining **matter number**.
+
+It also resolves three access and preservation ambiguities: preservation continues until the **last active hold** is released, item references require authorization for the custodian in the current case, and internal delivery destinations require instance-admin approval.

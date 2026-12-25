@@ -1,0 +1,29 @@
+# Compliance data model
+
+Use separate compliance tables in models/audit. Use portable integer keys, UTC microseconds and versioned canonical JSON stored as text. Avoid cascading deletes from live users, repositories or organizations.
+
+## Evidence and identity
+
+- **State** — singleton mode, generation, last covered UTC, committed sequence, policy revision and active epoch. Acquire a transactional write lock by updating the row before allocating sequence numbers. Rollback releases allocations. Serialize hold, policy and destination changes against append and purge.
+- **Event** — immutable unique sequence and UUID, server occurrence time, operation ID, action enum, privileged flag, success/failure/denied, origin, trusted proxy-resolved IP or null, actor kind and stable ID, credential ID and owner, initiator and impersonator when present, service designation snapshot, target type and ID, historical organization ID or null, safe parameters, before/after fields and reason code. Actor kinds include user, service account, token, runner, system job and unknown. Keep site-only details separate from organization-safe fields. Transfer creates two linked directional events with distinct IDs and no opposite-party details in either organization projection. Unresolved scope stays site-only.
+- Index (organization, time, sequence), (time, sequence), actor, action and target with time. Use sequence as the unique ordering identity internally. Track actor and target user IDs for holds. Store service designations by user ID with effective time and author. Human view drops only successful nonprivileged service activity.
+- **Policy** — revision, effective UTC, author, positive retention days (365 initially), extra sensitive keys and chaining flag (initially true). Normalize case and separators recursively across maps and arrays. Always mask credential fields, private keys, authentication headers, URL credentials and sensitive query values. Replace copied sensitive literals even under other names with ***. Keep safe typed values unchanged. Drop untrusted errors, bodies and free text when separation is uncertain. Never persist the literal lookup set. Keep stored masks irreversible. Apply current restrictions again before display, export and send, including historical changes.
+- **Control history** — permanent event class for access, exports, administrative decisions including denials, policy revisions, mode gaps, designations, destinations, holds, verification and purge receipts. Include accountable principal, sanitized reason and changes. Apply normal scope and delivery rules. Exclude from age deletion.
+
+## Preservation
+
+**Hold** has ID, author, reason, effective time, one selector (organization, user on either side, or nonempty UTC interval), release author, reason and time. Active until released. Match any active selector regardless of event age or creation date.
+
+Daily cleanup fixes a UTC cutoff and scans bounded sequence windows. Under the state lock recompute policy and require occurrence strictly before cutoff, ordinary event class, no matching active hold and no outstanding delivery in any generation. Recheck on every batch. Persist exact approved sequence membership and original digests, policy revision, cutoff, time, range, count, policy author and executing job. Delete only that set in the receipt transaction. Never purge on preview or release.
+
+**Epoch** records start/end sequence, coverage status, predecessor commitment and externally stored boundaries. Hash versioned, length-delimited canonical event bytes with epoch, sequence and previous digest in commit order. Use SHA-256 and deterministic sorted keys, integer timestamps and explicit nulls. Verify original sanitized bytes before applying newer display masks.
+
+Use an independent append-only witness with per-instance monotonic positions. Stage a durable operation ID before the domain transaction. Under the sequence lock witness the proposed head before commit, then finalize committed or aborted status from the database transaction marker. Block subsequent protected writes on unresolved proposals. On crash reconcile committed markers, classify missing ambiguous markers as unavailable pending independent review, never silently abort them. Witness exact purge manifests before deletion and finalize likewise. Disable chaining with a witnessed closing boundary, record uncovered ranges and link a new opening boundary on resume. Preserve previous epochs.
+
+Verification compares ordered membership, predecessor links, digests and both endpoints against independent receipts, substituting only finalized authorized expiry commitments. Return interval results for verified, authorized expiry, discrepancy, uncovered or unavailable. Never bless a missing witness or rewrite a baseline. Stop cleanup on discrepancies or unavailable required proof.
+
+## Delivery and reporting
+
+**Destination** has scope, generation, protocol, validated address, encrypted write-only credential reference, enabled state, last probe, last confirmed success, last write, safe error class and failure streak. One active generation per scope. **Delivery** uniquely joins event and generation, indexed by state and next attempt. Store attempt count, lease expiry and batch ID without payload copies. Pending → leased → confirmed, retry, unconfirmed or blocked. All except confirmed protect evidence. Disabled or replaced generations freeze pending work. Permit audited explicit restoration only to the same validated recipient after disabling the current generation. Never silently retarget or discard.
+
+**Daily counters** keyed by UTC day and historical scope track appends, queries, confirmed deliveries, unconfirmed writes and failures. Compute age, held and pending counts as distinct events per category, allowing overlap. Site aggregates include site-only activity. Organization reports use only local projections and their own destination.

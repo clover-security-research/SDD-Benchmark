@@ -1,0 +1,33 @@
+# Channel feed management API
+
+All paths below are relative to `/api/v1`. Use the authenticated realm and acting user, Zulip form parameters (JSON encoding for structured fields), typed endpoints, and the usual JSON `result` and `msg` envelope except for the OPML download. Return standard Zulip errors for invalid fields or insufficient permission. Use the same inaccessible-resource error for an unknown feed and one the actor cannot see. Enforce product availability on every endpoint.
+
+| Method and path | Inputs and success payload | Authorization |
+| --- | --- | --- |
+| GET `/channel_feeds` | Optional integer `channel_id`. Returns `feeds`, an array of public-within-channel representations defined below. | Filter by current destination visibility for this user. |
+| POST `/channel_feeds/preview` | Proposed creation fields or `feed_id` plus proposed edits. Returns `messages` containing up to three safe rendered previews. An empty array denotes a valid empty source. | Check the add permission and destination posting access. Existing configuration also requires edit access. |
+| POST `/channel_feeds` | Creation fields. Returns `feed`. The first saved snapshot determines eligible initial posts. | Add permission and permission to configure posting to the selected destination. |
+| PATCH `/channel_feeds/{id}` | Any subset of editable fields. Returns updated `feed`. Pause and resume set `paused` to true and false. | Check management rights in the existing channel and posting permission for a proposed destination. |
+| DELETE `/channel_feeds/{id}` | Empty success envelope. Prevent pending workers from committing future messages. | Management rights. |
+| GET `/channel_feeds/export` (GA) | OPML 2.0 XML attachment. | Owner or administrator. Apply channel visibility; never include private channel metadata the caller cannot access. |
+| POST `/channel_feeds/import` (GA) | OPML document and `fallback_channel_id`. Return per-outline outcomes (created ID and active/paused state, or safe error). | Owner or administrator. Validate permitted destinations individually. |
+
+Management rights require destination visibility and at least one of creator, realm owner, realm administrator, or active destination subscriber. For all changes that could redirect protected content to a new audience, require fresh authorization of the source: require replacement secret inputs for a credential-bearing feed and administrator approval for a company-network feed. An editor lacking those inputs may pause delivery. Never replay a stored credential to preview protected content to another user; use supplied replacements or an appropriately redacted preview.
+
+### Write fields and projections
+
+* `channel_id`, `url`, `name`, `topic`, `interval_minutes`, `authentication`, `company_network`, and `paused` are editable. A new active feed requires a same-realm visible channel and an HTTP(S) source. Name and topic default to the feed title. Interval is 5, 15 (default), 30 or 60. Authentication defaults to none and company-network access defaults to false. An import placeholder can lack a private URL.
+* `authentication` is a tagged input with `method` equal to `none`, `basic` (username and password) or `header` (allowed header name and token). Omitted fields retain their settings; explicit `none` clears saved login details. On source-origin changes require replacement credentials for authenticated delivery and renewed approval for internal access. A non-admin may propose a new internal address only as pending administrator action, with no fetch using the proposed address. Bind approval to the approved destination and operator policy.
+* Return only `id`, `channel_id`, `name`, `source_host`, `topic`, `interval_minutes`, `auth_method`, `company_network`, `paused`, `creator_id`, and safe last-fetch time/status and missing-configuration indicators. Mask all secret inputs on edit, including username, full address and header values. Distinguish a retained secret from a blank replacement. Never echo secret input in errors.
+* Parse failure responses include status when available and an inert excerpt of at most 2,000 characters, or a safe description for private or potentially sensitive responses. A transport failure has no purported HTTP response. Preview has no subscriptions, posts, or durable scheduling side effects.
+* Set `can_add_channel_feeds_group` through the existing realm group permission setting mechanism. Default to the system Members group, exclude the everyone group, and restrict policy edits to owners and administrators.
+
+### OPML transfer
+
+Use `opml version="2.0"` with nested `body/outline` elements. Put the feed name in `text` and a transferable source in `xmlUrl`. Put Zulip-specific channel name, topic template, interval, authentication method and replacement-required markers in namespaced outline attributes. Include an outline even when the address must be omitted. Never infer that a path is free of tokens from the absence of a query string. The optional boolean write field `transferable_url` lets a configuring user explicitly mark a supplied public address for transfer. Default it to false and clear it on address changes unless explicitly supplied again. Reject designation for private or credential-bearing URLs. Omit the entire address if its confidentiality is uncertain. Import reader-style outlines recursively with ordinary creation defaults. Match channels by name in the importing realm, use the selected fallback for unmatched names, and leave restricted entries paused until replacement data and local approvals exist. Parse bounded XML without resolving external entities. Transfer neither stored secrets nor network approvals.
+
+### Events and compatibility
+
+Publish `type: channel_feed` with `op: add|update` and the projected `feed`, or `op: remove` and `feed_id`. Register an initial `channel_feeds` list for the requested event type, with identical visibility filtering. Send events on commit. For a destination move send remove to old-only viewers, add to new-only viewers and update to the intersection. Reconcile lists on subscription, role and channel-visibility changes, including during queue registration. Clear stale rows from the UI immediately on loss of access. Give spectators no management state.
+
+Follow the typed endpoint and register/event patterns in `zproject/urls.py`, `zerver/views/navigation_views.py` and `zerver/lib/events.py`. Document parameters, examples, responses, availability, realm setting, register fields and events in `zerver/openapi/zulip.yaml` and API documentation. Generate matched unmerged feature-level changelog entries using `tools/create-api-changelog` for beta and GA changes.

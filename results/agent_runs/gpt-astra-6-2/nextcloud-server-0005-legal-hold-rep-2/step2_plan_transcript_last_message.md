@@ -1,0 +1,5 @@
+Completed the [technical implementation plan](./specs/001-legal-hold-ediscovery/plan.md) for **Legal Hold and eDiscovery**. Spec Kit identified the feature as `001-legal-hold-ediscovery`. The Git checkout remains detached at `f8338cb584e`.
+
+The plan reuses the checkout’s account-scoped search providers and specifies how to preserve revisions before destructive writes, enforce case access during background work, and verify each exported native against its manifest.
+
+Generated the [research decisions](./specs/001-legal-hold-ediscovery/research.md), [data model](./specs/001-legal-hold-ediscovery/data-model.md), [interface contracts](./specs/001-legal-hold-ediscovery/contracts/interfaces.md), and [validation quickstart](./specs/001-legal-hold-ediscovery/quickstart.md). All document links were verified. Relativity delivery remains a planned partner-sandbox validation. Work stopped after Phase 1 design.

@@ -1,0 +1,5 @@
+Created the [Live Data Tables specification](./specs/001-live-data-tables/spec.md) in `specs/001-live-data-tables/`. All 16 [quality checklist items](./specs/001-live-data-tables/checklists/requirements.md) passed. No clarification markers remain. The spec is ready for `$speckit-plan`.
+
+The specification resolves all four open PRD questions. Sheets uses the same 5,000-row limit as other sources, shared pages show update age, CSV downloads reflect the visible rows and columns, and editors insert tables with `/data`.
+
+Three assumptions materially affect behavior: offboarding stops Google reads immediately while preserving the last result for 30 days, inspector output masks credentials even in copied cURL commands, and switching to a different private spreadsheet requires its table owner’s approval or an explicit ownership transfer.

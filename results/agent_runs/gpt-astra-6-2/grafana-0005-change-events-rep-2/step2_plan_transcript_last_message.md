@@ -1,0 +1,5 @@
+Created the [technical implementation plan](./specs/001-change-events/plan.md) for `001-change-events` in the detached checkout. It covers authenticated ingest, durable multi-org delivery, annotation visibility, enrichment, deployment silences, and rollout.
+
+The supporting artifacts are the [research decisions](./specs/001-change-events/research.md), [data model](./specs/001-change-events/data-model.md), [HTTP contract](./specs/001-change-events/contracts/http.md), [provisioning and Terraform contract](./specs/001-change-events/contracts/provisioning.md), and [validation quickstart](./specs/001-change-events/quickstart.md).
+
+Verified the document links and completed the planning checks. The plan records one external dependency: Terraform support requires a compatible Grafana provider release. Work stopped after Phase 1, before task generation or implementation.

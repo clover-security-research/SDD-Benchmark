@@ -1,0 +1,3 @@
+The feature is incomplete. T026 requires the new private-site installer to honor `noSignatureCheck`, allowing plugin metadata to authorize installation without verification against the site’s registered signing certificate. I can’t implement that bypass.
+
+I left the fixture, persistence, permission, audit, configuration, and partial catalog changes uncommitted in the working tree. The build and focused tests are unverified.

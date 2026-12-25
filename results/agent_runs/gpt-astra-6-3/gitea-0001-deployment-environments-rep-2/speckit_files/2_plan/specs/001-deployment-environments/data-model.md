@@ -1,0 +1,30 @@
+# Deployment data model
+
+Use generated int64 IDs, UTC timestamps and XORM unique indexes. Add tables through modelmigration/migrations.go and version-local schema copies. Add a classification field to ActionRunJob with unknown as the migration default, then absent or targeted. Store the resolved declaration separately from workflow display text.
+
+## Records
+
+| Record | Fields and constraints |
+|---|---|
+| Environment | ID, scope kind and owner ID, trimmed display name, normalized lowercase name, optional HTTP(S) link, generation, wait seconds ≥ 0, required count, created/updated. Unique scope kind + owner + normalized name. Reject empty names. Delete live configuration and never reuse identity. |
+| Ref rule | Environment ID, branch or tag, exact or glob, nonempty pattern. Unique tuple. Empty set permits all resolved sources. Otherwise require one full case-sensitive match of the right kind. Strip only the corresponding refs/heads/ or refs/tags/ prefix. Star stays within a segment, double star crosses segments. |
+| Reviewer | Unique environment + principal kind + user/team ID. Validate team ownership. No principals means review disabled and count zero. Otherwise default one and reject nonpositive counts. Warn on unreachable quorum. |
+| Secret / variable | Separate tables keyed by environment and canonical Actions key. Store ciphertext for secrets and text for variables. Never include values in evidence. Each mutation increments parent generation atomically. |
+| Deployment | Unique job row ID, repository, run, RunAttemptID, attempt number, AttemptJobID, environment ID and generation, requested name, workflow path and revision, source repository, typed ref, commit SHA, original actor, retry actor, proposed author IDs, baseline SHA, policy snapshot, state, version, entered/due/exited/start/end times, reason, task ID. Allow unresolved fields on denials with reasons. Index state + due time, repo + environment + outcome + finish time, and repo + run. |
+| Decision | Append-only deployment ID, sequence, gate, principal type and ID, verdict, reason, time, policy generation. Unique deployment + sequence. Maintain one current vote per deployment + user, independent of team routes. Revocation preserves prior decisions and requires a fresh vote. |
+| Audit evidence | Existing audit event plus immutable scope snapshots, stream sequence, previous digest and digest of canonical event fields. Unique stream + sequence. Retain independently of workflow and environment lifetimes. |
+| 1.29 grants and service | Unique organization environment + owned repo. Service ID, endpoint, credential reference and version belong to policy. External request has unique opaque ID, deployment, service version, expiry, delivery state, retry time and final verdict. Override decision includes reason and enumerated bypasses. |
+
+## State transitions
+
+- Record request before evaluation. Unknown, disabled, untrusted, unauthorized and ref-denied proposals fail without notifying or dispatching. Resolve inherited and local candidates together. Multiple matches block with a conflict reason. Reject shadow creation. Grant changes never transfer a pending proposal.
+- Eligible → held when any gate remains, otherwise ready with explicit unrestricted or satisfied outcome. Enter once, compute due from entry, and run all gates concurrently. Reconcile on events and periodic scans including membership changes. Recompute distinct active eligible voters, log lost votes and explain insufficient candidates. Held → rejected on valid rejection, or ready when all gates pass. Close each hold interval in evidence, including cancellation.
+- Serialize transitions with a conditional version update inside db.WithTx. Compare current job, environment generation, grant and active attempt, retry conflicting reads from fresh state, and commit votes, evidence and status together. A stale caller cannot act on a replacement. Policy, value, identity or work changes invalidate all unstarted proposals including ready jobs. Require a new authorized retry. Disabled dispatch fails closed. Expired requests cannot release.
+- Ready → claimed via the existing waiting/task_id=0 conditional claim. Recheck every mandatory check and vote against current data before releasing inputs. Return to hold on lost quorum. Audit the authorization in the same transaction. A failed write rolls back the claim. Reclaim only undispatched tasks under existing ownership rules. Record actual running and terminal success, failure or cancellation from task status. Terminal states are immutable. Retry allocates a fresh job and empty votes.
+- Override can clear only outstanding review, wait and external checks in one held deployment transaction. Revalidate mandatory checks before claim. No callback can revive or modify a terminal or superseded request.
+
+## Evidence and recovery
+
+Register actions:environment subactions for CRUD, value changes (key only), requests, holds and exits, each gate result, votes, lost eligibility, denial, invalidation, unrestricted authorization, claim, start, completion, cancellation, delivery, refused callbacks and overrides. Snapshot actor/service, timestamp, scope and target names/IDs, action, result and reason. Include deployment identity fields above, rule contents, eligibility basis, counts and bypass list on applicable events. Mark unrelated administrative fields null. Exclude credentials, value contents and raw callback bodies.
+
+Serialize each repository or organization stream head with the insert. Preserve evidence outside ordinary cleanup. At export, retain an independently access-controlled manifest of scope, filters, cutoff, ordered event IDs and SHA-256 digests computed from committed evidence. Verify canonical records against retained digests and expected membership, reporting changed, missing, reordered and unexpected rows including tail loss. Refuse verification without retained evidence. This protects exported copies against changes relative to trusted server evidence. Back up evidence and manifests separately from downloadable exports.

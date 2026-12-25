@@ -1,0 +1,5 @@
+Completed the Spec Kit planning step for `001-workspace-vault` in the detached checkout. The [implementation plan](specs/001-workspace-vault/plan.md) covers archive creation, member downloads, scheduled delivery, clone, migration, and staged rollout.
+
+The accompanying artifacts are the [research decisions](specs/001-workspace-vault/research.md), [data model](specs/001-workspace-vault/data-model.md), [service contract](specs/001-workspace-vault/contracts/service.md), [archive format](specs/001-workspace-vault/contracts/archive.md), and [validation quickstart](specs/001-workspace-vault/quickstart.md).
+
+Two decisions affect implementation: GCS delivery uses HMAC interoperability credentials, and custom-role restore depends on the Grants authority described in the specification. The plan records both. I verified the document links. Runtime validation remains for the implementation step.

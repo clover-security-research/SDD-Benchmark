@@ -1,0 +1,5 @@
+**Partial implementation: 19 of 46 tasks are marked complete.** The uncommitted working tree contains departure scheduling, revision-aware edits and cancellation, participant notifications, personal-folder selection and ZIP downloads, folder notes, reminders, and the plan-list CLI.
+
+On a disposable Nextcloud 36 instance, Chromium successfully created, edited, and cancelled a plan from Accounts. All 22 offboarding tests passed on both SQLite and PostgreSQL. The 74 frontend tests, 180 provisioning regression tests, production build, and autoloader check also passed. The repository Playwright harness timed out during server startup, so I verified the browser workflow directly.
+
+The successor preview and historical privacy checks, eight-step cutoff and recovery, PDF reports, HR connectors, usage metrics, and release validation remain incomplete. The app stays opt-in. [Task progress](./specs/001-offboarding-handover/tasks.md)

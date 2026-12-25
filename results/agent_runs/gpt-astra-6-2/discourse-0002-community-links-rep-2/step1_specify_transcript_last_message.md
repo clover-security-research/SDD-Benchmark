@@ -1,0 +1,3 @@
+Created the [Community Links specification](specs/001-community-links/spec.md) in `specs/001-community-links/`. All 16 items in the [quality checklist](specs/001-community-links/checklists/requirements.md) passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The spec resolves the PRD’s unlinking conflict by stopping new activity immediately while allowing eligible changes queued before removal to arrive within 72 hours. It also records the v1 defaults for the four open product questions: include closed topics in backfill, use dotted shadow usernames, keep partner badges fixed, and omit separate partner-side topic counts.

@@ -1,0 +1,5 @@
+Implemented message review across the backend, web client, email actions, classifier integration, and API. Production admission is disabled by default. All changes remain uncommitted in the working tree.
+
+**40 of 42 tasks are complete.** T039 and T042 remain open for external native-client verification, backport feature-level mapping, and the scheduled partner rollout. Those require access outside this checkout. [Task status](specs/001-message-review/tasks.md)
+
+Verification passed for 163 backend tests, the full Node and API suites, TypeScript, and desktop and phone browser journeys, including signed-out approval. Previous-version code completed 33 read-and-send iterations during the three database migrations. Changed-file lint passed with commit lint excluded because this checkout has no upstream ref.

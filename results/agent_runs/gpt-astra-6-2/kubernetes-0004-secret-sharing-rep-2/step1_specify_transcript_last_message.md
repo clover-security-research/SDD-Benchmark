@@ -1,0 +1,3 @@
+Created the [feature specification](./specs/001-cross-namespace-secret-sharing/spec.md) in `specs/001-cross-namespace-secret-sharing/`. All 16 [quality checklist](./specs/001-cross-namespace-secret-sharing/checklists/requirements.md) items passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The **Assumptions** section records where the draft resolves tensions in the PRD. In particular, bootstrap access requires owner approval, adopting an existing Secret requires destination approval, and publishing Secret data as a ConfigMap requires owner consent. It also limits peer credentials and redirects to trusted destinations and restricts remote error messages to information safe for viewers.

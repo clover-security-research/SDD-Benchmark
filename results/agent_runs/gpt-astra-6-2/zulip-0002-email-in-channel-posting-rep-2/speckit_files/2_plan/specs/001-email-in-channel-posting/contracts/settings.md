@@ -1,0 +1,15 @@
+# Channel and organization settings contract
+
+Use authenticated Zulip JSON endpoints and the repository's usual `result` and `msg` fields. Routes below are relative to the Zulip API root. New clients discover availability through initial realm feature state. Clients with existing mirror addresses retain the `GET /streams/{stream_id}/email_address` contract, including its `sender_id` behavior.
+
+| Operation | Caller and response |
+| --- | --- |
+| `GET /streams/{stream_id}/email_in_address` | In an activated realm require an active subscription, channel access and existing channel email-address viewing permission (the send-access check in `get_stream_email_address`). Return `email` (string) and `email_in_enabled` (boolean). Repeated reads and channel renames preserve the address. The address carries no sender selection. |
+| `PATCH /streams/{stream_id}` with `email_in_enabled` | Require existing channel administration authorization. Apply the boolean idempotently and return ordinary JSON success. New channels default to false. Publish the boolean using the channel property update event to its normal authorized audience. |
+| `PATCH /realm` with `email_in_catch_all_channel_id` | Require organization administration. Select an active channel in this organization accessible to the administrator, or explicitly disable catch-all with null. Resolve the default channel named `email` at initial configuration and retain its ID across renames. A missing default or unavailable channel produces a delivery failure. |
+
+Use Zulip's existing invalid-channel response for nonexistent or inaccessible channels and normal permission errors for unauthorized updates. Gate the new interface on installation and organization availability. Expose the boolean in channel state for eligible clients. Fetch secret-bearing addresses on demand and keep them out of bulk bootstrap data, event payloads, logs and operator metrics. Restrict catch-all configuration details to administrators with access to the selected destination.
+
+Extend the existing channel settings surface in `web/src/stream_edit.ts` with a labeled delivery toggle for channel administrators and copy action for authorized members. Show current enabled state and render address components exactly as returned, preserving the host and opaque local part. The legacy sender/format-options dialog remains attached to the legacy address only. Reflect other administrators' changes through channel events. Show the standard update error and restore the server-confirmed toggle state on failure. Provide a keyboard-accessible copy action and localized feedback. In organization settings explain that verified eligible misaddressed mail goes to the selected channel and that its membership governs readership.
+
+Document request parameters, return schemas, permission failures, initial state and event additions in `zerver/openapi/zulip.yaml` and the matching generated `api_docs/unmerged.d/` changelog fragment following `docs/documentation/api.md`. Test both legacy and new API outcomes and verify private-channel visibility in bootstrap, update events and unauthorized reads.

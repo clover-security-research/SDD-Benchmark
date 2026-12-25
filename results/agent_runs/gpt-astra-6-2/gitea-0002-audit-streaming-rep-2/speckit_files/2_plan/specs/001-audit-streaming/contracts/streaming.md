@@ -1,0 +1,24 @@
+# Audit stream receiver contract
+
+## Registration and scope
+
+A destination starts with the first committed event after activation. Each instance or organization has one destination. An instance receives the full sanitized record. An organization receives the same projection its administrator can export, including only its side of a cross-organization transfer. A worker sends the projection frozen at capture. Receiver-side deduplication uses the stable string `event_id` within the stream, including after retries.
+
+The destination configuration accepts `transport` (`https_ndjson` or `syslog_tls`), `endpoint`, and write-only `bearer_token` or `client_cert_pem` and `client_key_pem`. Syslog requires the certificate pair and an HTTPS `receipt_url` on the same collector hostname. HTTPS supports bearer or mutual TLS authentication. Restrict URLs to the chosen scheme, hostname, port and necessary path. Reject userinfo, query strings and fragments. Syslog uses `syslog+tls://host:port` with default port 6514. An omitted secret retains the current value for an unchanged receiver. A changed authority requires fresh credentials. Store credentials with Gitea's secret encryption facility. Return the safe authority, transport, credential-present flags and health. Exclude key material, tokens, endpoint paths and receiver response text from diagnostics and audit records.
+
+## Delivery
+
+| Transport | Sender | Durable acknowledgment |
+| --- | --- | --- |
+| HTTPS NDJSON | POST UTF-8 `application/x-ndjson`. Serialize each projected event as one JSON object followed by LF. Use the same object and field names as the scoped NDJSON export. | A 2xx response acknowledges the entire batch. The receiver responds only after durable acceptance of every ID. A partial write, timeout or other status leaves unacknowledged rows pending. |
+| TLS syslog | Send one RFC 5424 message per event over verified TLS. Use RFC 5425 octet counting (decimal byte length, space, exact message bytes). Use fixed facility/severity, trusted UTC time and server-controlled host, application and message ID. Put compact projected JSON in MSG. | RFC 5425 supplies no durable application acknowledgment. The collector or its relay must implement the receipt operation below. Keep each row pending until its ID is acknowledged. |
+
+The syslog receipt operation is an authenticated HTTPS POST to `receipt_url` with `{"event_ids":["…"]}`. A successful collector answers 200 JSON with `{"accepted":["…"]}` containing only IDs durably ingested on this stream. Validate the subset against the submitted batch. Retry outstanding IDs after a lost, malformed or partial receipt. A relay that acknowledges assumes responsibility for the retained event. Probes submit an empty list and expect an empty acceptance list. This companion API is required for syslog reliability and is separate from the standardized wire framing. [TLS transport mapping for syslog](https://www.rfc-editor.org/rfc/rfc5425.html)
+
+## Policy and health
+
+All paths use the instance security egress mode and allow list. Validate resolved addresses during setup, then apply `egress.NewSecurityPolicy("audit").NewDialContext()` on direct TCP connections for HTTPS, syslog and receipts. Gitea checks each candidate socket address and port immediately before connect. Preserve the requested hostname for TLS verification. Disable forward proxies and reject every redirect. Re-evaluate with current settings on each batch or probe and close connections between attempts. Classify denied, TLS, authentication, timeout and receiver errors with bounded codes.
+
+Wake a worker on commit and scan for due rows at least every ten seconds, including after restart. Send bounded batches of up to 100 events, granting each destination an expiring exclusive lease and bounding per-attempt time. Store each destination's projected payload independently of local evidence retention. Acknowledge and reclaim rows transactionally against the current lease. On rejection retain work, apply per-destination capped exponential backoff with jitter and avoid blocking healthy destinations. Keep pending work bound to its original receiver. Apply endpoint replacement or removal after drain, returning a conflict for outstanding rows. Allow same-receiver credential repair while pending.
+
+Probe each active destination every five minutes, even with an empty outbox. For HTTPS, POST an empty NDJSON body with the same authentication and expect 2xx. For syslog, establish the mutually authenticated TLS session and check receipt service availability. Probes produce no audit payload. Expose pending count, oldest pending time, failed attempts, last accepted batch, last probe time/result and recovery time independently per destination. A successful probe establishes reachability while durable receipts establish delivery.

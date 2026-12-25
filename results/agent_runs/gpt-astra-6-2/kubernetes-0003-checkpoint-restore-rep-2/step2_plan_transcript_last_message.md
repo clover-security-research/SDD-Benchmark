@@ -1,0 +1,5 @@
+Created the [implementation plan](./specs/001-container-checkpoint-restore/plan.md) for `001-container-checkpoint-restore` in the detached checkout, along with the [research decisions](./specs/001-container-checkpoint-restore/research.md), [data model](./specs/001-container-checkpoint-restore/data-model.md), [interface contracts](./specs/001-container-checkpoint-restore/contracts/interfaces.md) and [validation guide](./specs/001-container-checkpoint-restore/quickstart.md).
+
+**Restore has an open design gate.** The plan proposes source-owner authorization for cross-namespace archive use and destination admission checks on the security settings the runtime will apply. Both proposals change the specified behavior and require feature-owner resolution. The checkout also lacks a CRI restore operation, so runtime interoperability remains unverified.
+
+Only planning artifacts were created.

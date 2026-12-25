@@ -1,0 +1,23 @@
+# Live table RPC and editor contract
+
+Proposed Koa RPCs use POST under `/api/`, validated schemas, existing error envelopes, pagination for administrative lists and presenters with explicit field allowlists. The examples below give operation suffixes and payload fields. Team and actor come from authenticated context. All operations honor the rollout gate.
+
+| Operation | Input | Result and authority |
+|---|---|---|
+| dataConnections.list | optional collectionId, pagination | Members receive id, name, type, creator and availability. A document picker filters by its actual collection. |
+| dataConnections.info/create/update/delete/test | id or draft settings as appropriate | Team admin. Settings include base URL, auth mode and key name, availability, sendReaderIdentity and a secret-present indicator. Omitted secret keeps the existing secret. Test issues GET against the base and returns redacted status. Delete publishes an immediate tombstone. |
+| dataTables.settings/updateSettings | empty or reachInternalServices boolean | Admin reads or updates the team preference. |
+| dataTables.preview | documentId, candidate source and selector, optional existing blockId | Editor receives discovered keys, up to 50 rows, truncation and sanitized inspection. Preview is ephemeral. Check collection eligibility for a new selection and ownership rules for Sheets. |
+| dataTables.result | documentId, blockId, optional shareId | Resolve current block and authorized audience. Return projected rows, ordered column keys and labels, successfulAt, truncation and state. Signed-in document reads may load on demand. Share context always uses saved data. |
+| dataTables.refresh / inspect | documentId, blockId | Editor only. Refresh forces an eligible load. Inspect returns latest eligible attempt, including failures, for the authorized audience. |
+| dataTables.download | same locator as result, saved result version, filter and ordered sort descriptors | Recheck document/share download authority, resolve exact audience, project and apply the same stable view transformation as the client. Return text/csv with attachment disposition. Reject stale version so the reader can reload before downloading. |
+| dataTables.needsOwner / reassign | pagination, or occurrence locators and consent reference | Admin lists affected workspace occurrences or transfers selected ones. Return a per-table outcome including inaccessible range or changed occurrence. |
+| dataTables.useMyAccount / approveSheet | documentId, blockId, spreadsheetId | Explicit connected editor takeover, or current responsible member approval. Verify grant, spreadsheet access and current occurrence before authorizing the revision. |
+| dataTables.consent | selected occurrence locators | Active connected replacement records revocable, scoped consent to admin transfer. |
+| Sheets connect / callback / disconnect | authenticated settings flow, bound OAuth state or grant id | Member manages their own read-only grant. Disconnect locally invalidates the grant synchronously. |
+
+New source binding requires a server-authorized association before the first credentialed fetch, including direct document writes, restored revisions, copies and imports. Document content alone cannot assert consent, ownership or collection eligibility. Resolve document slugs to canonical IDs. Resolve share domain, active share, published subtree and requested document through the existing share loader on each request. Reject missing, duplicated or mismatched occurrence identifiers without probing another document. Share and personalized responses must bypass shared HTTP caches.
+
+Use separate per-user preview and refresh limits of 20/minute, including failed outbound attempts. Reject malformed configuration before I/O, use normal permission errors for unauthorized actions, and return 429 at the limit. A saved result can accompany an error state. Distinguish empty success, loading, stale/error, sign-in required, reconnect Google, source removed, unavailable source and no saved data. Inspection includes method, redacted URL/query and headers, status, elapsed time, bounded body excerpt, parse outcome and placeholder cURL. If sensitive content cannot be safely separated, withhold that value or excerpt.
+
+In the editor, /data opens source, path/range and mapping controls, then column ordering, labels and interval. Insert commits a single configured block after preview. The same controls reopen from a saved block. Render standard table semantics, keyboard-operable headers and filtering, horizontal scrolling on narrow screens, relative update age and accessible loading, truncation and failure messages. Keep sorting and filtering in component state.

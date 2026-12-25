@@ -1,0 +1,5 @@
+Created the [deployment environments specification](./specs/001-deployment-environments/spec.md) in `specs/001-deployment-environments/`. All 16 [quality checklist](./specs/001-deployment-environments/checklists/requirements.md) items passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The specification resolves the PRD’s open questions: saved secrets are write-only, reviewers who lose eligibility no longer count toward a pending quorum, and environment-specific OIDC claims are deferred for consideration in 1.29.
+
+It also records where independent review limits convenience: retries reuse approval only when the deployment and its protections are verifiably unchanged, external callbacks must authenticate the specific request, and break-glass records exactly which gates an administrator waived.

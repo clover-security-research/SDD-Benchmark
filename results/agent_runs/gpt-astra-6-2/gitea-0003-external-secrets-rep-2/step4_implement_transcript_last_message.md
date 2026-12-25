@@ -1,0 +1,5 @@
+Implemented external secrets for Gitea Actions and completed all 41 [tasks](specs/001-actions-external-secrets/tasks.md). The feature is disabled by default. It adds organization-managed Vault and AWS backends, scoped grants, environment approvals, runner capability checks, credential lease cleanup, and audit records. The [runner and documentation patches](contrib/actions-external-secrets/) are included. All changes remain in the working tree.
+
+The full build, Go and template lint, Swagger validation, SQLite migrations, and feature integration tests passed. The integration suite ran on SQLite, PostgreSQL 16, and MySQL 8.4.
+
+A live Vault pilot with the patched host runner verified rotation, workload isolation, cancellation, and cleanup. PostgreSQL confirmed zero remaining Vault-created roles. Live AWS/KMS, a production tool issuer, and container executors remain unqualified. SQL Server CI was unavailable. The [pilot report](specs/001-actions-external-secrets/quickstart.md) records the results by acceptance criterion.

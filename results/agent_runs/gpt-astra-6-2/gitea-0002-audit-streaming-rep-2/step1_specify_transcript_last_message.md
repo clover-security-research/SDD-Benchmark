@@ -1,0 +1,5 @@
+Created the [Audit Log & Compliance Streaming specification](./specs/001-audit-streaming/spec.md) in `specs/001-audit-streaming/`. All 16 [quality checklist](./specs/001-audit-streaming/checklists/requirements.md) items passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The specification keeps the repository’s **30-day retention default**, enables integrity verification by default, and sends organization events to both the organization and instance destinations when configured.
+
+It also resolves three security decisions explicitly. Privileged service-account actions remain auditable, sensitive request values are masked or omitted regardless of field name, and changes that shorten retention, release a hold early, or end protected coverage require a second site administrator’s approval.

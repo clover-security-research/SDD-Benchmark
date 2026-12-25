@@ -1,0 +1,20 @@
+# Live Co-edit data model
+
+| Record and owner | Fields, relationships and invariants |
+|---|---|
+| Page and collaboration head (Django) | Existing Page binds workspace, project association, title and body projections. One head per enrolled page holds protocol generation, monotonic revision, full Yjs checkpoint, checkpoint revision, earliest incremental cursor, last change time and last captured revision. Derive scope from the page. A checkpoint preserves struct IDs, delete sets and information required by deferred deltas and restores. |
+| Change and receipt (PostgreSQL) | Page, revision, originating principal, operation UUID, payload identity, Yjs bytes, base cursor, accepted time, kind and optional restored version. Unique (page, revision) and (page, principal, operation UUID). Retain idempotency identity and original receipt after delivery compaction. Commit change, receipt and head movement together. |
+| Offline replica (client) | Account/workspace/page partition, format generation, confirmed cursor and binary checkpoint, pending operation IDs and bytes in creation order, receipt or denial reason. Draft UI overlays pending changes. A single local transaction advances confirmed state and retires confirmed operations. Sign-out detaches the partition. |
+| Connection grant (Live) | Authenticated subject, session, scope, page, capability, expiry, grant epoch and audience. Read/write are server-derived. Revocation or expiry terminates or downgrades on every node. Write commit checks grant fencing against the authoritative epoch to close invalidation races. |
+| Presence (Redis) | Room scoped to workspace/page/audience and publication revision for guests. Session, relative anchor/head, section ID and observation timestamp. Expire recent events after 60 seconds. Resolve visible identity fields per recipient at delivery. Disconnect clears current presence. |
+| Embed node (TipTap) | Stable containing block ID, kind, source page and block IDs or issue ID. No cached source text in the document. Traverse using a path-local source set. Depth one is the first reference, five is the last permitted. Unavailable branches use one generic placeholder. |
+| Saved version (PageVersion) | Immutable page-scoped snapshot with revision, binary, rich projections, creator, time and capture reason. References remain identifiers. Unique new-format (page, revision). Legacy versions remain browsable and can be converted using the existing schema for restore. |
+| Publication context | Publication identifier, page, published revision, allowed sections and recipient policy from Publication. Unpublishing invalidates guest output. Each nested target needs its own published/authorized projection in Portal. |
+| Layout and export | Versioned enterprise workspace layout with cover, header, footer and section elements, declared title/date/author substitutions. Job binds audience, actual recipient, root revision, source revision manifest, layout version, state, failure code and private output handle. A download is scoped to its recipient and revocable. |
+
+## State transitions
+
+- A page moves from legacy to enrolled after a locked bootstrap. For enrolled pages a change advances revision exactly once. An identical receipt retry returns its original revision. An operation ID reused with different bytes is rejected.
+- Offline edits move from pending to confirmed after durable receipt and incorporation in the confirmed checkpoint. Transport loss leaves them pending. Permission denial leaves them unsynced locally. An explicit retry under a renewed writer grant can confirm the original operation.
+- A changed head becomes snapshot-eligible five minutes after the previous periodic boundary or one minute after its last edit, whichever occurs first. Start the first interval at the first dirty edit. Capture under a page lock and advance the saved revision. An unchanged head yields no version.
+- An export moves from requested to rendering and then ready or failed. On failure discard staging bytes. Loss of authorization invalidates access to staged or ready output.

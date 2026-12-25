@@ -1,0 +1,5 @@
+Implemented Service Desk and completed all 43 tasks in [tasks.md](specs/001-service-desk/tasks.md). The changes are in the working tree, uncommitted and unpushed.
+
+The build, migration suite, Swagger validation, and lint checks passed. Service Desk integration tests passed on SQLite, PostgreSQL, MySQL, and SQL Server. Live SMTP-to-IMAP tests passed for both desk intake and ordinary Gitea replies. All six browser checks passed across Chromium, Firefox, and WebKit.
+
+The implementation uses migration 370, the next available version on this branch. Remote-image success was verified with a controlled response fixture. The [operator guide](/tmp/gitea-0005-service-desk-docs/docs/usage/repository/service-desk.md) is in the separate documentation checkout. SC-005 remains a post-release adoption measurement.

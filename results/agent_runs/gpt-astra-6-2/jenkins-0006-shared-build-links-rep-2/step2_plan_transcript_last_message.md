@@ -1,0 +1,5 @@
+Created the [Shared Build Links implementation plan](specs/001-shared-build-links/plan.md) for Spec Kit feature `001-shared-build-links`. The Git checkout is at detached HEAD.
+
+The plan covers all six user journeys. Two design decisions shape the implementation: every holder request rechecks the link’s current scope, and an interrupted artifact download resumes under the same transfer ID so it counts once.
+
+Generated the [research decisions](specs/001-shared-build-links/research.md), [data model](specs/001-shared-build-links/data-model.md), [interface contract](specs/001-shared-build-links/contracts/shared-build-links.md), and [validation quickstart](specs/001-shared-build-links/quickstart.md). Verified that all five artifacts exist and their local links resolve. Runtime validation remains pending implementation.

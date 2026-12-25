@@ -1,0 +1,5 @@
+Implemented Workspace Vault in the working tree, including encrypted exports, resumable downloads, scheduled backups, workspace cloning, and cross-installation migration. **38 of 39 tasks are complete.** Changes are uncommitted.
+
+All 66 non-benchmark Vault tests passed. Both restore modes passed field and attachment fidelity checks. The 100,000-issue export reached authorized download in **64.06 and 66.49 seconds**, below the 1,200-second limit. Clean migrations, the production web build, type checks, lint, formatting, and locale parity also passed.
+
+**T039 remains open.** A private MinIO bucket accepted a signed HTTPS upload and returned byte-identical ciphertext. Managed-cloud destination credentials and an independent administrator for the unaided UI walkthrough were unavailable. The [validation record](specs/001-workspace-vault/quickstart.md#working-tree-validation-on-2026-12-25) documents the results and remaining release checks.

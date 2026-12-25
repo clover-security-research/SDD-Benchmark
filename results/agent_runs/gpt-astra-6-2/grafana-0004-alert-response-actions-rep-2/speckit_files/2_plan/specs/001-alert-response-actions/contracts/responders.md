@@ -1,0 +1,23 @@
+# Notification and responder interfaces
+
+For each attached Grafana-managed alert in a notification, the renderer binds links to its org, rule UID, exact label set and permitted operation. Grouped messages associate each choice with its own instance. Unattached rules retain their existing message. Slack’s two contact-point variants, Teams link buttons and HTML email display Acknowledge, Silence 1h, Silence 4h, Silence 24h, and Run followed by the action name for each manual attachment. The webhook alert object adds an optional `responseLinks` map from `acknowledge`, `silence_1h`, `silence_4h`, `silence_24h` and `run_<action UID>` to URLs. Omit links when disabled.
+
+Expose the notification-template function `responseLink` in normal rendering, managed templates and previews. Its arguments are an alert reference, operation and options dictionary. Resolve the alert against the rendering context, validate options and return a URL. For example, within a range over alerts:
+
+```gotemplate
+{{ responseLink . "silence" (coll.Dict "duration" "8h" "scope" "labels" "matchers" (coll.Dict "region" "us-east") "comment" "Regional maintenance") }}
+```
+
+A silence defaults to one hour and scope `instance` (exact equality across the instance’s labels). Scope `rule` uses equality on `__alert_rule_uid__`. Scope `labels` uses the validated supplied matchers. A map denotes exact equality; also accept structured Alertmanager matchers for explicit match operators. Run requires a manual action UID. Approve/reject bind a specific pending run and decision. Reject options inconsistent with the operation. Sample previews generate display-only URLs that cannot be redeemed against live alerts.
+
+GET or HEAD of `/alerting/respond/{token}` only resolves a server-issued grant and displays the intended operation, instance, duration/matchers or run target. Keep bearer values out of access logs, referrers, analytics and caches. A confirm form POST to the same route carries only its confirmation/session binding. Reject extra operation overrides. Verify the grant, tenant, feature setting, buttons setting, current rule and any relevant attachment and permission again. A deleted rule or disabled org cannot produce an effect. Grants for acknowledgement and silence remain usable across episodes while enabled and the rule exists. Repeated confirmation of the same issued command returns its recorded result. A fresh notification can issue a fresh command. Require login for Run and decisions and preserve the intended confirmation page through sign-in. Use a verified channel identity if available, otherwise record an unverified responder for accountless confirmation.
+
+Acknowledge adds a timeline event. Silence creates the displayed matcher set and duration through the per-org identity. Run returns the run reference. Send review choices to the designated approvers when a protected run becomes pending, including requester, target, intended operation and quorum. Persist delivery correlation for the originating Slack thread. Exercise both Slack variants against the notification adapter and verify that its thread reply references the original message identifier. Duplicate decision delivery returns the original outcome. Delivery of follow-up notifications is independent of execution.
+
+## Grafana screens
+
+- Alerting → Response actions lists the org library. The editor configures HTTP or Grafana operations, inputs, secure header changes and quorum. Test selects a sample or recent instance, confirms the intended target, and displays a pending review or the recorded response including status, headers and bounded body.
+- The Grafana-managed alert rule editor adds a Response actions step for authorized folder authors. Select a library item, bind inputs, choose Automatic or Manual, and independently enable execution on resolve.
+- The alert list and instance view offer manual Run with confirmation to eligible responders. The same run detail opens from the instance timeline, rule Runs tab and organization Runs page. The rule detail alone shows last-run status. The org list filters by rule, action and state.
+- Run detail shows target, requester, approval progress, per-attempt timing, original rendered nonsecret request and response/error with copy-as-curl. A later edit or test preserves the earlier evidence. Show counts and “Already approved by you” on repeat decisions across channels.
+- Alerting → Settings exposes the response-buttons switch to org admins. Read availability with OpenFeature for navigation and gate every mutation server-side. Use the generated RTK Query hooks, Grafana form components, translated labels, permission-aware actions and MSW-backed interaction tests in the unified alerting UI.

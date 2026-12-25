@@ -1,0 +1,5 @@
+Implemented audit streaming in the working tree and completed **36 of 40 tasks**. The build, Go lint, template lint, and focused compliance integration tests passed. All changes are uncommitted.
+
+The release exercises reconciled a 10,000-event export and recovered all 35 expected deliveries after a ten-minute receiver outage and Gitea restart. Healthy delivery latency was 1.45 seconds at p95. [Release evidence](./specs/001-audit-streaming/quickstart.md#recorded-release-exercises)
+
+**T001, T016, T017, and T040 remain open.** Some privileged operations still rely on notifications emitted after the write, so recording failure can leave a successful change without evidence. Compound administrative writes requiring two witness preparations currently fail closed. Reconciliation across every action and output copy is incomplete. An automated investigator completed the visibility exercise in 4.55 seconds; the human pilot remains outstanding. [Task status](./specs/001-audit-streaming/tasks.md)

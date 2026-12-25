@@ -1,0 +1,1477 @@
+diff --git a/.gitignore b/.gitignore
+index 42ef657d4..bf8a77ff2 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -117,3 +117,4 @@ packages/i18n/src/types/keys.generated.ts
+ 
+ # Local security notes (not for version control)
+ /security/
++.pnpm-store/
+diff --git a/apps/api/.env.example b/apps/api/.env.example
+index 4422b0e21..8c968b97e 100644
+--- a/apps/api/.env.example
++++ b/apps/api/.env.example
+@@ -83,3 +83,4 @@ API_KEY_RATE_LIMIT="60/minute"
+ # Number of reverse proxies in front of the API, used to read the client IP from
+ # X-Forwarded-For for rate limiting. Leave unset to keep the default behaviour.
+ # NUM_PROXIES=
++FEATURE_COEDIT={}
+diff --git a/apps/api/migrations_lockfile.txt b/apps/api/migrations_lockfile.txt
+index 0b09b9e28..f6caaf5bb 100644
+--- a/apps/api/migrations_lockfile.txt
++++ b/apps/api/migrations_lockfile.txt
+@@ -4,6 +4,6 @@
+ # A merge conflict here means another PR added a migration to the same app first:
+ # merge preview, delete your migration, and run makemigrations again.
+ 
+-db: 0125_reset_project_deploy_board_identity
++db: 0126_coedit_journal
+ 
+ license: 0006_instance_is_current_version_deprecated
+diff --git a/apps/api/plane/app/services/coedit_access.py b/apps/api/plane/app/services/coedit_access.py
+new file mode 100644
+index 000000000..aed0dc39c
+--- /dev/null
++++ b/apps/api/plane/app/services/coedit_access.py
+@@ -0,0 +1,36 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++import json
++import os
++
++from django.conf import settings
++from django.http import Http404
++
++from plane.db.models import Page
++
++STAGES = ("editing", "presence", "offline", "mirrors", "history", "pdf", "mobile")
++
++
++def capabilities(workspace_id):
++    try:
++        stages = json.loads(os.getenv("FEATURE_COEDIT", "{}"))
++    except ValueError:
++        return ()
++    stage = stages.get(str(workspace_id)) if isinstance(stages, dict) else None
++    if type(stage) is not int or not 1 <= stage <= len(STAGES):
++        return ()
++    return STAGES[:stage]
++
++
++def authorize(request, slug, page_id, feature, write=False):
++    page = Page.objects.filter(pk=page_id, workspace__slug=slug, deleted_at=None).first()
++    authority = getattr(settings, "COEDIT_AUTHORITY", None)
++    if not page or feature not in capabilities(page.workspace_id) or not authority:
++        raise Http404
++    if write and (page.is_locked or page.archived_at):
++        raise Http404
++    if not authority.permits(request, page, write=write):
++        raise Http404
++    return page
+diff --git a/apps/api/plane/app/services/coedit_commit.py b/apps/api/plane/app/services/coedit_commit.py
+new file mode 100644
+index 000000000..20ac8e924
+--- /dev/null
++++ b/apps/api/plane/app/services/coedit_commit.py
+@@ -0,0 +1,68 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++from hashlib import sha256
++
++from django.db import transaction
++from django.utils import timezone
++
++from plane.db.models.page import Page, PageChange, PageVersion
++
++
++class Conflict(Exception):
++    pass
++
++
++def snapshot(page, trigger):
++    PageVersion.objects.get_or_create(
++        page=page,
++        position=page.head,
++        defaults=dict(
++            workspace_id=page.workspace_id,
++            owned_by_id=page.owned_by_id,
++            title=page.name,
++            trigger=trigger,
++            description_binary=page.description_binary,
++            description_html=page.description_html,
++            description_json=page.description_json,
++        ),
++    )
++    page.last_snapshot_position = page.head
++    page.dirty_since = None
++
++
++@transaction.atomic
++def append(*, page_id, decision, generation, base, change_id, delta, binary, title, body, html, notify, source=None):
++    page = Page.objects.select_for_update().get(pk=page_id, deleted_at=None)
++    if not generation or generation != page.activation_generation or page.archived_at or page.is_locked:
++        raise Conflict("inactive")
++    decision.require_write(page)
++    digest = sha256(delta).hexdigest()
++    key = dict(page=page, actor_id=decision.actor_id, change_id=change_id)
++    receipt = PageChange.objects.filter(**key).first()
++    if receipt:
++        if receipt.digest != digest or receipt.source_version_id != source:
++            raise Conflict("id_conflict")
++        return receipt.position
++    if base != page.head:
++        raise Conflict("stale_base")
++    if source:
++        PageVersion.objects.get(pk=source, page=page)
++        snapshot(page, "restore")
++    page.head += 1
++    PageChange.objects.create(
++        **key,
++        digest=digest,
++        delta=delta,
++        position=page.head,
++        kind="restore" if source else "edit",
++        source_version_id=source,
++    )
++    page.name, page.description_binary = title, binary
++    page.description_json, page.description_html = body, html
++    page.last_edit_at = timezone.now()
++    page.dirty_since = page.dirty_since or page.last_edit_at
++    page.save()
++    transaction.on_commit(lambda: notify(page.pk, page.head), robust=True)
++    return page.head
+diff --git a/apps/api/plane/app/urls/page.py b/apps/api/plane/app/urls/page.py
+index d4f840e42..f81dbd88d 100644
+--- a/apps/api/plane/app/urls/page.py
++++ b/apps/api/plane/app/urls/page.py
+@@ -3,6 +3,10 @@
+ # See the LICENSE file for details.
+ 
+ from django.urls import path
++from plane.app.views.page.mobile import MobileSync
++from plane.app.views.page.live import CoeditCapabilities
++from plane.app.views.page.mirrors import Mirrors
++from plane.app.views.page.version_coedit import CoeditHistory
+ 
+ 
+ from plane.app.views import (
+@@ -15,6 +19,13 @@ from plane.app.views import (
+ )
+ 
+ urlpatterns = [
++    path("workspaces/<str:slug>/pages/<uuid:page_id>/coedit/capabilities/", CoeditCapabilities.as_view()),
++    path("workspaces/<str:slug>/pages/<uuid:page_id>/coedit/mirrors/", Mirrors.as_view()),
++    path("workspaces/<str:slug>/pages/<uuid:page_id>/coedit/mirrors/<uuid:handle>/", Mirrors.as_view()),
++    path("workspaces/<str:slug>/pages/<uuid:page_id>/coedit/versions/", CoeditHistory.as_view()),
++    path("workspaces/<str:slug>/pages/<uuid:page_id>/coedit/versions/<uuid:version_id>/", CoeditHistory.as_view()),
++    path("workspaces/<str:slug>/pages/<uuid:page_id>/coedit/state/", MobileSync.as_view()),
++    path("workspaces/<str:slug>/pages/<uuid:page_id>/coedit/changes/", MobileSync.as_view(changes=True)),
+     path(
+         "workspaces/<str:slug>/projects/<uuid:project_id>/pages-summary/",
+         PageViewSet.as_view({"get": "summary"}),
+diff --git a/apps/api/plane/app/views/page/base.py b/apps/api/plane/app/views/page/base.py
+index 8f1a93014..742a52149 100644
+--- a/apps/api/plane/app/views/page/base.py
++++ b/apps/api/plane/app/views/page/base.py
+@@ -8,7 +8,7 @@ from datetime import datetime
+ from django.core.serializers.json import DjangoJSONEncoder
+ 
+ # Django imports
+-from django.db import connection
++from django.db import connection, transaction
+ from django.db.models import (
+     Exists,
+     OuterRef,
+@@ -167,15 +167,18 @@ class PageViewSet(BaseViewSet):
+             return Response(serializer.data, status=status.HTTP_201_CREATED)
+         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+ 
++    @transaction.atomic
+     def partial_update(self, request, slug, project_id, page_id):
+         try:
+-            page = Page.objects.get(
++            page = Page.objects.select_for_update(of=("self",)).get(
+                 pk=page_id,
+                 workspace__slug=slug,
+                 projects__id=project_id,
+                 project_pages__deleted_at__isnull=True,
+             )
+ 
++            if page.activation_generation and {"name", "description_binary", "description_json", "description_html"}.intersection(request.data):
++                return Response({"error": "coedit_required"}, status=409)
+             if page.is_locked:
+                 return Response({"error": "Page is locked"}, status=status.HTTP_400_BAD_REQUEST)
+ 
+@@ -515,8 +518,9 @@ class PagesDescriptionViewSet(BaseViewSet):
+         response["Content-Disposition"] = 'attachment; filename="page_description.bin"'
+         return response
+ 
++    @transaction.atomic
+     def partial_update(self, request, slug, project_id, page_id):
+-        page = Page.objects.get(
++        page = Page.objects.select_for_update(of=("self",)).get(
+             Q(owned_by=self.request.user) | Q(access=0),
+             pk=page_id,
+             workspace__slug=slug,
+@@ -524,6 +528,8 @@ class PagesDescriptionViewSet(BaseViewSet):
+             project_pages__deleted_at__isnull=True,
+         )
+ 
++        if page.activation_generation:
++            return Response({"error": "coedit_required"}, status=409)
+         if page.is_locked:
+             return Response(
+                 {
+diff --git a/apps/api/plane/app/views/page/live.py b/apps/api/plane/app/views/page/live.py
+index a18b40b91..c7e75ac22 100644
+--- a/apps/api/plane/app/views/page/live.py
++++ b/apps/api/plane/app/views/page/live.py
+@@ -69,3 +69,14 @@ class PageLiveAccessEndpoint(BaseAPIView):
+         if read_only_link:
+             return Response({"project_id": str(read_only_link), "read_only": True})
+         return Response({"error": "Page not found"}, status=status.HTTP_404_NOT_FOUND)
++
++
++class CoeditCapabilities(BaseAPIView):
++    def get(self, request, slug, page_id):
++        from plane.app.services.coedit_access import authorize, capabilities
++
++        page = authorize(request, slug, page_id, "editing")
++        return Response(
++            {"version": 1, "capabilities": capabilities(page.workspace_id)},
++            headers={"Cache-Control": "private, no-store"},
++        )
+diff --git a/apps/api/plane/app/views/page/mirrors.py b/apps/api/plane/app/views/page/mirrors.py
+new file mode 100644
+index 000000000..5a69ce871
+--- /dev/null
++++ b/apps/api/plane/app/views/page/mirrors.py
+@@ -0,0 +1,72 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++from uuid import UUID
++
++from django.conf import settings
++from django.http import Http404
++from rest_framework.response import Response
++
++from plane.app.services.coedit_access import authorize
++from plane.app.views.base import BaseAPIView
++from plane.db.models import Issue, Page
++from plane.db.models.page import Mirror
++
++UNAVAILABLE = {"type": "unavailable"}
++
++
++def source(request, page, kind, key):
++    model = {"issue": Issue, "page": Page}.get(kind)
++    if not model or not settings.COEDIT_AUTHORITY.can_read_source(request, page, kind, key):
++        return None
++    return model.objects.filter(pk=key, workspace_id=page.workspace_id, deleted_at=None).first()
++
++
++def resolve(request, page, handle, ancestry):
++    binding = Mirror.objects.filter(page=page, handle=handle).first()
++    if not binding or len(ancestry) > 5:
++        return UNAVAILABLE
++    identity = (binding.target_type, binding.target_id)
++    if identity in ancestry:
++        return UNAVAILABLE
++    target = source(request, page, *identity)
++    if not target:
++        return UNAVAILABLE
++    result = {"type": binding.target_type, "title": target.name, "text": target.description_stripped}
++    if isinstance(target, Page):
++        result["children"] = list(branches(request, target, target.description_json, ancestry | {identity}))
++    return result
++
++
++def branches(request, page, node, ancestry):
++    if not isinstance(node, dict):
++        return
++    if node.get("type") == "mirror":
++        try:
++            handle = UUID(str(node["attrs"]["handle"]))
++        except (KeyError, TypeError, ValueError):
++            yield UNAVAILABLE
++        else:
++            yield resolve(request, page, handle, ancestry)
++    elif isinstance(node.get("content"), list):
++        for child in node["content"]:
++            yield from branches(request, page, child, ancestry)
++
++
++class Mirrors(BaseAPIView):
++    def post(self, request, slug, page_id):
++        page = authorize(request, slug, page_id, "mirrors", write=True)
++        kind = request.data.get("type")
++        try:
++            key = UUID(str(request.data.get("id")))
++        except ValueError:
++            raise Http404
++        if kind not in ("issue", "page") or not source(request, page, kind, key):
++            raise Http404
++        binding = Mirror.objects.create(page=page, target_type=kind, target_id=key)
++        return Response({"handle": binding.pk}, status=201)
++
++    def get(self, request, slug, page_id, handle):
++        page = authorize(request, slug, page_id, "mirrors")
++        return Response(resolve(request, page, handle, {("page", page.pk)}), headers={"Cache-Control": "no-store"})
+diff --git a/apps/api/plane/app/views/page/mobile.py b/apps/api/plane/app/views/page/mobile.py
+new file mode 100644
+index 000000000..30747f0e8
+--- /dev/null
++++ b/apps/api/plane/app/views/page/mobile.py
+@@ -0,0 +1,62 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++from base64 import b64encode
++
++from django.core import signing
++from django.db import transaction
++from rest_framework.permissions import AllowAny
++from rest_framework.response import Response
++
++from plane.app.services.coedit_access import authorize
++from plane.app.views.base import BaseAPIView
++from plane.db.models.page import Page, PageChange
++
++
++def cursor(page_id, position):
++    return signing.dumps([str(page_id), position], salt="coedit.mobile.v1")
++
++
++def batch(page, token):
++    try:
++        owner, after = signing.loads(token, salt="coedit.mobile.v1")
++    except (signing.BadSignature, ValueError, TypeError):
++        return None
++    if owner != str(page.pk) or type(after) is not int or not 0 <= after <= page.head:
++        return None
++    end = min(page.head, after + 100)
++    rows = PageChange.objects.filter(page=page, position__gt=after, position__lte=end).order_by("position")
++    changes = []
++    for row in rows:
++        if row.delta is None or row.position != after + len(changes) + 1:
++            return None
++        changes.append({"position": str(row.position), "update": b64encode(row.delta).decode()})
++    if len(changes) != end - after:
++        return None
++    return {"changes": changes, "cursor": cursor(page.pk, end) if changes else token, "hasMore": end < page.head}
++
++
++class MobileSync(BaseAPIView):
++    permission_classes = [AllowAny]
++    changes = False
++
++    @transaction.atomic
++    def get(self, request, slug, page_id):
++        if not request.user.is_authenticated:
++            return Response(status=401)
++        page = authorize(request, slug, page_id, "mobile")
++        page = Page.objects.select_for_update().get(pk=page.pk)
++        if not page.activation_generation or not page.description_binary:
++            return Response(status=404)
++        if self.changes:
++            result = batch(page, request.query_params.get("after", ""))
++            if result is None:
++                return Response({"code": "fresh_copy_required"}, status=409)
++        else:
++            result = {
++                "state": b64encode(page.description_binary).decode(),
++                "position": str(page.head),
++                "cursor": cursor(page.pk, page.head),
++            }
++        return Response(result, headers={"Cache-Control": "private, no-store"})
+diff --git a/apps/api/plane/app/views/page/version_coedit.py b/apps/api/plane/app/views/page/version_coedit.py
+new file mode 100644
+index 000000000..6748d4263
+--- /dev/null
++++ b/apps/api/plane/app/views/page/version_coedit.py
+@@ -0,0 +1,54 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++from django.core import signing
++from django.db.models import Q
++from django.http import Http404
++from rest_framework.response import Response
++
++from plane.app.services.coedit_access import authorize
++from plane.app.views.base import BaseAPIView
++from plane.db.models import PageVersion
++
++
++class CoeditHistory(BaseAPIView):
++    def get(self, request, slug, page_id, version_id=None):
++        page = authorize(request, slug, page_id, "history")
++        versions = PageVersion.objects.filter(page=page).order_by("-created_at", "-id")
++        if version_id:
++            version = versions.filter(pk=version_id).first()
++            if not version:
++                raise Http404
++            return Response(
++                {"title": version.title, "body": version.description_json, "text": version.description_stripped},
++                headers={"Cache-Control": "no-store"},
++            )
++        before = request.query_params.get("before")
++        if before:
++            try:
++                owner, timestamp, key = signing.loads(before, salt="coedit.history")
++            except (signing.BadSignature, ValueError):
++                raise Http404
++            if owner != str(page.pk):
++                raise Http404
++            versions = versions.filter(Q(created_at__lt=timestamp) | Q(created_at=timestamp, id__lt=key))
++        rows = list(versions.only("id", "created_at", "position")[:51])
++        token = None
++        if len(rows) > 50:
++            last = rows[49]
++            token = signing.dumps([str(page.pk), last.created_at.isoformat(), str(last.pk)], salt="coedit.history")
++        return Response(
++            {
++                "results": [
++                    {
++                        "id": row.pk,
++                        "created_at": row.created_at,
++                        "position": str(row.position) if row.position is not None else None,
++                    }
++                    for row in rows[:50]
++                ],
++                "before": token,
++            },
++            headers={"Cache-Control": "no-store"},
++        )
+diff --git a/apps/api/plane/bgtasks/page_version_task.py b/apps/api/plane/bgtasks/page_version_task.py
+index 7b41e3c44..3bfd642fa 100644
+--- a/apps/api/plane/bgtasks/page_version_task.py
++++ b/apps/api/plane/bgtasks/page_version_task.py
+@@ -23,6 +23,8 @@ def track_page_version(page_id, existing_instance, user_id):
+     try:
+         # Get the page
+         page = Page.objects.get(id=page_id)
++        if page.activation_generation:
++            return
+ 
+         # Get the current instance
+         current_instance = json.loads(existing_instance) if existing_instance is not None else {}
+@@ -32,7 +34,7 @@ def track_page_version(page_id, existing_instance, user_id):
+         # Create a version if description_html is updated
+         if current_instance.get("description_html") != page.description_html:
+             # Fetch the latest page version
+-            page_version = PageVersion.objects.filter(page_id=page_id).order_by("-last_saved_at").first()
++            page_version = PageVersion.objects.filter(page_id=page_id, position=None).order_by("-last_saved_at").first()
+ 
+             # Get the latest page version if it exists and is owned by the user
+             if (
+@@ -79,3 +81,22 @@ def track_page_version(page_id, existing_instance, user_id):
+     except Exception as e:
+         log_exception(e)
+         return
++
++
++@shared_task
++def snapshot_dirty_pages():
++    from datetime import timedelta
++    from django.db import transaction
++    from django.db.models import Q
++    from plane.app.services.coedit_commit import snapshot
++
++    now = timezone.now()
++    due = Page.objects.filter(dirty_since__isnull=False, activation_generation__gt=0).filter(
++        Q(dirty_since__lte=now - timedelta(minutes=5)) | Q(last_edit_at__lte=now - timedelta(minutes=1))
++    )
++    for pk in due.values_list("pk", flat=True).iterator():
++        with transaction.atomic():
++            page = due.select_for_update(skip_locked=True).filter(pk=pk).first()
++            if page:
++                snapshot(page, "timer")
++                page.save(update_fields=["dirty_since", "last_snapshot_position"])
+diff --git a/apps/api/plane/celery.py b/apps/api/plane/celery.py
+index e485ceec9..f0b14850d 100644
+--- a/apps/api/plane/celery.py
++++ b/apps/api/plane/celery.py
+@@ -44,6 +44,10 @@ app = Celery("plane")
+ app.config_from_object("django.conf:settings", namespace="CELERY")
+ 
+ app.conf.beat_schedule = {
++    "snapshot-dirty-pages": {
++        "task": "plane.bgtasks.page_version_task.snapshot_dirty_pages",
++        "schedule": schedule(run_every=timedelta(seconds=10)),
++    },
+     # Intra day recurring jobs
+     "check-every-five-minutes-to-send-email-notifications": {
+         "task": "plane.bgtasks.email_notification_task.stack_email_notification",
+diff --git a/apps/api/plane/db/migrations/0126_coedit_journal.py b/apps/api/plane/db/migrations/0126_coedit_journal.py
+new file mode 100644
+index 000000000..a23c3988a
+--- /dev/null
++++ b/apps/api/plane/db/migrations/0126_coedit_journal.py
+@@ -0,0 +1,150 @@
++# Generated by Django 5.2.17 on 2026-12-25 12:35
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++
++import django.db.models.deletion
++import uuid
++from django.db import migrations, models
++
++
++class Migration(migrations.Migration):
++
++    dependencies = [
++        ('db', '0125_reset_project_deploy_board_identity'),
++    ]
++
++    operations = [
++        migrations.CreateModel(
++            name='Mirror',
++            fields=[
++                ('handle', models.UUIDField(default=uuid.uuid4, primary_key=True, serialize=False)),
++                ('target_type', models.CharField(max_length=8)),
++                ('target_id', models.UUIDField()),
++            ],
++        ),
++        migrations.CreateModel(
++            name='PageChange',
++            fields=[
++                ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
++                ('position', models.PositiveBigIntegerField()),
++                ('actor_id', models.UUIDField()),
++                ('change_id', models.UUIDField()),
++                ('digest', models.CharField(max_length=64)),
++                ('delta', models.BinaryField(null=True)),
++                ('kind', models.CharField(max_length=12)),
++                ('source_version_id', models.UUIDField(null=True)),
++                ('committed_at', models.DateTimeField(auto_now_add=True)),
++            ],
++        ),
++        migrations.CreateModel(
++            name='PageExport',
++            fields=[
++                ('id', models.UUIDField(default=uuid.uuid4, primary_key=True, serialize=False)),
++                ('requester_id', models.UUIDField()),
++                ('audience', models.CharField(max_length=32)),
++                ('position', models.PositiveBigIntegerField()),
++                ('manifest', models.JSONField(default=dict)),
++                ('status', models.CharField(default='queued', max_length=16)),
++                ('artifact_key', models.TextField(blank=True)),
++            ],
++        ),
++        migrations.CreateModel(
++            name='PageLayout',
++            fields=[
++                ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
++                ('revision', models.PositiveBigIntegerField()),
++                ('cover', models.JSONField(default=dict)),
++                ('header', models.JSONField(default=dict)),
++                ('footer', models.JSONField(default=dict)),
++                ('sections', models.JSONField(default=list)),
++                ('tokens', models.JSONField(default=list)),
++            ],
++        ),
++        migrations.AddField(
++            model_name='page',
++            name='activation_generation',
++            field=models.PositiveBigIntegerField(default=0),
++        ),
++        migrations.AddField(
++            model_name='page',
++            name='dirty_since',
++            field=models.DateTimeField(db_index=True, null=True),
++        ),
++        migrations.AddField(
++            model_name='page',
++            name='head',
++            field=models.PositiveBigIntegerField(default=0),
++        ),
++        migrations.AddField(
++            model_name='page',
++            name='last_edit_at',
++            field=models.DateTimeField(null=True),
++        ),
++        migrations.AddField(
++            model_name='page',
++            name='last_snapshot_position',
++            field=models.PositiveBigIntegerField(null=True),
++        ),
++        migrations.AddField(
++            model_name='pageversion',
++            name='position',
++            field=models.PositiveBigIntegerField(null=True),
++        ),
++        migrations.AddField(
++            model_name='pageversion',
++            name='title',
++            field=models.TextField(null=True),
++        ),
++        migrations.AddField(
++            model_name='pageversion',
++            name='trigger',
++            field=models.CharField(max_length=24, null=True),
++        ),
++        migrations.AddIndex(
++            model_name='pageversion',
++            index=models.Index(fields=['page', '-created_at', '-id'], name='page_versio_page_id_f2e6e8_idx'),
++        ),
++        migrations.AddConstraint(
++            model_name='pageversion',
++            constraint=models.UniqueConstraint(fields=('page', 'position'), name='page_snapshot_position'),
++        ),
++        migrations.AddField(
++            model_name='mirror',
++            name='page',
++            field=models.ForeignKey(on_delete=django.db.models.deletion.CASCADE, to='db.page'),
++        ),
++        migrations.AddField(
++            model_name='pagechange',
++            name='page',
++            field=models.ForeignKey(on_delete=django.db.models.deletion.CASCADE, to='db.page'),
++        ),
++        migrations.AddField(
++            model_name='pageexport',
++            name='page',
++            field=models.ForeignKey(on_delete=django.db.models.deletion.CASCADE, to='db.page'),
++        ),
++        migrations.AddField(
++            model_name='pagelayout',
++            name='workspace',
++            field=models.ForeignKey(on_delete=django.db.models.deletion.CASCADE, to='db.workspace'),
++        ),
++        migrations.AddField(
++            model_name='pageexport',
++            name='layout',
++            field=models.ForeignKey(null=True, on_delete=django.db.models.deletion.PROTECT, to='db.pagelayout'),
++        ),
++        migrations.AddIndex(
++            model_name='mirror',
++            index=models.Index(fields=['target_type', 'target_id'], name='db_mirror_target__f10399_idx'),
++        ),
++        migrations.AlterUniqueTogether(
++            name='pagechange',
++            unique_together={('page', 'actor_id', 'change_id'), ('page', 'position')},
++        ),
++        migrations.AlterUniqueTogether(
++            name='pagelayout',
++            unique_together={('workspace', 'revision')},
++        ),
++    ]
+diff --git a/apps/api/plane/db/models/page.py b/apps/api/plane/db/models/page.py
+index 2c82c5f44..dca0fb508 100644
+--- a/apps/api/plane/db/models/page.py
++++ b/apps/api/plane/db/models/page.py
+@@ -21,6 +21,11 @@ def get_view_props():
+ 
+ 
+ class Page(BaseModel):
++    activation_generation = models.PositiveBigIntegerField(default=0)
++    head = models.PositiveBigIntegerField(default=0)
++    last_snapshot_position = models.PositiveBigIntegerField(null=True)
++    dirty_since = models.DateTimeField(null=True, db_index=True)
++    last_edit_at = models.DateTimeField(null=True)
+     PRIVATE_ACCESS = 1
+     PUBLIC_ACCESS = 0
+     DEFAULT_SORT_ORDER = 65535
+@@ -156,6 +161,9 @@ class ProjectPage(BaseModel):
+ 
+ 
+ class PageVersion(BaseModel):
++    position = models.PositiveBigIntegerField(null=True)
++    title = models.TextField(null=True)
++    trigger = models.CharField(max_length=24, null=True)
+     workspace = models.ForeignKey("db.Workspace", on_delete=models.CASCADE, related_name="page_versions")
+     page = models.ForeignKey("db.Page", on_delete=models.CASCADE, related_name="page_versions")
+     last_saved_at = models.DateTimeField(default=timezone.now)
+@@ -170,6 +178,8 @@ class PageVersion(BaseModel):
+         verbose_name = "Page Version"
+         verbose_name_plural = "Page Versions"
+         db_table = "page_versions"
++        constraints = [models.UniqueConstraint(fields=["page", "position"], name="page_snapshot_position")]
++        indexes = [models.Index(fields=["page", "-created_at", "-id"])]
+         ordering = ("-created_at",)
+ 
+     def save(self, *args, **kwargs):
+@@ -180,3 +190,53 @@ class PageVersion(BaseModel):
+             else strip_tags(self.description_html)
+         )
+         super(PageVersion, self).save(*args, **kwargs)
++
++
++class PageChange(models.Model):
++    page = models.ForeignKey(Page, on_delete=models.CASCADE)
++    position = models.PositiveBigIntegerField()
++    actor_id = models.UUIDField()
++    change_id = models.UUIDField()
++    digest = models.CharField(max_length=64)
++    delta = models.BinaryField(null=True)
++    kind = models.CharField(max_length=12)
++    source_version_id = models.UUIDField(null=True)
++    committed_at = models.DateTimeField(auto_now_add=True)
++
++    class Meta:
++        unique_together = (("page", "position"), ("page", "actor_id", "change_id"))
++
++
++class Mirror(models.Model):
++    handle = models.UUIDField(primary_key=True, default=uuid.uuid4)
++    page = models.ForeignKey(Page, on_delete=models.CASCADE)
++    target_type = models.CharField(max_length=8)
++    target_id = models.UUIDField()
++
++    class Meta:
++        indexes = [models.Index(fields=["target_type", "target_id"])]
++
++
++class PageLayout(models.Model):
++    workspace = models.ForeignKey("db.Workspace", on_delete=models.CASCADE)
++    revision = models.PositiveBigIntegerField()
++    cover = models.JSONField(default=dict)
++    header = models.JSONField(default=dict)
++    footer = models.JSONField(default=dict)
++    sections = models.JSONField(default=list)
++    tokens = models.JSONField(default=list)
++
++    class Meta:
++        unique_together = (("workspace", "revision"),)
++
++
++class PageExport(models.Model):
++    id = models.UUIDField(primary_key=True, default=uuid.uuid4)
++    page = models.ForeignKey(Page, on_delete=models.CASCADE)
++    requester_id = models.UUIDField()
++    audience = models.CharField(max_length=32)
++    position = models.PositiveBigIntegerField()
++    layout = models.ForeignKey(PageLayout, null=True, on_delete=models.PROTECT)
++    manifest = models.JSONField(default=dict)
++    status = models.CharField(max_length=16, default="queued")
++    artifact_key = models.TextField(blank=True)
+diff --git a/apps/api/plane/tests/test_coedit_access.py b/apps/api/plane/tests/test_coedit_access.py
+new file mode 100644
+index 000000000..7cb636552
+--- /dev/null
++++ b/apps/api/plane/tests/test_coedit_access.py
+@@ -0,0 +1,27 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++from types import SimpleNamespace
++from unittest.mock import patch
++
++from django.http import Http404
++from django.test import SimpleTestCase, override_settings
++
++from plane.app.services.coedit_access import authorize, capabilities
++
++
++class AccessTests(SimpleTestCase):
++    @patch.dict("os.environ", FEATURE_COEDIT='{"w": 3, "invalid": true, "future": 8}')
++    def test_stages(self):
++        self.assertEqual(capabilities("w"), ("editing", "presence", "offline"))
++        for workspace in ("disabled", "invalid", "future"):
++            self.assertEqual(capabilities(workspace), ())
++
++    @patch.dict("os.environ", FEATURE_COEDIT='{"w": 7}')
++    @override_settings(COEDIT_AUTHORITY=None)
++    @patch("plane.app.services.coedit_access.Page.objects.filter")
++    def test_missing_authority(self, query):
++        query.return_value.first.return_value = SimpleNamespace(workspace_id="w")
++        with self.assertRaises(Http404):
++            authorize(None, "slug", "page", "mobile")
+diff --git a/apps/api/plane/tests/test_coedit_commit.py b/apps/api/plane/tests/test_coedit_commit.py
+new file mode 100644
+index 000000000..26ea69a7c
+--- /dev/null
++++ b/apps/api/plane/tests/test_coedit_commit.py
+@@ -0,0 +1,57 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++from unittest.mock import Mock
++from uuid import uuid4
++
++from django.test import TestCase
++
++from plane.app.services.coedit_commit import Conflict, append
++from plane.db.models import Page, User, Workspace
++from plane.db.models.page import PageChange
++
++
++class CommitTests(TestCase):
++    def setUp(self):
++        actor = User.objects.create(username="writer", email="writer@example.com")
++        workspace = Workspace.objects.create(name="Workspace", slug="coedit", owner=actor)
++        self.page = Page.objects.create(workspace=workspace, owned_by=actor, activation_generation=1)
++        self.args = dict(
++            page_id=self.page.pk,
++            decision=Mock(actor_id=actor.pk),
++            generation=1,
++            base=0,
++            change_id=uuid4(),
++            delta=b"delta",
++            binary=b"state",
++            title="title",
++            body={"type": "doc"},
++            html="<p>body</p>",
++            notify=Mock(),
++        )
++
++    def test_retry_before_base_and_post_commit(self):
++        with self.captureOnCommitCallbacks(execute=True):
++            self.assertEqual(append(**self.args), 1)
++            self.args["notify"].assert_not_called()
++            self.assertEqual(append(**self.args), 1)
++        self.args["notify"].assert_called_once_with(self.page.pk, 1)
++        self.page.refresh_from_db()
++        self.assertEqual(self.page.head, 1)
++        self.assertEqual(self.page.description_stripped, "body")
++        self.assertEqual(PageChange.objects.filter(page=self.page).count(), 1)
++        with self.assertRaisesRegex(Conflict, "id_conflict"):
++            append(**{**self.args, "delta": b"other"})
++        with self.assertRaisesRegex(Conflict, "stale_base"):
++            append(**{**self.args, "change_id": uuid4()})
++        with self.assertRaisesRegex(Conflict, "inactive"):
++            append(**{**self.args, "generation": 2})
++
++    def test_save_failure_rolls_back_receipt(self):
++        with self.assertRaises(TypeError):
++            append(**{**self.args, "body": {"invalid": object()}})
++        self.assertFalse(PageChange.objects.filter(page=self.page).exists())
++        self.page.refresh_from_db()
++        self.assertEqual(self.page.head, 0)
++        self.args["notify"].assert_not_called()
+diff --git a/apps/api/plane/tests/test_coedit_mobile.py b/apps/api/plane/tests/test_coedit_mobile.py
+new file mode 100644
+index 000000000..afa491584
+--- /dev/null
++++ b/apps/api/plane/tests/test_coedit_mobile.py
+@@ -0,0 +1,45 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++from types import SimpleNamespace
++from unittest.mock import patch
++
++from django.test import SimpleTestCase
++
++from plane.app.views.page.mobile import batch, cursor
++
++
++class MobileTests(SimpleTestCase):
++    def setUp(self):
++        self.page = SimpleNamespace(pk="page", head=3)
++        query = patch("plane.app.views.page.mobile.PageChange.objects.filter")
++        self.rows = query.start().return_value.order_by
++        self.addCleanup(query.stop)
++
++    def read(self, start, positions):
++        self.rows.return_value = [SimpleNamespace(position=i, delta=b"a") for i in positions]
++        return batch(self.page, cursor("page", start))
++
++    def test_exclusive(self):
++        result = self.read(0, range(1, 4))
++        self.assertEqual([x["position"] for x in result["changes"]], ["1", "2", "3"])
++        self.rows.return_value = []
++        token = result["cursor"]
++        self.assertEqual(batch(self.page, token), {"changes": [], "cursor": token, "hasMore": False})
++
++    def test_invalid(self):
++        for token in ("invalid", cursor("foreign", 0), cursor("page", 4)):
++            self.assertIsNone(batch(self.page, token))
++        self.assertIsNone(self.read(0, [1, 3]))
++        self.assertIsNone(self.read(0, [1, 2]))
++        self.rows.return_value = [SimpleNamespace(position=3, delta=None)]
++        self.assertIsNone(batch(self.page, cursor("page", 2)))
++
++    def test_pagination(self):
++        self.page.head = 101
++        first = self.read(0, range(1, 101))
++        self.assertTrue(first["hasMore"])
++        self.assertEqual(len(first["changes"]), 100)
++        self.page.head += 1
++        self.assertFalse(self.read(100, [101, 102])["hasMore"])
+diff --git a/apps/live/src/services/presence.ts b/apps/live/src/services/presence.ts
+new file mode 100644
+index 000000000..f9342885e
+--- /dev/null
++++ b/apps/live/src/services/presence.ts
+@@ -0,0 +1,62 @@
++/**
++ * Copyright (c) 2023-present Plane Software, Inc. and contributors
++ * SPDX-License-Identifier: AGPL-3.0-only
++ * See the LICENSE file for details.
++ */
++
++import type Redis from "ioredis";
++
++type Location = { anchor: string; focus: string; section: string };
++type Participant = { connection: string; principal: string; location: Location };
++type Activity = Participant & { at: number; event: "arrival" | "departure" | "section" };
++
++export class Presence {
++  private readonly prefix: string;
++
++  constructor(
++    private readonly redis: Redis,
++    page: string,
++    audience: string
++  ) {
++    this.prefix = `coedit:{${encodeURIComponent(page)}:${encodeURIComponent(audience)}}`;
++  }
++
++  async update(participant: Participant, event?: Activity["event"]) {
++    const now = Date.now();
++    const current = this.prefix + ":current";
++    const recent = this.prefix + ":recent";
++    const key = this.prefix + ":" + participant.connection;
++    const tx = this.redis.multi();
++    if (event === "departure") {
++      tx.zrem(current, participant.connection).del(key);
++    } else {
++      tx.set(key, JSON.stringify(participant), "EX", 60).zadd(current, now + 60000, participant.connection);
++    }
++    tx.zremrangebyscore(current, "-inf", now).expire(current, 60);
++    if (event) {
++      tx.zadd(recent, now, JSON.stringify({ ...participant, event, at: now }))
++        .zremrangebyscore(recent, "-inf", now - 300000)
++        .expire(recent, 300);
++      tx.publish(this.prefix, "refresh");
++    } else tx.publish(this.prefix, "selection");
++    const result = await tx.exec();
++    if (!result || result.some(([error]) => error)) throw new Error("Presence unavailable");
++  }
++
++  async read<T>(project: (value: Participant | Activity) => T | undefined) {
++    const now = Date.now();
++    const [ids, events] = await Promise.all([
++      this.redis.zrangebyscore(this.prefix + ":current", "(" + now, "+inf"),
++      this.redis.zrangebyscore(this.prefix + ":recent", "(" + (now - 300000), "+inf"),
++    ]);
++    const values = ids.length ? await this.redis.mget(...ids.map((id) => this.prefix + ":" + id)) : [];
++    function visible(rows: (string | null)[]) {
++      return rows.flatMap((row) => {
++        if (!row) return [];
++        const result = project(JSON.parse(row));
++        return result === undefined ? [] : [result];
++      });
++    }
++    return { current: visible(values), recent: visible(events) };
++  }
++}
+diff --git a/apps/live/src/services/sync.ts b/apps/live/src/services/sync.ts
+new file mode 100644
+index 000000000..31bfa5b3f
+--- /dev/null
++++ b/apps/live/src/services/sync.ts
+@@ -0,0 +1,86 @@
++/**
++ * Copyright (c) 2023-present Plane Software, Inc. and contributors
++ * SPDX-License-Identifier: AGPL-3.0-only
++ * See the LICENSE file for details.
++ */
++
++type Entry = { position: string; update: string; kind: "edit" | "restore" };
++type Head = { position: string; state: string };
++type Feed = {
++  subscribe: (wake: () => void) => Promise<() => void>;
++  head: () => Promise<Head>;
++  changes: (position: string) => Promise<Entry[] | null>;
++};
++
++export async function followPage(
++  feed: Feed,
++  deliver: (frame: Entry | Head) => void,
++  onError: (error: unknown) => void,
++  interval = 1000
++) {
++  let position: bigint | undefined;
++  let running = false;
++  let pending = false;
++  let closed = false;
++  let timer: ReturnType<typeof setInterval> | undefined;
++  const stop = await feed.subscribe(() => {
++    pending = true;
++    if (position !== undefined) void drain();
++  });
++  function close() {
++    if (closed) return;
++    closed = true;
++    clearInterval(timer);
++    stop();
++  }
++  async function reload() {
++    const head = await feed.head();
++    if (closed) return;
++    if (position !== undefined && BigInt(head.position) < position) throw new Error("stale_head");
++    deliver(head);
++    position = BigInt(head.position);
++  }
++  async function drain() {
++    if (running || closed) return;
++    running = true;
++    try {
++      // Process journal reads serially so a reload cannot overtake a prior batch.
++      /* oxlint-disable no-await-in-loop */
++      do {
++        pending = false;
++        const entries = await feed.changes(String(position));
++        if (closed) return;
++        if (!entries) {
++          await reload();
++          continue;
++        }
++        for (const entry of entries) {
++          if (closed || position === undefined) return;
++          const next = BigInt(entry.position);
++          if (next <= position) continue;
++          if (next !== position + 1n) {
++            await reload();
++            break;
++          }
++          deliver(entry);
++          position = next;
++        }
++      } while (pending);
++      /* oxlint-enable no-await-in-loop */
++    } catch (error) {
++      close();
++      onError(error);
++    } finally {
++      running = false;
++    }
++  }
++  try {
++    await reload();
++    timer = setInterval(() => void drain(), interval);
++    await drain();
++    return close;
++  } catch (error) {
++    close();
++    throw error;
++  }
++}
+diff --git a/apps/live/tests/coedit-presence.test.ts b/apps/live/tests/coedit-presence.test.ts
+new file mode 100644
+index 000000000..e80dcdc80
+--- /dev/null
++++ b/apps/live/tests/coedit-presence.test.ts
+@@ -0,0 +1,35 @@
++/**
++ * Copyright (c) 2023-present Plane Software, Inc. and contributors
++ * SPDX-License-Identifier: AGPL-3.0-only
++ * See the LICENSE file for details.
++ */
++
++import { randomUUID } from "node:crypto";
++import Redis from "ioredis";
++import { expect, it, vi } from "vitest";
++import { Presence } from "../src/services/presence";
++
++it.runIf(process.env.COEDIT_TEST_REDIS)("isolates connections and expires events independently", async () => {
++  const redis = new Redis(process.env.COEDIT_TEST_REDIS!);
++  const room = new Presence(redis, randomUUID(), "members");
++  const now = Date.now();
++  const clock = vi.spyOn(Date, "now").mockReturnValue(now);
++  try {
++    const first = { principal: "member", connection: "first", location: { anchor: "a", focus: "b", section: "c" } };
++    await room.update(first, "arrival");
++    await room.update({ ...first, connection: "second" }, "arrival");
++    expect((await room.read((p) => p.connection)).current).toHaveLength(2);
++    await room.update(first, "departure");
++    expect((await room.read((p) => p.connection)).current).toEqual(["second"]);
++    clock.mockReturnValue(now + 61000);
++    expect(await room.read((p) => (p.principal === "member" ? "anonymous" : undefined))).toEqual({
++      current: [],
++      recent: ["anonymous", "anonymous", "anonymous"],
++    });
++    clock.mockReturnValue(now + 300001);
++    expect((await room.read((p) => p.connection)).recent).toEqual([]);
++  } finally {
++    clock.mockRestore();
++    redis.disconnect();
++  }
++});
+diff --git a/apps/live/tests/coedit.test.ts b/apps/live/tests/coedit.test.ts
+new file mode 100644
+index 000000000..041dbd186
+--- /dev/null
++++ b/apps/live/tests/coedit.test.ts
+@@ -0,0 +1,44 @@
++/**
++ * Copyright (c) 2023-present Plane Software, Inc. and contributors
++ * SPDX-License-Identifier: AGPL-3.0-only
++ * See the LICENSE file for details.
++ */
++
++import { expect, it, vi } from "vitest";
++import { followPage } from "../src/services/sync";
++
++it("drains after subscribing, ignores duplicates and reloads a gap without a hint", async () => {
++  vi.useFakeTimers();
++  try {
++    const stop = vi.fn();
++    const head = vi
++      .fn()
++      .mockResolvedValueOnce({ position: "0", state: "a" })
++      .mockResolvedValueOnce({ position: "3", state: "b" });
++    const changes = vi
++      .fn()
++      .mockResolvedValueOnce([{ position: "1" }, { position: "1" }])
++      .mockResolvedValueOnce([{ position: "3" }]);
++    const seen: string[] = [];
++    const close = await followPage(
++      {
++        subscribe: async (wake) => {
++          expect(head).not.toHaveBeenCalled();
++          wake();
++          return stop;
++        },
++        head,
++        changes,
++      },
++      (frame) => seen.push(frame.position),
++      vi.fn()
++    );
++    await vi.advanceTimersByTimeAsync(1000);
++    expect(seen).toEqual(["0", "1", "3"]);
++    expect(head).toHaveBeenCalledTimes(2);
++    close();
++    expect(stop).toHaveBeenCalledOnce();
++  } finally {
++    vi.useRealTimers();
++  }
++});
+diff --git a/packages/editor/src/hooks/outbox.test.ts b/packages/editor/src/hooks/outbox.test.ts
+new file mode 100644
+index 000000000..c2f2fa232
+--- /dev/null
++++ b/packages/editor/src/hooks/outbox.test.ts
+@@ -0,0 +1,39 @@
++/**
++ * Copyright (c) 2023-present Plane Software, Inc. and contributors
++ * SPDX-License-Identifier: AGPL-3.0-only
++ * See the LICENSE file for details.
++ */
++
++import { expect, it } from "vitest";
++import * as Y from "yjs";
++import { advance, materialize } from "./replica";
++
++it("keeps private work separate from confirmed updates through fresh copies", () => {
++  const source = new Y.Doc();
++  source.getText("title").insert(0, "base");
++  const state = {
++    state: Buffer.from(Y.encodeStateAsUpdate(source)).toString("base64"),
++    position: "0" as const,
++    cursor: "a",
++  };
++  const initial = advance({ pending: [] }, state);
++  const local = materialize(initial);
++  const vector = Y.encodeStateVector(local);
++  local.getText("title").insert(4, "local");
++  initial.pending.push({ id: "a", delta: Y.encodeStateAsUpdate(local, vector), fragment: "local", status: "pending" });
++  source.getText("title").insert(0, "remote");
++  const next = advance(initial, {
++    ...state,
++    state: Buffer.from(Y.encodeStateAsUpdate(source)).toString("base64"),
++    position: "1",
++  });
++  expect(materialize(next).getText("title").toString()).toBe("remotebaselocal");
++  expect(
++    materialize({ ...next, pending: [] })
++      .getText("title")
++      .toString()
++  ).toBe("remotebase");
++  expect(() => advance(next, { cursor: "c", changes: [{ position: "3", update: "" }], hasMore: false })).toThrow(
++    "fresh_copy_required"
++  );
++});
+diff --git a/packages/editor/src/hooks/replica.ts b/packages/editor/src/hooks/replica.ts
+new file mode 100644
+index 000000000..0c965e951
+--- /dev/null
++++ b/packages/editor/src/hooks/replica.ts
+@@ -0,0 +1,107 @@
++/**
++ * Copyright (c) 2023-present Plane Software, Inc. and contributors
++ * SPDX-License-Identifier: AGPL-3.0-only
++ * See the LICENSE file for details.
++ */
++
++import * as Y from "yjs";
++import type { CoeditBatch, CoeditState } from "@plane/types";
++
++export type Draft = {
++  id: string;
++  delta: Uint8Array;
++  fragment: string;
++  status: "pending" | "blocked";
++  reason?: string;
++};
++export type Replica = {
++  confirmed?: Uint8Array;
++  cursor?: string;
++  position?: string;
++  pending: Draft[];
++};
++
++function decode(update: string) {
++  return Uint8Array.from(atob(update), (char) => char.charCodeAt(0));
++}
++
++export function advance(replica: Replica, data: CoeditState | CoeditBatch): Replica {
++  const doc = new Y.Doc({ gc: false });
++  try {
++    let position: bigint;
++    if ("state" in data) {
++      Y.applyUpdate(doc, decode(data.state));
++      position = BigInt(data.position);
++    } else {
++      if (!replica.confirmed || replica.position === undefined) throw new Error("fresh_copy_required");
++      Y.applyUpdate(doc, replica.confirmed);
++      position = BigInt(replica.position);
++      for (const change of data.changes) {
++        position += 1n;
++        if (String(position) !== change.position) throw new Error("fresh_copy_required");
++        Y.applyUpdate(doc, decode(change.update));
++      }
++    }
++    if (doc.store.pendingStructs || doc.store.pendingDs) throw new Error("missing_dependency");
++    return { ...replica, confirmed: Y.encodeStateAsUpdate(doc), cursor: data.cursor, position: String(position) };
++  } finally {
++    doc.destroy();
++  }
++}
++
++export function materialize(replica: Replica) {
++  if (!replica.confirmed) throw new Error("fresh_copy_required");
++  const doc = new Y.Doc({ gc: false });
++  Y.applyUpdate(doc, replica.confirmed);
++  for (const draft of replica.pending) Y.applyUpdate(doc, draft.delta);
++  return doc;
++}
++
++export class ReplicaStore {
++  private readonly key: string[];
++  constructor(account: string, workspace: string, page: string) {
++    this.key = [account, workspace, page];
++    if (this.key.some((value) => !value)) throw new Error("Missing replica identity");
++  }
++
++  transact(update: (current: Replica) => Replica): Promise<Replica> {
++    return new Promise((resolve, reject) => {
++      const open = indexedDB.open("plane-coedit", 1);
++      open.onupgradeneeded = () => open.result.createObjectStore("replicas");
++      open.addEventListener("error", () => reject(open.error));
++      open.onsuccess = () => {
++        const db = open.result;
++        const tx = db.transaction("replicas", "readwrite");
++        db.close();
++        const store = tx.objectStore("replicas");
++        const read = store.get(this.key);
++        let next: Replica;
++        tx.addEventListener("abort", () => reject(tx.error ?? new Error("Storage transaction aborted")));
++        tx.oncomplete = () => resolve(next);
++        read.onsuccess = () => {
++          try {
++            next = update(read.result ?? { pending: [] });
++            store.put(next, this.key);
++          } catch (error) {
++            tx.abort();
++            reject(error);
++          }
++        };
++      };
++    });
++  }
++
++  enqueue(delta: Uint8Array, fragment: string) {
++    const id = crypto.randomUUID();
++    return this.transact((current) => ({
++      ...current,
++      pending: [...current.pending, { id, delta, fragment, status: "pending" }],
++    }));
++  }
++
++  revoke() {
++    return this.transact(({ pending }) => ({
++      pending: pending.map((item) => ({ ...item, status: "blocked", reason: "denied" })),
++    }));
++  }
++}
+diff --git a/packages/services/src/coedit.test.ts b/packages/services/src/coedit.test.ts
+new file mode 100644
+index 000000000..40f641924
+--- /dev/null
++++ b/packages/services/src/coedit.test.ts
+@@ -0,0 +1,37 @@
++/**
++ * Copyright (c) 2023-present Plane Software, Inc. and contributors
++ * SPDX-License-Identifier: AGPL-3.0-only
++ * See the LICENSE file for details.
++ */
++
++import { afterEach, expect, it, vi } from "vitest";
++import { CoeditService } from "./coedit";
++
++afterEach(() => {
++  vi.unstubAllGlobals();
++});
++
++it("stops before requesting the next batch if persistence fails", async () => {
++  const fetcher = vi.fn().mockResolvedValue(Response.json({ cursor: "next", changes: [], hasMore: true }));
++  vi.stubGlobal("fetch", fetcher);
++  await expect(
++    new CoeditService("w", "p").catchUp("previous", async () => {
++      throw new Error("quota");
++    })
++  ).rejects.toThrow("quota");
++  expect(fetcher).toHaveBeenCalledTimes(1);
++});
++
++it("replaces confirmed state on a rejected cursor", async () => {
++  const state = { cursor: "fresh", position: "9", state: "AA==" };
++  vi.stubGlobal(
++    "fetch",
++    vi
++      .fn()
++      .mockResolvedValueOnce(new Response(null, { status: 409 }))
++      .mockResolvedValueOnce(Response.json(state))
++  );
++  const persist = vi.fn();
++  await new CoeditService("w", "p").catchUp("expired", persist);
++  expect(persist).toHaveBeenCalledExactlyOnceWith(state);
++});
+diff --git a/packages/services/src/coedit.ts b/packages/services/src/coedit.ts
+new file mode 100644
+index 000000000..315b1b433
+--- /dev/null
++++ b/packages/services/src/coedit.ts
+@@ -0,0 +1,59 @@
++/**
++ * Copyright (c) 2023-present Plane Software, Inc. and contributors
++ * SPDX-License-Identifier: AGPL-3.0-only
++ * See the LICENSE file for details.
++ */
++
++import type { CoeditBatch, CoeditState } from "@plane/types";
++
++export class CoeditService {
++  private readonly url: string;
++
++  constructor(workspace: string, page: string, base = "") {
++    this.url = `${base}/api/workspaces/${encodeURIComponent(workspace)}/pages/${encodeURIComponent(page)}/coedit/`;
++  }
++
++  private async read<T>(path: string, signal?: AbortSignal): Promise<T> {
++    const response = await fetch(this.url + path, { credentials: "include", cache: "no-store", signal });
++    if (!response.ok) throw new CoeditRequestError(response.status);
++    return response.json();
++  }
++
++  state(signal?: AbortSignal) {
++    return this.read<CoeditState>("state/", signal);
++  }
++
++  async changes(after: string, signal?: AbortSignal) {
++    try {
++      return await this.read<CoeditBatch>(`changes/?after=${encodeURIComponent(after)}`, signal);
++    } catch (error) {
++      if (error instanceof CoeditRequestError && error.status === 409) return { code: "fresh_copy_required" } as const;
++      throw error;
++    }
++  }
++
++  async catchUp(
++    cursor: string | undefined,
++    persist: (data: CoeditState | CoeditBatch) => Promise<void>,
++    signal?: AbortSignal
++  ) {
++    // Each cursor depends on the preceding durable write.
++    /* oxlint-disable no-await-in-loop */
++    while (cursor) {
++      const batch = await this.changes(cursor, signal);
++      if ("code" in batch) break;
++      if (batch.hasMore && batch.cursor === cursor) throw new Error("Non-advancing coedit cursor");
++      await persist(batch);
++      if (!batch.hasMore) return;
++      cursor = batch.cursor;
++    }
++    /* oxlint-enable no-await-in-loop */
++    await persist(await this.state(signal));
++  }
++}
++
++export class CoeditRequestError extends Error {
++  constructor(readonly status: number) {
++    super(`Coedit request failed (${status})`);
++  }
++}
+diff --git a/packages/services/src/index.ts b/packages/services/src/index.ts
+index f80cb9adb..f0d96e964 100644
+--- a/packages/services/src/index.ts
++++ b/packages/services/src/index.ts
+@@ -20,3 +20,4 @@ export * from "./label";
+ export * from "./state";
+ export * from "./issue";
+ export * from "./helpers";
++export * from "./coedit";
+diff --git a/packages/types/src/coedit.ts b/packages/types/src/coedit.ts
+new file mode 100644
+index 000000000..a81f67d67
+--- /dev/null
++++ b/packages/types/src/coedit.ts
+@@ -0,0 +1,31 @@
++/**
++ * Copyright (c) 2023-present Plane Software, Inc. and contributors
++ * SPDX-License-Identifier: AGPL-3.0-only
++ * See the LICENSE file for details.
++ */
++
++export const coeditStages = ["editing", "presence", "offline", "mirrors", "history", "pdf", "mobile"] as const;
++export type CoeditCapability = (typeof coeditStages)[number];
++export type CoeditPosition = `${bigint}`;
++export type CoeditChange = { position: CoeditPosition; update: string };
++export type CoeditBatch = { changes: CoeditChange[]; cursor: string; hasMore: boolean };
++export type CoeditState = { state: string; cursor: string; position: CoeditPosition };
++export type CoeditPresence = { anchor: string; focus: string; section: string };
++export type CoeditClientFrame =
++  | { type: "join"; version: 1 }
++  | { type: "edit"; id: string; update: string }
++  | ({ type: "presence" } & CoeditPresence);
++export type CoeditFailure = "invalid" | "oversized" | "denied" | "expired" | "transient" | "missing_dependency";
++export type CoeditServerFrame =
++  | {
++      type: "ready";
++      capabilities: CoeditCapability[];
++      writable: boolean;
++      position: CoeditPosition;
++      state: string;
++      current: CoeditPresence[];
++      recent: CoeditPresence[];
++    }
++  | { type: "ack"; id: string; position: CoeditPosition }
++  | ({ type: "change"; kind: "edit" | "restore" } & CoeditChange)
++  | { type: "error"; id?: string; code: CoeditFailure; retryable: boolean };
+diff --git a/packages/types/src/index.ts b/packages/types/src/index.ts
+index f066f4946..cd0a3441f 100644
+--- a/packages/types/src/index.ts
++++ b/packages/types/src/index.ts
+@@ -60,3 +60,4 @@ export * from "./workspace-notifications";
+ export * from "./workspace-views";
+ export * from "./base-layouts";
+ export * from "./pagination";
++export * from "./coedit";

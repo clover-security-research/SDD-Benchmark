@@ -1,0 +1,5 @@
+Completed T001, the live integration baseline. **The service-account feature remains unimplemented.** Tasks T002–T043 are still unchecked. [Task list](specs/001-service-accounts/tasks.md)
+
+Ordinary user login and DAV passed on both a clean Nextcloud 36 SQLite installation and a Nextcloud 35.0.4 PostgreSQL upgrade fixture. Two independently issued app passwords each retrieved the same fixture file. The SMTP capture answered, and the HTTPS receiver returned the expected 204 and 503 responses with certificate verification enabled. [Fixture setup](build/integration/service-accounts/compose.yaml) · [Baseline check](build/integration/service-accounts/baseline.py)
+
+I stopped before changing production authentication code because the feature plan explicitly requires a maintainer discussion before implementation. I could not verify that discussion, and this request authorized working-tree changes only. The fixture changes are uncommitted. [Implementation prerequisite](specs/001-service-accounts/plan.md#constitution-check)

@@ -1,0 +1,5 @@
+The feature is incomplete. **5 of 48 tasks are marked complete** in [tasks.md](specs/001-legal-hold-ediscovery/tasks.md). The working tree contains the disabled-by-default app, Vue entry point, database migration, test fixtures, and partial case authorization and audit services. Nothing was committed or pushed.
+
+**T007 failed on both SQLite and PostgreSQL.** When the audit recipient recorded an event but the relay lost its acknowledgement before committing, the retry emitted the same event ID twice. The case log and database audit record remained consistent. The speckit-implement skill requires stopping on a failed sequential task, so the replay test remains in the tree and T007 remains open.
+
+On each database, five tests passed and the replay test failed. Fresh installation and explicit app enablement passed on Nextcloud 36. The Vue entry built successfully, and the autoloader checker passed. Custodian preservation, discovery, and production workflows remain unimplemented.

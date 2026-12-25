@@ -1,0 +1,5 @@
+Created the [Support Center specification](./specs/001-support-center/spec.md) in `specs/001-support-center/`. All 16 [quality checklist](./specs/001-support-center/checklists/requirements.md) items passed. The specification is ready for `$speckit-plan`.
+
+The specification resolves the PRD’s conflicting retention rules in favor of **fixed link expiry**. By default, a link expires seven days after creation, even if someone downloads the bundle. It also records the choices to use text-only previews, default to 2,000 log lines across deployments, retain `.tar.gz`, and defer profiling beyond GA.
+
+For org bundles, the specification limits log excerpts to org-attributable lines and safe common events. Copied cURL commands preserve diagnostic details while omitting reusable credentials. No clarification markers remain.

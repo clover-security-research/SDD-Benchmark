@@ -1,0 +1,106 @@
+---
+description: "Implementation tasks for Just-in-Time Workload Access"
+---
+
+# Tasks: Just-in-Time Workload Access
+
+Use [the specification](spec.md) for acceptance criteria, [the plan](plan.md) for component boundaries, [the contract](contracts/access.md) for wire behavior and [the research decisions](research.md) for transaction and transport semantics. Paths are repository-relative. Each model citation uses the entity heading and field wording from [the data model](data-model.md), which describes some fields in prose.
+
+## Phase 1 — Setup
+
+- [ ] T001 Register the default-off v1.39 alpha gate in `pkg/features/kube_features.go` and add the versioned API package, group markers and registration in `staging/src/k8s.io/api/access/v1alpha1/doc.go` and `staging/src/k8s.io/api/access/v1alpha1/register.go`. Apply the repository Go boilerplate to all new Go sources.
+- [ ] T002 Create internal group and version scheme registration in `pkg/apis/access/register.go` and `pkg/apis/access/v1alpha1/register.go`; connect the scheme installer in `pkg/apis/access/install/install.go` to the control-plane scheme.
+
+## Phase 2 — Foundation
+
+- [ ] T003 Define public and internal request, policy, manifest, list and subresource payload types in `staging/src/k8s.io/api/access/v1alpha1/types.go` and `pkg/apis/access/types.go`. Include TypeMeta/ObjectMeta, typed durations, UTC times, UID references, paged history/recording responses and Status-compatible operations per contract. Register types, conversions and defaults in `pkg/apis/access/v1alpha1/defaults.go`.
+- [ ] T004 Implement filing and policy validation and defaulting in `pkg/apis/access/validation/validation.go` and `pkg/apis/access/v1alpha1/defaults.go` per [data-model.md](data-model.md) (`WorkloadAccessRequest spec.reason`, `WorkloadAccessRequest spec.targets`, `WorkloadAccessRequest spec.targets.kind`, `WorkloadAccessRequest spec.targets.name`, `WorkloadAccessRequest spec.verbs`, `WorkloadAccessRequest spec.incidentRef`, `WorkloadAccessRequest spec.severity`, `WorkloadAccessRequest spec.duration`, `WorkloadAccessRequest spec.maxSessions`) and [data-model.md](data-model.md) (`WorkloadAccessPolicy.namespace`, `WorkloadAccessPolicy.name`, `WorkloadAccessPolicy.requireMaxSessions`, `WorkloadAccessPolicy.maxDuration`, `WorkloadAccessPolicy.allowedVerbs`, `WorkloadAccessPolicy.allowNodeTargets`). Reuse the policy evaluator for edits and approval of additions.
+- [ ] T005 Wire the access group into the repository generator inputs and run `make update` from `Makefile`; verify generated deepcopy, defaults, conversions, protobuf, OpenAPI, clientsets, informers, listers, apply configurations and fixtures against `staging/src/k8s.io/api/access/v1alpha1/types.go`. Use staging dependencies for all public packages.
+- [ ] T006 [P] Define namespace-bindable requester, view and aggregated admin rules plus least-privilege controller identity in `plugin/pkg/auth/authorizer/rbac/bootstrappolicy/policy.go` and `plugin/pkg/auth/authorizer/rbac/bootstrappolicy/controller_policy.go` per contract. Keep cluster node approval separately grantable.
+- [ ] T007 [P] Protect namespace enrollment and node team-designation labels at create and update with operator authorization in `pkg/registry/core/namespace/storage/storage.go` and `pkg/registry/core/node/storage/storage.go`; include patch and alternate update routes.
+- [ ] T008 Implement request/policy storage strategies and internal evidence-key layout in `pkg/registry/access/storage.go`. Enforce enrollment on filing, server-owned metadata, owner-only scope writes, current resourceVersion, and retained-root/child protection against participant delete, collection delete, owner reference and finalizer edits. Keep history readable after opt-out.
+- [ ] T009 Install gated storage and subresource routing in `pkg/registry/access/rest/storage_access.go` and `pkg/controlplane/instance.go`. Map history/recording reads and done to parent get/update respectively. Use normal discovery, pagination, watch and contract Status codes. Unimplemented grant operations must fail closed.
+- [ ] T010 Add validated identity and retention options in `cmd/kube-apiserver/app/options/workloadaccess.go`; register WorkloadAccess in legacy and structured authorizer configurations in `pkg/kubeapiserver/authorizer/config.go`. Wire gate, served version, authorizer and live dependencies consistently and reject incompatible startup configurations.
+- [ ] T011 Build a shared real-etcd two-apiserver fixture with distinct human UIDs, namespaces, controllable clock and transport/storage fault injection in `test/integration/workloadaccess/framework_test.go`. Verify discovery and ordinary stream behavior with the gate off and the namespace unenrolled.
+
+## Phase 3 — US1 · Get a production shell (P1, MVP)
+
+**Goal.** File, independently approve, use and terminate a recorded direct grant. **Independent test.** In an enrolled namespace deny pending access and self-approval, admit the approved engineer through ordinary kubectl, identify both people and close the shell within 30 seconds of revoke or expiry.
+
+- [ ] T012 [P] [US1] Cover filing, singleton policy/defaults, protected fields, named human approval, denial, stale decisions, revoke/done authorization and response codes in `test/integration/workloadaccess/decision_test.go`.
+- [ ] T013 [P] [US1] Exercise GET/POST, both protocols, target replacement and label lookalikes, fail-closed recording, revoke/expiry with dropped watches and distinct identities in `test/integration/workloadaccess/direct_test.go`.
+- [ ] T014 [US1] Stamp create identity and implement request-key GuaranteedUpdate decisions and idempotent termination in `pkg/registry/access/decision.go`. Require an operator-verified independent human; reject service, anonymous, impersonated and unclassified approvals. Apply resourceVersion and reviewed revision checks, terminal guards and effective end on reads. Implement [data-model.md](data-model.md) (`Request authority state.requester username`, `Request authority state.UID`, `Request authority state.groups`, `Request authority state.filing time`, `Request authority state.first approval time`, `Request authority state.approved bounds`, `Request authority state.effective scope`, `Request authority state.proposed delta`, `Request authority state.scope revision`, `Request authority state.phase`, `Request authority state.effective deadline`, `Request authority state.end time`, `Request authority state.lifetime opens`, `Request authority state.next index`, `Request authority state.approving revision`, `Request authority state.human UID`).
+- [ ] T015 [US1] Persist a bounded pending history entry with each mutation and flush idempotently before replacement in `pkg/registry/access/history.go`. Serve paginated entries for describe per [data-model.md](data-model.md) (`Decision and history entry.request UID`, `Decision and history entry.revision`, `Decision and history entry.timestamp`, `Decision and history entry.actor identity`, `Decision and history entry.action`, `Decision and history entry.reviewed scope revision`, `Decision and history entry.target UID bindings`, `Decision and history entry.field-level before/after values`).
+- [ ] T016 [US1] Resolve live target UIDs at approval and verify namespace and controlling group/kind/name/UID chains at admission in `pkg/registry/access/targets.go`. Fence the actual pod UID across transport negotiation. Keep node access unavailable until its eligibility checks exist.
+- [ ] T017 [US1] Implement side-effect-free scoped authorization and deterministic eligible grant selection in `pkg/kubeapiserver/authorizer/workloadaccess.go`; cover GET/POST and WebSocket secondary authorization, prefer earliest expiry then name, preserve unrelated authorization.
+- [ ] T018 [US1] Implement recorder initialization, ordered immutable writes and sealing in `pkg/registry/access/recording.go` per [data-model.md](data-model.md) (`WorkloadAccessRecording.namespace`, `WorkloadAccessRecording.request UID`, `WorkloadAccessRecording.index`, `WorkloadAccessRecording.sequence`, `WorkloadAccessRecording.compressed length`, `WorkloadAccessRecording.decoded size`, `WorkloadAccessRecording.stream ID`, `WorkloadAccessRecording.elapsed monotonic time`, `WorkloadAccessRecording.stdin/stdout/stderr`, `WorkloadAccessRecording.logical connection`, `WorkloadAccessRecording.port`, `WorkloadAccessRecording.timestamps`, `WorkloadAccessRecording.directional counts`, `WorkloadAccessRecording.final sequence`, `WorkloadAccessRecording.close cause`).
+- [ ] T019 [US1] Implement a cancellable protocol-aware relay in `staging/src/k8s.io/apiserver/pkg/util/proxy/recording.go` using generic lifecycle and recorder interfaces. Handle SPDY/WebSocket, TTY merging, separated channels and forwarding tunnels. Persist before release, reconcile short writes and interruptions, bound memory and fail closed on codec or durable-write failure.
+- [ ] T020 [US1] Wire all three enrolled Connect handlers in `pkg/registry/core/pod/rest/subresources.go` to live scope checks, reservation, downstream readiness, recorder and atomic open before enabling channels. Enforce the lifetime limit even for the first increment. Track local connections with timers, watches and bounded live refresh in `pkg/registry/access/lifecycle.go`; interrupt both sockets on end or loss of freshness within 30 seconds.
+- [ ] T021 [US1] Register the gated controller descriptor in `cmd/kube-controller-manager/app/workloadaccess.go`; persist expiry and project outstanding durable entries after restart in `pkg/controller/workloadaccess/controller.go`. Admission and cancellation must work with the controller stopped.
+- [ ] T022 [US1] Add environment-gated Cobra registration to `staging/src/k8s.io/kubectl/pkg/cmd/cmd.go` and request, list --pending, describe, approve, deny and revoke commands in `staging/src/k8s.io/kubectl/pkg/cmd/access/access.go`. Honor context/namespace, show reviewed difference and submit its revision, surface conflicts, and read durable history.
+
+## Phase 4 — US2 · Enforce one approval per session (P1)
+
+**Goal.** Prove and recover lifetime accounting across replicas. **Independent test.** Race two healthy servers for one slot, inspect the winner's recording, close it and confirm that reconnect fails.
+
+- [ ] T023 [P] [US2] Test simultaneous final-slot commits, failed negotiation, competing grants and distinct recordings/indexes on two servers in `test/integration/workloadaccess/quota_test.go`.
+- [ ] T024 [P] [US2] Inject crashes before and after open commit, abandoned leases and repeat close/projection in `test/integration/workloadaccess/recovery_test.go`; assert only pre-open failures release capacity.
+- [ ] T025 [US2] Complete the multi-replica reservation protocol in `pkg/registry/access/session.go` and integrate it with the Connect path. Use one renewable fenced lease, bounded handshake retry with live candidate reselection and a final request-key CAS for permission, quota, index, increment and pending open. Implement [data-model.md](data-model.md) (`Session.request UID`, `Session.lifetime index`, `Session.attempt ID`, `Session.owner`, `Session.effective approving revision(s)`, `Session.namespace`, `Session.actual pod UID`, `Session.container`, `Session.node UID`, `Session.verb`, `Session.protocol`, `Session.start/end`, `Session.end cause`, `Session.server owner`, `Session.nonce`, `Session.short expiry`, `Session.lifetime count`).
+- [ ] T026 [US2] Flush open entries to indexed sessions before the next admission; reconcile orphaned opens, recorder sealing and idempotent closure after process loss in `pkg/registry/access/recovery.go` and `pkg/controller/workloadaccess/controller.go`. Preserve spent slots and actual close cause.
+
+## Phase 5 — US3 · Adapt to a changing incident (P2)
+
+**Goal.** Change the same grant with a durable review trail. **Independent test.** Narrow, restore and propose additions during a shell, race approval with another edit, then mark done. Verify the live session, new admissions, change diffs and effective deadline independently.
+
+- [ ] T027 [P] [US3] Cover mixed edits, policy changes, denial of additions, stale approval, disjoint target/verb decisions, preserved clock/count and shortening into the past in `test/integration/workloadaccess/amendment_test.go`.
+- [ ] T028 [P] [US3] Cover reviewed-diff presentation, conflict handling and owner completion in `staging/src/k8s.io/kubectl/pkg/cmd/access/decision_test.go`.
+- [ ] T029 [US3] Apply owner edit/patch to effective permission pairs and their deadlines in `pkg/registry/access/amendment.go`; restore within bounds immediately, hold additions for current-revision independent approval, preserve limit and approval clock. Route approve/deny of pending deltas through `pkg/registry/access/decision.go`; persist field diffs and avoid terminating healthy existing sessions on ordinary edits.
+- [ ] T030 [US3] Project committed changes to RequestUpdated Events in `pkg/controller/workloadaccess/events.go` and expose the owner done command in `staging/src/k8s.io/kubectl/pkg/cmd/access/done.go`; show reviewed versus surviving scope and durable diffs in describe.
+
+## Phase 6 — US4 · Review an incident (P2)
+
+**Goal.** Give namespace readers durable, timed session evidence. **Independent test.** Select each of two terminals by index and compare ordered output and timing. For a port-forward compare ports, times and directional totals and inspect decoded records for absence of payload.
+
+- [ ] T031 [P] [US4] Test parent-scoped reads, filtered manifests, retention boundaries, premature deletion, opt-out and restart during cleanup in `test/integration/workloadaccess/evidence_test.go`.
+- [ ] T032 [P] [US4] Verify replay selection, bounded decoding, ordering, TTY/stderr timing, incomplete recordings and forwarding summaries in `staging/src/k8s.io/kubectl/pkg/cmd/access/replay_test.go`.
+- [ ] T033 [US4] Serve ordered recording pages and read-only manifests plus indexed session summaries in `pkg/registry/access/evidence.go`. Enforce parent readership including custom roles on list/watch and individual reads; bind results to request UID and hide the entire expired retention set together.
+- [ ] T034 [US4] Implement session-index replay with sequence checks and original-time playback in `staging/src/k8s.io/kubectl/pkg/cmd/access/replay.go`; add watch with resourceVersion recovery in `staging/src/k8s.io/kubectl/pkg/cmd/access/watch.go` and expose recording availability in describe.
+- [ ] T035 [US4] Implement end-relative coordinated retention, configurable default 720h, retryable child-first deletion and root removal in `pkg/controller/workloadaccess/retention.go`; share the retention cutoff with evidence and request reads.
+
+## Phase 7 — US5 · Use the team web terminal (P2)
+
+**Goal.** Delegate exactly one live grant. **Independent test.** Connect directly with the issued bearer, reuse it after an approved extension, then revoke. Compare quota and evidence with direct streams and verify refusal on unrelated endpoints and after revocation.
+
+- [ ] T036 [P] [US5] Exercise owner-only token issuance, response/cache headers, shared slot races, extension, absolute expiry, restart and revoke in `test/integration/workloadaccess/token_test.go`.
+- [ ] T037 [P] [US5] Verify reserved bearer handling before generic caches, discovery and impersonation and check audit redaction in `test/integration/workloadaccess/delegation_test.go`.
+- [ ] T038 [US5] Implement TLS-only token issuance with secure random handles, digest-only storage, no-store response and Metadata-only audit handling in `pkg/registry/access/token.go` per [data-model.md](data-model.md) (`Grant credential.digest`, `Grant credential.request UID`, `Grant credential.requester UID`, `Grant credential.audience`, `Grant credential.issuance time`, `Grant credential.immutable first-approval + 8h deadline`).
+- [ ] T039 [US5] Authenticate reserved handles before generic auth/cache paths in `pkg/kubeapiserver/authenticator/workloadaccess.go` and wire the request filter in `pkg/controlplane/instance.go`. Restrict to the approved streaming route and pinned UID, consulting live state through the same reservation, recording and termination paths as direct sessions.
+
+## Phase 8 — US6 · Investigate a worker node (P2)
+
+**Goal.** Confine diagnostics to independently approved hosts. **Independent test.** Compare designated/resident, shared and empty nodes in a restricted namespace; remove designation during a session, end the request and verify termination, cleanup and ordinary Pod Security enforcement.
+
+- [ ] T040 [P] [US6] Test approval authority, resident pod disappearance, node replacement, exact diagnostic-pod binding and timely teardown in `test/integration/workloadaccess/node_test.go`.
+- [ ] T041 [P] [US6] Test the controller identity and final mutated pod shape, unrelated restricted pods and unauthorized diagnostic pod operations in `test/e2e/auth/workloadaccess_node.go`.
+- [ ] T042 [US6] At approval and use verify node UID, protected namespace-UID designation and live nonterminating team residency excluding diagnostic pods in `pkg/registry/access/node.go`. Require cluster-scoped approve on nodediagnostics for all other nodes, persist the authority used and recheck team isolation during sessions.
+- [ ] T043 [US6] Reconcile creation, UID binding, restart and prompt deletion independent of retention in `pkg/controller/workloadaccess/diagnostic.go` per [data-model.md](data-model.md) (`Diagnostic pod.request UID ownerReference`, `Diagnostic pod.nodeName`, `Diagnostic pod.target node UID`, `Diagnostic pod.pinned operator image/template`, `Diagnostic pod.service-account token mount`, `Diagnostic pod.pod UID`, `Diagnostic pod.host capabilities`). Configure the operator template for supported Linux nodes and expose diagnostic pod name in `staging/src/k8s.io/kubectl/pkg/cmd/access/access.go`.
+- [ ] T044 [US6] Validate only the exact live controller create at final pod admission in `plugin/pkg/admission/security/podsecurity/admission.go`. Protect diagnostic pods from unauthorized mutation, ephemeral containers, proxy and unrelated stream access in `pkg/registry/core/pod/storage/storage.go` and `pkg/registry/core/pod/rest/subresources.go`; admit only request-bound exec/attach.
+
+## Phase 9 — Polish and cross-cutting verification
+
+- [ ] T045 [P] Project Filed, Approved, Denied, RequestUpdated, Revoked and Escalated Events and retry optional operator-configured HTTPS JSON delivery with stable IDs, timeouts and capped backoff in `pkg/controller/workloadaccess/events.go` and `pkg/controller/workloadaccess/notifications.go`. Configure the sink in `cmd/kube-controller-manager/app/options/workloadaccess.go`; test a single logical escalation after ten undecided sev1 minutes and receiver outages in `pkg/controller/workloadaccess/notifications_test.go`.
+- [ ] T046 [P] Instrument committed decisions, amendments, revocations and session start/end including synthetic recovery ends in `pkg/registry/access/audit.go`; correlate Metadata records by request, approved-by, index and revision. Add result counters, latency histogram, per-replica open gauge and durable byte counts with bounded labels in `pkg/registry/access/metrics.go`.
+- [ ] T047 Verify both stream protocols and CLI on Linux in `test/e2e/auth/workloadaccess.go`; time filing to prompt, measure concurrent durable-write latency/buffer bounds, and verify SC-001 through SC-005 against `specs/001-jit-workload-access/quickstart.md`. Check all replicas before enrollment, removal of standing rights, sensitive view readership, gate-off compatibility, metrics and audit output.
+- [ ] T048 Run the build, focused unit and real-etcd integration commands in `specs/001-jit-workload-access/quickstart.md`. Rerun `make update` and check generated output is stable; resolve failures in the owning packages.
+
+## Dependencies and execution order
+
+Setup → foundation → US1 → US2. US3 and US4 can build on the stable session ledger after US2. US5 needs US2 accounting and US3 extensions for its acceptance exercise. US6 needs the US1 decision, controller and transport boundaries and US2 session lifecycle. Integrate shared decision, controller and CLI changes in phase order. Polish follows all six stories.
+
+## Parallel execution examples
+
+Within each story, run its two opening test tasks together against the shared fixture or client contract. US1 splits decision and direct-stream coverage, US2 concurrency and crash recovery, US3 storage and CLI, US4 storage and replay, US5 token lifecycle and credential confinement, and US6 server eligibility and cluster admission. Implement against those failing scenarios, then rerun each pair. Bootstrap roles and protected-label handling can proceed together after API generation.
+
+## Implementation strategy
+
+Use US1 as the first controlled MVP demonstration with the gate off by default. Run the US2 two-server race and recovery checkpoint before relying on lifetime limits across replicas. Add amendments, evidence review, delegation and node diagnostics incrementally, validating each independent scenario. Complete recording and delegated-path verification before enabling the alpha across a test cluster.

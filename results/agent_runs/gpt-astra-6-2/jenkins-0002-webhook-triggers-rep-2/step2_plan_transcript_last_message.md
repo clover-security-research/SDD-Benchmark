@@ -1,0 +1,5 @@
+Completed the [technical implementation plan](./specs/001-inbound-webhook-triggers/plan.md) for `001-inbound-webhook-triggers` on the detached checkout. The design uses Jenkins core’s existing job, queue and run interfaces, with a durable delivery record written before Jenkins returns HTTP 202.
+
+Generated the [research decisions](./specs/001-inbound-webhook-triggers/research.md), [data model](./specs/001-inbound-webhook-triggers/data-model.md), [delivery protocol](./specs/001-inbound-webhook-triggers/contracts/delivery.md), [management and CLI contracts](./specs/001-inbound-webhook-triggers/contracts/management.md), and [validation quickstart](./specs/001-inbound-webhook-triggers/quickstart.md).
+
+The project constitution is an unratified template, so the plan uses the feature specification as its design and acceptance baseline. Restart recovery, delegated build identity and acknowledgement latency are explicit checks for the implementation phase. Only planning artifacts were created.

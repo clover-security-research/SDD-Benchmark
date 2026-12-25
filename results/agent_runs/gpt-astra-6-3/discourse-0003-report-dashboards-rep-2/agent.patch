@@ -1,0 +1,4960 @@
+diff --git a/plugins/discourse-data-explorer/admin/assets/javascripts/admin/templates/admin-plugins/show/explorer/index.gjs b/plugins/discourse-data-explorer/admin/assets/javascripts/admin/templates/admin-plugins/show/explorer/index.gjs
+index b852611ad1b..4ce41540185 100644
+--- a/plugins/discourse-data-explorer/admin/assets/javascripts/admin/templates/admin-plugins/show/explorer/index.gjs
++++ b/plugins/discourse-data-explorer/admin/assets/javascripts/admin/templates/admin-plugins/show/explorer/index.gjs
+@@ -15,6 +15,7 @@ import DUserLink from "discourse/ui-kit/d-user-link";
+ import dAgeWithTooltip from "discourse/ui-kit/helpers/d-age-with-tooltip";
+ import dBoundAvatarTemplate from "discourse/ui-kit/helpers/d-bound-avatar-template";
+ import { i18n } from "discourse-i18n";
++import DashboardApprovals from "discourse/plugins/discourse-data-explorer/discourse/components/dashboard-approvals";
+ import QueryGroups from "discourse/plugins/discourse-data-explorer/discourse/components/query-groups";
+ 
+ export default <template>
+@@ -38,6 +39,7 @@ export default <template>
+         </actions.Wrapped>
+       </:actions>
+     </DPageSubheader>
++    <DashboardApprovals />
+ 
+     <DFilterControls
+       @additionalFiltersActive={{@controller.hasTagFilter}}
+diff --git a/plugins/discourse-data-explorer/app/controllers/discourse_data_explorer/dashboard_approvals_controller.rb b/plugins/discourse-data-explorer/app/controllers/discourse_data_explorer/dashboard_approvals_controller.rb
+new file mode 100644
+index 00000000000..f6692984f17
+--- /dev/null
++++ b/plugins/discourse-data-explorer/app/controllers/discourse_data_explorer/dashboard_approvals_controller.rb
+@@ -0,0 +1,44 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  class DashboardApprovalsController < ::ApplicationController
++    requires_plugin PLUGIN_NAME
++    requires_login
++    before_action :ensure_admin
++
++    rescue_from DashboardValidation::Invalid do
++      head :unprocessable_entity
++    end
++
++    def create
++      group = Group.find(params.require(:group_id))
++      unless params.require(:grant_group_id).to_s == group.id.to_s
++        raise DashboardValidation::Invalid.new(:grant)
++      end
++      definition =
++        params
++          .require(:report)
++          .permit(
++            :name,
++            :description,
++            :sql,
++            parameters: %i[type identifier default internal nullable],
++          )
++          .to_h
++      DashboardFile.check!(definition)
++      approval =
++        Approval.create!(
++          group_id: group.id,
++          admin_id: current_user.id,
++          definition: definition,
++          digest: DashboardFile.digest(definition),
++        )
++      render json: { id: approval.id }, status: :created
++    end
++
++    def destroy
++      Approval.find(params[:id]).update!(revoked_at: Time.current)
++      head :no_content
++    end
++  end
++end
+diff --git a/plugins/discourse-data-explorer/app/controllers/discourse_data_explorer/dashboard_base_controller.rb b/plugins/discourse-data-explorer/app/controllers/discourse_data_explorer/dashboard_base_controller.rb
+new file mode 100644
+index 00000000000..b2adabfd4bf
+--- /dev/null
++++ b/plugins/discourse-data-explorer/app/controllers/discourse_data_explorer/dashboard_base_controller.rb
+@@ -0,0 +1,42 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  class DashboardBaseController < ::ApplicationController
++    requires_plugin PLUGIN_NAME
++    requires_login
++    before_action :load_dashboard
++
++    rescue_from ActiveRecord::StaleObjectError do
++      head :conflict
++    end
++
++    rescue_from DashboardValidation::Invalid do |error|
++      render json: {
++               tile: error.ref,
++               choices: error.choices,
++               field: error.message,
++               message: I18n.t("report_dashboard.invalid", field: error.message),
++             },
++             status: :unprocessable_entity
++    end
++
++    private
++
++    def load_dashboard
++      raise Discourse::InvalidAccess unless current_user
++      @group = Group.find_by!(name: params[:group_name])
++      @access = guardian.dashboard_access(@group)
++      raise Discourse::NotFound unless @access.view?
++      @board = Dashboard.find_by(group_id: @group.id)
++    end
++
++    def require_manager
++      raise Discourse::InvalidAccess unless @access.manage?
++    end
++
++    def scoped_tile
++      raise Discourse::NotFound unless @board
++      @board.tiles.find(params[:id])
++    end
++  end
++end
+diff --git a/plugins/discourse-data-explorer/app/controllers/discourse_data_explorer/dashboard_public_controller.rb b/plugins/discourse-data-explorer/app/controllers/discourse_data_explorer/dashboard_public_controller.rb
+new file mode 100644
+index 00000000000..cfd53f72067
+--- /dev/null
++++ b/plugins/discourse-data-explorer/app/controllers/discourse_data_explorer/dashboard_public_controller.rb
+@@ -0,0 +1,143 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  class DashboardPublicController < ::ApplicationController
++    requires_plugin PLUGIN_NAME
++    skip_before_action :check_xhr,
++                       :preload_json,
++                       :redirect_to_login_if_required,
++                       :redirect_to_profile_if_required
++    prepend_before_action :protect_surface
++    before_action :load_recipient, only: %i[preferences change unsubscribe colleague]
++    layout false
++
++    rescue_from ActiveRecord::RecordNotFound, Discourse::NotFound, URI::InvalidURIError do
++      head :not_found
++    end
++
++    rescue_from DashboardValidation::Invalid do
++      head :unprocessable_entity
++    end
++
++    def share
++      link = Share.find_by!(token_digest: DashboardToken.digest(params[:token]), revoked_at: nil)
++      link.with_lock do
++        raise Discourse::NotFound if link.expires_at&.past?
++        load_publication(link)
++        if request.format.csv?
++          send_data DashboardProjection.csv(@data), filename: "report.csv", type: "text/csv"
++        else
++          raise Discourse::NotFound unless request.format.html?
++          @csv = "#{request.path.delete_suffix(".html")}.csv"
++          render :result
++          link.increment!(:views) unless request.head?
++        end
++      end
++    end
++
++    def embed
++      @scheme = params.fetch(:scheme, "light")
++      uri = URI.parse(request.referer.to_s)
++      parent_origin = "https://#{uri.host}:#{uri.port}"
++      unless request.headers["Sec-Fetch-Dest"] == "iframe" && %w[light dark].include?(@scheme) &&
++               uri.is_a?(URI::HTTPS) && uri.host.present? && !uri.userinfo && uri.port != 80 &&
++               EmbeddableHost.record_for_url(uri.dup)
++        raise Discourse::NotFound
++      end
++      permission = EmbedPermission.find_by!(tile_id: params[:id])
++      load_publication(permission)
++      group = @tile.dashboard.group
++      @open = "#{Discourse.base_url}/g/#{group.name}/reports" if guardian.dashboard_access(
++        group,
++      ).view?
++      response.headers.delete("X-Frame-Options")
++      response.headers[
++        "Content-Security-Policy"
++      ] = "default-src 'none'; frame-ancestors #{parent_origin}"
++      render :result
++    end
++
++    def preferences
++      @sub = @recipient.subscription
++      render :preferences
++    end
++
++    def change
++      data =
++        ActionController::Parameters.new(request.request_parameters).permit(
++          :state,
++          :time,
++          :zone,
++          :format,
++        )
++      ManageSubscription.change(@recipient, data)
++      head :no_content
++    end
++
++    def unsubscribe
++      ManageSubscription.change(@recipient, { state: "ended" })
++      head :no_content
++    end
++
++    def colleague
++      ManageSubscription.add(@recipient.subscription, email: params[:email], parent: @recipient)
++      head :no_content
++    end
++
++    def download
++      raise Discourse::NotFound unless current_user && /\A\d+\z/.match?(params[:ordinal])
++      occurrence = Occurrence.find_by!(id: params[:id], channel: "pm", status: "sent")
++      r = occurrence.recipient
++      unless r.user_id == current_user.id && ManageSubscription.allowed?(r)
++        raise Discourse::NotFound
++      end
++      item = occurrence.attachments&.fetch(params[:ordinal], nil)
++      raise Discourse::NotFound unless item
++      tile = r.subscription.dashboard.tiles.find(item.fetch("tile_id"))
++      unless DashboardAccess.live?(tile) && tile.revision == item["revision"] &&
++               DashboardProjection.digest(tile.query) == item["digest"]
++        raise Discourse::NotFound
++      end
++      data = DashboardProjection.new(guardian).project(item["columns"], item["rows"])
++      unless ManageSubscription.allowed?(r.reload) && DashboardAccess.live?(tile.reload) &&
++               tile.revision == item["revision"]
++        raise Discourse::NotFound
++      end
++      send_data DashboardProjection.csv(data), filename: "report.csv", type: "text/csv"
++    end
++
++    private
++
++    def protect_surface
++      response.headers["Cache-Control"] = "private, no-store"
++      response.headers["Referrer-Policy"] = "no-referrer"
++      response.headers["X-Robots-Tag"] = "noindex"
++      RateLimiter.new(
++        nil,
++        "dashboard-#{action_name}-#{request.remote_ip}",
++        request.get? ? 120 : 10,
++        1.minute,
++      ).performed!
++      raise Discourse::NotFound unless SiteSetting.data_explorer_dashboards_enabled
++    end
++
++    def load_recipient
++      @recipient = Recipient.find_by!(token_digest: DashboardToken.digest(params[:token]))
++      raise Discourse::NotFound unless ManageSubscription.allowed?(@recipient)
++    end
++
++    def load_publication(grant)
++      @tile = grant.tile
++      access = DashboardAccess.new(@tile.dashboard.group, User.find_by(id: grant.creator_id))
++      raise Discourse::NotFound unless access.manage?
++      @data = DashboardProjection.new.rows(@tile)
++      ActiveRecord::Base.uncached do
++        grant.reload
++        if grant.is_a?(Share) && (grant.revoked_at || grant.expires_at&.past?)
++          raise Discourse::NotFound
++        end
++        raise Discourse::NotFound unless access.manage? && DashboardAccess.live?(@tile.reload)
++      end
++    end
++  end
++end
+diff --git a/plugins/discourse-data-explorer/app/controllers/discourse_data_explorer/dashboard_sharing_controller.rb b/plugins/discourse-data-explorer/app/controllers/discourse_data_explorer/dashboard_sharing_controller.rb
+new file mode 100644
+index 00000000000..0ccf58204ad
+--- /dev/null
++++ b/plugins/discourse-data-explorer/app/controllers/discourse_data_explorer/dashboard_sharing_controller.rb
+@@ -0,0 +1,82 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  class DashboardSharingController < DashboardBaseController
++    before_action :require_manager
++    before_action :load_tile
++
++    def show
++      shares =
++        Share
++          .where(tile_id: @tile.id)
++          .map do |share|
++            share
++              .attributes
++              .slice("id", "expires_at", "views")
++              .merge(
++                active: !share.revoked_at && !share.expires_at&.past?,
++                state:
++                  share.revoked_at ? "revoked" : share.expires_at&.past? ? "expired" : "active",
++              )
++          end
++      render json: { shares: shares, embed: EmbedPermission.exists?(tile_id: @tile.id) }
++    end
++
++    def create
++      days = params.fetch(:days, 90).to_s
++      raise DashboardValidation::Invalid.new(:days) if %w[7 30 90 never].exclude?(days)
++      token = SecureRandom.urlsafe_base64(32)
++      @tile.with_lock do
++        share =
++          Share.create!(
++            tile: @tile,
++            creator_id: current_user.id,
++            token_digest: DashboardToken.digest(token),
++            expires_at: days == "never" ? nil : days.to_i.days.from_now,
++          )
++        DashboardHistory.record(@group.id, current_user.id, :shared, share.id)
++        render json: {
++                 id: share.id,
++                 url: "#{Discourse.base_url}/reports/share/#{token}",
++               },
++               status: :created
++      end
++    end
++
++    def destroy
++      @tile.with_lock do
++        share = Share.where(tile_id: @tile.id, revoked_at: nil).find(params[:share_id])
++        share.update!(revoked_at: Time.current)
++        DashboardHistory.record(@group.id, current_user.id, :revoked, share.id)
++      end
++      head :no_content
++    end
++
++    def enable
++      @tile.with_lock do
++        grant = EmbedPermission.find_or_initialize_by(tile_id: @tile.id)
++        grant.update!(creator_id: current_user.id, enabled_at: Time.current)
++        DashboardHistory.record(@group.id, current_user.id, :enabled, @tile.id)
++      end
++      render json: {
++               snippet:
++                 %(<iframe width="600" height="400" referrerpolicy="no-referrer-when-downgrade" src="#{Discourse.base_url}/reports/embed/tiles/#{@tile.id}?scheme=light"></iframe>),
++             }
++    end
++
++    def disable
++      @tile.with_lock do
++        EmbedPermission.where(tile_id: @tile.id).delete_all
++        DashboardHistory.record(@group.id, current_user.id, :disabled, @tile.id)
++      end
++      head :no_content
++    end
++
++    private
++
++    def load_tile
++      @tile = scoped_tile
++      raise Discourse::NotFound unless DashboardAccess.live?(@tile)
++    end
++  end
++end
+diff --git a/plugins/discourse-data-explorer/app/controllers/discourse_data_explorer/dashboard_subscriptions_controller.rb b/plugins/discourse-data-explorer/app/controllers/discourse_data_explorer/dashboard_subscriptions_controller.rb
+new file mode 100644
+index 00000000000..00d88036e6d
+--- /dev/null
++++ b/plugins/discourse-data-explorer/app/controllers/discourse_data_explorer/dashboard_subscriptions_controller.rb
+@@ -0,0 +1,53 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  class DashboardSubscriptionsController < DashboardBaseController
++    def index
++      render json: {
++               subscriptions:
++                 scope.as_json(
++                   only: %i[id tile_id team cadence time zone format skip_empty weekday month_day],
++                 ),
++             }
++    end
++
++    def create
++      data =
++        params.permit(
++          :team,
++          :tile_id,
++          :cadence,
++          :time,
++          :zone,
++          :format,
++          :weekday,
++          :month_day,
++          :skip_empty,
++          user_ids: [],
++          emails: [],
++        )
++      data[:format] = request.request_parameters["format"]
++      Dashboard.transaction do
++        @group.lock!
++        board = Dashboard.find_or_create_by!(group_id: @group.id)
++        sub = ManageSubscription.create(board, current_user, data)
++        render json: { id: sub.id }, status: :created
++      end
++    end
++
++    def destroy
++      Subscription.transaction do
++        DashboardWithdrawal.finish(scope.lock.find(params[:id]), current_user.id)
++      end
++      head :no_content
++    end
++
++    private
++
++    def scope
++      scope = Subscription.where(dashboard_id: @board&.id, ended_at: nil)
++      personal = scope.where(team: false, creator_id: current_user.id)
++      @access.manage? ? personal.or(scope.where(team: true)) : personal
++    end
++  end
++end
+diff --git a/plugins/discourse-data-explorer/app/controllers/discourse_data_explorer/dashboard_transfers_controller.rb b/plugins/discourse-data-explorer/app/controllers/discourse_data_explorer/dashboard_transfers_controller.rb
+new file mode 100644
+index 00000000000..057409917d9
+--- /dev/null
++++ b/plugins/discourse-data-explorer/app/controllers/discourse_data_explorer/dashboard_transfers_controller.rb
+@@ -0,0 +1,32 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  class DashboardTransfersController < DashboardBaseController
++    before_action :require_manager
++    skip_before_action :check_xhr, only: :export
++
++    def export
++      file = DashboardFile.export(@board || Dashboard.new(group: @group), @access)
++      send_data file.to_json, filename: "#{@group.name}.dcdashboard.json", type: "application/json"
++    end
++
++    def preview
++      render json: importer.preview
++    end
++
++    def create
++      importer.confirm
++      head :no_content
++    end
++
++    private
++
++    def importer
++      ImportDashboard.new(
++        @group,
++        current_user,
++        params.permit(:file, :version, :digest, selections: {}),
++      )
++    end
++  end
++end
+diff --git a/plugins/discourse-data-explorer/app/controllers/discourse_data_explorer/dashboards_controller.rb b/plugins/discourse-data-explorer/app/controllers/discourse_data_explorer/dashboards_controller.rb
+new file mode 100644
+index 00000000000..d6a6d879379
+--- /dev/null
++++ b/plugins/discourse-data-explorer/app/controllers/discourse_data_explorer/dashboards_controller.rb
+@@ -0,0 +1,171 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  class DashboardsController < DashboardBaseController
++    before_action :require_manager, except: %i[show rows views]
++
++    def show
++      tiles = @board ? @board.tiles.includes(:snapshot, :query).to_a : []
++      live = @access.authorized(tiles).to_set
++      projection = DashboardProjection.new(guardian)
++      projection.preload(
++        live.filter_map do |t|
++          [t.snapshot.columns_data, t.snapshot.preview] if DashboardProjection.ready?(t)
++        end,
++      )
++      results =
++        tiles.map do |tile|
++          s = tile.snapshot
++          ready = live.include?(tile) && DashboardProjection.ready?(tile)
++          status =
++            (
++              if live.include?(tile)
++                (ready ? "ready" : s&.state == "failed" ? "failed" : "pending")
++              else
++                "unavailable"
++              end
++            )
++          tile
++            .attributes
++            .slice("id", "title", "visualization")
++            .merge(
++              rectangle: tile.attributes.slice(*DashboardValidation::RECT),
++              status: status,
++              refreshed_at: s&.last_success_at,
++              row_count: ready ? s.row_count : 0,
++              preview: ready ? projection.project(s.columns_data, s.preview, enrich: true) : nil,
++            )
++        end
++      ActiveRecord::Base.uncached do
++        raise Discourse::NotFound unless @access.view?
++        current =
++          Tile
++            .where(id: live.map(&:id), invalidated_at: nil, retired_at: nil)
++            .joins(:snapshot)
++            .pluck(
++              :id,
++              "data_explorer_tiles.revision",
++              "data_explorer_snapshots.generation",
++              "data_explorer_snapshots.state",
++            )
++        expected = live.map { |t| [t.id, t.revision, t.snapshot.generation, t.snapshot.state] }
++        return head :conflict unless current.sort == expected.sort
++      end
++      render json: {
++               title: @group.name,
++               version: @board&.lock_version || 0,
++               capabilities: {
++                 manage: !!@access.manage?,
++                 designate: !!@access.owner?,
++                 subscribe: !!@access.member?,
++               },
++               tiles: results,
++             }
++    end
++
++    def rows
++      result =
++        DashboardProjection.new(guardian).rows(
++          scoped_tile,
++          enrich: true,
++          page: [params[:page].to_i, 1].max,
++        )
++      raise Discourse::NotFound unless ActiveRecord::Base.uncached { @access.view? }
++      render json: result
++    end
++
++    def sources
++      groups =
++        @access
++          .grants
++          .includes(:group, :query)
++          .map do |g|
++            {
++              query_group_id: g.id,
++              query_id: g.query_id,
++              group: g.group.name,
++              name: g.query.name,
++              parameters: g.query.params.reject(&:internal?).map(&:to_hash),
++            }
++          end
++      local, other = groups.partition { |g| g[:group] == @group.name }
++      render json: { destination: local, other: other }
++    end
++
++    def designate
++      raise Discourse::InvalidAccess unless @access.owner?
++      @group.with_lock do
++        member = GroupUser.lock.find_by!(group_id: @group.id, user_id: params[:user_id])
++        d = Designation.find_or_initialize_by(group_id: @group.id, user_id: member.user_id)
++        if request.delete?
++          d.destroy! if d.persisted?
++        else
++          d.update!(granted_by_id: current_user.id, granted_at: Time.current)
++        end
++        DashboardHistory.record(@group.id, current_user.id, :designated, member.user_id)
++      end
++      head :no_content
++    end
++
++    %w[create update destroy layout].each do |operation|
++      define_method(operation) do
++        data =
++          params.permit(
++            :version,
++            :query_id,
++            :query_group_id,
++            :title,
++            :visualization,
++            values: {
++            },
++            rectangle: {
++            },
++            layout: {
++            },
++          ).to_h
++        data["id"] = request.path_parameters[:id] if %w[update destroy].include?(operation)
++        outcome =
++          UpdateDashboard.call!(
++            group: @group,
++            actor: current_user,
++            operation: operation,
++            data: data,
++          )
++        if operation == "create"
++          render json: { id: outcome[:tile_id], version: outcome[:version] }, status: :created
++        else
++          head :no_content
++        end
++      end
++    end
++
++    def refresh
++      tile = scoped_tile
++      tile.with_lock do
++        raise Discourse::NotFound unless DashboardAccess.live?(tile)
++        if tile.last_manual_at && tile.last_manual_at > 1.minute.ago
++          response.headers["Retry-After"] = (tile.last_manual_at + 60 - Time.current).ceil.to_s
++          return head :too_many_requests
++        end
++        tile.update!(last_manual_at: Time.current)
++        RefreshTile.enqueue(tile.id)
++      end
++      head :accepted
++    end
++
++    def views
++      data = params.permit(:elapsed_ms, :version, tile_ids: [])
++      return head :conflict unless data[:version].to_s == (@board&.lock_version || 0).to_s
++      attrs = { group_id: @group.id, user_id: current_user.id }
++      DashboardEvent.create!(
++        attrs.merge(kind: "view", elapsed_ms: data[:elapsed_ms].to_i.clamp(0, 600_000)),
++      )
++      @board
++        &.tiles
++        &.where(id: data[:tile_ids])
++        &.pluck(:id)
++        &.each { |id| DashboardEvent.create!(attrs.merge(kind: "tile", tile_id: id)) }
++      head :no_content
++    end
++  end
++end
+diff --git a/plugins/discourse-data-explorer/app/controllers/discourse_data_explorer/query_controller.rb b/plugins/discourse-data-explorer/app/controllers/discourse_data_explorer/query_controller.rb
+index 2b06e66e92f..3427b0bc50a 100644
+--- a/plugins/discourse-data-explorer/app/controllers/discourse_data_explorer/query_controller.rb
++++ b/plugins/discourse-data-explorer/app/controllers/discourse_data_explorer/query_controller.rb
+@@ -273,6 +273,17 @@ module DiscourseDataExplorer
+ 
+       query = Query.find(params[:id].to_i)
+       query.record_run!
++      if SiteSetting.data_explorer_dashboards_enabled && current_user && action_name != "public_run"
++        group_ids = @group ? [@group.id] : query.query_groups.pluck(:group_id)
++        group_ids.each do |id|
++          DashboardEvent.create!(
++            group_id: id,
++            user_id: current_user.id,
++            query_id: query.id,
++            kind: "run",
++          )
++        end
++      end
+ 
+       explain = params[:explain] == "true"
+       return run_download(query, explain:) if params[:download]
+diff --git a/plugins/discourse-data-explorer/app/jobs/regular/dispatch_dashboard_delivery.rb b/plugins/discourse-data-explorer/app/jobs/regular/dispatch_dashboard_delivery.rb
+new file mode 100644
+index 00000000000..ee23f801e6b
+--- /dev/null
++++ b/plugins/discourse-data-explorer/app/jobs/regular/dispatch_dashboard_delivery.rb
+@@ -0,0 +1,9 @@
++# frozen_string_literal: true
++
++module Jobs
++  class DispatchDashboardDelivery < ::Jobs::Base
++    def execute(args)
++      DiscourseDataExplorer::DispatchDashboard.run(args[:recipient_id])
++    end
++  end
++end
+diff --git a/plugins/discourse-data-explorer/app/jobs/regular/refresh_dashboard_tile.rb b/plugins/discourse-data-explorer/app/jobs/regular/refresh_dashboard_tile.rb
+new file mode 100644
+index 00000000000..2e8313d03b2
+--- /dev/null
++++ b/plugins/discourse-data-explorer/app/jobs/regular/refresh_dashboard_tile.rb
+@@ -0,0 +1,9 @@
++# frozen_string_literal: true
++
++module Jobs
++  class RefreshDashboardTile < ::Jobs::Base
++    def execute(args)
++      DiscourseDataExplorer::RefreshTile.run(args[:tile_id], args[:generation])
++    end
++  end
++end
+diff --git a/plugins/discourse-data-explorer/app/jobs/scheduled/dashboard_deliveries.rb b/plugins/discourse-data-explorer/app/jobs/scheduled/dashboard_deliveries.rb
+new file mode 100644
+index 00000000000..c25c3ba0d60
+--- /dev/null
++++ b/plugins/discourse-data-explorer/app/jobs/scheduled/dashboard_deliveries.rb
+@@ -0,0 +1,18 @@
++# frozen_string_literal: true
++
++module Jobs
++  class DashboardDeliveries < ::Jobs::Scheduled
++    every 5.minutes
++
++    def execute(args)
++      unless SiteSetting.data_explorer_enabled && SiteSetting.data_explorer_dashboards_enabled
++        return
++      end
++      DiscourseDataExplorer::Recipient
++        .where(state: "active", next_due_at: ..Time.current)
++        .find_each do |recipient|
++          Jobs.enqueue(:dispatch_dashboard_delivery, recipient_id: recipient.id)
++        end
++    end
++  end
++end
+diff --git a/plugins/discourse-data-explorer/app/jobs/scheduled/refresh_dashboards.rb b/plugins/discourse-data-explorer/app/jobs/scheduled/refresh_dashboards.rb
+new file mode 100644
+index 00000000000..16b1e0ce729
+--- /dev/null
++++ b/plugins/discourse-data-explorer/app/jobs/scheduled/refresh_dashboards.rb
+@@ -0,0 +1,38 @@
++# frozen_string_literal: true
++
++module Jobs
++  class RefreshDashboards < ::Jobs::Scheduled
++    every 15.minutes
++
++    def execute(args)
++      unless SiteSetting.data_explorer_enabled && SiteSetting.data_explorer_dashboards_enabled
++        return
++      end
++      eligible =
++        DiscourseDataExplorer::QueryGroup
++          .joins(:query)
++          .merge(DiscourseDataExplorer::Query.visible)
++          .select(:group_id)
++      candidates =
++        DiscourseDataExplorer::Snapshot
++          .joins(tile: :dashboard)
++          .where(data_explorer_dashboards: { group_id: eligible })
++          .where(data_explorer_tiles: { retired_at: nil, invalidated_at: nil })
++          .where("last_success_at IS NULL OR last_success_at < ?", 15.minutes.ago)
++          .where("retry_at IS NULL OR retry_at <= ?", Time.current)
++          .where("lease_until IS NULL OR lease_until <= ?", Time.current)
++          .order(Arel.sql("last_success_at ASC NULLS FIRST, tile_id ASC"))
++      candidates
++        .limit(200)
++        .pluck(:tile_id, :generation)
++        .each_with_index do |(id, generation), i|
++          Jobs.enqueue_in(
++            i * 4.seconds,
++            :refresh_dashboard_tile,
++            tile_id: id,
++            generation: generation,
++          )
++        end
++    end
++  end
++end
+diff --git a/plugins/discourse-data-explorer/app/mailers/discourse_data_explorer/dashboard_mailer.rb b/plugins/discourse-data-explorer/app/mailers/discourse_data_explorer/dashboard_mailer.rb
+new file mode 100644
+index 00000000000..b40598a5cd7
+--- /dev/null
++++ b/plugins/discourse-data-explorer/app/mailers/discourse_data_explorer/dashboard_mailer.rb
+@@ -0,0 +1,12 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  class DashboardMailer < ActionMailer::Base
++    def report(address, subject, body, files)
++      files.each { |name, content| attachments[name] = { mime_type: "text/csv", content: content } }
++      mail(to: address, from: SiteSetting.notification_email, subject: subject) do |format|
++        format.text { render plain: body }
++      end
++    end
++  end
++end
+diff --git a/plugins/discourse-data-explorer/app/models/discourse_data_explorer/approval.rb b/plugins/discourse-data-explorer/app/models/discourse_data_explorer/approval.rb
+new file mode 100644
+index 00000000000..aa9759951b8
+--- /dev/null
++++ b/plugins/discourse-data-explorer/app/models/discourse_data_explorer/approval.rb
+@@ -0,0 +1,7 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  class Approval < ActiveRecord::Base
++    self.table_name = "data_explorer_approvals"
++  end
++end
+diff --git a/plugins/discourse-data-explorer/app/models/discourse_data_explorer/dashboard.rb b/plugins/discourse-data-explorer/app/models/discourse_data_explorer/dashboard.rb
+new file mode 100644
+index 00000000000..03082585d54
+--- /dev/null
++++ b/plugins/discourse-data-explorer/app/models/discourse_data_explorer/dashboard.rb
+@@ -0,0 +1,9 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  class Dashboard < ActiveRecord::Base
++    self.table_name = "data_explorer_dashboards"
++    belongs_to :group
++    has_many :tiles, -> { where(retired_at: nil).order(:y, :x) }
++  end
++end
+diff --git a/plugins/discourse-data-explorer/app/models/discourse_data_explorer/dashboard_event.rb b/plugins/discourse-data-explorer/app/models/discourse_data_explorer/dashboard_event.rb
+new file mode 100644
+index 00000000000..7659bbb2e8f
+--- /dev/null
++++ b/plugins/discourse-data-explorer/app/models/discourse_data_explorer/dashboard_event.rb
+@@ -0,0 +1,7 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  class DashboardEvent < ActiveRecord::Base
++    self.table_name = "data_explorer_dashboard_events"
++  end
++end
+diff --git a/plugins/discourse-data-explorer/app/models/discourse_data_explorer/designation.rb b/plugins/discourse-data-explorer/app/models/discourse_data_explorer/designation.rb
+new file mode 100644
+index 00000000000..1672327de1d
+--- /dev/null
++++ b/plugins/discourse-data-explorer/app/models/discourse_data_explorer/designation.rb
+@@ -0,0 +1,7 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  class Designation < ActiveRecord::Base
++    self.table_name = "data_explorer_designations"
++  end
++end
+diff --git a/plugins/discourse-data-explorer/app/models/discourse_data_explorer/embed_permission.rb b/plugins/discourse-data-explorer/app/models/discourse_data_explorer/embed_permission.rb
+new file mode 100644
+index 00000000000..7c75711996a
+--- /dev/null
++++ b/plugins/discourse-data-explorer/app/models/discourse_data_explorer/embed_permission.rb
+@@ -0,0 +1,8 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  class EmbedPermission < ActiveRecord::Base
++    self.table_name = "data_explorer_embed_permissions"
++    belongs_to :tile
++  end
++end
+diff --git a/plugins/discourse-data-explorer/app/models/discourse_data_explorer/occurrence.rb b/plugins/discourse-data-explorer/app/models/discourse_data_explorer/occurrence.rb
+new file mode 100644
+index 00000000000..1bc97666eee
+--- /dev/null
++++ b/plugins/discourse-data-explorer/app/models/discourse_data_explorer/occurrence.rb
+@@ -0,0 +1,8 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  class Occurrence < ActiveRecord::Base
++    self.table_name = "data_explorer_occurrences"
++    belongs_to :recipient
++  end
++end
+diff --git a/plugins/discourse-data-explorer/app/models/discourse_data_explorer/recipient.rb b/plugins/discourse-data-explorer/app/models/discourse_data_explorer/recipient.rb
+new file mode 100644
+index 00000000000..7bd806297a8
+--- /dev/null
++++ b/plugins/discourse-data-explorer/app/models/discourse_data_explorer/recipient.rb
+@@ -0,0 +1,8 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  class Recipient < ActiveRecord::Base
++    self.table_name = "data_explorer_recipients"
++    belongs_to :subscription
++  end
++end
+diff --git a/plugins/discourse-data-explorer/app/models/discourse_data_explorer/share.rb b/plugins/discourse-data-explorer/app/models/discourse_data_explorer/share.rb
+new file mode 100644
+index 00000000000..a9cec0db790
+--- /dev/null
++++ b/plugins/discourse-data-explorer/app/models/discourse_data_explorer/share.rb
+@@ -0,0 +1,8 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  class Share < ActiveRecord::Base
++    self.table_name = "data_explorer_shares"
++    belongs_to :tile
++  end
++end
+diff --git a/plugins/discourse-data-explorer/app/models/discourse_data_explorer/snapshot.rb b/plugins/discourse-data-explorer/app/models/discourse_data_explorer/snapshot.rb
+new file mode 100644
+index 00000000000..8c68959e0a4
+--- /dev/null
++++ b/plugins/discourse-data-explorer/app/models/discourse_data_explorer/snapshot.rb
+@@ -0,0 +1,8 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  class Snapshot < ActiveRecord::Base
++    self.table_name = "data_explorer_snapshots"
++    belongs_to :tile
++  end
++end
+diff --git a/plugins/discourse-data-explorer/app/models/discourse_data_explorer/snapshot_row.rb b/plugins/discourse-data-explorer/app/models/discourse_data_explorer/snapshot_row.rb
+new file mode 100644
+index 00000000000..61bbc8cfe32
+--- /dev/null
++++ b/plugins/discourse-data-explorer/app/models/discourse_data_explorer/snapshot_row.rb
+@@ -0,0 +1,7 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  class SnapshotRow < ActiveRecord::Base
++    self.table_name = "data_explorer_snapshot_rows"
++  end
++end
+diff --git a/plugins/discourse-data-explorer/app/models/discourse_data_explorer/subscription.rb b/plugins/discourse-data-explorer/app/models/discourse_data_explorer/subscription.rb
+new file mode 100644
+index 00000000000..b4a82343937
+--- /dev/null
++++ b/plugins/discourse-data-explorer/app/models/discourse_data_explorer/subscription.rb
+@@ -0,0 +1,9 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  class Subscription < ActiveRecord::Base
++    self.table_name = "data_explorer_subscriptions"
++    belongs_to :dashboard
++    has_many :recipients
++  end
++end
+diff --git a/plugins/discourse-data-explorer/app/models/discourse_data_explorer/tile.rb b/plugins/discourse-data-explorer/app/models/discourse_data_explorer/tile.rb
+new file mode 100644
+index 00000000000..8ac4c9f459b
+--- /dev/null
++++ b/plugins/discourse-data-explorer/app/models/discourse_data_explorer/tile.rb
+@@ -0,0 +1,11 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  class Tile < ActiveRecord::Base
++    self.table_name = "data_explorer_tiles"
++    belongs_to :dashboard
++    belongs_to :creator, class_name: "::User"
++    belongs_to :query
++    has_one :snapshot
++  end
++end
+diff --git a/plugins/discourse-data-explorer/app/services/discourse_data_explorer/dashboard_withdrawal.rb b/plugins/discourse-data-explorer/app/services/discourse_data_explorer/dashboard_withdrawal.rb
+new file mode 100644
+index 00000000000..5faef32a5b9
+--- /dev/null
++++ b/plugins/discourse-data-explorer/app/services/discourse_data_explorer/dashboard_withdrawal.rb
+@@ -0,0 +1,23 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  class DashboardWithdrawal
++    def self.retire(tile, actor_id)
++      tile.update!(retired_at: Time.current)
++      Snapshot.where(tile_id: tile.id).update_all("generation = generation + 1, lease_until = NULL")
++      Share.where(tile_id: tile.id, revoked_at: nil).update_all(revoked_at: Time.current)
++      EmbedPermission.where(tile_id: tile.id).delete_all
++      Subscription.where(tile_id: tile.id, ended_at: nil).find_each { |sub| finish(sub, actor_id) }
++      DashboardHistory.record(tile.dashboard.group_id, actor_id, :retired, tile.id)
++    end
++
++    def self.finish(sub, actor_id)
++      sub.update!(ended_at: Time.current)
++      sub.recipients.update_all(state: "ended", next_due_at: nil)
++      Occurrence.where(recipient_id: sub.recipients.select(:id), status: "pending").update_all(
++        status: "cancelled",
++      )
++      DashboardHistory.record(sub.dashboard.group_id, actor_id, :ended, sub.id)
++    end
++  end
++end
+diff --git a/plugins/discourse-data-explorer/app/services/discourse_data_explorer/dispatch_dashboard.rb b/plugins/discourse-data-explorer/app/services/discourse_data_explorer/dispatch_dashboard.rb
+new file mode 100644
+index 00000000000..524d7c35fa5
+--- /dev/null
++++ b/plugins/discourse-data-explorer/app/services/discourse_data_explorer/dispatch_dashboard.rb
+@@ -0,0 +1,80 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  class DispatchDashboard
++    def self.run(id)
++      recipient = Recipient.find_by(id: id)
++      return unless recipient
++      sub = recipient.subscription
++      occurrence = nil
++      sub.with_lock do
++        recipient.lock!
++        unless recipient.state == "active" && recipient.next_due_at&.past? &&
++                 ManageSubscription.active?(sub)
++          return
++        end
++        if !recipient.user_id && (account = ManageSubscription.account(recipient.email))
++          if sub.recipients.where.not(state: "ended").exists?(user_id: account.user_id) ||
++               !GroupUser.exists?(group_id: sub.dashboard.group_id, user_id: account.user_id)
++            recipient.update!(state: "ended", next_due_at: nil)
++            return
++          end
++          recipient.update!(user_id: account.user_id, email: nil)
++        end
++        return unless ManageSubscription.allowed?(recipient)
++        zone = TZInfo::Timezone.get(recipient.zone || sub.zone)
++        date = zone.utc_to_local(recipient.next_due_at.utc).to_date
++        occurrence =
++          Occurrence.find_or_create_by!(recipient_id: id, local_date: date) do |o|
++            o.assign_attributes(scheduled_at: recipient.next_due_at, status: "pending")
++          end
++        unless occurrence.status == "pending"
++          recipient.update!(next_due_at: DeliverySchedule.next_at(sub, recipient))
++          return
++        end
++        tiles = selected(sub)
++        return if tiles.any? { |t| !DashboardAccess.live?(t) }
++        if tiles.empty?
++          occurrence.update!(status: "cancelled")
++          recipient.update!(next_due_at: DeliverySchedule.next_at(sub, recipient))
++          return
++        end
++        stale =
++          tiles.reject do |t|
++            DashboardProjection.ready?(t) && t.snapshot.last_success_at >= 15.minutes.ago
++          end
++        if stale.any?
++          stale.each { |t| RefreshTile.enqueue(t.id) unless t.snapshot.retry_at&.future? }
++          return
++        end
++        recipient.update!(next_due_at: DeliverySchedule.next_at(sub, recipient))
++        if sub.skip_empty && tiles.all? { |t| t.snapshot.row_count.zero? }
++          occurrence.update!(status: "skipped")
++          return
++        end
++        pack = tiles.map { |t| [t.id, t.revision, t.snapshot.published_generation] }
++        occurrence.update!(
++          status: "uncertain",
++          channel: recipient.user_id ? "pm" : "email",
++          files: pack,
++        )
++      end
++      SendDashboardDelivery.call(occurrence)
++    end
++
++    def self.selected(sub)
++      scope = sub.dashboard.tiles.includes(:snapshot, :query).order(:id)
++      (sub.tile_id ? scope.where(id: sub.tile_id) : scope).to_a
++    end
++
++    def self.current?(occurrence)
++      r = occurrence.recipient.reload
++      r.state == "active" && ManageSubscription.allowed?(r) &&
++        selected(r.subscription).map do |t|
++          if DashboardAccess.live?(t) && DashboardProjection.ready?(t)
++            [t.id, t.revision, t.snapshot.published_generation]
++          end
++        end == occurrence.files
++    end
++  end
++end
+diff --git a/plugins/discourse-data-explorer/app/services/discourse_data_explorer/import_dashboard.rb b/plugins/discourse-data-explorer/app/services/discourse_data_explorer/import_dashboard.rb
+new file mode 100644
+index 00000000000..409b5fdbc7d
+--- /dev/null
++++ b/plugins/discourse-data-explorer/app/services/discourse_data_explorer/import_dashboard.rb
+@@ -0,0 +1,115 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  class ImportDashboard
++    Invalid = DashboardValidation::Invalid
++
++    def initialize(group, actor, data)
++      @group, @actor, @data = group, actor, data
++      @access = actor.guardian.dashboard_access(group)
++      @file = DashboardFile.parse(data[:file], actor)
++    end
++
++    def preview(lock: false)
++      raise Discourse::InvalidAccess unless @access.view? && @access.manage?
++      @board = Dashboard.find_by(group_id: @group.id)
++      @board&.lock! if lock
++      decisions =
++        @file["tiles"].map do |tile|
++          report = tile["report"]
++          ref = tile["ref"]
++          matches = Query.where(report.slice("name", "sql"))
++          scope = @access.grants.where(query_id: matches.select(:id)).order(:id)
++          grants = (lock ? scope.lock : scope).to_a
++          local = grants.select { |g| g.group_id == @group.id }
++          grants = local if local.any?
++          choice = @data.dig(:selections, ref)
++          decision = { ref: ref, title: tile["title"], rectangle: @file["layout"][ref] }
++          if grants.any?
++            grant =
++              choice ? grants.find { |g| g.id.to_s == choice.to_s } : grants.one? && grants.first
++            unless grant
++              raise Invalid.new(
++                      :selection,
++                      ref,
++                      grants.map { |g| { id: g.id, group: g.group.name } },
++                    )
++            end
++            grant.lock! if lock
++            decision.merge(action: "reuse", query_group_id: grant.id, query_id: grant.query_id)
++          else
++            raise Invalid.new(:report, ref) if matches.exists? || choice
++            approvals =
++              Approval.where(
++                group_id: @group.id,
++                revoked_at: nil,
++                digest: DashboardFile.digest(report),
++              )
++            approvals = approvals.lock if lock
++            approval = approvals.detect { |a| a.definition == report }
++            raise Invalid.new(:approval, ref) unless approval
++            decision.merge(action: "create", approval_id: approval.id)
++          end
++        end
++      digest = Digest::SHA256.hexdigest([@data[:file], @group.id, decisions].to_json)
++      {
++        destination: @group.name,
++        version: @board&.lock_version || 0,
++        digest: digest,
++        tiles: decisions,
++      }
++    end
++
++    def confirm
++      @group.with_lock do
++        @file["tiles"]
++          .map { |t| t["report"].values_at("name", "sql").to_json }
++          .uniq
++          .sort
++          .each do |key|
++            DB.exec("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))", key: key)
++          end
++        plan = preview(lock: true)
++        unless @data[:version].to_s == plan[:version].to_s && @data[:digest] == plan[:digest]
++          raise ActiveRecord::StaleObjectError.new(@group, "import")
++        end
++        @board ||= Dashboard.create!(group: @group)
++        @board.tiles.to_a.each { |t| DashboardWithdrawal.retire(t, @actor.id) }
++        created = {}
++        @file["tiles"]
++          .zip(plan[:tiles])
++          .each do |tile, decision|
++            report = tile["report"]
++            grant =
++              if decision[:action] == "reuse"
++                @access.grants.find(decision[:query_group_id])
++              else
++                created[report] ||= create_report(report)
++              end
++            attrs = DashboardValidation.content!(tile, grant.query, @actor, tile["ref"])
++            record =
++              Tile.create!(
++                attrs.merge(decision[:rectangle]).merge(
++                  dashboard: @board,
++                  creator_id: @actor.id,
++                  query_id: grant.query_id,
++                  query_group_id: grant.id,
++                  source_group_id: grant.group_id,
++                ),
++              )
++            RefreshTile.reset(record)
++          end
++        @board.touch
++        DashboardHistory.record(@group.id, @actor.id, :imported, @board.id)
++      end
++    end
++
++    private
++
++    def create_report(report)
++      query = Query.create!(report.except("parameters").merge(user: @actor))
++      query.tags << QueryTag.find_or_create_by!(name: "imported-dashboard")
++      QueryGroup.create!(query: query, group: @group)
++    end
++  end
++end
+diff --git a/plugins/discourse-data-explorer/app/services/discourse_data_explorer/manage_subscription.rb b/plugins/discourse-data-explorer/app/services/discourse_data_explorer/manage_subscription.rb
+new file mode 100644
+index 00000000000..31cb91e23ca
+--- /dev/null
++++ b/plugins/discourse-data-explorer/app/services/discourse_data_explorer/manage_subscription.rb
+@@ -0,0 +1,133 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  class ManageSubscription
++    FORMATS = %w[table csv both].freeze
++    Invalid = DashboardValidation::Invalid
++
++    def self.create(board, actor, data)
++      board.with_lock do
++        team = ActiveModel::Type::Boolean.new.cast(data[:team]) || false
++        access = actor.guardian.dashboard_access(board.group)
++        unless access.view? && (team ? access.manage? : access.member?)
++          raise Discourse::InvalidAccess
++        end
++        tile = board.tiles.find(data[:tile_id]) if data[:tile_id].present?
++        raise Discourse::NotFound if tile && !DashboardAccess.live?(tile)
++        sub =
++          Subscription.new(
++            data.slice(:cadence, :weekday, :month_day, :time, :zone, :format, :skip_empty),
++          )
++        sub.assign_attributes(dashboard: board, creator_id: actor.id, team: team, tile_id: tile&.id)
++        sub.month_day ||= 1
++        sub.weekday ||= 1
++        sub.skip_empty ||= false
++        unless %w[daily weekdays weekly monthly].include?(sub.cadence) &&
++                 sub.month_day.between?(1, 31) && sub.weekday.between?(0, 6)
++          raise Invalid.new(:cadence)
++        end
++        raise Invalid.new(:format) if FORMATS.exclude?(sub.format)
++        raise Invalid.new(:time) if sub.time.blank? || sub.zone.blank?
++        sub.save!
++        users = team ? Array(data[:user_ids]) : [actor.id]
++        addresses = team ? Array(data[:emails]) : []
++        raise Invalid.new(:recipients) if users.empty? && addresses.empty?
++        users.each { |id| add(sub, user_id: id) }
++        addresses.each { |email| add(sub, email: email) }
++        DashboardHistory.record(board.group_id, actor.id, :subscribed, sub.id)
++        sub
++      end
++    end
++
++    def self.account(email)
++      UserEmail.find_by("lower(email) = ?", email) || UserEmail.find_by_normalized(email)
++    end
++
++    def self.add(sub, user_id: nil, email: nil, parent: nil)
++      sub.with_lock do
++        raise Discourse::NotFound unless active?(sub)
++        raise Discourse::NotFound if parent && (!sub.team || parent.reload.state == "ended")
++        scope = sub.recipients.where.not(state: "ended")
++        if email
++          email = email.to_s.strip.downcase
++          unless email.size <= 254 && URI::MailTo::EMAIL_REGEXP.match?(email)
++            raise Invalid.new(:email)
++          end
++          account = self.account(email)
++          raise Invalid.new(:email) if account && parent
++          user_id = account&.user_id
++        end
++        if user_id
++          unless GroupUser.exists?(group_id: sub.dashboard.group_id, user_id: user_id) &&
++                   !scope.exists?(user_id: user_id)
++            raise Invalid.new(:user_id)
++          end
++          email = nil
++        else
++          external = scope.where(user_id: nil)
++          if email.blank? ||
++               external.count >= SiteSetting.data_explorer_subscription_max_external_recipients ||
++               external
++                 .pluck(:email)
++                 .any? { |e| UserEmail.normalize(e) == UserEmail.normalize(email) }
++            raise Invalid.new(:email)
++          end
++        end
++        token = SecureRandom.urlsafe_base64(32)
++        r =
++          sub.recipients.build(
++            user_id: user_id,
++            email: email,
++            parent_id: parent&.id,
++            added_by_id: parent ? nil : sub.creator_id,
++            state: "active",
++            token_digest: DashboardToken.digest(token),
++            secret: DashboardToken.encryptor.encrypt_and_sign(token),
++          )
++        r.next_due_at = DeliverySchedule.next_at(sub, r)
++        r.save!
++        r
++      end
++    end
++
++    def self.active?(sub)
++      return false if sub.ended_at
++      actor = User.find_by(id: sub.creator_id)
++      access = DashboardAccess.new(sub.dashboard.group, actor)
++      access.enabled? && (sub.team ? access.manage? : access.member?) &&
++        (!sub.tile_id || DashboardAccess.live?(sub.dashboard.tiles.find_by(id: sub.tile_id)))
++    end
++
++    def self.allowed?(r)
++      sub = r.subscription
++      r.state != "ended" && active?(sub) &&
++        (
++          if r.user_id
++            GroupUser.exists?(group_id: sub.dashboard.group_id, user_id: r.user_id)
++          else
++            !account(r.email)
++          end
++        )
++    end
++
++    def self.change(r, data)
++      r.with_lock do
++        raise Discourse::NotFound unless allowed?(r)
++        r.assign_attributes(data.slice(:zone, :time, :format, :state))
++        raise Invalid.new(:format) if FORMATS.exclude?(r.format || r.subscription.format)
++        raise Invalid.new(:state) if %w[active paused ended].exclude?(r.state)
++        due = DeliverySchedule.next_at(r.subscription, r)
++        r.update!(next_due_at: r.state == "active" ? due : nil)
++        Occurrence.where(recipient_id: r.id, status: "pending").update_all(status: "cancelled")
++        if r.state == "ended"
++          DashboardHistory.record(
++            r.subscription.dashboard.group_id,
++            r.user_id,
++            :ended,
++            r.subscription_id,
++          )
++        end
++      end
++    end
++  end
++end
+diff --git a/plugins/discourse-data-explorer/app/services/discourse_data_explorer/refresh_tile.rb b/plugins/discourse-data-explorer/app/services/discourse_data_explorer/refresh_tile.rb
+new file mode 100644
+index 00000000000..f5c6623fb2d
+--- /dev/null
++++ b/plugins/discourse-data-explorer/app/services/discourse_data_explorer/refresh_tile.rb
+@@ -0,0 +1,77 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  class RefreshTile
++    def self.enqueue(id)
++      ActiveRecord.after_all_transactions_commit do
++        generation = Snapshot.where(tile_id: id).pick(:generation)
++        Jobs.enqueue(:refresh_dashboard_tile, tile_id: id, generation: generation) if generation
++      end
++    end
++
++    def self.reset(tile)
++      s = Snapshot.find_or_initialize_by(tile_id: tile.id)
++      s.update!(
++        revision: tile.revision,
++        generation: s.generation + 1,
++        state: "pending",
++        lease_until: nil,
++        retry_at: nil,
++        preview: nil,
++      )
++      enqueue(tile.id)
++    end
++
++    def self.run(id, expected_generation = nil)
++      tile = Tile.find_by(id: id)
++      return unless DashboardAccess.live?(tile)
++      s = tile.snapshot
++      generation = nil
++      s.with_lock do
++        return if s.lease_until&.future? || s.revision != tile.revision
++        return if expected_generation && expected_generation != s.generation
++        generation = s.generation + 1
++        s.update!(lease_until: 2.minutes.from_now, generation: generation)
++      end
++      digest = DashboardProjection.digest(tile.query)
++      begin
++        DashboardValidation.content!(tile.attributes, tile.query, tile.creator)
++        result = QueryRunner.run(tile.query, tile.values, current_user: tile.creator, typed: true)
++        raise ValidationError if result[:error]
++        rows = result.fetch(:rows)
++      rescue StandardError
++        Snapshot.where(id: s.id, generation: generation).update_all(
++          state: "failed",
++          lease_until: nil,
++          retry_at: 30.minutes.from_now,
++        )
++        return
++      end
++      tile.with_lock do
++        s.lock!
++        unless s.generation == generation && tile.revision == s.revision &&
++                 DashboardAccess.live?(tile) && DashboardProjection.digest(tile.query) == digest
++          return
++        end
++        SnapshotRow.where(tile_id: id).delete_all
++        rows
++          .each_slice(100)
++          .with_index do |chunk, i|
++            SnapshotRow.create!(tile_id: id, generation: generation, ordinal: i, data: chunk)
++          end
++        s.update!(
++          state: "ready",
++          published_generation: generation,
++          digest: digest,
++          column_types: result[:column_schema],
++          columns_data: result.fetch(:columns),
++          preview: rows.first(10),
++          row_count: rows.size,
++          last_success_at: Time.current,
++          lease_until: nil,
++          retry_at: nil,
++        )
++      end
++    end
++  end
++end
+diff --git a/plugins/discourse-data-explorer/app/services/discourse_data_explorer/send_dashboard_delivery.rb b/plugins/discourse-data-explorer/app/services/discourse_data_explorer/send_dashboard_delivery.rb
+new file mode 100644
+index 00000000000..4a5e9025244
+--- /dev/null
++++ b/plugins/discourse-data-explorer/app/services/discourse_data_explorer/send_dashboard_delivery.rb
+@@ -0,0 +1,75 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  class SendDashboardDelivery
++    def self.call(occurrence)
++      r = occurrence.recipient
++      sub = r.subscription
++      tiles = DispatchDashboard.selected(sub)
++      name = sub.dashboard.group.name
++      title = sub.tile_id ? tiles.first.title : name
++      subject = "[#{SiteSetting.title}] #{title} — #{occurrence.local_date}"
++      format = r.format || sub.format
++      files = {}
++      private_files = {}
++      lines = []
++      projection = DashboardProjection.new(r.user_id ? User.find(r.user_id).guardian : Guardian.new)
++      tiles.each_with_index do |tile, i|
++        data = projection.rows(tile)
++        lines << ERB::Util.html_escape(tile.title).to_s <<
++          I18n.t(
++            "report_dashboard.age",
++            count: ((Time.current - tile.snapshot.last_success_at) / 60).floor,
++          )
++        unless format == "csv"
++          lines << "~~~~"
++          [data[:columns], *data[:rows].first(100)].each do |row|
++            lines << row.map { |v| v.to_s.gsub(/[\r\n~]/, " ") }.join(" | ")
++          end
++          lines << "~~~~"
++        end
++        next if format == "table"
++        if r.user_id
++          private_files[i.to_s] = {
++            tile_id: tile.id,
++            revision: tile.revision,
++            digest: DashboardProjection.digest(tile.query),
++            columns: data[:columns],
++            rows:
++              SnapshotRow
++                .where(tile_id: tile.id, generation: tile.snapshot.published_generation)
++                .order(:ordinal)
++                .pluck(:data)
++                .flatten(1),
++          }
++          lines << "[CSV](#{Discourse.base_url}/reports/deliveries/#{occurrence.id}/files/#{i})"
++        else
++          files["report-#{i + 1}.csv"] = DashboardProjection.csv(data)
++        end
++      end
++      lines << I18n.t("report_dashboard.reason", name: name)
++      lines << "[#{I18n.t("report_dashboard.manage")}](#{DashboardToken.url(r)})"
++      body = lines.join("\n\n")
++      return occurrence.update!(status: "cancelled") unless DispatchDashboard.current?(occurrence)
++      receipt =
++        if r.user_id
++          post =
++            PostCreator.create!(
++              Discourse.system_user,
++              title: subject,
++              raw: body,
++              archetype: Archetype.private_message,
++              target_usernames: User.find(r.user_id).username,
++              skip_validations: true,
++            )
++          post.topic_id
++        else
++          message = DashboardMailer.report(r.email, subject, body, files).message
++          log = Email::Sender.new(message, :dashboard_report).send
++          return unless log.is_a?(EmailLog) && log.persisted?
++          log.id
++        end
++      occurrence.update!(status: "sent", receipt_id: receipt, attachments: private_files)
++    end
++  end
++end
+diff --git a/plugins/discourse-data-explorer/app/services/discourse_data_explorer/update_dashboard.rb b/plugins/discourse-data-explorer/app/services/discourse_data_explorer/update_dashboard.rb
+new file mode 100644
+index 00000000000..e02812a5f47
+--- /dev/null
++++ b/plugins/discourse-data-explorer/app/services/discourse_data_explorer/update_dashboard.rb
+@@ -0,0 +1,61 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  class UpdateDashboard
++    include Service::Base
++
++    step :mutate
++
++    private
++
++    def mutate(group:, actor:, operation:, data:)
++      group.with_lock do
++        access = actor.guardian.dashboard_access(group)
++        raise Discourse::InvalidAccess unless access.view? && access.manage?
++        board = Dashboard.find_or_create_by!(group_id: group.id)
++        board.lock!
++        unless data["version"].to_s == board.lock_version.to_s
++          raise ActiveRecord::StaleObjectError.new(board, "update")
++        end
++        tiles = board.tiles.to_a
++        tile = board.tiles.find(data["id"]) if data["id"]
++        case operation
++        when "layout"
++          layout = data["layout"]
++          unless layout.is_a?(Hash) && tiles.map { |t| t.id.to_s }.sort == layout.keys.sort
++            raise DashboardValidation::Invalid.new(:layout)
++          end
++          DashboardValidation.layout!(layout)
++          tiles.each { |t| t.update!(layout.fetch(t.id.to_s)) }
++        when "destroy"
++          DashboardWithdrawal.retire(tile, actor.id)
++        else
++          if !tile && tiles.size >= SiteSetting.data_explorer_dashboard_max_tiles
++            raise DashboardValidation::Invalid.new(:limit)
++          end
++          rect = data["rectangle"] || tile&.attributes&.slice(*DashboardValidation::RECT)
++          layout = tiles.to_h { |t| [t.id, t.attributes.slice(*DashboardValidation::RECT)] }
++          DashboardValidation.layout!(layout.merge(tile&.id => rect))
++          grant = access.grants.find_by!(id: data["query_group_id"], query_id: data["query_id"])
++          attrs = DashboardValidation.content!(data, grant.query, actor)
++          tile ||= board.tiles.build
++          tile.update!(
++            attrs.merge(rect).merge(
++              creator_id: actor.id,
++              query_id: grant.query_id,
++              query_group_id: grant.id,
++              source_group_id: grant.group_id,
++              invalidated_at: nil,
++              revision: tile.new_record? ? 1 : tile.revision + 1,
++            ),
++          )
++          RefreshTile.reset(tile)
++          DashboardHistory.record(group.id, actor.id, :created, tile.id) if operation == "create"
++          context[:tile_id] = tile.id
++        end
++        board.touch
++        context[:version] = board.lock_version
++      end
++    end
++  end
++end
+diff --git a/plugins/discourse-data-explorer/app/views/discourse_data_explorer/dashboard_public/preferences.html.erb b/plugins/discourse-data-explorer/app/views/discourse_data_explorer/dashboard_public/preferences.html.erb
+new file mode 100644
+index 00000000000..8400bcc819c
+--- /dev/null
++++ b/plugins/discourse-data-explorer/app/views/discourse_data_explorer/dashboard_public/preferences.html.erb
+@@ -0,0 +1,24 @@
++<!doctype html>
++<html><head><meta charset="utf-8"><title><%= t("report_dashboard.manage") %></title></head>
++<body>
++<h1><%= t("report_dashboard.manage") %></h1>
++<p><%= @sub.dashboard.group.name %> · <%= t("report_dashboard.#{@sub.cadence}") %> · <%= @sub.weekday if @sub.cadence == "weekly" %><%= @sub.month_day if @sub.cadence == "monthly" %></p>
++<%= form_with url: request.path, method: :patch, local: true do |f| %>
++<%= f.label :time, t("report_dashboard.time") %>
++<%= f.time_field :time, value: @recipient.time || @sub.time, required: true %>
++<%= f.label :zone, t("report_dashboard.zone") %>
++<%= f.text_field :zone, value: @recipient.zone || @sub.zone, required: true %>
++<% {state: %w[active paused], format: %w[table csv both]}.each do |field,items| %>
++<%= f.label field, t("report_dashboard.#{field}") %>
++<%= f.select field, items.map { |v| [t("report_dashboard.#{v}"),v] }, selected: @recipient[field] || @sub[field] %>
++<% end %>
++<%= f.submit t("report_dashboard.save") %>
++<% end %>
++<%= button_to t("report_dashboard.end"), request.path, method: :delete %>
++<% if @sub.team %>
++<%= form_with url: "#{request.path}/colleagues", local: true do |f| %>
++<%= f.email_field :email, required: true, "aria-label": t("report_dashboard.add") %>
++<%= f.submit t("report_dashboard.add") %>
++<% end %>
++<% end %>
++</body></html>
+diff --git a/plugins/discourse-data-explorer/app/views/discourse_data_explorer/dashboard_public/result.html.erb b/plugins/discourse-data-explorer/app/views/discourse_data_explorer/dashboard_public/result.html.erb
+new file mode 100644
+index 00000000000..c60d5f61e2c
+--- /dev/null
++++ b/plugins/discourse-data-explorer/app/views/discourse_data_explorer/dashboard_public/result.html.erb
+@@ -0,0 +1,22 @@
++<!doctype html>
++<html>
++<head>
++<meta charset="utf-8">
++<meta name="color-scheme" content="<%= @scheme || "light dark" %>">
++<title><%= @tile.title %></title>
++</head>
++<body>
++<h1><%= @tile.title %></h1>
++<time datetime="<%= @tile.snapshot.last_success_at.iso8601 %>"><%= time_ago_in_words(@tile.snapshot.last_success_at) %></time>
++<table>
++<thead><tr><% @data[:columns].each do |name| %><th><%= name %></th><% end %></tr></thead>
++<tbody>
++<% @data[:rows].each do |row| %>
++<tr><% row.each do |value| %><td><%= value %></td><% end %></tr>
++<% end %>
++</tbody>
++</table>
++<%= link_to t("report_dashboard.download"), @csv if @csv %>
++<%= link_to t("report_dashboard.open"), @open, target: "_blank", rel: "noopener" if @open %>
++</body>
++</html>
+diff --git a/plugins/discourse-data-explorer/assets/javascripts/discourse/components/dashboard-approvals.gjs b/plugins/discourse-data-explorer/assets/javascripts/discourse/components/dashboard-approvals.gjs
+new file mode 100644
+index 00000000000..6b4b2d0a37e
+--- /dev/null
++++ b/plugins/discourse-data-explorer/assets/javascripts/discourse/components/dashboard-approvals.gjs
+@@ -0,0 +1,100 @@
++import Component from "@glimmer/component";
++import { tracked } from "@glimmer/tracking";
++import { action } from "@ember/object";
++import { service } from "@ember/service";
++import Form from "discourse/components/form";
++import DPickFilesButton from "discourse/ui-kit/d-pick-files-button";
++import { i18n } from "discourse-i18n";
++import { dashboardRequest } from "../lib/dashboard.js";
++
++export default class DashboardApprovals extends Component {
++  @service siteSettings;
++
++  @tracked reports;
++  @tracked message;
++  path = "/admin/plugins/discourse-data-explorer/dashboard-approvals";
++
++  @action
++  async read(files) {
++    this.reports = null;
++    try {
++      const file = JSON.parse(await files[0].text());
++      this.reports = file.tiles.map(({ report }) => ({
++        report,
++        definition: JSON.stringify(report, null, 2),
++      }));
++    } catch {
++      this.message = i18n("report_dashboard.error");
++    }
++  }
++
++  @action
++  async approve({ group, index }) {
++    try {
++      const result = await dashboardRequest(this.path, "POST", {
++        group_id: group,
++        grant_group_id: group,
++        report: this.reports[index - 1].report,
++      });
++      this.message = i18n("report_dashboard.approved", { id: result.id });
++    } catch {
++      this.message = i18n("report_dashboard.error");
++    }
++  }
++
++  @action
++  async revoke({ id }) {
++    try {
++      await dashboardRequest(this.path + "/" + Number(id), "DELETE", {});
++      this.message = i18n("report_dashboard.revoked");
++    } catch {
++      this.message = i18n("report_dashboard.error");
++    }
++  }
++
++  <template>
++    {{#if this.siteSettings.data_explorer_dashboards_enabled}}
++      <details>
++        <summary>{{i18n "report_dashboard.review"}}</summary>
++        <DPickFilesButton
++          @acceptedFormatsOverride="json"
++          @label="report_dashboard.review"
++          @onFilesPicked={{this.read}}
++          @showButton={{true}}
++        />
++        {{#if this.reports}}
++          <ol>{{#each this.reports as |report|}}<li><pre
++                >{{report.definition}}</pre></li>{{/each}}</ol>
++          <Form @onSubmit={{this.approve}} as |form|>
++            <form.Field
++              @name="index"
++              @title={{i18n "report_dashboard.definition"}}
++              @type="input-number"
++              @validation="required"
++              as |field|
++            ><field.Control /></form.Field>
++            <form.Field
++              @name="group"
++              @title={{i18n "report_dashboard.grant"}}
++              @type="input-number"
++              @validation="required"
++              as |field|
++            ><field.Control /></form.Field>
++            <form.Submit />
++          </Form>
++        {{/if}}
++        <Form @onSubmit={{this.revoke}} as |form|>
++          <form.Field
++            @name="id"
++            @title={{i18n "report_dashboard.revoke_id"}}
++            @type="input-number"
++            @validation="required"
++            as |field|
++          ><field.Control /></form.Field>
++          <form.Submit />
++        </Form>
++        <p role="status">{{this.message}}</p>
++      </details>
++    {{/if}}
++  </template>
++}
+diff --git a/plugins/discourse-data-explorer/assets/javascripts/discourse/components/dashboard-editor.gjs b/plugins/discourse-data-explorer/assets/javascripts/discourse/components/dashboard-editor.gjs
+new file mode 100644
+index 00000000000..ad3b7a019ad
+--- /dev/null
++++ b/plugins/discourse-data-explorer/assets/javascripts/discourse/components/dashboard-editor.gjs
+@@ -0,0 +1,159 @@
++import Component from "@glimmer/component";
++import { tracked } from "@glimmer/tracking";
++import { concat, fn } from "@ember/helper";
++import { action } from "@ember/object";
++import didInsert from "@ember/render-modifiers/modifiers/did-insert";
++import Form from "discourse/components/form";
++import { ajax } from "discourse/lib/ajax";
++import DButton from "discourse/ui-kit/d-button";
++import { i18n } from "discourse-i18n";
++
++export default class DashboardEditor extends Component {
++  @tracked sources;
++  @tracked source;
++  @tracked defaults;
++  displays = ["table", "number", "bar", "line"].map((value) => ({
++    value,
++    label: i18n("report_dashboard." + value),
++  }));
++
++  @action
++  async load() {
++    this.sources = await ajax(this.args.base + "/sources");
++  }
++
++  @action
++  choose(source) {
++    this.source = source;
++    this.defaults = {
++      title: this.args.tile.title || source.name,
++      visualization: this.args.tile.visualization || "table",
++    };
++    for (const p of source.parameters) {
++      this.defaults["param_" + p.identifier] = p.default ?? "";
++    }
++  }
++
++  @action
++  save(data) {
++    const { id, rectangle } = this.args.tile;
++    const values = {};
++    for (const p of this.source.parameters) {
++      values[p.identifier] = data["param_" + p.identifier] || null;
++    }
++    const y = Math.max(
++      0,
++      ...this.args.board.tiles.map((t) => t.rectangle.y + t.rectangle.height)
++    );
++    return this.args.write(
++      id ? "/tiles/" + id : "/tiles",
++      id ? "PATCH" : "POST",
++      {
++        query_id: this.source.query_id,
++        query_group_id: this.source.query_group_id,
++        title: data.title,
++        visualization: data.visualization,
++        values,
++        rectangle: rectangle || { x: 0, y, width: 1, height: 1 },
++      }
++    );
++  }
++
++  @action
++  remove() {
++    return this.args.write("/tiles/" + this.args.tile.id, "DELETE");
++  }
++
++  @action
++  designate(data) {
++    return this.args.write(
++      "/managers/" + Number(data.user),
++      data.remove ? "DELETE" : "PUT"
++    );
++  }
++
++  <template>
++    <section {{didInsert this.load}}>
++      <DButton @action={{@close}} @label="report_dashboard.close" />
++      {{#if @board.capabilities.designate}}
++        <Form @onSubmit={{this.designate}} as |form|>
++          <form.Field
++            @name="user"
++            @title={{i18n "report_dashboard.manager"}}
++            @type="input-number"
++            @validation="required"
++            as |field|
++          ><field.Control /></form.Field>
++          <form.Field
++            @name="remove"
++            @title={{i18n "report_dashboard.withdraw"}}
++            @type="checkbox"
++            as |field|
++          ><field.Control /></form.Field>
++          <form.Submit />
++        </Form>
++      {{/if}}
++      <h3>{{i18n "report_dashboard.local"}}</h3>
++      {{#each this.sources.destination as |s|}}<DButton
++          @action={{fn this.choose s}}
++          @translatedLabel={{s.name}}
++        />{{/each}}
++      <h3>{{i18n "report_dashboard.other_reports"}}</h3>
++      {{#each this.sources.other as |s|}}<DButton
++          @action={{fn this.choose s}}
++          @translatedLabel={{i18n
++            "report_dashboard.source"
++            group=s.group
++            name=s.name
++          }}
++        />{{/each}}
++      {{#if this.source}}
++        <p>{{i18n
++            "report_dashboard.audience"
++            source=this.source.group
++            destination=@board.title
++            name=this.source.name
++          }}</p>
++        <Form @data={{this.defaults}} @onSubmit={{this.save}} as |form|>
++          <form.Field
++            @name="title"
++            @title={{i18n "report_dashboard.tile_title"}}
++            @type="input"
++            @validation="required"
++            as |field|
++          ><field.Control /></form.Field>
++          <form.Field
++            @name="visualization"
++            @title={{i18n "report_dashboard.display"}}
++            @type="select"
++            as |field|
++          >
++            <field.Control as |select|>{{#each
++                this.displays
++                as |d|
++              }}<select.Option
++                  @value={{d.value}}
++                >{{d.label}}</select.Option>{{/each}}</field.Control>
++          </form.Field>
++          {{#each this.source.parameters as |p|}}
++            <form.Field
++              @name={{concat "param_" p.identifier}}
++              @title={{i18n
++                "report_dashboard.parameter"
++                name=p.identifier
++                type=p.type
++              }}
++              @type="input"
++              as |field|
++            ><field.Control /></form.Field>
++          {{/each}}
++          <form.Submit />
++        </Form>
++      {{/if}}
++      {{#if @tile.id}}<DButton
++          @action={{this.remove}}
++          @label="report_dashboard.remove"
++        />{{/if}}
++    </section>
++  </template>
++}
+diff --git a/plugins/discourse-data-explorer/assets/javascripts/discourse/components/dashboard-grid.gjs b/plugins/discourse-data-explorer/assets/javascripts/discourse/components/dashboard-grid.gjs
+new file mode 100644
+index 00000000000..a2aaa3474e6
+--- /dev/null
++++ b/plugins/discourse-data-explorer/assets/javascripts/discourse/components/dashboard-grid.gjs
+@@ -0,0 +1,233 @@
++import Component from "@glimmer/component";
++import { tracked } from "@glimmer/tracking";
++import { fn, hash } from "@ember/helper";
++import { on } from "@ember/modifier";
++import { action } from "@ember/object";
++import didInsert from "@ember/render-modifiers/modifiers/did-insert";
++import { ajax } from "discourse/lib/ajax";
++import DButton from "discourse/ui-kit/d-button";
++import { i18n } from "discourse-i18n";
++import { dashboardRequest, layoutFor } from "../lib/dashboard.js";
++import DashboardEditor from "./dashboard-editor.gjs";
++import DashboardSubscriptions from "./dashboard-subscriptions.gjs";
++import DashboardTile from "./dashboard-tile.gjs";
++import DashboardTransfer from "./dashboard-transfer.gjs";
++
++export default class DashboardGrid extends Component {
++  @tracked notice;
++  @tracked editing;
++  @tracked subscriptions;
++  #timer;
++  #dragged;
++
++  willDestroy() {
++    super.willDestroy(...arguments);
++    clearTimeout(this.#timer);
++  }
++
++  get board() {
++    return this.args.board;
++  }
++
++  @action
++  opened(element) {
++    this.#poll();
++    requestAnimationFrame(() => {
++      if (!element.isConnected) {
++        return;
++      }
++      const tile_ids = [...element.querySelectorAll("[data-tile-id]")]
++        .filter((el) => {
++          const rect = el.getBoundingClientRect();
++          return rect.top < window.innerHeight && rect.bottom > 0;
++        })
++        .map((el) => Number(el.dataset.tileId));
++      dashboardRequest(this.args.base + "/views", "POST", {
++        tile_ids,
++        version: this.board.version,
++        elapsed_ms: Math.round(performance.now() - this.args.started),
++      });
++    });
++  }
++
++  @action
++  async reload() {
++    const board = await ajax(this.args.base);
++    if (!this.isDestroying) {
++      this.args.update(board);
++      this.#poll();
++    }
++  }
++
++  @action
++  async write(path, type, data = {}) {
++    try {
++      await dashboardRequest(this.args.base + path, type, {
++        version: this.board.version,
++        ...data,
++      });
++      this.notice = i18n(
++        path.endsWith("/refresh")
++          ? "report_dashboard.queued"
++          : "report_dashboard.saved"
++      );
++      this.editing = null;
++      await this.reload();
++      if (path.endsWith("/refresh")) {
++        clearTimeout(this.#timer);
++        this.#timer = setTimeout(this.reload, 4000);
++      }
++      return true;
++    } catch (e) {
++      this.notice =
++        e.responseJSON?.message ||
++        i18n(
++          e.status === 409
++            ? "report_dashboard.conflict"
++            : e.status === 429
++              ? "report_dashboard.throttle"
++              : "report_dashboard.error"
++        );
++      if (e.status === 409) {
++        await this.reload();
++      }
++      return false;
++    }
++  }
++
++  @action
++  edit(tile) {
++    this.editing = tile;
++  }
++
++  @action
++  subscribe(tile) {
++    this.subscriptions = tile;
++  }
++
++  @action
++  arrange(index, direction) {
++    const tiles = [...this.board.tiles];
++    if (direction === "size") {
++      const tile = tiles[index];
++      const { width, height } = tile.rectangle;
++      tiles[index] = {
++        ...tile,
++        rectangle:
++          width === 1
++            ? { width: 2, height: 1 }
++            : height === 1
++              ? { width: 2, height: 2 }
++              : { width: 1, height: 1 },
++      };
++    } else {
++      const target = direction === "drop" ? index : index + direction;
++      if (target < 0 || target >= tiles.length) {
++        return;
++      }
++      const source = direction === "drop" ? this.#dragged : index;
++      if (source === undefined) {
++        return;
++      }
++      tiles.splice(target, 0, tiles.splice(source, 1)[0]);
++    }
++    return this.write("/layout", "PUT", { layout: layoutFor(tiles) });
++  }
++
++  @action
++  drag(index) {
++    this.#dragged = index;
++  }
++
++  allowDrop(event) {
++    event.preventDefault();
++  }
++
++  #poll() {
++    clearTimeout(this.#timer);
++    if (this.board.tiles.some((t) => t.status === "pending")) {
++      this.#timer = setTimeout(this.reload, 4000);
++    }
++  }
++
++  <template>
++    <section class="report-dashboard" {{didInsert this.opened}}>
++      <h2>{{this.board.title}}</h2>
++      <div role="status">{{this.notice}}</div>
++      {{#if this.board.capabilities.manage}}
++        <DButton
++          @action={{fn this.edit (hash)}}
++          @label="report_dashboard.add"
++        />
++        <DashboardTransfer @base={{@base}} @write={{this.write}} />
++      {{/if}}
++      <DButton
++        @action={{fn this.subscribe (hash)}}
++        @label="report_dashboard.subscriptions"
++      />
++      {{#if this.subscriptions}}
++        <DashboardSubscriptions
++          @base={{@base}}
++          @board={{this.board}}
++          @close={{fn this.subscribe null}}
++          @tile={{this.subscriptions}}
++          @write={{this.write}}
++        />
++      {{/if}}
++      {{#if this.editing}}
++        <DashboardEditor
++          @base={{@base}}
++          @board={{this.board}}
++          @close={{fn this.edit null}}
++          @tile={{this.editing}}
++          @write={{this.write}}
++        />
++      {{/if}}
++      <div class="report-dashboard__grid">
++        {{#each this.board.tiles as |tile index|}}
++          <article
++            data-height={{tile.rectangle.height}}
++            data-tile-id={{tile.id}}
++            data-width={{tile.rectangle.width}}
++            data-x={{tile.rectangle.x}}
++            draggable={{this.board.capabilities.manage}}
++            {{on "dragstart" (fn this.drag index)}}
++            {{on "dragover" this.allowDrop}}
++            {{on "drop" (fn this.arrange index "drop")}}
++          >
++            <DashboardTile
++              @base={{@base}}
++              @manage={{this.board.capabilities.manage}}
++              @tile={{tile}}
++              @write={{this.write}}
++            />
++            <DButton
++              @action={{fn this.subscribe tile}}
++              @label="report_dashboard.subscribe"
++            />
++            {{#if this.board.capabilities.manage}}
++              <DButton
++                @action={{fn this.edit tile}}
++                @label="report_dashboard.edit"
++              />
++              <DButton
++                @action={{fn this.arrange index -1}}
++                @label="report_dashboard.up"
++              />
++              <DButton
++                @action={{fn this.arrange index 1}}
++                @label="report_dashboard.down"
++              />
++              <DButton
++                @action={{fn this.arrange index "size"}}
++                @label="report_dashboard.resize"
++              />
++            {{/if}}
++          </article>
++        {{else}}
++          <p>{{i18n "report_dashboard.no_tiles"}}</p>
++        {{/each}}
++      </div>
++    </section>
++  </template>
++}
+diff --git a/plugins/discourse-data-explorer/assets/javascripts/discourse/components/dashboard-sharing.gjs b/plugins/discourse-data-explorer/assets/javascripts/discourse/components/dashboard-sharing.gjs
+new file mode 100644
+index 00000000000..1efbc63781d
+--- /dev/null
++++ b/plugins/discourse-data-explorer/assets/javascripts/discourse/components/dashboard-sharing.gjs
+@@ -0,0 +1,110 @@
++import Component from "@glimmer/component";
++import { tracked } from "@glimmer/tracking";
++import { concat, fn, hash } from "@ember/helper";
++import { action } from "@ember/object";
++import Form from "discourse/components/form";
++import { ajax } from "discourse/lib/ajax";
++import DButton from "discourse/ui-kit/d-button";
++import DCopyButton from "discourse/ui-kit/d-copy-button";
++import { i18n } from "discourse-i18n";
++import { dashboardRequest } from "../lib/dashboard.js";
++
++export default class DashboardSharing extends Component {
++  @tracked grants;
++  @tracked copy;
++  @tracked error;
++  @tracked snippet;
++
++  defaults = { days: "90" };
++  days = ["7", "30", "90"];
++
++  get base() {
++    return this.args.base + this.args.path;
++  }
++
++  @action
++  dark() {
++    this.copy = this.snippet.replace("scheme=light", "scheme=dark");
++  }
++
++  @action
++  async toggle() {
++    this.snippet = null;
++    this.copy = null;
++    this.grants = this.grants ? null : await ajax(this.base + "/sharing");
++  }
++
++  @action
++  async change(path, type, data) {
++    try {
++      const result = await dashboardRequest(this.base + path, type, data);
++      this.snippet = result?.snippet;
++      this.copy = result?.url || result?.snippet;
++      this.grants = await ajax(this.base + "/sharing");
++      this.error = false;
++    } catch {
++      this.error = true;
++    }
++  }
++
++  <template>
++    <DButton @action={{this.toggle}} @label="report_dashboard.sharing" />
++    {{#if this.grants}}
++      <p>{{i18n "report_dashboard.warning"}}</p>
++      <Form
++        @data={{this.defaults}}
++        @onSubmit={{fn this.change "/shares" "POST"}}
++        as |form|
++      >
++        <form.Field
++          @name="days"
++          @title={{i18n "report_dashboard.expiry"}}
++          @type="select"
++          as |field|
++        >
++          <field.Control as |select|>
++            {{#each this.days as |day|}}<select.Option
++                @value={{day}}
++              >{{day}}</select.Option>{{/each}}
++            <select.Option @value="never">{{i18n
++                "report_dashboard.never"
++              }}</select.Option>
++          </field.Control>
++        </form.Field>
++        <form.Submit />
++      </Form>
++      {{#each this.grants.shares as |share|}}
++        <p>{{i18n "report_dashboard.stats" id=share.id views=share.views}}
++          {{share.expires_at}}
++          {{i18n (concat "report_dashboard." share.state)}}</p>
++        {{#if share.active}}<DButton
++            @action={{fn
++              this.change
++              (concat "/shares/" share.id)
++              "DELETE"
++              (hash)
++            }}
++            @label="report_dashboard.revoke"
++          />{{/if}}
++      {{/each}}
++      <DButton
++        @action={{fn this.change "/embed" "PUT" (hash)}}
++        @label="report_dashboard.embed"
++      />
++      {{#if this.grants.embed}}<DButton
++          @action={{fn this.change "/embed" "DELETE" (hash)}}
++          @label="report_dashboard.disable"
++        />{{/if}}
++      {{#if this.snippet}}<DButton
++          @action={{this.dark}}
++          @label="report_dashboard.scheme"
++        />{{/if}}
++      {{#if this.copy}}<code>{{this.copy}}</code><DCopyButton
++          @value={{this.copy}}
++        />{{/if}}
++      {{#if this.error}}<p role="alert">{{i18n
++            "report_dashboard.error"
++          }}</p>{{/if}}
++    {{/if}}
++  </template>
++}
+diff --git a/plugins/discourse-data-explorer/assets/javascripts/discourse/components/dashboard-subscriptions.gjs b/plugins/discourse-data-explorer/assets/javascripts/discourse/components/dashboard-subscriptions.gjs
+new file mode 100644
+index 00000000000..db8006fac76
+--- /dev/null
++++ b/plugins/discourse-data-explorer/assets/javascripts/discourse/components/dashboard-subscriptions.gjs
+@@ -0,0 +1,150 @@
++import Component from "@glimmer/component";
++import { tracked } from "@glimmer/tracking";
++import { concat, fn } from "@ember/helper";
++import { action } from "@ember/object";
++import didInsert from "@ember/render-modifiers/modifiers/did-insert";
++import Form from "discourse/components/form";
++import { ajax } from "discourse/lib/ajax";
++import DButton from "discourse/ui-kit/d-button";
++import { i18n } from "discourse-i18n";
++
++export default class DashboardSubscriptions extends Component {
++  @tracked subscriptions;
++  defaults = {
++    time: "08:30",
++    zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
++    format: "table",
++    cadence: "daily",
++    day: 1,
++  };
++  cadences = ["daily", "weekdays", "weekly", "monthly"];
++  formats = ["table", "csv", "both"];
++
++  @action
++  async load() {
++    const result = await ajax(this.args.base + "/subscriptions");
++    this.subscriptions = result.subscriptions;
++  }
++
++  @action
++  async save(data) {
++    const split = (value) =>
++      (value || "")
++        .split(",")
++        .map((v) => v.trim())
++        .filter(Boolean);
++    if (
++      await this.args.write("/subscriptions", "POST", {
++        ...data,
++        tile_id: this.args.tile.id,
++        weekday: data.cadence === "weekly" ? data.day : 1,
++        month_day: data.cadence === "monthly" ? data.day : 1,
++        emails: split(data.addresses),
++        user_ids: split(data.users).map(Number),
++      })
++    ) {
++      await this.load();
++    }
++  }
++
++  @action
++  async remove(id) {
++    await this.args.write("/subscriptions/" + id, "DELETE");
++    await this.load();
++  }
++
++  <template>
++    <section {{didInsert this.load}}>
++      <h3>{{if @tile.id @tile.title @board.title}}</h3>
++      <DButton @action={{@close}} @label="report_dashboard.close" />
++      <Form @data={{this.defaults}} @onSubmit={{this.save}} as |form|>
++        <form.Field
++          @name="cadence"
++          @title={{i18n "report_dashboard.cadence"}}
++          @type="select"
++          as |field|
++        >
++          <field.Control as |select|>{{#each
++              this.cadences
++              as |c|
++            }}<select.Option @value={{c}}>{{i18n
++                  (concat "report_dashboard." c)
++                }}</select.Option>{{/each}}</field.Control>
++        </form.Field>
++        <form.Field
++          @name="day"
++          @title={{i18n "report_dashboard.day"}}
++          @type="input-number"
++          as |field|
++        ><field.Control /></form.Field>
++        <form.Field
++          @name="time"
++          @title={{i18n "report_dashboard.time"}}
++          @type="input"
++          as |field|
++        ><field.Control /></form.Field>
++        <form.Field
++          @name="zone"
++          @title={{i18n "report_dashboard.zone"}}
++          @type="input"
++          as |field|
++        ><field.Control /></form.Field>
++        <form.Field
++          @name="format"
++          @title={{i18n "report_dashboard.format"}}
++          @type="select"
++          as |field|
++        >
++          <field.Control as |select|>{{#each this.formats as |c|}}<select.Option
++                @value={{c}}
++              >{{i18n
++                  (concat "report_dashboard." c)
++                }}</select.Option>{{/each}}</field.Control>
++        </form.Field>
++        <form.Field
++          @name="skip_empty"
++          @title={{i18n "report_dashboard.skip"}}
++          @type="checkbox"
++          as |field|
++        ><field.Control /></form.Field>
++        {{#if @board.capabilities.manage}}
++          <form.Field
++            @name="team"
++            @title={{i18n "report_dashboard.team"}}
++            @type="checkbox"
++            as |field|
++          ><field.Control /></form.Field>
++          <form.Field
++            @name="users"
++            @title={{i18n "report_dashboard.users"}}
++            @type="input"
++            as |field|
++          ><field.Control /></form.Field>
++          <form.Field
++            @name="addresses"
++            @title={{i18n "report_dashboard.addresses"}}
++            @type="input"
++            as |field|
++          ><field.Control /></form.Field>
++        {{/if}}
++        <form.Submit />
++      </Form>
++      {{#each this.subscriptions as |s|}}
++        <p>{{if
++            s.team
++            (i18n "report_dashboard.team")
++            (i18n "report_dashboard.personal")
++          }}
++          {{s.tile_id}}
++          {{i18n (concat "report_dashboard." s.cadence)}}
++          {{s.time}}
++          {{s.zone}}
++          <DButton
++            @action={{fn this.remove s.id}}
++            @label="report_dashboard.end"
++          />
++        </p>
++      {{/each}}
++    </section>
++  </template>
++}
+diff --git a/plugins/discourse-data-explorer/assets/javascripts/discourse/components/dashboard-tile.gjs b/plugins/discourse-data-explorer/assets/javascripts/discourse/components/dashboard-tile.gjs
+new file mode 100644
+index 00000000000..968eef549b1
+--- /dev/null
++++ b/plugins/discourse-data-explorer/assets/javascripts/discourse/components/dashboard-tile.gjs
+@@ -0,0 +1,131 @@
++import Component from "@glimmer/component";
++import { tracked } from "@glimmer/tracking";
++import { concat, fn, hash } from "@ember/helper";
++import { action } from "@ember/object";
++import { service } from "@ember/service";
++import { ajax } from "discourse/lib/ajax";
++import DButton from "discourse/ui-kit/d-button";
++import dAgeWithTooltip from "discourse/ui-kit/helpers/d-age-with-tooltip";
++import { i18n } from "discourse-i18n";
++import {
++  buildColumnComponents,
++  buildRelationTables,
++  transformedRelTable,
++} from "../lib/result-columns.js";
++import DashboardSharing from "./dashboard-sharing.gjs";
++import DataExplorerChart from "./data-explorer-chart.gjs";
++import QueryRowContent from "./query-row-content.gjs";
++
++export default class DashboardTile extends Component {
++  @service site;
++
++  @tracked page;
++  @tracked offset = 0;
++
++  get path() {
++    return "/tiles/" + this.args.tile.id;
++  }
++
++  get status() {
++    return i18n("report_dashboard." + this.args.tile.status);
++  }
++
++  get rows() {
++    return this.page?.rows || this.args.tile.preview.rows;
++  }
++
++  get columns() {
++    const content = this.page || this.args.tile.preview;
++    const tables = buildRelationTables(content.relations, this.site);
++    tables.group = transformedRelTable(content.relations?.group);
++    return buildColumnComponents(content, tables);
++  }
++
++  get more() {
++    return this.offset + this.rows.length < this.args.tile.row_count;
++  }
++
++  get number() {
++    if (this.args.tile.visualization === "number") {
++      const value = this.rows
++        .flat()
++        .find(
++          (v) => v !== null && String(v).trim() && Number.isFinite(Number(v))
++        );
++      return value === undefined ? null : String(value);
++    }
++  }
++
++  get chart() {
++    if (!["bar", "line"].includes(this.args.tile.visualization)) {
++      return;
++    }
++    const datasets = this.args.tile.preview.columns
++      .slice(1)
++      .map((label, i) => ({
++        label,
++        values: this.rows.map((r) => Number(r[i + 1])),
++      }))
++      .filter((d) => d.values.every(Number.isFinite));
++    if (datasets.length) {
++      return { datasets, labels: this.rows.map((r) => r[0]) };
++    }
++  }
++
++  @action
++  async load(page) {
++    this.page = await ajax(this.args.base + this.path + "/rows?page=" + page);
++    this.offset = (page - 1) * 100;
++  }
++
++  @action
++  next() {
++    return this.load(this.page ? this.offset / 100 + 2 : 1);
++  }
++
++  @action
++  previous() {
++    return this.load(this.offset / 100);
++  }
++
++  <template>
++    <h3>{{@tile.title}}</h3>
++    {{#if @tile.refreshed_at}}{{dAgeWithTooltip @tile.refreshed_at}}{{/if}}
++    {{#if @tile.preview}}
++      {{#if @tile.row_count}}
++        {{#if this.number}}
++          <strong class="report-dashboard__number">{{this.number}}</strong>
++        {{else}}
++          {{#if this.chart}}
++            <div class="report-dashboard__chart"><DataExplorerChart
++                @chartType={{@tile.visualization}}
++                @datasets={{this.chart.datasets}}
++                @labels={{this.chart.labels}}
++              /></div>
++          {{/if}}
++          <table><thead><tr>{{#each @tile.preview.columns as |column|}}<th
++                  >{{column}}</th>{{/each}}</tr></thead>
++            <tbody>{{#each this.rows as |row|}}<QueryRowContent
++                  @columnComponents={{this.columns}}
++                  @row={{row}}
++                />{{/each}}</tbody></table>
++          {{#if this.offset}}<DButton
++              @action={{this.previous}}
++              @label="report_dashboard.previous"
++            />{{/if}}
++          {{#if this.more}}<DButton
++              @action={{this.next}}
++              @label="report_dashboard.more"
++            />{{/if}}
++        {{/if}}
++      {{else}}<p>{{i18n "report_dashboard.empty"}}</p>{{/if}}
++    {{else}}<p>{{this.status}}</p>{{/if}}
++    {{#if @manage}}
++      <DButton
++        @action={{fn @write (concat this.path "/refresh") "POST" (hash)}}
++        @label="report_dashboard.refresh"
++      />
++      <DashboardSharing @base={{@base}} @path={{this.path}} />
++    {{/if}}
++  </template>
++}
+diff --git a/plugins/discourse-data-explorer/assets/javascripts/discourse/components/dashboard-transfer.gjs b/plugins/discourse-data-explorer/assets/javascripts/discourse/components/dashboard-transfer.gjs
+new file mode 100644
+index 00000000000..9f7f279e037
+--- /dev/null
++++ b/plugins/discourse-data-explorer/assets/javascripts/discourse/components/dashboard-transfer.gjs
+@@ -0,0 +1,105 @@
++import Component from "@glimmer/component";
++import { tracked } from "@glimmer/tracking";
++import { concat, fn } from "@ember/helper";
++import { action } from "@ember/object";
++import getURL from "discourse/lib/get-url";
++import DButton from "discourse/ui-kit/d-button";
++import DPickFilesButton from "discourse/ui-kit/d-pick-files-button";
++import { i18n } from "discourse-i18n";
++import { dashboardRequest } from "../lib/dashboard.js";
++
++export default class DashboardTransfer extends Component {
++  @tracked preview;
++  @tracked error;
++  @tracked choices;
++  #selections = {};
++  #file;
++
++  get download() {
++    return getURL(this.args.base + "/export");
++  }
++
++  @action
++  cancel() {
++    this.preview = null;
++    this.error = null;
++    this.choices = null;
++    this.#selections = {};
++    this.#file = null;
++  }
++
++  @action
++  choose(id) {
++    this.#selections[this.choices.tile] = id;
++    return this.load();
++  }
++
++  @action
++  async read(files) {
++    this.cancel();
++    this.#file = await files[0].text();
++    return this.load();
++  }
++
++  async load() {
++    this.choices = null;
++    this.error = null;
++    try {
++      this.preview = await dashboardRequest(
++        this.args.base + "/imports/preview",
++        "POST",
++        { file: this.#file, selections: this.#selections }
++      );
++    } catch (e) {
++      if (e.responseJSON?.choices) {
++        this.choices = e.responseJSON;
++        return;
++      }
++      this.error = e.responseJSON?.message || i18n("report_dashboard.error");
++    }
++  }
++
++  @action
++  async confirm() {
++    const { version, digest } = this.preview;
++    if (
++      await this.args.write("/imports", "POST", {
++        file: this.#file,
++        version,
++        digest,
++        selections: this.#selections,
++      })
++    ) {
++      this.preview = null;
++    }
++  }
++
++  <template>
++    <a download href={{this.download}}>{{i18n "report_dashboard.export"}}</a>
++    <DPickFilesButton
++      @acceptedFormatsOverride="json"
++      @label="report_dashboard.import"
++      @onFilesPicked={{this.read}}
++      @showButton={{true}}
++    />
++    {{#if this.error}}<p role="alert">{{this.error}}</p>{{/if}}
++    {{#if this.choices}}
++      <p>{{i18n "report_dashboard.select" ref=this.choices.tile}}</p>
++      {{#each this.choices.choices as |choice|}}
++        <DButton
++          @action={{fn this.choose choice.id}}
++          @translatedLabel={{choice.group}}
++        />
++      {{/each}}
++      <DButton @action={{this.cancel}} @label="report_dashboard.cancel" />
++    {{/if}}
++    {{#if this.preview}}
++      <DButton @action={{this.cancel}} @label="report_dashboard.cancel" />
++      <h3>{{this.preview.destination}}</h3>
++      <ol>{{#each this.preview.tiles as |t|}}<li>{{t.title}}
++            ·
++            {{i18n (concat "report_dashboard." t.action)}}</li>{{/each}}</ol>
++      <DButton @action={{this.confirm}} @label="report_dashboard.replace" />
++    {{/if}}
++  </template>
++}
+diff --git a/plugins/discourse-data-explorer/assets/javascripts/discourse/controllers/group/reports/index.js b/plugins/discourse-data-explorer/assets/javascripts/discourse/controllers/group/reports/index.js
+index 79caed15962..45d5fddc6fa 100644
+--- a/plugins/discourse-data-explorer/assets/javascripts/discourse/controllers/group/reports/index.js
++++ b/plugins/discourse-data-explorer/assets/javascripts/discourse/controllers/group/reports/index.js
+@@ -1,3 +1,18 @@
++import { tracked } from "@glimmer/tracking";
+ import Controller from "@ember/controller";
+ 
+-export default class GroupReportsIndexController extends Controller {}
++export default class GroupReportsIndexController extends Controller {
++  @tracked tab = null;
++  @tracked dashboard;
++  @tracked started;
++  @tracked base;
++  queryParams = ["tab"];
++
++  updateDashboard = (board) => {
++    this.dashboard = board;
++  };
++
++  get showDashboard() {
++    return this.dashboard && this.tab !== "list";
++  }
++}
+diff --git a/plugins/discourse-data-explorer/assets/javascripts/discourse/lib/dashboard.js b/plugins/discourse-data-explorer/assets/javascripts/discourse/lib/dashboard.js
+new file mode 100644
+index 00000000000..33990fa5336
+--- /dev/null
++++ b/plugins/discourse-data-explorer/assets/javascripts/discourse/lib/dashboard.js
+@@ -0,0 +1,31 @@
++import { ajax } from "discourse/lib/ajax";
++
++export function dashboardRequest(url, type, data) {
++  return ajax(url, {
++    type,
++    contentType: "application/json",
++    data: JSON.stringify(data),
++  });
++}
++
++export function layoutFor(tiles) {
++  let x = 0;
++  let y = 0;
++  const layout = {};
++  for (const {
++    id,
++    rectangle: { width, height },
++  } of tiles) {
++    if (x + width > 2) {
++      x = 0;
++      y++;
++    }
++    layout[id] = { x, y, width, height };
++    x += width;
++    if (x === 2) {
++      x = 0;
++      y += height;
++    }
++  }
++  return layout;
++}
+diff --git a/plugins/discourse-data-explorer/assets/javascripts/discourse/routes/group/reports/index.js b/plugins/discourse-data-explorer/assets/javascripts/discourse/routes/group/reports/index.js
+index 5e5339c5b1d..a29ea6c3901 100644
+--- a/plugins/discourse-data-explorer/assets/javascripts/discourse/routes/group/reports/index.js
++++ b/plugins/discourse-data-explorer/assets/javascripts/discourse/routes/group/reports/index.js
+@@ -4,13 +4,24 @@ import DiscourseRoute from "discourse/routes/discourse";
+ 
+ export default class GroupReportsIndexRoute extends DiscourseRoute {
+   @service router;
++  @service siteSettings;
+ 
+   model() {
+     const group = this.modelFor("group");
++    const started = performance.now();
+     return ajax(`/g/${group.name}/reports`)
+-      .then((queries) => {
++      .then(async (queries) => {
++        const base = `/g/${group.name}/report-dashboard`;
++        const dashboard =
++          this.siteSettings.data_explorer_dashboards_enabled &&
++          queries.queries?.length
++            ? await ajax(base).catch(() => null)
++            : null;
+         return {
+           model: queries,
++          started,
++          dashboard,
++          base,
+           group,
+         };
+       })
+diff --git a/plugins/discourse-data-explorer/assets/javascripts/discourse/templates/group/reports/index.gjs b/plugins/discourse-data-explorer/assets/javascripts/discourse/templates/group/reports/index.gjs
+index a1b8ee7cbdf..3efc8d033dd 100644
+--- a/plugins/discourse-data-explorer/assets/javascripts/discourse/templates/group/reports/index.gjs
++++ b/plugins/discourse-data-explorer/assets/javascripts/discourse/templates/group/reports/index.gjs
+@@ -1,42 +1,62 @@
+-import { array } from "@ember/helper";
++import { array, hash } from "@ember/helper";
+ import { LinkTo } from "@ember/routing";
+ import dAgeWithTooltip from "discourse/ui-kit/helpers/d-age-with-tooltip";
+ import { i18n } from "discourse-i18n";
++import DashboardGrid from "../../../components/dashboard-grid.gjs";
+ 
+ export default <template>
+   <section class="user-content">
+-    <table class="group-reports">
+-      <thead>
+-        <th>
+-          {{i18n "explorer.report_name"}}
+-        </th>
+-        <th>
+-          {{i18n "explorer.query_description"}}
+-        </th>
+-        <th>
+-          {{i18n "explorer.query_time"}}
+-        </th>
+-      </thead>
+-      <tbody>
+-        {{#each @controller.model.queries as |query|}}
+-          <tr>
+-            <td>
+-              <LinkTo
+-                @models={{array @controller.group.name query.id}}
+-                @route="group.reports.show"
+-              >
+-                {{query.name}}
+-              </LinkTo>
+-            </td>
+-            <td>{{query.description}}</td>
+-            <td>
+-              {{#if query.last_run_at}}
+-                {{dAgeWithTooltip query.last_run_at format="medium"}}
+-              {{/if}}
+-            </td>
+-          </tr>
+-        {{/each}}
+-      </tbody>
+-    </table>
++    {{#if @controller.dashboard}}
++      <nav class="nav-pills">
++        <LinkTo @query={{hash tab=null}} @route="group.reports.index">{{i18n
++            "report_dashboard.title"
++          }}</LinkTo>
++        <LinkTo @query={{hash tab="list"}} @route="group.reports.index">{{i18n
++            "report_dashboard.list"
++          }}</LinkTo>
++      </nav>
++    {{/if}}
++    {{#if @controller.showDashboard}}
++      <DashboardGrid
++        @base={{@controller.base}}
++        @board={{@controller.dashboard}}
++        @started={{@controller.started}}
++        @update={{@controller.updateDashboard}}
++      />
++    {{else}}
++      <table class="group-reports">
++        <thead>
++          <th>
++            {{i18n "explorer.report_name"}}
++          </th>
++          <th>
++            {{i18n "explorer.query_description"}}
++          </th>
++          <th>
++            {{i18n "explorer.query_time"}}
++          </th>
++        </thead>
++        <tbody>
++          {{#each @controller.model.queries as |query|}}
++            <tr>
++              <td>
++                <LinkTo
++                  @models={{array @controller.group.name query.id}}
++                  @route="group.reports.show"
++                >
++                  {{query.name}}
++                </LinkTo>
++              </td>
++              <td>{{query.description}}</td>
++              <td>
++                {{#if query.last_run_at}}
++                  {{dAgeWithTooltip query.last_run_at format="medium"}}
++                {{/if}}
++              </td>
++            </tr>
++          {{/each}}
++        </tbody>
++      </table>
++    {{/if}}
+   </section>
+ </template>
+diff --git a/plugins/discourse-data-explorer/assets/stylesheets/explorer.scss b/plugins/discourse-data-explorer/assets/stylesheets/explorer.scss
+index cd6d634ebdc..e3975a9c8b6 100644
+--- a/plugins/discourse-data-explorer/assets/stylesheets/explorer.scss
++++ b/plugins/discourse-data-explorer/assets/stylesheets/explorer.scss
+@@ -934,3 +934,49 @@ table.group-reports {
+     color: var(--tertiary);
+   }
+ }
++
++.report-dashboard {
++  &__grid {
++    display: grid;
++    grid-template-columns: repeat(2, minmax(0, 1fr));
++    gap: 1em;
++    margin-top: 1em;
++
++    article {
++      padding: 1em;
++      border: 1px solid var(--primary-low);
++      border-radius: var(--d-border-radius);
++      min-width: 0;
++      overflow: auto;
++    }
++
++    @media (width > 650px) {
++      [data-x="1"] {
++        grid-column-start: 2;
++      }
++
++      [data-width="2"] {
++        grid-column: span 2;
++      }
++
++      [data-height="2"] {
++        grid-row: span 2;
++        min-height: 24em;
++      }
++    }
++
++    @media (width <= 650px) {
++      grid-template-columns: minmax(0, 1fr);
++    }
++  }
++
++  &__number {
++    display: block;
++    font-size: var(--font-up-5);
++  }
++
++  &__chart {
++    height: 15em;
++    position: relative;
++  }
++}
+diff --git a/plugins/discourse-data-explorer/config/locales/client.en.yml b/plugins/discourse-data-explorer/config/locales/client.en.yml
+index d69931864b1..5f5e38d388f 100644
+--- a/plugins/discourse-data-explorer/config/locales/client.en.yml
++++ b/plugins/discourse-data-explorer/config/locales/client.en.yml
+@@ -11,6 +11,85 @@ en:
+         categories:
+           discourse_data_explorer: "Discourse Data Explorer"
+   js:
++    report_dashboard:
++      review: "Review dashboard report approvals"
++      definition: "Report number to approve"
++      grant: "Destination group ID to grant report access"
++      revoke_id: "Approval ID to revoke"
++      approved: "Approved. Save approval ID %{id} for revocation."
++      cancel: "Cancel import"
++      scheme: "Use dark scheme"
++      select: "Choose the source for %{ref}"
++      title: "Dashboard"
++      list: "List"
++      add: "Add tile or manage access"
++      close: "Close"
++      edit: "Edit tile"
++      up: "Move earlier"
++      down: "Move later"
++      resize: "Change size"
++      manager: "Manager’s group member ID"
++      withdraw: "Remove designation"
++      local: "This group’s reports"
++      other_reports: "Your other reports"
++      source: "%{group} — %{name}"
++      audience: "Save %{name} from %{source} for everyone in %{destination}."
++      tile_title: "Tile title"
++      display: "Display"
++      parameter: "%{name} (%{type})"
++      table: "Table"
++      number: "Number"
++      bar: "Bar chart"
++      line: "Line chart"
++      remove: "Remove tile"
++      refresh: "Refresh now"
++      queued: "Refresh queued."
++      saved: "Saved."
++      conflict: "The dashboard changed. Review the new layout and try again."
++      throttle: "Wait one minute between refreshes."
++      error: "Couldn’t save changes. Check your access and try again."
++      no_tiles: "No tiles yet."
++      empty: "No rows."
++      failed: "Refresh failed."
++      unavailable: "Result unavailable."
++      pending: "Waiting for results…"
++      previous: "Previous page"
++      more: "Show more rows"
++      sharing: "Sharing"
++      warning: "Anyone with the link can view this result. Embedding checks approved parent pages in browsers. It cannot verify non-browser clients."
++      expiry: "Link lifetime in days"
++      never: "Never expire"
++      stats: "Link %{id} · %{views} views"
++      active: "Active"
++      revoked: "Revoked"
++      expired: "Expired"
++      revoke: "Revoke link"
++      embed: "Allow embedding and get code"
++      disable: "Disable embedding"
++      subscriptions: "Dashboard subscriptions"
++      subscribe: "Subscribe to tile"
++      cadence: "Frequency"
++      daily: "Daily"
++      weekdays: "Weekdays"
++      monthly: "Monthly"
++      weekly: "Weekly"
++      day: "Weekday (Sunday is 0) or day of month (1–31)"
++      time: "Local time (HH:MM)"
++      zone: "Time zone"
++      format: "Format"
++      csv: "CSV"
++      both: "Table and CSV"
++      skip: "Skip when empty"
++      team: "Team subscription"
++      personal: "Personal subscription"
++      users: "Member IDs separated by commas"
++      addresses: "Email addresses separated by commas"
++      end: "End subscription"
++      export: "Export dashboard"
++      import: "Preview import"
++      replace: "Replace dashboard"
++      reuse: "Reuse report"
++      create: "Create report"
+     discourse_ai:
+       features:
+         data_explorer:
+diff --git a/plugins/discourse-data-explorer/config/locales/server.en.yml b/plugins/discourse-data-explorer/config/locales/server.en.yml
+index b314b6005b1..a68d798a90e 100644
+--- a/plugins/discourse-data-explorer/config/locales/server.en.yml
++++ b/plugins/discourse-data-explorer/config/locales/server.en.yml
+@@ -1,5 +1,8 @@
+ en:
+   site_settings:
++    data_explorer_dashboards_enabled: "Enable dashboards for groups with shared reports"
++    data_explorer_dashboard_max_tiles: "Maximum tiles per group dashboard"
++    data_explorer_subscription_max_external_recipients: "Maximum email-only recipients per team subscription"
+     data_explorer_enabled: "Enable data explorer"
+     data_explorer_ai_queries_enabled: "Enable AI query generation in Data Explorer"
+   discourse_ai:
+@@ -102,3 +105,39 @@ en:
+       scopes:
+         mcp_data_explorer_read: "See and run Data Explorer queries"
+         mcp_data_explorer_write: "Create, edit, and delete Data Explorer queries"
++  report_dashboard:
++    age:
++      one: "Refreshed one minute ago"
++      other: "Refreshed %{count} minutes ago"
++    daily: "Daily"
++    weekly: "Weekly"
++    weekdays: "Weekdays"
++    monthly: "Monthly"
++    time: "Local time"
++    zone: "Time zone"
++    state: "Status"
++    format: "Format"
++    active: "Active"
++    paused: "Paused"
++    table: "Table"
++    csv: "CSV"
++    both: "Table and CSV"
++    save: "Save"
++    end: "Unsubscribe"
++    add: "Add a colleague by email"
++    invalid: "Check the value for %{field}."
++    download: "Download CSV"
++    open: "Open in Discourse"
++    manage: "Manage this subscription"
++    reason: "You receive this report through a subscription to %{name}."
++    history:
++      created: "Added dashboard tile"
++      retired: "Removed dashboard tile"
++      subscribed: "Created dashboard subscription"
++      ended: "Ended dashboard subscription"
++      shared: "Created dashboard link"
++      revoked: "Revoked dashboard link"
++      enabled: "Enabled dashboard embedding"
++      disabled: "Disabled dashboard embedding"
++      imported: "Imported dashboard"
++      designated: "Changed dashboard manager"
+diff --git a/plugins/discourse-data-explorer/config/routes.rb b/plugins/discourse-data-explorer/config/routes.rb
+index da92c0e0ba6..53b1aa5c318 100644
+--- a/plugins/discourse-data-explorer/config/routes.rb
++++ b/plugins/discourse-data-explorer/config/routes.rb
+@@ -1,6 +1,8 @@
+ # frozen_string_literal: true
+ 
+ DiscourseDataExplorer::Engine.routes.draw do
++  post "dashboard-approvals" => "dashboard_approvals#create"
++  delete "dashboard-approvals/:id" => "dashboard_approvals#destroy"
+   root to: "query#index"
+   get "queries" => "query#index"
+   get "queries/new" => "query#index"
+@@ -20,6 +22,39 @@ DiscourseDataExplorer::Engine.routes.draw do
+ end
+ 
+ Discourse::Application.routes.draw do
++  scope module: "discourse_data_explorer" do
++    scope "/g/:group_name/report-dashboard", defaults: { format: :json } do
++      get "/" => "dashboards#show"
++      get "sources" => "dashboards#sources"
++      put "managers/:user_id" => "dashboards#designate"
++      delete "managers/:user_id" => "dashboards#designate"
++      post "tiles" => "dashboards#create"
++      patch "tiles/:id" => "dashboards#update"
++      delete "tiles/:id" => "dashboards#destroy"
++      get "tiles/:id/rows" => "dashboards#rows"
++      post "tiles/:id/refresh" => "dashboards#refresh"
++      put "layout" => "dashboards#layout"
++      post "views" => "dashboards#views"
++      get "subscriptions" => "dashboard_subscriptions#index"
++      post "subscriptions" => "dashboard_subscriptions#create"
++      delete "subscriptions/:id" => "dashboard_subscriptions#destroy"
++      get "tiles/:id/sharing" => "dashboard_sharing#show"
++      post "tiles/:id/shares" => "dashboard_sharing#create"
++      delete "tiles/:id/shares/:share_id" => "dashboard_sharing#destroy"
++      put "tiles/:id/embed" => "dashboard_sharing#enable"
++      delete "tiles/:id/embed" => "dashboard_sharing#disable"
++      get "export" => "dashboard_transfers#export"
++      post "imports/preview" => "dashboard_transfers#preview"
++      post "imports" => "dashboard_transfers#create"
++    end
++    get "/reports/share/:token" => "dashboard_public#share"
++    get "/reports/embed/tiles/:id" => "dashboard_public#embed"
++    get "/reports/subscriptions/:token" => "dashboard_public#preferences"
++    patch "/reports/subscriptions/:token" => "dashboard_public#change"
++    delete "/reports/subscriptions/:token" => "dashboard_public#unsubscribe"
++    post "/reports/subscriptions/:token/colleagues" => "dashboard_public#colleague"
++    get "/reports/deliveries/:id/files/:ordinal" => "dashboard_public#download"
++  end
+   get "/api/data-explorer/queries" => "discourse_data_explorer/queries#index"
+   post "/api/data-explorer/queries" => "discourse_data_explorer/queries#create"
+   patch "/api/data-explorer/queries/:id" => "discourse_data_explorer/queries#update"
+diff --git a/plugins/discourse-data-explorer/config/settings.yml b/plugins/discourse-data-explorer/config/settings.yml
+index d33ad0a7af3..b77765fab35 100644
+--- a/plugins/discourse-data-explorer/config/settings.yml
++++ b/plugins/discourse-data-explorer/config/settings.yml
+@@ -12,3 +12,12 @@ discourse_data_explorer:
+     default: 1000
+     hidden: true
+     max: 10000
++  data_explorer_dashboards_enabled:
++    default: false
++    client: true
++  data_explorer_dashboard_max_tiles:
++    default: 24
++    min: 1
++  data_explorer_subscription_max_external_recipients:
++    default: 10
++    min: 0
+diff --git a/plugins/discourse-data-explorer/db/migrate/20261225000100_create_dashboard_configuration.rb b/plugins/discourse-data-explorer/db/migrate/20261225000100_create_dashboard_configuration.rb
+new file mode 100644
+index 00000000000..e2cc824bb95
+--- /dev/null
++++ b/plugins/discourse-data-explorer/db/migrate/20261225000100_create_dashboard_configuration.rb
+@@ -0,0 +1,56 @@
++# frozen_string_literal: true
++
++class CreateDashboardConfiguration < ActiveRecord::Migration[8.1]
++  def change
++    create_table :data_explorer_dashboards do |t|
++      t.bigint :group_id, null: false
++      t.integer :lock_version, null: false, default: 0
++      t.timestamps
++      t.index %i[group_id], unique: true
++    end
++
++    create_table :data_explorer_designations do |t|
++      t.bigint :group_id, null: false
++      t.bigint :user_id, null: false
++      t.bigint :granted_by_id, null: false
++      t.datetime :granted_at, null: false
++      t.timestamps
++      t.index %i[group_id user_id], unique: true
++    end
++
++    create_table :data_explorer_tiles do |t|
++      t.bigint :dashboard_id, null: false
++      t.bigint :creator_id, null: false
++      t.bigint :query_id, null: false
++      t.bigint :source_group_id, null: false
++      t.bigint :query_group_id, null: false
++      t.string :title, null: false
++      t.string :visualization, null: false
++      t.jsonb :values, null: false
++      t.integer :x, null: false
++      t.integer :y, null: false
++      t.integer :width, null: false
++      t.integer :height, null: false
++      t.integer :revision, null: false, default: 1
++      t.datetime :last_manual_at
++      t.datetime :retired_at
++      t.datetime :invalidated_at
++      t.timestamps
++      t.index %i[dashboard_id retired_at]
++      t.index %i[query_group_id]
++      t.index %i[creator_id]
++      t.index %i[query_id]
++    end
++
++    create_table :data_explorer_dashboard_events do |t|
++      t.bigint :group_id, null: false
++      t.bigint :user_id, null: false
++      t.bigint :tile_id
++      t.bigint :query_id
++      t.string :kind, null: false
++      t.integer :elapsed_ms
++      t.timestamps
++      t.index %i[group_id created_at]
++    end
++  end
++end
+diff --git a/plugins/discourse-data-explorer/db/migrate/20261225000200_create_dashboard_snapshots.rb b/plugins/discourse-data-explorer/db/migrate/20261225000200_create_dashboard_snapshots.rb
+new file mode 100644
+index 00000000000..8b4bd82ced3
+--- /dev/null
++++ b/plugins/discourse-data-explorer/db/migrate/20261225000200_create_dashboard_snapshots.rb
+@@ -0,0 +1,33 @@
++# frozen_string_literal: true
++
++class CreateDashboardSnapshots < ActiveRecord::Migration[8.1]
++  def change
++    create_table :data_explorer_snapshots do |t|
++      t.bigint :tile_id, null: false
++      t.integer :revision, null: false
++      t.string :digest
++      t.integer :generation, null: false, default: 0
++      t.integer :published_generation, null: false, default: 0
++      t.string :state, null: false
++      t.datetime :last_success_at
++      t.datetime :lease_until
++      t.datetime :retry_at
++      t.jsonb :column_types
++      t.jsonb :columns_data
++      t.jsonb :preview
++      t.integer :row_count, null: false, default: 0
++      t.timestamps
++      t.index %i[tile_id], unique: true
++      t.index %i[state last_success_at]
++    end
++
++    create_table :data_explorer_snapshot_rows do |t|
++      t.bigint :tile_id, null: false
++      t.bigint :generation, null: false
++      t.bigint :ordinal, null: false
++      t.jsonb :data, null: false
++      t.timestamps
++      t.index %i[tile_id generation ordinal], unique: true
++    end
++  end
++end
+diff --git a/plugins/discourse-data-explorer/db/migrate/20261225000400_create_dashboard_deliveries.rb b/plugins/discourse-data-explorer/db/migrate/20261225000400_create_dashboard_deliveries.rb
+new file mode 100644
+index 00000000000..070e0e0f746
+--- /dev/null
++++ b/plugins/discourse-data-explorer/db/migrate/20261225000400_create_dashboard_deliveries.rb
+@@ -0,0 +1,57 @@
++# frozen_string_literal: true
++
++class CreateDashboardDeliveries < ActiveRecord::Migration[8.1]
++  def change
++    create_table :data_explorer_subscriptions do |t|
++      t.bigint :dashboard_id, null: false
++      t.bigint :tile_id
++      t.bigint :creator_id, null: false
++      t.boolean :team, null: false
++      t.string :cadence, null: false
++      t.integer :weekday
++      t.integer :month_day
++      t.string :time, null: false
++      t.string :zone, null: false
++      t.string :format, null: false
++      t.boolean :skip_empty, null: false, default: false
++      t.datetime :ended_at
++      t.timestamps
++      t.index %i[dashboard_id]
++      t.index %i[tile_id]
++    end
++
++    create_table :data_explorer_recipients do |t|
++      t.bigint :subscription_id, null: false
++      t.bigint :user_id
++      t.string :email
++      t.bigint :added_by_id
++      t.bigint :parent_id
++      t.string :time
++      t.string :zone
++      t.string :format
++      t.string :token_digest, null: false
++      t.text :secret, null: false
++      t.string :state, null: false
++      t.datetime :next_due_at
++      t.timestamps
++      t.index %i[token_digest], unique: true
++      t.index %i[state next_due_at]
++      t.index %i[subscription_id user_id], unique: true, where: "state <> 'ended'"
++      t.index %i[subscription_id email], unique: true, where: "state <> 'ended'"
++    end
++
++    create_table :data_explorer_occurrences do |t|
++      t.bigint :recipient_id, null: false
++      t.date :local_date, null: false
++      t.datetime :scheduled_at, null: false
++      t.string :status, null: false
++      t.string :channel
++      t.bigint :receipt_id
++      t.jsonb :files
++      t.jsonb :attachments
++      t.timestamps
++      t.index %i[recipient_id local_date], unique: true
++      t.index %i[status]
++    end
++  end
++end
+diff --git a/plugins/discourse-data-explorer/db/migrate/20261225000500_create_dashboard_publications.rb b/plugins/discourse-data-explorer/db/migrate/20261225000500_create_dashboard_publications.rb
+new file mode 100644
+index 00000000000..0cd6e36e39c
+--- /dev/null
++++ b/plugins/discourse-data-explorer/db/migrate/20261225000500_create_dashboard_publications.rb
+@@ -0,0 +1,25 @@
++# frozen_string_literal: true
++
++class CreateDashboardPublications < ActiveRecord::Migration[8.1]
++  def change
++    create_table :data_explorer_shares do |t|
++      t.bigint :tile_id, null: false
++      t.bigint :creator_id, null: false
++      t.string :token_digest, null: false
++      t.datetime :expires_at
++      t.datetime :revoked_at
++      t.integer :views, null: false, default: 0
++      t.timestamps
++      t.index %i[token_digest], unique: true
++      t.index %i[tile_id]
++    end
++
++    create_table :data_explorer_embed_permissions do |t|
++      t.bigint :tile_id, null: false
++      t.bigint :creator_id, null: false
++      t.datetime :enabled_at, null: false
++      t.timestamps
++      t.index %i[tile_id], unique: true
++    end
++  end
++end
+diff --git a/plugins/discourse-data-explorer/db/migrate/20261225000600_create_dashboard_approvals.rb b/plugins/discourse-data-explorer/db/migrate/20261225000600_create_dashboard_approvals.rb
+new file mode 100644
+index 00000000000..8b68aa092db
+--- /dev/null
++++ b/plugins/discourse-data-explorer/db/migrate/20261225000600_create_dashboard_approvals.rb
+@@ -0,0 +1,15 @@
++# frozen_string_literal: true
++
++class CreateDashboardApprovals < ActiveRecord::Migration[8.1]
++  def change
++    create_table :data_explorer_approvals do |t|
++      t.bigint :group_id, null: false
++      t.bigint :admin_id, null: false
++      t.jsonb :definition, null: false
++      t.string :digest, null: false
++      t.datetime :revoked_at
++      t.timestamps
++      t.index %i[group_id digest]
++    end
++  end
++end
+diff --git a/plugins/discourse-data-explorer/db/migrate/20261225000700_guard_dashboard_authority.rb b/plugins/discourse-data-explorer/db/migrate/20261225000700_guard_dashboard_authority.rb
+new file mode 100644
+index 00000000000..d46cd751b06
+--- /dev/null
++++ b/plugins/discourse-data-explorer/db/migrate/20261225000700_guard_dashboard_authority.rb
+@@ -0,0 +1,93 @@
++# frozen_string_literal: true
++
++class GuardDashboardAuthority < ActiveRecord::Migration[8.1]
++  TABLES = {
++    group_users: "DELETE OR UPDATE OF owner, user_id, group_id",
++    users: "DELETE OR UPDATE OF admin",
++    data_explorer_designations: "DELETE",
++    data_explorer_query_groups: "DELETE OR UPDATE",
++    data_explorer_queries: "DELETE OR UPDATE OF hidden, sql",
++  }.freeze
++
++  def up
++    # Bulk membership and grant changes bypass model callbacks.
++    execute <<~SQL
++      CREATE FUNCTION withdraw_dashboard_authority() RETURNS trigger LANGUAGE plpgsql AS $$
++      DECLARE
++        actor bigint;
++        destination bigint;
++        affected bigint[];
++      BEGIN
++        IF TG_TABLE_NAME = 'data_explorer_query_groups' THEN
++          SELECT array_agg(id) INTO affected FROM data_explorer_tiles WHERE query_group_id = OLD.id;
++        ELSIF TG_TABLE_NAME = 'data_explorer_queries' THEN
++          IF TG_OP = 'UPDATE' THEN
++            IF NOT NEW.hidden THEN
++              IF NEW.sql IS DISTINCT FROM OLD.sql THEN
++                UPDATE data_explorer_snapshots SET state='pending', generation=generation+1,
++                  lease_until=NULL, last_success_at=NULL, retry_at=NULL
++                WHERE tile_id IN (SELECT id FROM data_explorer_tiles WHERE query_id=OLD.id);
++              END IF;
++              RETURN NULL;
++            END IF;
++          END IF;
++          SELECT array_agg(id) INTO affected FROM data_explorer_tiles WHERE query_id=OLD.id;
++        ELSE
++          IF TG_TABLE_NAME = 'users' THEN
++            actor := OLD.id;
++            IF TG_OP = 'UPDATE' AND NOT OLD.admin THEN RETURN NULL; END IF;
++          ELSE
++            actor := OLD.user_id;
++            destination := OLD.group_id;
++          END IF;
++          IF TG_TABLE_NAME = 'group_users' AND NOT EXISTS
++              (SELECT 1 FROM group_users WHERE user_id=actor AND group_id=destination) THEN
++            DELETE FROM data_explorer_designations WHERE user_id=actor AND group_id=destination;
++            UPDATE data_explorer_recipients SET state='ended', next_due_at=NULL
++              WHERE user_id=actor AND subscription_id IN
++                (SELECT s.id FROM data_explorer_subscriptions s JOIN data_explorer_dashboards d
++                 ON d.id=s.dashboard_id WHERE d.group_id=destination);
++            UPDATE data_explorer_subscriptions SET ended_at=now() WHERE creator_id=actor AND NOT team
++              AND dashboard_id IN (SELECT id FROM data_explorer_dashboards WHERE group_id=destination);
++          END IF;
++          IF EXISTS (SELECT 1 FROM users WHERE id=actor AND admin) THEN RETURN NULL; END IF;
++          WITH lost AS (
++            SELECT d.id FROM data_explorer_dashboards d
++            WHERE (destination IS NULL OR destination=d.group_id)
++            AND NOT EXISTS (SELECT 1 FROM group_users gu WHERE gu.user_id=actor AND gu.group_id=d.group_id
++              AND (gu.owner OR EXISTS (SELECT 1 FROM data_explorer_designations dg
++                WHERE dg.user_id=actor AND dg.group_id=d.group_id)))
++          )
++          UPDATE data_explorer_subscriptions SET ended_at=now()
++            WHERE team AND creator_id=actor AND ended_at IS NULL AND dashboard_id IN (SELECT id FROM lost);
++          UPDATE data_explorer_recipients SET state='ended', next_due_at=NULL WHERE subscription_id IN
++            (SELECT id FROM data_explorer_subscriptions WHERE creator_id=actor AND ended_at IS NOT NULL);
++          SELECT array_agg(t.id) INTO affected FROM data_explorer_tiles t
++            JOIN data_explorer_dashboards d ON d.id=t.dashboard_id
++            WHERE (destination IS NULL OR destination=d.group_id OR destination=t.source_group_id)
++            AND (NOT EXISTS (SELECT 1 FROM group_users gu WHERE gu.user_id=actor AND gu.group_id=d.group_id
++              AND (gu.owner OR EXISTS (SELECT 1 FROM data_explorer_designations dg
++                WHERE dg.user_id=actor AND dg.group_id=d.group_id)))
++              OR (t.creator_id=actor AND NOT EXISTS (SELECT 1 FROM group_users WHERE user_id=actor AND group_id=t.source_group_id)));
++          UPDATE data_explorer_shares SET revoked_at=now() WHERE creator_id=actor AND tile_id=ANY(affected) AND revoked_at IS NULL;
++          DELETE FROM data_explorer_embed_permissions WHERE creator_id=actor AND tile_id=ANY(affected);
++          SELECT array_agg(id) INTO affected FROM data_explorer_tiles WHERE creator_id=actor AND id=ANY(affected);
++        END IF;
++        UPDATE data_explorer_tiles SET invalidated_at=now() WHERE id=ANY(affected) AND invalidated_at IS NULL;
++        UPDATE data_explorer_snapshots SET generation=generation+1, lease_until=NULL WHERE tile_id=ANY(affected);
++        UPDATE data_explorer_shares SET revoked_at=now() WHERE tile_id=ANY(affected) AND revoked_at IS NULL;
++        DELETE FROM data_explorer_embed_permissions WHERE tile_id=ANY(affected);
++        RETURN NULL;
++      END;
++      $$;
++    SQL
++    TABLES.each do |table, events|
++      execute "CREATE TRIGGER dashboard_withdraw AFTER #{events} ON #{table} FOR EACH ROW EXECUTE FUNCTION withdraw_dashboard_authority()"
++    end
++  end
++
++  def down
++    TABLES.each_key { |table| execute "DROP TRIGGER dashboard_withdraw ON #{table}" }
++    execute "DROP FUNCTION withdraw_dashboard_authority()"
++  end
++end
+diff --git a/plugins/discourse-data-explorer/lib/discourse_data_explorer/dashboard_access.rb b/plugins/discourse-data-explorer/lib/discourse_data_explorer/dashboard_access.rb
+new file mode 100644
+index 00000000000..f4bb1936551
+--- /dev/null
++++ b/plugins/discourse-data-explorer/lib/discourse_data_explorer/dashboard_access.rb
+@@ -0,0 +1,84 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  class DashboardAccess
++    module Helpers
++      def dashboard_access(group)
++        DashboardAccess.new(group, user)
++      end
++    end
++
++    def initialize(group, user)
++      @group, @user = group, user
++    end
++
++    def enabled?
++      SiteSetting.data_explorer_enabled && SiteSetting.data_explorer_dashboards_enabled && @group &&
++        Query.for_group(@group).exists?
++    end
++
++    def member?
++      @user && GroupUser.exists?(group_id: @group.id, user_id: @user.id)
++    end
++
++    def view?
++      enabled? && (@user&.admin? || member?)
++    end
++
++    def owner?
++      @user &&
++        (@user.admin? || GroupUser.exists?(group_id: @group.id, user_id: @user.id, owner: true))
++    end
++
++    def manage?
++      owner? || (member? && Designation.exists?(group_id: @group.id, user_id: @user.id))
++    end
++
++    def grants
++      scope = QueryGroup.joins(:group, :query).merge(Query.visible)
++      if @user.admin?
++        scope
++      else
++        scope.where(group_id: GroupUser.where(user_id: @user.id).select(:group_id))
++      end
++    end
++
++    def authorized(tiles)
++      return [] unless enabled?
++      ids = tiles.map(&:creator_id)
++      admins = User.where(id: ids, admin: true).pluck(:id)
++      memberships =
++        GroupUser.where(user_id: ids, group_id: [@group.id, *tiles.map(&:source_group_id)]).pluck(
++          :user_id,
++          :group_id,
++          :owner,
++        )
++      members = memberships.map { |u, g, _| [u, g] }.to_set
++      managers = Designation.where(group_id: @group.id, user_id: ids).pluck(:user_id)
++      managers.concat(memberships.filter_map { |u, g, o| u if g == @group.id && o })
++      pinned =
++        QueryGroup
++          .joins(:group, :query)
++          .merge(Query.visible)
++          .where(id: tiles.map(&:query_group_id))
++          .pluck(:id, :query_id, :group_id)
++          .to_set
++      tiles.select do |tile|
++        u = tile.creator_id
++        !tile.retired_at && !tile.invalidated_at &&
++          pinned.include?([tile.query_group_id, tile.query_id, tile.source_group_id]) &&
++          (
++            admins.include?(u) ||
++              (
++                managers.include?(u) && members.include?([u, @group.id]) &&
++                  members.include?([u, tile.source_group_id])
++              )
++          )
++      end
++    end
++
++    def self.live?(tile)
++      tile && new(tile.dashboard.group, nil).authorized([tile]).any?
++    end
++  end
++end
+diff --git a/plugins/discourse-data-explorer/lib/discourse_data_explorer/dashboard_file.rb b/plugins/discourse-data-explorer/lib/discourse_data_explorer/dashboard_file.rb
+new file mode 100644
+index 00000000000..cafbb784c0d
+--- /dev/null
++++ b/plugins/discourse-data-explorer/lib/discourse_data_explorer/dashboard_file.rb
+@@ -0,0 +1,104 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  class DashboardFile
++    Invalid = DashboardValidation::Invalid
++
++    class UniqueKeys < Hash
++      def []=(key, value)
++        raise Invalid.new(key) if key?(key)
++        super
++      end
++    end
++
++    def self.definition(query)
++      query
++        .attributes
++        .slice("name", "description", "sql")
++        .merge(
++          "parameters" => Parameter.create_from_sql(query.sql, strict: true).map(&:to_hash).as_json,
++        )
++    end
++
++    def self.check!(definition, ref = nil)
++      unless definition.is_a?(Hash) &&
++               definition.keys.sort == %w[description name parameters sql] &&
++               %w[name sql].all? { |k| definition[k].is_a?(String) && definition[k].present? }
++        raise Invalid.new(:report, ref)
++      end
++      if !definition["description"].nil? && !definition["description"].is_a?(String)
++        raise Invalid.new(:description, ref)
++      end
++      query = Query.new(definition.except("parameters"))
++      raise Invalid.new(:parameters, ref) unless self.definition(query) == definition
++      query
++    rescue ValidationError
++      raise Invalid.new(:parameters, ref)
++    end
++
++    def self.digest(definition)
++      Digest::SHA256.hexdigest(
++        definition.merge("parameters" => definition["parameters"].map(&:sort)).sort.to_json,
++      )
++    end
++
++    def self.export(board, access)
++      tiles = board.tiles.includes(:query).to_a
++      ids = access.grants.where(id: tiles.map(&:query_group_id)).pluck(:id)
++      unless access.authorized(tiles).size == tiles.size &&
++               tiles.all? { |t| ids.include?(t.query_group_id) }
++        raise Discourse::InvalidAccess
++      end
++      layout = {}
++      entries =
++        tiles.each_with_index.map do |tile, i|
++          ref = "t#{i + 1}"
++          layout[ref] = tile.attributes.slice(*DashboardValidation::RECT)
++          tile
++            .attributes
++            .slice("title", "visualization", "values")
++            .merge(ref: ref, size: "#{tile.width}x#{tile.height}", report: definition(tile.query))
++        end
++      {
++        version: 1,
++        site: Discourse.base_url,
++        group: board.group.name,
++        layout: layout,
++        tiles: entries,
++      }
++    end
++
++    def self.parse(raw, user)
++      raise Invalid.new(:file) unless raw.is_a?(String) && raw.bytesize <= 5.megabytes
++      file = JSON.parse(raw, object_class: UniqueKeys)
++      unless file.is_a?(Hash) && file["version"].eql?(1) && file["site"].is_a?(String) &&
++               file["group"].is_a?(String)
++        raise Invalid.new(:version)
++      end
++      layout = file["layout"]
++      tiles = file["tiles"]
++      unless tiles.is_a?(Array) && tiles.size <= SiteSetting.data_explorer_dashboard_max_tiles &&
++               layout.is_a?(Hash)
++        raise Invalid.new(:tiles)
++      end
++      DashboardValidation.layout!(layout)
++      refs = Set.new
++      tiles.each do |tile|
++        raise Invalid.new(:tile) unless tile.is_a?(Hash)
++        ref = tile["ref"]
++        unless ref.is_a?(String) && ref.present? && refs.add?(ref) && layout[ref]
++          raise Invalid.new(:ref, ref)
++        end
++        raise Invalid.new(:values, ref) unless tile.key?("values")
++        rect = layout[ref]
++        raise Invalid.new(:size, ref) unless tile["size"] == "#{rect["width"]}x#{rect["height"]}"
++        DashboardValidation.content!(tile, check!(tile["report"], ref), user, ref)
++      end
++      raise Invalid.new(:layout) unless refs == layout.keys.to_set
++      tiles.sort_by! { |t| layout[t["ref"]].values_at("y", "x") }
++      file
++    rescue JSON::ParserError
++      raise Invalid.new(:file)
++    end
++  end
++end
+diff --git a/plugins/discourse-data-explorer/lib/discourse_data_explorer/dashboard_history.rb b/plugins/discourse-data-explorer/lib/discourse_data_explorer/dashboard_history.rb
+new file mode 100644
+index 00000000000..61873299cc9
+--- /dev/null
++++ b/plugins/discourse-data-explorer/lib/discourse_data_explorer/dashboard_history.rb
+@@ -0,0 +1,15 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  class DashboardHistory
++    def self.record(group_id, actor_id, action, id)
++      GroupHistory.create!(
++        group_id: group_id,
++        acting_user_id: actor_id && User.exists?(actor_id) ? actor_id : Discourse::SYSTEM_USER_ID,
++        action: GroupHistory.actions[:change_group_setting],
++        subject: I18n.t("report_dashboard.history.#{action}"),
++        new_value: id.to_s,
++      )
++    end
++  end
++end
+diff --git a/plugins/discourse-data-explorer/lib/discourse_data_explorer/dashboard_metrics.rb b/plugins/discourse-data-explorer/lib/discourse_data_explorer/dashboard_metrics.rb
+new file mode 100644
+index 00000000000..ca410854abe
+--- /dev/null
++++ b/plugins/discourse-data-explorer/lib/discourse_data_explorer/dashboard_metrics.rb
+@@ -0,0 +1,24 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  class DashboardMetrics
++    def self.week(group_id, start)
++      window(group_id, start, start + 7.days)
++    end
++
++    def self.window(group_id, start, finish)
++      events = DashboardEvent.where(group_id: group_id, created_at: start...finish)
++      views = events.where(kind: "view")
++      viewers = views.distinct.count(:user_id)
++      runs = events.where(kind: "run").count
++      {
++        viewers: viewers,
++        runs_per_viewer: viewers.positive? ? runs.fdiv(viewers) : nil,
++        impressions: events.where(kind: "tile").count,
++        runs: runs,
++        p50_ms: views.pick(Arel.sql("percentile_cont(0.50) WITHIN GROUP (ORDER BY elapsed_ms)")),
++        p95_ms: views.pick(Arel.sql("percentile_cont(0.95) WITHIN GROUP (ORDER BY elapsed_ms)")),
++      }
++    end
++  end
++end
+diff --git a/plugins/discourse-data-explorer/lib/discourse_data_explorer/dashboard_projection.rb b/plugins/discourse-data-explorer/lib/discourse_data_explorer/dashboard_projection.rb
+new file mode 100644
+index 00000000000..0a0421f6326
+--- /dev/null
++++ b/plugins/discourse-data-explorer/lib/discourse_data_explorer/dashboard_projection.rb
+@@ -0,0 +1,132 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  class DashboardProjection
++    def initialize(guardian = Guardian.new)
++      @guardian = guardian
++    end
++
++    def self.digest(query)
++      Digest::SHA256.hexdigest([query.id, query.sql].to_json)
++    end
++
++    def self.ready?(tile)
++      s = tile.snapshot
++      s&.state == "ready" && s.revision == tile.revision && s.digest == digest(tile.query)
++    end
++
++    def rows(tile, page: nil, enrich: false)
++      unless DashboardAccess.live?(tile) && self.class.ready?(tile)
++        raise ActiveRecord::RecordNotFound
++      end
++      scope =
++        SnapshotRow.where(tile_id: tile.id, generation: tile.snapshot.published_generation).order(
++          :ordinal,
++        )
++      scope = scope.where(ordinal: page - 1) if page
++      @records = nil
++      result = project(tile.snapshot.columns_data, scope.pluck(:data).flatten(1), enrich: enrich)
++      version = [tile.revision, tile.snapshot.published_generation]
++      tile.reload
++      unless DashboardAccess.live?(tile) && self.class.ready?(tile) &&
++               version == [tile.revision, tile.snapshot.published_generation]
++        raise ActiveRecord::RecordNotFound
++      end
++      result
++    end
++
++    def types_for(columns)
++      columns.map do |name|
++        type = name.end_with?("group_id") ? :group : DataExplorer.relation_for(name)
++        type if %i[user group badge topic post].include?(type)
++      end
++    end
++
++    def preload(sets)
++      ids = Hash.new { |h, k| h[k] = Set.new }
++      sets.each do |columns, rows|
++        types_for(columns).each_with_index do |type, i|
++          rows.each { |r| ids[type] << r[i].to_s.to_i if r[i] } if type
++        end
++      end
++      @records =
++        ids.to_h do |type, keys|
++          records =
++            case type
++            when :topic
++              Topic.where(id: @guardian.can_see_topic_ids(topic_ids: keys.to_a))
++            when :post
++              @guardian.filter_visible_posts(Post.includes(:user, :topic).where(id: keys.to_a))
++            when :group
++              Group.visible_groups(@guardian.user, nil, {}).where(id: keys.to_a)
++            when :badge
++              Badge.includes(:badge_type, :image_upload).where(
++                id: keys.to_a,
++                enabled: true,
++                listable: true,
++              )
++            when :user
++              User
++                .where(id: keys.to_a, active: true)
++                .select { |u| @guardian.can_see_user?(u) && @guardian.public_can_see_profiles? }
++            end
++          [type, records.index_by(&:id)]
++        end
++    end
++
++    def project(columns, rows, enrich: false)
++      preload([[columns, rows]]) unless @records
++      types = types_for(columns)
++      allowed = Hash.new { |h, k| h[k] = {} }
++      visible =
++        rows.map do |row|
++          row.each_with_index.map do |value, i|
++            type = types[i]
++            next value unless type
++            record = @records.dig(type, value.to_s.to_i)
++            next unless record && value
++            if enrich
++              allowed[type][record.id] = record
++              record.id
++            else
++              case type
++              when :topic
++                record.title
++              when :post
++                record.topic.title
++              when :user
++                record.username
++              else
++                record.name
++              end
++            end
++          end
++        end
++      payload = { columns: columns, rows: visible }
++      if enrich
++        payload[:colrender] = types
++        payload[:relations] = allowed.to_h do |type, map|
++          serializer = DataExplorer.extra_data_pluck_fields[type][:serializer]
++          items =
++            map.values.map do |record|
++              if serializer
++                serializer.new(record, scope: @guardian, root: false).as_json
++              else
++                record.attributes.slice("id", "name")
++              end
++            end
++          [type, items]
++        end
++      end
++      payload
++    end
++
++    def self.csv(payload)
++      CSV.generate do |csv|
++        [payload[:columns], *payload[:rows]].each do |row|
++          csv << row.map { |v| v.to_s.match?(/\A(?:[\t\r\n]|\s*[=+@-])/) ? "'#{v}" : v }
++        end
++      end
++    end
++  end
++end
+diff --git a/plugins/discourse-data-explorer/lib/discourse_data_explorer/dashboard_token.rb b/plugins/discourse-data-explorer/lib/discourse_data_explorer/dashboard_token.rb
+new file mode 100644
+index 00000000000..e6f591263ef
+--- /dev/null
++++ b/plugins/discourse-data-explorer/lib/discourse_data_explorer/dashboard_token.rb
+@@ -0,0 +1,29 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  class DashboardToken
++    module FilteredPaths
++      def filtered_path
++        super.sub(%r{(/reports/(?:share|subscriptions)/)[A-Za-z0-9_-]+}) { "#{$1}[FILTERED]" }
++      end
++    end
++
++    def self.digest(token)
++      Digest::SHA256.hexdigest(token.to_s)
++    end
++
++    def self.encryptor
++      key =
++        Rails.application.key_generator.generate_key(
++          "dashboard-recipient-#{RailsMultisite::ConnectionManagement.current_db}",
++          32,
++        )
++      ActiveSupport::MessageEncryptor.new(key, cipher: "aes-256-gcm")
++    end
++
++    def self.url(recipient)
++      token = encryptor.decrypt_and_verify(recipient.secret)
++      "#{Discourse.base_url}/reports/subscriptions/#{token}"
++    end
++  end
++end
+diff --git a/plugins/discourse-data-explorer/lib/discourse_data_explorer/dashboard_validation.rb b/plugins/discourse-data-explorer/lib/discourse_data_explorer/dashboard_validation.rb
+new file mode 100644
+index 00000000000..2b1d75f0014
+--- /dev/null
++++ b/plugins/discourse-data-explorer/lib/discourse_data_explorer/dashboard_validation.rb
+@@ -0,0 +1,77 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  class DashboardValidation
++    class Invalid < StandardError
++      attr_reader :ref, :choices
++      def initialize(field, ref = nil, choices = nil)
++        @choices = choices
++        @ref = ref
++        super(field.to_s)
++      end
++    end
++
++    RECT = %w[x y width height].freeze
++
++    def self.layout!(layout)
++      used = Set.new
++      layout.each do |ref, rect|
++        raise Invalid.new(:rectangle, ref) unless rect.is_a?(Hash) && rect.keys.sort == RECT.sort
++        x, y, w, h = rect.values_at(*RECT)
++        unless [x, y, w, h].all? { |n| n.is_a?(Integer) && n.between?(0, 2_147_483_645) } &&
++                 [[1, 1], [2, 1], [2, 2]].include?([w, h]) && x + w <= 2 &&
++                 w.times.all? { |i| h.times.all? { |j| used.add?([x + i, y + j]) } }
++          raise Invalid.new(:rectangle, ref)
++        end
++      end
++    end
++
++    def self.content!(data, query, user, ref = nil)
++      title = data["title"]
++      unless title.is_a?(String) && title.strip.length.between?(1, 120)
++        raise Invalid.new(:title, ref)
++      end
++      if %w[table number bar line].exclude?(data["visualization"])
++        raise Invalid.new(:visualization, ref)
++      end
++      values = data.fetch("values", {})
++      raise Invalid.new(:values, ref) unless values.is_a?(Hash)
++      declarations = Parameter.create_from_sql(query.sql, strict: true).reject(&:internal?)
++      unknown = values.keys - declarations.map(&:identifier)
++      raise Invalid.new(unknown.first, ref) if unknown.any?
++      declarations.each do |p|
++        raw = values.fetch(p.identifier, p.default)
++        next if raw.nil? && p.nullable
++        valid =
++          case p.type
++          when :int, :bigint
++            raw.is_a?(Integer) || raw.is_a?(String)
++          when :boolean
++            [String, TrueClass, FalseClass, Integer].include?(raw.class)
++          when :double
++            raw.is_a?(String) || raw.is_a?(Numeric)
++          when :user_id, :post_id, :topic_id, :category_id, :group_id, :badge_id
++            raw.is_a?(Integer) || raw.is_a?(String)
++          else
++            raw.is_a?(String)
++          end
++        str = raw.to_s
++        valid &&= !str.strip.empty? || p.nullable
++        valid &&= /\A-?\d+\z/.match?(str) if %i[int bigint].include?(p.type)
++        valid &&= /\A(true|false|yes|no|0|1)\z/i.match?(str) if p.type == :boolean
++        valid &&= /\A-?\d+(?:\s*,\s*-?\d+)*\z/.match?(str) if p.type == :int_list
++        valid &&= p.to_hash[:choices].include?(raw) if p.to_hash[:choices]
++        raise Invalid.new(p.identifier, ref) unless valid
++        p.cast_to_ruby(str, current_user: user)
++      rescue ValidationError, ArgumentError, NoMethodError, ActiveRecord::RecordNotFound
++        raise Invalid.new(p.identifier, ref)
++      end
++      data.slice("visualization").merge(
++        "title" => title.strip,
++        "values" => values.transform_values { |v| v&.to_s },
++      )
++    rescue ValidationError
++      raise Invalid.new(:parameters, ref)
++    end
++  end
++end
+diff --git a/plugins/discourse-data-explorer/lib/discourse_data_explorer/delivery_schedule.rb b/plugins/discourse-data-explorer/lib/discourse_data_explorer/delivery_schedule.rb
+new file mode 100644
+index 00000000000..fdc8acbdcff
+--- /dev/null
++++ b/plugins/discourse-data-explorer/lib/discourse_data_explorer/delivery_schedule.rb
+@@ -0,0 +1,28 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  class DeliverySchedule
++    def self.next_at(sub, recipient, now = Time.current)
++      zone = TZInfo::Timezone.get(recipient.zone || sub.zone)
++      time = recipient.time || sub.time
++      unless /\A(?:[01]\d|2[0-3]):[0-5]\d\z/.match?(time.to_s)
++        raise DashboardValidation::Invalid.new(:time)
++      end
++      hour, minute = time.split(":").map(&:to_i)
++      date = zone.utc_to_local(now.utc).to_date
++      63.times do |offset|
++        day = date + offset
++        next if sub.cadence == "weekdays" && day.wday.in?([0, 6])
++        next if sub.cadence == "weekly" && day.wday != sub.weekday
++        next if sub.cadence == "monthly" && day.day != [sub.month_day, day.end_of_month.day].min
++        local = Time.utc(day.year, day.month, day.day, hour, minute)
++        local += 60 while zone.periods_for_local(local).empty?
++        instant = zone.periods_for_local(local).map { |p| local - p.utc_total_offset }.min
++        return instant if instant > now
++      end
++      raise DashboardValidation::Invalid.new(:cadence)
++    rescue TZInfo::InvalidTimezoneIdentifier, TypeError
++      raise DashboardValidation::Invalid.new(:zone)
++    end
++  end
++end
+diff --git a/plugins/discourse-data-explorer/plugin.rb b/plugins/discourse-data-explorer/plugin.rb
+index fbf2c04195d..465e436fd63 100644
+--- a/plugins/discourse-data-explorer/plugin.rb
++++ b/plugins/discourse-data-explorer/plugin.rb
+@@ -34,6 +34,16 @@ end
+ require_relative "lib/discourse_data_explorer/engine"
+ 
+ after_initialize do
++  DiscourseDataExplorer::Query.after_update_commit do
++    if saved_change_to_sql? && SiteSetting.data_explorer_dashboards_enabled
++      DiscourseDataExplorer::Tile
++        .where(query_id: id, retired_at: nil, invalidated_at: nil)
++        .find_each { |tile| DiscourseDataExplorer::RefreshTile.enqueue(tile.id) }
++    end
++  end
++
++  Guardian.include(DiscourseDataExplorer::DashboardAccess::Helpers)
++  ActionDispatch::Request.prepend(DiscourseDataExplorer::DashboardToken::FilteredPaths)
+   register_seedfu_fixtures(Rails.root.join("plugins/discourse-data-explorer/db/fixtures"))
+ 
+   require_relative "lib/discourse_data_explorer/mcp_tools"
+diff --git a/plugins/discourse-data-explorer/spec/jobs/dashboard_deliveries_spec.rb b/plugins/discourse-data-explorer/spec/jobs/dashboard_deliveries_spec.rb
+new file mode 100644
+index 00000000000..f92778d99a1
+--- /dev/null
++++ b/plugins/discourse-data-explorer/spec/jobs/dashboard_deliveries_spec.rb
+@@ -0,0 +1,92 @@
++# frozen_string_literal: true
++
++require_relative "../support/report_dashboard"
++
++RSpec.describe DiscourseDataExplorer::DispatchDashboard do
++  include_context "with a populated report dashboard"
++
++  it "clamps month end and handles skipped and repeated local times" do
++    sub = DiscourseDataExplorer::Subscription.new(schedule.merge(cadence: "monthly", month_day: 31))
++    r = DiscourseDataExplorer::Recipient.new
++    expect(DiscourseDataExplorer::DeliverySchedule.next_at(sub, r, Time.utc(2026, 2, 1))).to eq(
++      Time.utc(2026, 2, 28, 7, 30),
++    )
++    sub.assign_attributes(cadence: "daily", time: "02:30")
++    expect(DiscourseDataExplorer::DeliverySchedule.next_at(sub, r, Time.utc(2026, 3, 29))).to eq(
++      Time.utc(2026, 3, 29, 1),
++    )
++    expect(DiscourseDataExplorer::DeliverySchedule.next_at(sub, r, Time.utc(2026, 10, 25))).to eq(
++      Time.utc(2026, 10, 25, 0, 30),
++    )
++  end
++
++  it "does not classify failed packs as empty and skips a successful empty pack once" do
++    r =
++      DiscourseDataExplorer::ManageSubscription
++        .create(board, member, schedule.merge(skip_empty: true))
++        .recipients
++        .first
++    r.update!(next_due_at: 1.minute.ago)
++    tile.snapshot.update!(state: "failed", row_count: 0)
++    described_class.run(r.id)
++    expect(DiscourseDataExplorer::Occurrence.last.status).to eq("pending")
++    tile.snapshot.update!(state: "ready")
++    2.times { described_class.run(r.id) }
++    expect(DiscourseDataExplorer::Occurrence.where(recipient_id: r.id).pluck(:status)).to eq(
++      ["skipped"],
++    )
++  end
++
++  it "records a single PM receipt and protects the CSV after removal" do
++    r = DiscourseDataExplorer::ManageSubscription.create(board, member, schedule).recipients.first
++    r.update!(next_due_at: 1.minute.ago)
++    2.times { described_class.run(r.id) }
++    deliveries = DiscourseDataExplorer::Occurrence.where(recipient_id: r.id)
++    expect(deliveries.count).to eq(1)
++    expect(deliveries.first.status).to eq("sent")
++    expect(Topic.find(deliveries.first.receipt_id)).to be_private_message
++    expect(deliveries.first.attachments.keys).to eq(["0"])
++  end
++
++  it "sends one external MIME message with a complete attachment and recipient controls" do
++    r =
++      DiscourseDataExplorer::ManageSubscription
++        .create(board, owner, schedule.merge(team: true, emails: ["colleague@example.org"]))
++        .recipients
++        .first
++    r.update!(next_due_at: 1.minute.ago)
++    DiscourseDataExplorer::SnapshotRow.create!(
++      tile_id: tile.id,
++      generation: 0,
++      ordinal: 1,
++      data: [["last"]],
++    )
++    message = nil
++    allow(Email::Sender).to receive(:new).and_wrap_original do |original, mail, *args|
++      message = mail
++      original.call(mail, *args)
++    end
++    2.times { described_class.run(r.id) }
++    expect(message.to).to eq(["colleague@example.org"])
++    expect(message.attachments.first.decoded).to include("last")
++    expect(message.text_part.decoded).to include(DiscourseDataExplorer::DashboardToken.url(r))
++    expect(DiscourseDataExplorer::Occurrence.find_by!(recipient: r).receipt_id).to be_present
++  end
++
++  it "converts an external address when it becomes a member account" do
++    address = "registered@example.org"
++    r =
++      DiscourseDataExplorer::ManageSubscription
++        .create(board, owner, schedule.merge(team: true, emails: [address]))
++        .recipients
++        .first
++    account = Fabricate(:user, email: address)
++    group.add(account)
++    r.update!(next_due_at: 1.minute.ago)
++    allow(Email::Sender).to receive(:new).and_call_original
++    described_class.run(r.id)
++    expect(Email::Sender).not_to have_received(:new)
++    expect(r.reload.user_id).to eq(account.id)
++    expect(DiscourseDataExplorer::Occurrence.find_by!(recipient: r).channel).to eq("pm")
++  end
++end
+diff --git a/plugins/discourse-data-explorer/spec/jobs/dashboard_refresh_spec.rb b/plugins/discourse-data-explorer/spec/jobs/dashboard_refresh_spec.rb
+new file mode 100644
+index 00000000000..366f0c761bf
+--- /dev/null
++++ b/plugins/discourse-data-explorer/spec/jobs/dashboard_refresh_spec.rb
+@@ -0,0 +1,60 @@
++# frozen_string_literal: true
++
++require_relative "../support/report_dashboard"
++
++RSpec.describe DiscourseDataExplorer::RefreshTile do
++  include_context "with a populated report dashboard"
++
++  it "does not publish after grant withdrawal during execution" do
++    allow(DiscourseDataExplorer::QueryRunner).to receive(:run) do
++      grant.destroy!
++      { columns: ["count"], rows: [["9"]] }
++    end
++    described_class.run(tile.id)
++    expect(tile.reload.snapshot.preview).to eq([["1"]])
++    expect(tile.invalidated_at).to be_present
++  end
++
++  it "coalesces active workers and retries expired leases" do
++    tile.snapshot.update!(lease_until: 1.minute.from_now)
++    allow(DiscourseDataExplorer::QueryRunner).to receive(:run).with(
++      query,
++      {},
++      current_user: owner,
++      typed: true,
++    ).and_return(error: "private")
++    described_class.run(tile.id)
++    expect(tile.snapshot.reload.state).to eq("ready")
++    tile.snapshot.update!(lease_until: 1.minute.ago)
++    described_class.run(tile.id)
++    expect(DiscourseDataExplorer::QueryRunner).to have_received(:run).once
++    expect(tile.snapshot.reload.state).to eq("failed")
++    expect(tile.snapshot.last_success_at).to be_present
++  end
++
++  it "orders 201 stale candidates and defers overflow" do
++    ids =
++      201.times.map do |i|
++        another = tile.dup
++        another.update!(y: i + 1)
++        DiscourseDataExplorer::Snapshot.create!(tile: another, revision: 1, state: "pending")
++        another.id
++      end
++    queued = []
++    allow(Jobs).to receive(:enqueue_in) { |delay, job, tile_id:, generation:|
++      queued << [delay, tile_id]
++    }
++    Jobs::RefreshDashboards.new.execute({})
++    expect(queued.map(&:last)).to eq(ids.first(200))
++    expect(queued.last.first).to be < 15.minutes
++  end
++
++  it "runs the real read-only query and rejects duplicate generations" do
++    tile.snapshot.update!(state: "pending")
++    described_class.run(tile.id, 0)
++    expect(tile.snapshot.reload.state).to eq("ready")
++    expect(tile.snapshot.preview).to eq([["1"]])
++    described_class.run(tile.id, 0)
++    expect(tile.snapshot.reload.generation).to eq(1)
++  end
++end
+diff --git a/plugins/discourse-data-explorer/spec/requests/dashboard_embed_spec.rb b/plugins/discourse-data-explorer/spec/requests/dashboard_embed_spec.rb
+new file mode 100644
+index 00000000000..adf25613a26
+--- /dev/null
++++ b/plugins/discourse-data-explorer/spec/requests/dashboard_embed_spec.rb
+@@ -0,0 +1,52 @@
++# frozen_string_literal: true
++
++require_relative "../support/report_dashboard"
++
++RSpec.describe "Dashboard embed policy" do
++  include_context "with a populated report dashboard"
++
++  let(:embed) { "/reports/embed/tiles/#{tile.id}" }
++  let(:headers) do
++    { "HTTP_SEC_FETCH_DEST" => "iframe", "HTTP_REFERER" => "https://example.org:8443/help/report" }
++  end
++
++  before do
++    DiscourseDataExplorer::EmbedPermission.create!(
++      tile: tile,
++      creator_id: owner.id,
++      enabled_at: Time.current,
++    )
++    EmbeddableHost.create!(
++      host: "example.org:8443",
++      allowed_paths: "^/help/",
++      category: Fabricate(:category),
++    )
++  end
++
++  it "uses a scoped frame policy without requiring cookies and rechecks host removal" do
++    get embed, headers: headers, params: { scheme: "dark" }
++    expect(response.status).to eq(200)
++    expect(response.headers["Content-Security-Policy"]).to include(
++      "frame-ancestors https://example.org:8443",
++    )
++    expect(response.body).to include('content="dark"')
++    expect(response.body).not_to include("Open in Discourse")
++    EmbeddableHost.destroy_all
++    get embed, headers: headers
++    expect(response.status).to eq(404)
++  end
++
++  it "denies navigation and wrong parent contexts even with credentials" do
++    sign_in(owner)
++    get embed
++    expect(response.status).to eq(404)
++    %w[
++      https://example.org/help/x
++      http://example.org:8443/help/x
++      https://example.org:8443/private
++    ].each do |url|
++      get embed, headers: headers.merge("HTTP_REFERER" => url)
++      expect(response.status).to eq(404)
++    end
++  end
++end
+diff --git a/plugins/discourse-data-explorer/spec/requests/dashboard_management_spec.rb b/plugins/discourse-data-explorer/spec/requests/dashboard_management_spec.rb
+new file mode 100644
+index 00000000000..a4cbc389c11
+--- /dev/null
++++ b/plugins/discourse-data-explorer/spec/requests/dashboard_management_spec.rb
+@@ -0,0 +1,120 @@
++# frozen_string_literal: true
++
++require_relative "../support/report_dashboard"
++
++RSpec.describe "Dashboard management" do
++  include_context "with a populated report dashboard"
++
++  it "lists sources and delegates without allowing redelegation" do
++    sign_in(owner)
++    get "#{path}/sources.json"
++    expect(response.parsed_body["destination"].first["query_group_id"]).to eq(grant.id)
++    put "#{path}/managers/#{member.id}.json"
++    expect(response.status).to eq(204)
++    sign_in(member)
++    get "#{path}/sources.json"
++    expect(response.status).to eq(200)
++    delete "#{path}/managers/#{member.id}.json"
++    expect(response.status).to eq(403)
++  end
++
++  it "rejects invalid values, accepts a new tile, and checks stale layout versions" do
++    sign_in(owner)
++    attrs = {
++      version: 0,
++      title: "More",
++      query_id: query.id,
++      query_group_id: grant.id,
++      visualization: "table",
++      rectangle: {
++        x: 1,
++        y: 0,
++        width: 1,
++        height: 1,
++      },
++    }
++    post "#{path}/tiles.json", params: attrs.merge(values: { unknown: "no" }), as: :json
++    expect(response.status).to eq(422)
++    expect(response.parsed_body["field"]).to eq("unknown")
++    post "#{path}/tiles.json", params: attrs, as: :json
++    expect(response.status).to eq(201)
++    put "#{path}/layout.json", params: { version: 0, layout: {} }, as: :json
++    expect(response.status).to eq(409)
++  end
++
++  it "throttles refresh per tile across managers" do
++    sign_in(owner)
++    post "#{path}/tiles/#{tile.id}/refresh.json"
++    expect(response.status).to eq(202)
++    group.add_owner(member)
++    sign_in(member)
++    post "#{path}/tiles/#{tile.id}/refresh.json"
++    expect(response.status).to eq(429)
++    expect(response.headers["Retry-After"].to_i).to be_positive
++  end
++
++  it "opens twelve populated tiles without running reports or exposing inputs" do
++    11.times do |i|
++      another = tile.dup
++      another.update!(y: i + 1)
++      tile.snapshot.dup.update!(tile: another)
++    end
++    sign_in(member)
++    allow(DiscourseDataExplorer::QueryRunner).to receive(:run)
++    get "#{path}.json"
++    expect(response.status).to eq(200)
++    items = response.parsed_body["tiles"]
++    expect(DiscourseDataExplorer::QueryRunner).not_to have_received(:run)
++    expect(items.size).to eq(12)
++    expect(items.first["preview"]["rows"]).to eq([["1"]])
++    expect(items.first.keys).not_to include("sql", "values", "query_id")
++    post "#{path}/views.json",
++         params: {
++           version: 0,
++           elapsed_ms: 120,
++           tile_ids: [tile.id, -1],
++         },
++         as: :json
++    expect(
++      DiscourseDataExplorer::DashboardMetrics.week(group.id, Time.current.beginning_of_week),
++    ).to include(
++      viewers: 1,
++      impressions: 1,
++      runs: 0,
++      runs_per_viewer: 0.0,
++      p50_ms: 120,
++      p95_ms: 120,
++    )
++  end
++
++  it "keeps the reports list usable during suspension" do
++    sign_in(member)
++    SiteSetting.data_explorer_dashboards_enabled = false
++    get "#{path}.json"
++    expect(response.status).to eq(404)
++    get "/g/#{group.name}/reports.json"
++    expect(response.parsed_body["queries"].first["id"]).to eq(query.id)
++  end
++
++  it "retains the original result and creator on a layout change" do
++    group.add_owner(member)
++    sign_in(member)
++    put "#{path}/layout.json",
++        params: {
++          version: 0,
++          layout: {
++            tile.id.to_s => {
++              x: 0,
++              y: 1,
++              width: 2,
++              height: 2,
++            },
++          },
++        },
++        as: :json
++    expect(response.status).to eq(204)
++    expect(tile.reload.creator_id).to eq(owner.id)
++    expect(tile.snapshot.state).to eq("ready")
++    expect(tile.width).to eq(2)
++  end
++end
+diff --git a/plugins/discourse-data-explorer/spec/requests/dashboard_sharing_spec.rb b/plugins/discourse-data-explorer/spec/requests/dashboard_sharing_spec.rb
+new file mode 100644
+index 00000000000..5dcfe4de4dd
+--- /dev/null
++++ b/plugins/discourse-data-explorer/spec/requests/dashboard_sharing_spec.rb
+@@ -0,0 +1,38 @@
++# frozen_string_literal: true
++
++require_relative "../support/report_dashboard"
++
++RSpec.describe "Shared dashboard results" do
++  include_context "with a populated report dashboard"
++
++  it "returns only a creation URL, counts HTML and revokes independently" do
++    sign_in(owner)
++    base = "#{path}/tiles/#{tile.id}"
++    post "#{base}/shares.json", params: { days: 7 }
++    expect(response.status).to eq(201)
++    url = URI(response.parsed_body["url"]).path
++    link = DiscourseDataExplorer::Share.last
++    get "#{base}/sharing.json"
++    expect(response.body).not_to include(url)
++    sign_out
++    get "#{url}.csv"
++    expect(response.body).to include("count")
++    expect(link.reload.views).to eq(0)
++    tile.update!(title: "Latest")
++    get url
++    expect(response.body).to include("Latest")
++    expect(request.filtered_path).to eq("/reports/share/[FILTERED]")
++    expect(link.reload.views).to eq(1)
++    link.update!(expires_at: 1.minute.ago)
++    get url
++    expect(response.status).to eq(404)
++    expect(link.reload.views).to eq(1)
++  end
++
++  it "never returns hidden topics or live formulas" do
++    projected =
++      DiscourseDataExplorer::DashboardProjection.new.project(%w[topic_id note], [%w[99999999 =2+2]])
++    expect(projected[:rows]).to eq([[nil, "=2+2"]])
++    expect(DiscourseDataExplorer::DashboardProjection.csv(projected)).to include("'=2+2")
++  end
++end
+diff --git a/plugins/discourse-data-explorer/spec/requests/dashboard_spec.rb b/plugins/discourse-data-explorer/spec/requests/dashboard_spec.rb
+new file mode 100644
+index 00000000000..468d0c08c62
+--- /dev/null
++++ b/plugins/discourse-data-explorer/spec/requests/dashboard_spec.rb
+@@ -0,0 +1,30 @@
++# frozen_string_literal: true
++
++RSpec.describe "Group dashboard" do
++  fab!(:group)
++  fab!(:user)
++  let(:path) { "/g/#{group.name}/report-dashboard.json" }
++
++  before do
++    SiteSetting.data_explorer_enabled = true
++    SiteSetting.data_explorer_dashboards_enabled = true
++    query = DiscourseDataExplorer::Query.create!(name: "Count", sql: "SELECT 1", user: user)
++    DiscourseDataExplorer::QueryGroup.create!(group: group, query: query)
++    sign_in(user)
++  end
++
++  it "hides dashboards from nonmembers" do
++    get path
++    expect(response.status).to eq(404)
++  end
++
++  it "reads without executing or materializing and denies member writes" do
++    group.add(user)
++    allow(DiscourseDataExplorer::QueryRunner).to receive(:run)
++    expect { get path }.not_to change(DiscourseDataExplorer::Dashboard, :count)
++    expect(DiscourseDataExplorer::QueryRunner).not_to have_received(:run)
++    expect(response.parsed_body["tiles"]).to eq([])
++    post "/g/#{group.name}/report-dashboard/tiles.json", params: { version: 0 }
++    expect(response.status).to eq(403)
++  end
++end
+diff --git a/plugins/discourse-data-explorer/spec/requests/dashboard_subscriptions_spec.rb b/plugins/discourse-data-explorer/spec/requests/dashboard_subscriptions_spec.rb
+new file mode 100644
+index 00000000000..cd725b7084a
+--- /dev/null
++++ b/plugins/discourse-data-explorer/spec/requests/dashboard_subscriptions_spec.rb
+@@ -0,0 +1,67 @@
++# frozen_string_literal: true
++
++require_relative "../support/report_dashboard"
++
++RSpec.describe "Dashboard subscription controls" do
++  include_context "with a populated report dashboard"
++
++  it "isolates stable signed-out preferences and invalidates the token on unsubscribe" do
++    sign_in(member)
++    post "#{path}/subscriptions.json", params: schedule, as: :json
++    expect(response.status).to eq(201)
++    r = DiscourseDataExplorer::Recipient.last
++    url = URI(DiscourseDataExplorer::DashboardToken.url(r)).path
++    sign_out
++    expect { get url }.not_to change { r.reload.attributes }
++    expect(response.status).to eq(200)
++    patch url, params: { state: "paused" }
++    expect(r.reload.state).to eq("paused")
++    expect(URI(DiscourseDataExplorer::DashboardToken.url(r)).path).to eq(url)
++    delete url
++    get url
++    expect(response.status).to eq(404)
++  end
++
++  it "counts paused external identities and refuses additions after lowering the limit" do
++    sub =
++      DiscourseDataExplorer::ManageSubscription.create(
++        board,
++        owner,
++        schedule.merge(team: true, emails: %w[one@example.org two@example.org]),
++      )
++    r = sub.recipients.first
++    DiscourseDataExplorer::ManageSubscription.change(r, { state: "paused" })
++    SiteSetting.data_explorer_subscription_max_external_recipients = 1
++    post "#{URI(DiscourseDataExplorer::DashboardToken.url(r)).path}/colleagues",
++         params: {
++           email: "three@example.org",
++         }
++    expect(response.status).to eq(422)
++    expect(sub.recipients.count).to eq(2)
++  end
++
++  it "denies a member creating a team subscription" do
++    sign_in(member)
++    post "#{path}/subscriptions.json",
++         params: schedule.merge(team: true, user_ids: [owner.id]),
++         as: :json
++    expect(response.status).to eq(403)
++  end
++
++  it "authorizes stored PM files only for the original member with ongoing access" do
++    sub = DiscourseDataExplorer::ManageSubscription.create(board, member, schedule)
++    r = sub.recipients.first
++    r.update!(next_due_at: 1.minute.ago)
++    DiscourseDataExplorer::DispatchDashboard.run(r.id)
++    url = "/reports/deliveries/#{DiscourseDataExplorer::Occurrence.last.id}/files/0"
++    sign_in(owner)
++    get url
++    expect(response.status).to eq(404)
++    sign_in(member)
++    get url
++    expect(response.body).to include("count")
++    group.remove(member)
++    get url
++    expect(response.status).to eq(404)
++  end
++end
+diff --git a/plugins/discourse-data-explorer/spec/requests/dashboard_transfer_spec.rb b/plugins/discourse-data-explorer/spec/requests/dashboard_transfer_spec.rb
+new file mode 100644
+index 00000000000..6d912247e33
+--- /dev/null
++++ b/plugins/discourse-data-explorer/spec/requests/dashboard_transfer_spec.rb
+@@ -0,0 +1,63 @@
++# frozen_string_literal: true
++
++require_relative "../support/report_dashboard"
++
++RSpec.describe "Dashboard transfer" do
++  include_context "with a populated report dashboard"
++
++  it "exports only portable configuration and previews without writes" do
++    sign_in(owner)
++    get "#{path}/export.json"
++    expect(response.status).to eq(200)
++    file = response.body
++    parsed = JSON.parse(file)
++    expect(parsed["tiles"].first.keys).to match_array(
++      %w[ref size report title visualization values],
++    )
++    expect { post "#{path}/imports/preview.json", params: { file: file }, as: :json }.not_to change(
++      DiscourseDataExplorer::Tile,
++      :count,
++    )
++    expect(response.parsed_body["tiles"].first["action"]).to eq("reuse")
++    plan = response.parsed_body.slice("version", "digest")
++    post "#{path}/imports.json", params: plan.merge(file: file), as: :json
++    expect(response.status).to eq(204)
++    expect(tile.reload.retired_at).to be_present
++    expect(board.reload.tiles.first.snapshot.state).to eq("pending")
++  end
++
++  it "rejects duplicate keys and invalid geometry" do
++    expect {
++      DiscourseDataExplorer::DashboardFile.parse('{"version":1,"version":2}', owner)
++    }.to raise_error(DiscourseDataExplorer::DashboardValidation::Invalid)
++    file =
++      JSON.parse(
++        DiscourseDataExplorer::DashboardFile.export(
++          board,
++          owner.guardian.dashboard_access(group),
++        ).to_json,
++      )
++    file["layout"]["t1"]["width"] = 3
++    expect { DiscourseDataExplorer::DashboardFile.parse(file.to_json, owner) }.to raise_error(
++      DiscourseDataExplorer::DashboardValidation::Invalid,
++    )
++  end
++
++  it "requires administrator review for an exact destination grant" do
++    endpoint = "/admin/plugins/discourse-data-explorer/dashboard-approvals"
++    data = {
++      group_id: group.id,
++      grant_group_id: group.id,
++      report: DiscourseDataExplorer::DashboardFile.definition(query),
++    }
++    sign_in(owner)
++    post "#{endpoint}.json", params: data, as: :json
++    expect(response.status).to eq(403)
++    sign_in(Fabricate(:admin))
++    post "#{endpoint}.json", params: data, as: :json
++    expect(response.status).to eq(201)
++    approval = DiscourseDataExplorer::Approval.find(response.parsed_body["id"])
++    delete "#{endpoint}/#{approval.id}.json"
++    expect(approval.reload.revoked_at).to be_present
++  end
++end
+diff --git a/plugins/discourse-data-explorer/spec/requests/dashboard_withdrawal_spec.rb b/plugins/discourse-data-explorer/spec/requests/dashboard_withdrawal_spec.rb
+new file mode 100644
+index 00000000000..e221a14c5f6
+--- /dev/null
++++ b/plugins/discourse-data-explorer/spec/requests/dashboard_withdrawal_spec.rb
+@@ -0,0 +1,47 @@
++# frozen_string_literal: true
++
++require_relative "../support/report_dashboard"
++
++RSpec.describe "Dashboard grant withdrawal" do
++  include_context "with a populated report dashboard"
++
++  it "does not substitute a different grant after a bulk delete" do
++    sign_in(member)
++    other = Fabricate(:group)
++    other.add(owner)
++    DiscourseDataExplorer::QueryGroup.create!(group: other, query: query)
++    DiscourseDataExplorer::QueryGroup.create!(group: group, query: Fabricate(:query))
++    DiscourseDataExplorer::QueryGroup.where(id: grant.id).delete_all
++    get "#{path}.json"
++    expect(response.parsed_body["tiles"].first).to include(
++      "status" => "unavailable",
++      "preview" => nil,
++    )
++    get "#{path}/tiles/#{tile.id}/rows.json"
++    expect(response.status).to eq(404)
++  end
++
++  it "preserves view access after demotion and permits explicit reauthorization" do
++    sign_in(owner)
++    GroupUser.where(group: group, user: owner).update_all(owner: false)
++    get "#{path}.json"
++    expect(response.parsed_body["capabilities"]["manage"]).to be_falsey
++    expect(response.parsed_body["tiles"].first["preview"]).to be_nil
++    group.add_owner(owner)
++    expect(DiscourseDataExplorer::DashboardAccess.live?(tile.reload)).to be(false)
++    patch "#{path}/tiles/#{tile.id}.json",
++          params: {
++            version: 0,
++            query_id: query.id,
++            query_group_id: grant.id,
++            title: "Updated",
++            visualization: "table",
++            values: {
++            },
++          },
++          as: :json
++    expect(response.status).to eq(204)
++    expect(DiscourseDataExplorer::DashboardAccess.live?(tile.reload)).to be(true)
++    expect(tile.snapshot.state).to eq("pending")
++  end
++end
+diff --git a/plugins/discourse-data-explorer/spec/services/dashboard_withdrawal_spec.rb b/plugins/discourse-data-explorer/spec/services/dashboard_withdrawal_spec.rb
+new file mode 100644
+index 00000000000..d5a989eeb61
+--- /dev/null
++++ b/plugins/discourse-data-explorer/spec/services/dashboard_withdrawal_spec.rb
+@@ -0,0 +1,43 @@
++# frozen_string_literal: true
++
++require_relative "../support/report_dashboard"
++
++RSpec.describe DiscourseDataExplorer::DashboardWithdrawal do
++  include_context "with a populated report dashboard"
++
++  it "keeps a second role but permanently withdraws the last one" do
++    designation =
++      DiscourseDataExplorer::Designation.create!(
++        group_id: group.id,
++        user_id: owner.id,
++        granted_by_id: owner.id,
++        granted_at: Time.current,
++      )
++    GroupUser.where(group: group, user: owner).update_all(owner: false)
++    expect(DiscourseDataExplorer::DashboardAccess.live?(tile.reload)).to be(true)
++    designation.destroy!
++    expect(tile.reload.invalidated_at).to be_present
++  end
++
++  it "suspends without destroying configuration" do
++    SiteSetting.data_explorer_dashboards_enabled = false
++    expect(DiscourseDataExplorer::DashboardAccess.live?(tile)).to be(false)
++    SiteSetting.data_explorer_dashboards_enabled = true
++    expect(DiscourseDataExplorer::DashboardAccess.live?(tile)).to be(true)
++  end
++
++  it "ends membership deliveries and removes delegation even on bulk changes" do
++    DiscourseDataExplorer::Designation.create!(
++      group_id: group.id,
++      user_id: member.id,
++      granted_by_id: owner.id,
++      granted_at: Time.current,
++    )
++    sub = DiscourseDataExplorer::ManageSubscription.create(board, member, schedule)
++    GroupUser.where(group: group, user: member).delete_all
++    group.add(member)
++    expect(sub.reload.ended_at).to be_present
++    expect(sub.recipients.first.state).to eq("ended")
++    expect(member.guardian.dashboard_access(group).manage?).to be_falsey
++  end
++end
+diff --git a/plugins/discourse-data-explorer/spec/services/import_dashboard_spec.rb b/plugins/discourse-data-explorer/spec/services/import_dashboard_spec.rb
+new file mode 100644
+index 00000000000..9b273d7f0d0
+--- /dev/null
++++ b/plugins/discourse-data-explorer/spec/services/import_dashboard_spec.rb
+@@ -0,0 +1,36 @@
++# frozen_string_literal: true
++
++require_relative "../support/report_dashboard"
++
++RSpec.describe DiscourseDataExplorer::ImportDashboard do
++  include_context "with a populated report dashboard"
++
++  it "rejects a changed approval and leaves the previous layout intact" do
++    file =
++      JSON.parse(
++        DiscourseDataExplorer::DashboardFile.export(
++          board,
++          owner.guardian.dashboard_access(group),
++        ).to_json,
++      )
++    report = file["tiles"].first["report"]
++    report["name"] = "Missing report"
++    data = { file: file.to_json }
++    expect { described_class.new(group, owner, data).preview }.to raise_error(
++      DiscourseDataExplorer::DashboardValidation::Invalid,
++    )
++    approval =
++      DiscourseDataExplorer::Approval.create!(
++        group_id: group.id,
++        admin_id: Fabricate(:admin).id,
++        definition: report,
++        digest: DiscourseDataExplorer::DashboardFile.digest(report),
++      )
++    plan = described_class.new(group, owner, data).preview
++    approval.update!(revoked_at: Time.current)
++    expect { described_class.new(group, owner, data.merge(plan)).confirm }.to raise_error(
++      DiscourseDataExplorer::DashboardValidation::Invalid,
++    )
++    expect(board.reload.tiles.ids).to eq([tile.id])
++  end
++end
+diff --git a/plugins/discourse-data-explorer/spec/support/report_dashboard.rb b/plugins/discourse-data-explorer/spec/support/report_dashboard.rb
+new file mode 100644
+index 00000000000..f62d1d0798b
+--- /dev/null
++++ b/plugins/discourse-data-explorer/spec/support/report_dashboard.rb
+@@ -0,0 +1,48 @@
++# frozen_string_literal: true
++
++module DiscourseDataExplorer
++  RSpec.shared_context "with a populated report dashboard" do
++    fab!(:owner, :user)
++    fab!(:group)
++    fab!(:member, :user)
++    fab!(:query) { Fabricate(:query, user: owner, sql: "SELECT 1 AS count") }
++    fab!(:grant) { QueryGroup.create!(group: group, query: query) }
++    let(:board) { Dashboard.create!(group: group) }
++    let(:tile) do
++      board.tiles.create!(
++        creator: owner,
++        query: query,
++        query_group_id: grant.id,
++        source_group_id: group.id,
++        title: "Count",
++        visualization: "number",
++        values: {
++        },
++        x: 0,
++        y: 0,
++        width: 1,
++        height: 1,
++      )
++    end
++    let(:path) { "/g/#{group.name}/report-dashboard" }
++    let(:schedule) { { cadence: "daily", time: "08:30", zone: "Europe/Madrid", format: "both" } }
++
++    before do
++      SiteSetting.data_explorer_enabled = true
++      SiteSetting.data_explorer_dashboards_enabled = true
++      group.add_owner(owner)
++      group.add(member)
++      Snapshot.create!(
++        tile: tile,
++        state: "ready",
++        revision: 1,
++        digest: DashboardProjection.digest(query),
++        columns_data: ["count"],
++        preview: [["1"]],
++        row_count: 1,
++        last_success_at: Time.current,
++      )
++      SnapshotRow.create!(tile_id: tile.id, generation: 0, ordinal: 0, data: [["1"]])
++    end
++  end
++end
+diff --git a/plugins/discourse-data-explorer/spec/system/dashboard_embed_spec.rb b/plugins/discourse-data-explorer/spec/system/dashboard_embed_spec.rb
+new file mode 100644
+index 00000000000..79a59c850d4
+--- /dev/null
++++ b/plugins/discourse-data-explorer/spec/system/dashboard_embed_spec.rb
+@@ -0,0 +1,59 @@
++# frozen_string_literal: true
++
++require_relative "../support/report_dashboard"
++
++RSpec.describe "Dashboard iframe" do
++  include_context "with a populated report dashboard"
++
++  it "uses the HTTPS parent path without cookies and stops when approval is removed" do
++    DiscourseDataExplorer::EmbedPermission.create!(
++      tile: tile,
++      creator_id: owner.id,
++      enabled_at: Time.current,
++    )
++    host =
++      EmbeddableHost.create!(
++        host: "partner.example:8443",
++        allowed_paths: "^/help/",
++        category: Fabricate(:category),
++      )
++    path = "/reports/embed/tiles/#{tile.id}?scheme=dark"
++    visit path
++    expect(page).to have_no_text("Count")
++    endpoint = page.current_url
++    parent = "https://partner.example:8443/help/report"
++    frame = "https://forum.example#{path}"
++    page.driver.with_playwright_page do |browser|
++      browser.route(
++        parent,
++        ->(route, _) do
++          route.fulfill(
++            contentType: "text/html",
++            body: %(<iframe referrerpolicy="no-referrer-when-downgrade" src="#{frame}"></iframe>),
++          )
++        end,
++      )
++      browser.route(
++        frame,
++        ->(route, request) do
++          # Playwright intercepts navigation before Chromium adds Fetch Metadata.
++          headers = request.all_headers.except("cookie", "host")
++          headers["sec-fetch-dest"] = "iframe" if request.frame.parent_frame
++          response = route.fetch(url: endpoint, headers: headers)
++          route.fulfill(response: response)
++        end,
++      )
++      browser.goto(parent)
++      within_frame(find("iframe")) do
++        expect(page).to have_text("Count")
++        expect(page).to have_no_link("Open in Discourse")
++      end
++      host.destroy!
++      browser.reload
++      within_frame(find("iframe")) { expect(page).to have_no_text("Count") }
++    ensure
++      browser.unroute(parent)
++      browser.unroute(frame)
++    end
++  end
++end
+diff --git a/plugins/discourse-data-explorer/spec/system/dashboard_withdrawal_spec.rb b/plugins/discourse-data-explorer/spec/system/dashboard_withdrawal_spec.rb
+new file mode 100644
+index 00000000000..1c53495c02b
+--- /dev/null
++++ b/plugins/discourse-data-explorer/spec/system/dashboard_withdrawal_spec.rb
+@@ -0,0 +1,45 @@
++# frozen_string_literal: true
++
++require_relative "../support/report_dashboard"
++
++RSpec.describe "Report dashboard withdrawal" do
++  include_context "with a populated report dashboard"
++
++  it "withdraws the same result across public and account surfaces" do
++    link =
++      DiscourseDataExplorer::Share.create!(
++        tile: tile,
++        creator_id: owner.id,
++        token_digest: DiscourseDataExplorer::DashboardToken.digest("public"),
++      )
++    DiscourseDataExplorer::EmbedPermission.create!(
++      tile: tile,
++      creator_id: owner.id,
++      enabled_at: Time.current,
++    )
++    sub =
++      DiscourseDataExplorer::ManageSubscription.create(
++        board,
++        owner,
++        schedule.merge(team: true, user_ids: [member.id]),
++      )
++    r = sub.recipients.first
++    r.update!(next_due_at: 1.minute.ago)
++    tile.snapshot.update!(state: "failed")
++    DiscourseDataExplorer::DispatchDashboard.run(r.id)
++    pending = DiscourseDataExplorer::Occurrence.find_by!(recipient_id: r.id)
++    expect(pending.status).to eq("pending")
++    tile.snapshot.update!(state: "ready")
++    visit "/reports/share/public"
++    expect(page).to have_text("Count")
++    GroupUser.where(group: group, user: owner).delete_all
++    DiscourseDataExplorer::DispatchDashboard.run(r.id)
++    expect(pending.reload.receipt_id).to be_nil
++    expect(link.reload.revoked_at).to be_present
++    expect(DiscourseDataExplorer::EmbedPermission.exists?(tile_id: tile.id)).to be(false)
++    expect(DiscourseDataExplorer::ManageSubscription.allowed?(r.reload)).to be_falsey
++    expect(DiscourseDataExplorer::DashboardAccess.live?(tile.reload)).to be_falsey
++    visit "/reports/share/public"
++    expect(page).to have_no_text("Count")
++  end
++end
+diff --git a/plugins/discourse-data-explorer/test/javascripts/acceptance/dashboard-test.js b/plugins/discourse-data-explorer/test/javascripts/acceptance/dashboard-test.js
+new file mode 100644
+index 00000000000..1488fb4c5fd
+--- /dev/null
++++ b/plugins/discourse-data-explorer/test/javascripts/acceptance/dashboard-test.js
+@@ -0,0 +1,49 @@
++import { visit } from "@ember/test-helpers";
++import { test } from "qunit";
++import { acceptance } from "discourse/tests/helpers/qunit-helpers";
++
++acceptance("Group report dashboard", function (needs) {
++  needs.user();
++  needs.settings({
++    data_explorer_enabled: true,
++    data_explorer_dashboards_enabled: true,
++  });
++  needs.pretender((server, helper) => {
++    server.get("/groups/testgroup.json", () =>
++      helper.response({
++        group: {
++          id: 1,
++          name: "testgroup",
++          is_group_user: true,
++          has_visible_data_explorer_queries: true,
++        },
++      })
++    );
++    server.get("/g/testgroup/reports", () =>
++      helper.response({ queries: [{ id: 2, name: "Direct report" }] })
++    );
++    server.get("/g/testgroup/report-dashboard", () =>
++      helper.response({
++        title: "testgroup",
++        tiles: [],
++        version: 0,
++        capabilities: { manage: false },
++      })
++    );
++    server.post("/g/testgroup/report-dashboard/views", () => [204, {}, ""]);
++  });
++  test("defaults to Dashboard and preserves list bookmarks", async function (assert) {
++    await visit("/g/testgroup/reports");
++    assert.dom(".report-dashboard").exists();
++    await visit("/g/testgroup/reports?tab=list");
++    assert.dom(".group-reports a").hasText("Direct report");
++    assert.dom(".report-dashboard").doesNotExist();
++  });
++
++  test("retains the list when disabled", async function (assert) {
++    this.siteSettings.data_explorer_dashboards_enabled = false;
++    await visit("/g/testgroup/reports");
++    assert.dom(".group-reports a").exists();
++    assert.dom(".report-dashboard").doesNotExist();
++  });
++});
+diff --git a/plugins/discourse-data-explorer/test/javascripts/integration/dashboard-tile-test.gjs b/plugins/discourse-data-explorer/test/javascripts/integration/dashboard-tile-test.gjs
+new file mode 100644
+index 00000000000..0beb004cfb3
+--- /dev/null
++++ b/plugins/discourse-data-explorer/test/javascripts/integration/dashboard-tile-test.gjs
+@@ -0,0 +1,49 @@
++import { render } from "@ember/test-helpers";
++import { module, test } from "qunit";
++import { setupRenderingTest } from "discourse/tests/helpers/component-test";
++import { i18n } from "discourse-i18n";
++import DashboardTile from "discourse/plugins/discourse-data-explorer/discourse/components/dashboard-tile";
++import { layoutFor } from "discourse/plugins/discourse-data-explorer/discourse/lib/dashboard";
++
++module("Integration | Component | Dashboard tile", function (hooks) {
++  setupRenderingTest(hooks);
++
++  for (const status of ["pending", "failed", "unavailable"]) {
++    test(status, async function (assert) {
++      const tile = { title: "Count", status };
++      await render(<template><DashboardTile @tile={{tile}} /></template>);
++      assert.dom("p").hasText(i18n("report_dashboard." + status));
++      assert.dom("table").doesNotExist();
++    });
++  }
++
++  test("renders the first number including zero", async function (assert) {
++    const tile = {
++      visualization: "number",
++      row_count: 1,
++      preview: { columns: ["state", "count"], rows: [["open", 0]] },
++    };
++    await render(<template><DashboardTile @tile={{tile}} /></template>);
++    assert.dom("strong").hasText("0");
++  });
++
++  test("empty tables are distinct from failures", async function (assert) {
++    const tile = {
++      visualization: "table",
++      row_count: 0,
++      preview: { columns: ["state"], rows: [] },
++    };
++    await render(<template><DashboardTile @tile={{tile}} /></template>);
++    assert.dom("p").hasText(i18n("report_dashboard.empty"));
++  });
++
++  test("keyboard order packs narrow tiles around full rows", function (assert) {
++    const narrow = { width: 1, height: 1 };
++    const layout = layoutFor([
++      { id: 1, rectangle: narrow },
++      { id: 2, rectangle: { width: 2, height: 2 } },
++      { id: 3, rectangle: narrow },
++    ]);
++    assert.deepEqual(layout[3], { ...narrow, x: 0, y: 3 });
++  });
++});

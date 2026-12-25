@@ -1,0 +1,529 @@
+diff --git a/conf/defaults.ini b/conf/defaults.ini
+index cb85735ff06..12698fa856f 100644
+--- a/conf/defaults.ini
++++ b/conf/defaults.ini
+@@ -2856,3 +2856,13 @@ index_path =
+ # Warning: disabling can cause data drift and is only safe with no concurrent writers (single instance, no HA, no rolling upgrades).
+ # Default: true.
+ migration_locking = true
++
++[plugin_hub]
++# Additional exact HTTPS hosts, optionally with a port. Empty denies extra sources.
++allowed_hosts =
++# Restrict acquisition to registered internal services and disable public networking.
++custom_source = false
++max_archive_bytes = 67108864
++max_expanded_bytes = 268435456
++max_files = 4096
++max_concurrency = 5
+diff --git a/packages/grafana-data/src/types/featureToggles.gen.ts b/packages/grafana-data/src/types/featureToggles.gen.ts
+index 10091314606..69db35b2eab 100644
+--- a/packages/grafana-data/src/types/featureToggles.gen.ts
++++ b/packages/grafana-data/src/types/featureToggles.gen.ts
+@@ -18,6 +18,11 @@
+  * @public
+  */
+ export interface FeatureToggles {
++  /**
++  * Enable the account plugin catalog and managed installations
++  * @default false
++  */
++  pluginHub?: boolean;
+   /**
+   * Search for dashboards using panel title
+   * @default false
+diff --git a/pkg/services/featuremgmt/registry.go b/pkg/services/featuremgmt/registry.go
+index b9821810aec..a2a2afa87e2 100644
+--- a/pkg/services/featuremgmt/registry.go
++++ b/pkg/services/featuremgmt/registry.go
+@@ -17,6 +17,14 @@ import (
+ var (
+ 	// Register each toggle here
+ 	standardFeatureFlags = []FeatureFlag{
++		{
++			Name:        "pluginHub",
++			Description: "Enable the account plugin catalog and managed installations",
++			Stage:       FeatureStageExperimental,
++			Owner:       grafanaDataSourcesPlugins,
++			Expression:  "false",
++			Generate:    Generate{LegacyGo: true, LegacyFrontend: true},
++		},
+ 		{
+ 			Name:        "panelTitleSearch",
+ 			Description: "Search for dashboards using panel title",
+diff --git a/pkg/services/featuremgmt/toggles_gen.csv b/pkg/services/featuremgmt/toggles_gen.csv
+index 72c86bf0793..4b70989a3e6 100644
+--- a/pkg/services/featuremgmt/toggles_gen.csv
++++ b/pkg/services/featuremgmt/toggles_gen.csv
+@@ -1,4 +1,5 @@
+ Created,Name,Stage,Owner,requiresDevMode,RequiresRestart,FrontendOnly
++2026-12-25,pluginHub,experimental,@grafana/data-sources-plugins,false,false,false
+ 2022-02-15,panelTitleSearch,preview,@grafana/grafana-search-and-storage,false,false,false
+ 2023-01-03,publicDashboardsEmailSharing,preview,@grafana/grafana-operator-experience-squad,false,false,false
+ 2023-06-19,lokiExperimentalStreaming,experimental,@grafana/data-sources-plugins,false,false,false
+diff --git a/pkg/services/featuremgmt/toggles_gen.go b/pkg/services/featuremgmt/toggles_gen.go
+index 60228cf0937..c608c773d02 100644
+--- a/pkg/services/featuremgmt/toggles_gen.go
++++ b/pkg/services/featuremgmt/toggles_gen.go
+@@ -7,6 +7,10 @@
+ package featuremgmt
+ 
+ const (
++	// FlagPluginHub
++	// Enable the account plugin catalog and managed installations
++	FlagPluginHub = "pluginHub"
++
+ 	// FlagPanelTitleSearch
+ 	// Search for dashboards using panel title
+ 	FlagPanelTitleSearch = "panelTitleSearch"
+diff --git a/pkg/services/featuremgmt/toggles_gen.json b/pkg/services/featuremgmt/toggles_gen.json
+index e894b295ac7..a2ec7f873e8 100644
+--- a/pkg/services/featuremgmt/toggles_gen.json
++++ b/pkg/services/featuremgmt/toggles_gen.json
+@@ -5285,6 +5285,19 @@
+         "expression": "false"
+       }
+     },
++    {
++      "metadata": {
++        "name": "pluginHub",
++        "resourceVersion": "1798198537906",
++        "creationTimestamp": "2026-12-25T11:35:37Z"
++      },
++      "spec": {
++        "description": "Enable the account plugin catalog and managed installations",
++        "stage": "experimental",
++        "codeowner": "@grafana/data-sources-plugins",
++        "expression": "false"
++      }
++    },
+     {
+       "metadata": {
+         "name": "pluginInsights",
+diff --git a/pkg/services/pluginhub/archive.go b/pkg/services/pluginhub/archive.go
+new file mode 100644
+index 00000000000..28569d6652e
+--- /dev/null
++++ b/pkg/services/pluginhub/archive.go
+@@ -0,0 +1,79 @@
++package pluginhub
++
++import (
++	"archive/zip"
++	"bytes"
++	"context"
++	"errors"
++	"io"
++	"io/fs"
++	"path/filepath"
++	"strings"
++	"time"
++	"unicode/utf8"
++
++	"github.com/grafana/grafana/pkg/setting"
++	"golang.org/x/text/unicode/norm"
++)
++
++var ErrArtifact = errors.New("invalid plugin archive")
++
++// Quarantine keeps unverified contents out of discovery and asset directories.
++func Quarantine(ctx context.Context, archive []byte, limits setting.PluginHubSettings) (map[string][]byte, error) {
++	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
++	defer cancel()
++	if len(archive) > limits.MaxArchiveBytes || ctx.Err() != nil {
++		return nil, ErrArtifact
++	}
++	reader, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
++	if err != nil || len(reader.File) == 0 || len(reader.File) > limits.MaxFiles {
++		return nil, ErrArtifact
++	}
++	files := make(map[string][]byte)
++	seen := map[string]bool{}
++	dirs := map[string]bool{}
++	remaining := int64(limits.MaxExpandedBytes)
++	for _, entry := range reader.File {
++		name := entry.Name
++		if !entry.Mode().IsRegular() || !fs.ValidPath(name) || name == "." || !filepath.IsLocal(name) || !utf8.ValidString(name) || !norm.NFC.IsNormalString(name) || strings.ContainsAny(name, "\\:\x00") || remaining < 0 || entry.UncompressedSize64 > uint64(remaining) {
++			return nil, ErrArtifact
++		}
++		key := strings.ToLower(name)
++		if seen[key] || dirs[key] {
++			return nil, ErrArtifact
++		}
++		for i, r := range key {
++			if r == '/' {
++				if seen[key[:i]] {
++					return nil, ErrArtifact
++				}
++				dirs[key[:i]] = true
++			}
++		}
++		seen[key] = true
++		stream, err := entry.Open()
++		if err != nil {
++			return nil, ErrArtifact
++		}
++		data, err := io.ReadAll(io.LimitReader(checkedReader{ctx, stream}, remaining+1))
++		closeErr := stream.Close()
++		if err != nil || closeErr != nil || int64(len(data)) > remaining || ctx.Err() != nil {
++			return nil, ErrArtifact
++		}
++		remaining -= int64(len(data))
++		files[name] = data
++	}
++	return files, nil
++}
++
++type checkedReader struct {
++	ctx    context.Context
++	source io.Reader
++}
++
++func (r checkedReader) Read(p []byte) (int, error) {
++	if err := r.ctx.Err(); err != nil {
++		return 0, err
++	}
++	return r.source.Read(p)
++}
+diff --git a/pkg/services/pluginhub/artifacts_test.go b/pkg/services/pluginhub/artifacts_test.go
+new file mode 100644
+index 00000000000..9bde9098f68
+--- /dev/null
++++ b/pkg/services/pluginhub/artifacts_test.go
+@@ -0,0 +1,43 @@
++package pluginhub
++
++import (
++	"archive/zip"
++	"bytes"
++	"github.com/grafana/grafana/pkg/setting"
++	"testing"
++)
++
++func TestQuarantine(t *testing.T) {
++	for _, name := range []string{"module.js", "../outside", "/absolute", "a/../b", "MODULE.JS", "a\\b", "a:b", "module.js/child"} {
++		var b bytes.Buffer
++		z := zip.NewWriter(&b)
++		for _, path := range []string{"module.js", name} {
++			w, err := z.Create(path)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if _, err = w.Write([]byte("hello")); err != nil {
++				t.Fatal(err)
++			}
++			if path == name {
++				break
++			}
++		}
++		if err := z.Close(); err != nil {
++			t.Fatal(err)
++		}
++		limit := setting.PluginHubSettings{MaxArchiveBytes: 1024, MaxExpandedBytes: 10, MaxFiles: 2}
++		files, err := Quarantine(t.Context(), b.Bytes(), limit)
++		if name == "module.js" {
++			if err != nil || string(files[name]) != "hello" {
++				t.Fatal(err)
++			}
++		} else if err == nil {
++			t.Errorf("accepted %s", name)
++		}
++		limit.MaxExpandedBytes = 4
++		if _, err := Quarantine(t.Context(), b.Bytes(), limit); err == nil {
++			t.Error("accepted oversized file")
++		}
++	}
++}
+diff --git a/pkg/services/pluginhub/authority.go b/pkg/services/pluginhub/authority.go
+new file mode 100644
+index 00000000000..6dc1156a95f
+--- /dev/null
++++ b/pkg/services/pluginhub/authority.go
+@@ -0,0 +1,64 @@
++package pluginhub
++
++import (
++	"context"
++	"errors"
++
++	"github.com/grafana/grafana/pkg/services/featuremgmt"
++	plugins "github.com/grafana/grafana/pkg/services/pluginsintegration/pluginaccesscontrol"
++)
++
++type Operation string
++
++const (
++	Browse       Operation = "browse"
++	Activate     Operation = "activate"
++	Manage       Operation = "manage"
++	Submit       Operation = plugins.ActionSubmit
++	Curate       Operation = plugins.ActionCurate
++	Install      Operation = plugins.ActionInstall
++	InspectStack Operation = "inspect"
++)
++
++type Binding struct {
++	Account, Actor, Stack                                               string
++	Org                                                                 int64
++	Member, Active, Entitled, Exclusive, Admin, Submit, Curate, Install bool
++}
++
++// Resolve derives identity and account from authenticated context. Target permissions
++// belong to the resolved stack and organization, never the caller's current org.
++type Authority struct {
++	Enabled        func(context.Context, string) bool
++	FeatureEnabled func(string) bool
++	Resolve        func(context.Context, string, int64) (Binding, error)
++}
++
++var ErrDenied = errors.New("plugin hub access denied")
++
++func (a Authority) Check(ctx context.Context, account, stack string, org int64, op Operation) (Binding, error) {
++	if a.Enabled == nil || a.FeatureEnabled == nil || a.Resolve == nil || !a.Enabled(ctx, featuremgmt.FlagPluginHub) || !a.FeatureEnabled(featuremgmt.FlagPluginHub) {
++		return Binding{}, ErrDenied
++	}
++	b, err := a.Resolve(ctx, stack, org)
++	if err != nil || b.Actor == "" || b.Account == "" || account != "" && account != b.Account || !b.Member || !b.Entitled || !b.Active && op != Activate {
++		return Binding{}, ErrDenied
++	}
++	allowed := false
++	switch op {
++	case Browse:
++		allowed = true
++	case Activate, Manage:
++		allowed = b.Admin
++	case Submit:
++		allowed = b.Submit
++	case Curate:
++		allowed = b.Curate
++	case Install, InspectStack:
++		allowed = b.Exclusive && stack != "" && b.Stack == stack && org > 0 && b.Org == org && (op == InspectStack || b.Install)
++	}
++	if !allowed {
++		return Binding{}, ErrDenied
++	}
++	return b, nil
++}
+diff --git a/pkg/services/pluginhub/authority_test.go b/pkg/services/pluginhub/authority_test.go
+new file mode 100644
+index 00000000000..e342df84a7f
+--- /dev/null
++++ b/pkg/services/pluginhub/authority_test.go
+@@ -0,0 +1,42 @@
++package pluginhub
++
++import (
++	"context"
++	"testing"
++)
++
++func TestAuthority(t *testing.T) {
++	ctx := context.Background()
++	for _, change := range []string{"none", "disabled", "unlicensed", "inactive", "foreign", "shared", "missing", "wrong org", "writer"} {
++		t.Run(change, func(t *testing.T) {
++			binding := Binding{Account: "a", Actor: "user", Member: true, Active: true, Entitled: true, Stack: "one", Org: 1, Exclusive: true, Install: true}
++			enabled, licensed := true, true
++			a := Authority{Enabled: func(context.Context, string) bool { return enabled }, FeatureEnabled: func(string) bool { return licensed }, Resolve: func(context.Context, string, int64) (Binding, error) { return binding, nil }}
++			switch change {
++			case "disabled":
++				enabled = false
++			case "unlicensed":
++				licensed = false
++			case "inactive":
++				binding.Active = false
++			case "foreign":
++				binding.Account = "b"
++			case "shared":
++				binding.Exclusive = false
++			case "missing":
++				a.Resolve = nil
++			case "wrong org":
++				binding.Org = 2
++			case "writer":
++				binding.Install = false
++				binding.Submit = true
++				binding.Curate = true
++				binding.Admin = true
++			}
++			_, err := a.Check(ctx, "a", "one", 1, Install)
++			if (err == nil) != (change == "none") {
++				t.Fatal(err)
++			}
++		})
++	}
++}
+diff --git a/pkg/services/pluginsintegration/pluginaccesscontrol/accesscontrol.go b/pkg/services/pluginsintegration/pluginaccesscontrol/accesscontrol.go
+index 463cf7a3753..0e67c3058bd 100644
+--- a/pkg/services/pluginsintegration/pluginaccesscontrol/accesscontrol.go
++++ b/pkg/services/pluginsintegration/pluginaccesscontrol/accesscontrol.go
+@@ -14,6 +14,8 @@ import (
+ const (
+ 	// Plugins actions
+ 	ActionInstall = "plugins:install"
++	ActionSubmit  = "plugins.catalog:submit"
++	ActionCurate  = "plugins.catalog:curate"
+ 	ActionWrite   = "plugins:write"
+ 
+ 	// App Plugins actions
+@@ -91,7 +93,10 @@ func FixedRoleRegistrations(pluginAdminEnabled bool) []ac.RoleRegistration {
+ 		Grants: maintainerGrants,
+ 	}
+ 
+-	return []ac.RoleRegistration{AppPluginsReader, PluginsWriter, PluginsMaintainer}
++	return []ac.RoleRegistration{AppPluginsReader, PluginsWriter, PluginsMaintainer,
++		{Role: ac.RoleDTO{Name: ac.FixedRolePrefix + "plugins.catalog:author", DisplayName: "Plugin Hub author", Description: "Submit plugin releases for review", Group: "Plugins", Permissions: []ac.Permission{{Action: ActionSubmit}}}},
++		{Role: ac.RoleDTO{Name: ac.FixedRolePrefix + "plugins.catalog:curator", DisplayName: "Plugin Hub curator", Description: "Approve and revoke plugin releases", Group: "Plugins", Permissions: []ac.Permission{{Action: ActionCurate}}}},
++	}
+ }
+ 
+ func DeclareRBACRoles(service ac.Service, cfg *setting.Cfg) error {
+diff --git a/pkg/services/pluginsintegration/pluginaccesscontrol/accesscontrol_test.go b/pkg/services/pluginsintegration/pluginaccesscontrol/accesscontrol_test.go
+index c4d43fbba13..1b5f2866869 100644
+--- a/pkg/services/pluginsintegration/pluginaccesscontrol/accesscontrol_test.go
++++ b/pkg/services/pluginsintegration/pluginaccesscontrol/accesscontrol_test.go
+@@ -22,3 +22,19 @@ func TestGetDataSourceRouteEvaluator_ServiceIdentityReachesAlertmanagerConfigRou
+ 	assert.True(t, evaluator.Evaluate(requester.GetPermissions()),
+ 		"service identity must satisfy the Alertmanager plugin's api/v1/alerts route RBAC check")
+ }
++
++func TestPluginHubRoles(t *testing.T) {
++	for _, enabled := range []bool{true, false} {
++		found := map[string]int{}
++		for _, registration := range FixedRoleRegistrations(enabled) {
++			for _, permission := range registration.Role.Permissions {
++				if permission.Action == ActionSubmit || permission.Action == ActionCurate {
++					assert.Empty(t, registration.Grants)
++					assert.Len(t, registration.Role.Permissions, 1)
++					found[permission.Action]++
++				}
++			}
++		}
++		assert.Equal(t, map[string]int{ActionSubmit: 1, ActionCurate: 1}, found)
++	}
++}
+diff --git a/pkg/setting/pluginhub.go b/pkg/setting/pluginhub.go
+new file mode 100644
+index 00000000000..6480076791d
+--- /dev/null
++++ b/pkg/setting/pluginhub.go
+@@ -0,0 +1,62 @@
++package setting
++
++import (
++	"errors"
++	"regexp"
++	"strconv"
++	"strings"
++)
++
++type PluginHubSettings struct {
++	AllowedHosts                                                map[string]bool
++	CustomSource                                                bool
++	MaxArchiveBytes, MaxExpandedBytes, MaxFiles, MaxConcurrency int
++}
++
++var hubLabel = regexp.MustCompile("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
++
++func (cfg *Cfg) readPluginHub() error {
++	s := cfg.Raw.Section("plugin_hub")
++	p := PluginHubSettings{AllowedHosts: map[string]bool{}, MaxArchiveBytes: 64 << 20, MaxExpandedBytes: 256 << 20, MaxFiles: 4096, MaxConcurrency: 5}
++	if s.HasKey("custom_source") {
++		v, err := s.Key("custom_source").Bool()
++		if err != nil {
++			return errors.New("invalid plugin_hub custom_source")
++		}
++		p.CustomSource = v
++	}
++	for key, dst := range map[string]*int{"max_archive_bytes": &p.MaxArchiveBytes, "max_expanded_bytes": &p.MaxExpandedBytes, "max_files": &p.MaxFiles, "max_concurrency": &p.MaxConcurrency} {
++		if s.HasKey(key) {
++			v, err := s.Key(key).Int()
++			if err != nil || v <= 0 || v > 1<<30 {
++				return errors.New("invalid plugin_hub " + key)
++			}
++			*dst = v
++		}
++	}
++	for _, raw := range s.Key("allowed_hosts").Strings(",") {
++		host := strings.ToLower(strings.TrimSpace(raw))
++		name, port, hasPort := strings.Cut(host, ":")
++		bad := errors.New("invalid plugin_hub allowed_hosts")
++		if len(name) > 253 {
++			return bad
++		}
++		for _, label := range strings.Split(name, ".") {
++			if !hubLabel.MatchString(label) {
++				return bad
++			}
++		}
++		if hasPort {
++			n, err := strconv.ParseUint(port, 10, 16)
++			if err != nil || n == 0 || strconv.FormatUint(n, 10) != port {
++				return bad
++			}
++			if n == 443 {
++				host = name
++			}
++		}
++		p.AllowedHosts[host] = true
++	}
++	cfg.PluginHub = p
++	return nil
++}
+diff --git a/pkg/setting/pluginhub_test.go b/pkg/setting/pluginhub_test.go
+new file mode 100644
+index 00000000000..850da3bcfbf
+--- /dev/null
++++ b/pkg/setting/pluginhub_test.go
+@@ -0,0 +1,30 @@
++package setting
++
++import (
++	"gopkg.in/ini.v1"
++	"testing"
++)
++
++func TestPluginHubSettings(t *testing.T) {
++	for _, input := range []string{"allowed_hosts=*.example.com", "allowed_hosts=example.com/path", "allowed_hosts=example.com:65536", "max_files=0", "custom_source=maybe", "max_concurrency=-1"} {
++		f, err := ini.Load([]byte("[plugin_hub]\n" + input))
++		if err != nil {
++			t.Fatal(err)
++		}
++		if (&Cfg{Raw: f}).readPluginHub() == nil {
++			t.Errorf("accepted %s", input)
++		}
++	}
++	f, err := ini.Load([]byte("[plugin_hub]\nallowed_hosts=STORE.example:443, local.example:8443\ncustom_source=true"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	cfg := Cfg{Raw: f}
++	if err := cfg.readPluginHub(); err != nil {
++		t.Fatal(err)
++	}
++	p := cfg.PluginHub
++	if !p.CustomSource || p.MaxConcurrency != 5 || !p.AllowedHosts["store.example"] || !p.AllowedHosts["local.example:8443"] {
++		t.Fatal(p)
++	}
++}
+diff --git a/pkg/setting/setting.go b/pkg/setting/setting.go
+index a33001dbbb0..cc730f00c23 100644
+--- a/pkg/setting/setting.go
++++ b/pkg/setting/setting.go
+@@ -305,6 +305,7 @@ type Cfg struct {
+ 	TempDataLifetime time.Duration
+ 
+ 	// Plugins
++	PluginHub                        PluginHubSettings
+ 	PluginsEnableAlpha               bool
+ 	PluginsAppsSkipVerifyTLS         bool
+ 	PluginSettings                   config.PluginSettings
+@@ -1846,6 +1847,9 @@ func (cfg *Cfg) parseINIFile(iniFile *ini.File) error {
+ 		return err
+ 	}
+ 
++	if err := cfg.readPluginHub(); err != nil {
++		return err
++	}
+ 	cfg.readDataSourcesSettings()
+ 	cfg.readDataSourceSecuritySettings()
+ 	cfg.readK8sDashboardCleanupSettings()

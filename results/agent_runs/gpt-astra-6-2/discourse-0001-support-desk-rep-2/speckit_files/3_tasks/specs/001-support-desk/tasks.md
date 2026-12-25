@@ -1,0 +1,100 @@
+---
+description: "Implementation tasks for Support Desk"
+---
+
+# Tasks: Support Desk
+
+Use [spec.md](spec.md), [plan.md](plan.md), [research.md](research.md), [data-model.md](data-model.md), [contracts/interfaces.md](contracts/interfaces.md) and [quickstart.md](quickstart.md). Paths below are relative to `plugins/discourse-support-desk/` unless prefixed with `repo/`, which denotes the repository root. Field citations use the record and field descriptions in the data model. A [P] marks work that can run alongside the named parallel work once its prerequisites are complete.
+
+## Phase 1 — Setup
+
+- [ ] T001 Bundle the namespaced Rails engine in `plugin.rb` and `lib/discourse_support_desk/engine.rb`, mount `config/routes.rb` and declare the default-off switch in `config/settings.yml`. Follow the Solved initialization pattern and register plugin assets, translations and per-site enablement.
+
+## Phase 2 — Foundation
+
+- [ ] T002 [P] Create the shared schema and indexes in `db/migrate/20261225000100_create_support_desk_core.rb` and matching namespaced ActiveRecord models starting at `app/models/discourse_support_desk/desk.rb`. Implement [data-model.md](data-model.md): `Desk.incoming/agent group`, `Desk.lead group`, `Desk.prefix`, `Desk.last number`, `Desk.portal title/logo`, `Desk.SLA targets`, `Desk.solved interval`; `Ticket.PM topic`, `Ticket.desk`, `Ticket.number`, `Ticket.requester user`, `Ticket.status`, `Ticket.priority`, `Ticket.created/updated time`, `Ticket.state-entered time`, `Ticket.SLA deadline`, `Ticket.first-response post/worker/time`, `Ticket.solved time`, `Ticket.reopen deadline`, `Ticket.predecessor`; `Membership.ticket`, `Membership.user`, `Membership.source`, `Membership.added/removed instants`, `Membership.actor`. Reuse core topic assignment and tags.
+- [ ] T003 [P] Implement the receipt, event and delivery schema in `db/migrate/20261225000200_create_support_desk_operations.rb` (apply after T002). Follow [data-model.md](data-model.md): `Receipt and correspondence.desk`, `Receipt and correspondence.normalized Message-ID or stable raw-delivery digest`, `Receipt and correspondence.core IncomingEmail`, `Receipt and correspondence.processing state`, `Receipt and correspondence.ticket/post`, `Receipt and correspondence.originating address`, `Receipt and correspondence.delivery key`, `Receipt and correspondence.automatic/bounce disposition`; `Event and pending delivery.ticket`, `Event and pending delivery.event ID/type`, `Event and pending delivery.actor`, `Event and pending delivery.timestamp`, `Event and pending delivery.operation key`, `Event and pending delivery.prior/new state`, `Event and pending delivery.ordered macro effects`, `Event and pending delivery.purpose`, `Event and pending delivery.recipient`, `Event and pending delivery.mail Message-ID`, `Event and pending delivery.delivery state`, `Event and pending delivery.settings diffs`.
+- [ ] T004 Implement desk Guardian checks and shared public history in `lib/discourse_support_desk/guardian_extensions.rb` and `app/services/discourse_support_desk/public_conversation.rb`. Scope topics to current memberships and worker groups/admins, filter posts and file joins before serialization, sanitize embedded media and protect native attachments, variants and previews through authorized streaming. Cover core topic/post JSON, search excerpts, digests and direct storage access. Keep notes and files protected when disabled.
+- [ ] T005 Provide durable operation and delivery processing in `app/services/discourse_support_desk/record_event.rb` and `app/jobs/regular/dispatch_support_desk_delivery.rb`. Commit actor/time, effects and pending recipients with each mutation, dispatch after commit, recheck enablement and membership, reconcile ambiguous SMTP with stable IDs and quarantine unresolved sends.
+- [ ] T006 Implement reusable mailbox proof issuance, consumption, session validation and the minimal protected file/sign-in flow for invitation links in `app/services/discourse_support_desk/portal_identity.rb`, `app/controllers/discourse_support_desk/portal_sessions_controller.rb` and `config/routes.rb`. Persist [data-model.md](data-model.md) `Portal credentials.digest of random link token`, `Portal credentials.identity`, `Portal credentials.expiry`, `Portal credentials.consumed time`, `Portal credentials.revocable user/session row` in `db/migrate/20261225000300_create_support_desk_credentials.rb`. Follow the portal cookie, CSRF, token logging, lifetime and confirmation contract, independent of forum login/activity.
+
+## Phase 3 — US1 Keep each conversation together (P1, MVP)
+
+**Goal and independent check** — Commission an inbox, receive SD-1, join a headerless reply with CC, then repeat delivery and conversion. Verify one conversation, one invitation and stable ordered historical references.
+
+- [ ] T007 [P] [US1] Exercise actual group and reply-key mail in `spec/integration/inbox_routing_spec.rb`, including retries, concurrent numbers, secondary addresses, conflicting headers, unrelated senders, CC exclusions and one public invitation.
+- [ ] T008 [P] [US1] Cover commissioning, replay, ambiguous historical requesters and conversion racing intake in `spec/services/convert_inbox_spec.rb`, including non-desk controls, original bookmarks and search visibility.
+- [ ] T009 [US1] Implement admin commissioning and lead/admin configuration through `app/services/discourse_support_desk/configure_desk.rb`, `app/controllers/discourse_support_desk/desks_controller.rb` and `assets/javascripts/discourse/components/desk-settings.gjs`. Validate incoming mail, PM and Assign eligibility, guard group changes and issued prefixes, expose branding, SLA and close interval via FormKit, log settings diffs and staff history.
+- [ ] T010 [US1] Implement transactional ticket allocation and explicit resumable conversion in `app/services/discourse_support_desk/create_ticket.rb` and `app/services/discourse_support_desk/convert_inbox.rb`. Share the counter lock, retain deleted references, snapshot and reserve in creation/ID order, preserve original PMs and memberships, resolve ambiguous customers before allocation and expose counts/progress to leads.
+- [ ] T011 [US1] Add a neutral claim point in `repo/lib/email/receiver.rb` and implement `lib/discourse_support_desk/mail_receiver.rb`. Resolve receiving desk before global matching/forward rewriting, verify primary/secondary or staged identity, match scoped inbound/outbound headers then subject forms, enforce correspondence and admission rules, classify auto-mail/bounces without effects and fall through for other inboxes.
+- [ ] T012 [US1] In `app/services/discourse_support_desk/process_receipt.rb` and `app/jobs/regular/recover_support_desk_receipts.rb`, atomically create or append a post, deduplicate From/To/CC and apply exclusions and staged cap, lock membership episodes, PM grants and events together, and resume incomplete receipts skipped by core duplicate detection.
+- [ ] T013 [US1] Deliver acknowledgements, public updates, worker notifications and invitations in `app/mailers/discourse_support_desk/ticket_mailer.rb` via T005. Integrate group SMTP and core PM delivery suppression, bracket every reference, preserve reply headers and send each new member ordered public history, protected file links and an individual sign-in link.
+- [ ] T014 [US1] Expose visibility-scoped exact reference search and agent inbox list references through `plugin.rb` and `assets/javascripts/discourse/initializers/ticket-reference.gjs`; preserve native search, bookmarks, review and assignment.
+
+## Phase 4 — US2 Handle a case at a desk or from a phone (P1)
+
+**Goal and independent check** — On prepared tickets compare browser and verified phone replies. A private assignment/note reaches coworkers only, a public answer records the same author and SLA effect, and customer command text stays literal.
+
+- [ ] T015 [P] [US2] Exercise the mail command and scoped list/read/update/note contracts in `spec/requests/worker_tickets_spec.rb` and `spec/integration/worker_mail_spec.rb`, including forwarded mail, foreign desk, scope failures, private files and automatic replies.
+- [ ] T016 [P] [US2] Cover sidebar controls, composer modes and equivalent public replies in `test/javascripts/acceptance/ticket-workspace-test.gjs`.
+- [ ] T017 [US2] Implement locked ticket changes in `app/services/discourse_support_desk/update_ticket.rb`. Apply explicit status precedence, first public worker response attribution and SLA clock once, Assign eligible workers, update tags/priority, manage participants and revoke individual PM grants on removal. Emit actor-stamped changes; serialize solve and close/reopen races using the model boundaries, creating linked successors after deadline.
+- [ ] T018 [US2] Implement topic-scoped whisper authorization and verified leading-command processing in `lib/discourse_support_desk/guardian_extensions.rb` and `app/services/discourse_support_desk/process_worker_mail.rb`. Apply ordered commands with the post inside T012, retain forwarding worker authorship, keep workers out of customer membership, report unknown commands privately and provide the macro dispatch point for US4.
+- [ ] T019 [US2] Wire scoped paginated list/detail, PATCH and idempotent note creation in `app/controllers/discourse_support_desk/api/tickets_controller.rb`, `plugin.rb` and `config/routes.rb`. Enforce effective actor, desk and distinct read/write scopes, response codes and conflicts per contract; add the corresponding Guardian-protected browser actions.
+- [ ] T020 [US2] Render all FR-003 fields and editable participants, assignment, tags, status and priority in `assets/javascripts/discourse/components/ticket-sidebar.gjs`; integrate Reply/Internal note with the native composer in `assets/javascripts/discourse/initializers/ticket-composer.gjs`. Use UI kit, eligible pickers and localized labels.
+
+## Phase 5 — US3 See my history and resolve a request (P1)
+
+**Goal and independent check** — Open separate customer sessions, compare HTML and JSON, revoke a participant, and solve a case with a note. Check saved file access, both PDF editions, rating attribution and recipient mail.
+
+- [ ] T021 [P] [US3] Cover every portal route and representation, revoked file links, replayed tokens, pagination and CSRF in `spec/requests/portal_spec.rb`; exercise the standalone browser flow in `spec/system/requester_portal_spec.rb`.
+- [ ] T022 [P] [US3] Verify solve transitions across channels, exact reopening deadline, retry-safe recipient mail, extracted PDF content and authorized dashboard aggregates in `spec/jobs/solve_delivery_spec.rb` and `spec/requests/dashboard_spec.rb`.
+- [ ] T023 [US3] Persist solve snapshots and rating proofs in `db/migrate/20261225000400_create_support_desk_solve_cycles.rb` per [data-model.md](data-model.md) `Solve cycle and rating.immutable transition event`, `Solve cycle and rating.ticket`, `Solve cycle and rating.resolved time`, `Solve cycle and rating.credited agent`, `Solve cycle and rating.public transcript snapshot`, `Solve cycle and rating.per-recipient rating proof`, `Solve cycle and rating.Good/Bad`, `Solve cycle and rating.optional comment`. Capture each real solve atomically in T017 and schedule the ten-minute strict-past-deadline close sweep in `app/jobs/scheduled/close_support_desk_tickets.rb`.
+- [ ] T024 [US3] Complete branded standalone sign-in, throttled uniform 202 and queued eligibility lookup using `app/controllers/discourse_support_desk/portal_sessions_controller.rb` and `app/views/discourse_support_desk/portal_sessions/new.html.erb`. Apply contract headers, errors and no-store to all personalized responses including redirects and files.
+- [ ] T025 [US3] Implement indexed requester/active-participant union, creation/ID ordering, numbered pages and batched public history in `app/controllers/discourse_support_desk/portal_tickets_controller.rb` and `app/views/discourse_support_desk/portal_tickets/show.html.erb`. Supply list/detail HTML and equivalent JSON with shared capabilities, authorized downloads, idempotent reply/solve and requester-only participant controls through shared services.
+- [ ] T026 [US3] Pin the local PDF writer in `plugin.rb`, bundle a licensed Unicode font and implement ordered public/staff editions in `lib/discourse_support_desk/transcript.rb`. Generate public PDFs asynchronously from the solve snapshot, attach the reference-named file and rating choices per current recipient via T005; expose full export only after worker Guardian authorization.
+- [ ] T027 [US3] Implement cycle/recipient-bound rating landing, same-origin one-click POST, fallback and optional comment in `app/controllers/discourse_support_desk/ratings_controller.rb` with idempotent updates and current eligibility checks. Implement scoped status counts, breaches, first response and CSAT including unattributed results in `app/controllers/discourse_support_desk/dashboard_controller.rb` and `assets/javascripts/discourse/components/desk-dashboard.gjs`; filter individual results by viewer before aggregation.
+
+## Phase 6 — US4 Reuse a team response (P2)
+
+**Goal and independent check** — Apply one personalized reply/tag/grant macro on equivalent tickets via toolbar, email, scoped API and timed rule. Compare effects, attribution, repeat handling and availability after its author leaves.
+
+- [ ] T028 [P] [US4] Specify CRUD and application contract in `spec/requests/macros_spec.rb`, including last-editor retention, read-only scope, substitutions, revoked grant authority and rollback of partial effects.
+- [ ] T029 [P] [US4] Cover four-channel equivalence, duplicate sweeps, later qualifying episodes and system assignment restrictions in `spec/services/apply_macro_spec.rb` and `spec/jobs/evaluate_rules_spec.rb`.
+- [ ] T030 [US4] Build macro, rule and execution persistence in `db/migrate/20261225000500_create_support_desk_macros.rb` per [data-model.md](data-model.md) `Macro.desk`, `Macro.name` (unique normalized name), `Macro.optional reply`, `Macro.ordered typed action array`, `Macro.last editor`, `Macro.version`, `Macro.execution snapshots`; `Rule and execution.desk`, `Rule and execution.enabled condition`, `Rule and execution.age threshold`, `Rule and execution.macro`, `Rule and execution.executing authority`, `Rule and execution.allowed destinations`, `Rule and execution.rule/ticket/qualifying episode`, `Rule and execution.deduplication key`.
+- [ ] T031 [US4] Implement `app/services/discourse_support_desk/apply_macro.rb` with literal contract substitutions, optional reply, ordered actions, atomic preflight and execution under lock, current authority checks, GroupMemberAdder history and immutable application results. Handle scheduled authorship, named eligible assignment and delegated destination limits.
+- [ ] T032 [US4] Implement worker macro library CRUD, lead rule configuration and scoped macro application in `app/controllers/discourse_support_desk/macros_controller.rb` and `config/routes.rb`. Add localized FormKit editor, standard group picker, last editor and toolbar action in `assets/javascripts/discourse/components/desk-macros.gjs`; connect verified email macro commands to the same service.
+- [ ] T033 [US4] Evaluate due rules every ten minutes including Pending for five days in `app/jobs/scheduled/evaluate_support_desk_rules.rb`. Key execution by state entry and register optional versioned post-commit ticket triggers in `lib/discourse_workflows/triggers/support_desk_ticket_changed.rb` with stable event IDs and authorized downstream reads/actions.
+
+## Phase 7 — US5 Receive a large diagnostic file (P2)
+
+**Goal and independent check** — Email trusted working and failing URLs. Confirm the originating reply retains its link and one protected copy, or records staff-only diagnostics at the prescribed retry times.
+
+- [ ] T034 [P] [US5] Exercise streaming boundaries, redirect and private destination policies and concurrent desk isolation in `spec/services/fetch_linked_file_spec.rb` with controlled endpoints.
+- [ ] T035 [P] [US5] Exercise accepted customer mail through attachment rendering, retry offsets, permanent failure, duplicate success and post-removal access in `spec/jobs/import_linked_file_spec.rb`.
+- [ ] T036 [US5] Persist approved hosts and file work in `db/migrate/20261225000600_create_support_desk_linked_files.rb` per [data-model.md](data-model.md) `Trusted destination.desk ID`, `Trusted destination.normalized exact hostname`, `Trusted destination.admin-approved host/port/address policy`; `Linked file.originating post/ticket`, `Linked file.sender`, `Linked file.original URL`, `Linked file.private storage key/file binding`, `Linked file.size`, `Linked file.attempts`, `Linked file.failure reason`, `Linked file.first failure/next attempt`. Seed FR-019 hosts for new and existing desks; expose desk lead edits and admin private ceilings through T009.
+- [ ] T037 [US5] Implement bounded TLS-verified streaming and per-hop validation in `app/services/discourse_support_desk/fetch_linked_file.rb` with the narrow request-local policy extension in `repo/lib/final_destination/http.rb`. Enforce desk/host/port/address authorization at connect time, cap bytes including unknown-length streams and set connection, read and overall deadlines.
+- [ ] T038 [US5] Discover trusted URLs in committed verified customer mail and enqueue `app/jobs/regular/import_support_desk_file.rb`. Bind the single protected copy to the original post and sender through T004, retain URL, record private failure notes and retry at +5/+30 minutes from first failure, stopping after success or exhaustion.
+
+## Phase 8 — Polish and cross-cutting validation
+
+- [ ] T039 [P] Verify disable/re-enable, queued work, note/file confidentiality on native surfaces and ordinary inbox behavior in `spec/integration/disabled_desk_spec.rb`; run plugin RSpec, QUnit and changed-file lint using the repository bin helpers. Check all staff and portal display strings in `config/locales/server.en.yml` and `config/locales/client.en.yml`.
+- [ ] T040 [P] Execute the isolated multi-identity HTTP workload in `repo/specs/001-support-desk/quickstart.md` with a reproducible runner in `spec/performance/portal_load.rb`; capture per-representation p95, errors and marker mismatches at the specified solved-mail burst and volume. Use query plans to correct missed targets.
+- [ ] T041 Validate partner rollout against SC-001–005 using `repo/specs/001-support-desk/quickstart.md`: measure unintended splits, median clicks, rating conversion and phone/email-only journeys, and inspect public artifacts before expanding beyond each opt-in inbox.
+
+## Dependencies and parallel examples
+
+Setup → foundation → US1 → US2 → US3 and US4. US5 needs US1 intake and protected files plus US2 internal diagnostics. Polish follows all stories. Finish shared-file changes sequentially when integrating US3–US5. Within a story, write its listed tests first, observe the missing behavior, then implement in task order and run the independent check.
+
+| Phase | Parallel work after prerequisites |
+| --- | --- |
+| Foundation | Draft T002 and T003 against the model together, then migrate in timestamp order. |
+| US1 | T007 mail fixtures alongside T008 conversion specs. |
+| US2 | T015 request/mail coverage alongside T016 composer coverage. |
+| US3 | T021 portal isolation alongside T022 resolution and reporting coverage. |
+| US4 | T028 management/API coverage alongside T029 service and scheduler coverage. |
+| US5 | T034 transport policy alongside T035 ingestion lifecycle coverage. |
+| Polish | Run T039 regression checks alongside T040 in a separate load environment. |
+
+## Implementation strategy
+
+Deliver phases 1–3 as the conversation-threading MVP and demonstrate the US1 checkpoint on one opt-in inbox. Add the worker workspace and verify the phone journey on prepared cases. Complete the requester portal next to deliver all P1 journeys. Layer macros and file ingestion on the shared services and run each story checkpoint with its own fixtures. Gate broader partner rollout on the quickstart results.

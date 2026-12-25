@@ -1,0 +1,692 @@
+diff --git a/api_docs/compliance.md b/api_docs/compliance.md
+new file mode 100644
+index 0000000000..31caee0d1c
+--- /dev/null
++++ b/api_docs/compliance.md
+@@ -0,0 +1,22 @@
++# Compliance access and history
++
++These endpoints require server enablement. Use Zulip API key authentication
++under `/api/v1/compliance` or a CSRF-protected session under `/json/compliance`.
++
++Organization owners can GET `/operators`, POST a form field `user_id` to
++`/operators` to grant access, and DELETE `/operators/{user_id}` to revoke it.
++Ownership alone gives no access to history.
++
++Direct operators can POST a nonempty `label` to `/tokens`. Save the returned
++`secret` immediately. GET `/tokens` lists the caller's token metadata.
++DELETE `/tokens/{token_id}` revokes a token. Removing an operator revokes
++all their tokens permanently.
++
++GET `/audit` returns `events`. GET `/audit/export` streams JSON Lines through
++the last matching event at request time. Both accept an exact `matter` and
++UTC timestamps `start` (inclusive) and `end` (exclusive). These two routes
++also accept an Authorization header containing `Bearer` followed by a space
++and the issued secret.
++
++Lists accept `after_id` and `limit` (1–500, default 100). Pass the returned
++`next_cursor` as the next `after_id` until it is null.
+diff --git a/zerver/actions/compliance.py b/zerver/actions/compliance.py
+new file mode 100644
+index 0000000000..262c6eb97a
+--- /dev/null
++++ b/zerver/actions/compliance.py
+@@ -0,0 +1,68 @@
++import hmac
++import secrets
++from typing import Any
++
++from django.conf import settings
++from django.utils.timezone import now
++
++from zerver.lib.compliance.access import ComplianceError
++from zerver.lib.compliance.audit import record
++from zerver.models import ComplianceOperator, ComplianceToken, UserProfile
++
++
++def remove_operator(user: UserProfile, actor: UserProfile | None) -> None:
++    deleted, _ = ComplianceOperator.objects.filter(realm_id=user.realm_id, user=user).delete()
++    ComplianceToken.objects.filter(
++        realm_id=user.realm_id, issuer_id=user.id, revoked_at=None
++    ).update(revoked_at=now())
++    if deleted:
++        record(
++            actor or user,
++            "operator.remove",
++            user_id=user.id,
++            old_membership=True,
++            new_membership=False,
++        )
++
++
++def membership(actor: UserProfile, user_id: int, grant: bool) -> dict[str, Any]:
++    user = (
++        UserProfile.objects.select_for_update().filter(realm_id=actor.realm_id, id=user_id).first()
++    )
++    if user is None:
++        raise ComplianceError(404)
++    if grant:
++        if user.is_bot or user.is_guest or not user.is_active or user.is_deleted:
++            raise ComplianceError
++        _, created = ComplianceOperator.objects.get_or_create(realm_id=actor.realm_id, user=user)
++        record(
++            actor,
++            "operator.grant",
++            user_id=user.id,
++            old_membership=not created,
++            new_membership=True,
++        )
++    else:
++        remove_operator(user, actor)
++    return dict(user_id=user.id)
++
++
++def issue(user: UserProfile, label: str) -> dict[str, str]:
++    if not label.strip() or len(label) > 100:
++        raise ComplianceError
++    keys = settings.COMPLIANCE_TOKEN_KEYS
++    if not keys or len(keys[next(iter(keys))]) < 32:
++        raise ComplianceError(409)
++    version = next(iter(keys))
++    public = secrets.token_hex(16)
++    secret = public + "." + secrets.token_urlsafe(32)
++    ComplianceToken.objects.create(
++        realm_id=user.realm_id,
++        issuer_id=user.id,
++        public_id=public,
++        label=label,
++        key_version=version,
++        digest=hmac.digest(keys[version], secret.encode(), "sha256").hex(),
++    )
++    record(user, "token.issue", credential_id=public)
++    return dict(token_id=public, secret=secret)
+diff --git a/zerver/actions/users.py b/zerver/actions/users.py
+index 436a225937..589e4c0082 100644
+--- a/zerver/actions/users.py
++++ b/zerver/actions/users.py
+@@ -486,6 +486,8 @@ def do_deactivate_user(
+     acting_user: UserProfile | None,
+     deactivate_user_actions: DeactivateUserActions | None = None,
+ ) -> None:
++    from zerver.actions.compliance import remove_operator
++
+     if not user_profile.is_active:
+         return
+ 
+@@ -506,6 +508,7 @@ def do_deactivate_user(
+             )
+     with transaction.atomic(savepoint=False):
+         change_user_is_active(user_profile, False)
++        remove_operator(user_profile, acting_user)
+ 
+         clear_scheduled_emails([user_profile.id])
+         if deactivate_user_actions is not None:
+diff --git a/zerver/lib/compliance/__init__.py b/zerver/lib/compliance/__init__.py
+new file mode 100644
+index 0000000000..e69de29bb2
+diff --git a/zerver/lib/compliance/access.py b/zerver/lib/compliance/access.py
+new file mode 100644
+index 0000000000..6feaa3bbda
+--- /dev/null
++++ b/zerver/lib/compliance/access.py
+@@ -0,0 +1,54 @@
++import hmac
++from datetime import datetime, timedelta
++
++from django.conf import settings
++from django.http import HttpRequest
++
++from zerver.lib.subdomains import get_subdomain, user_matches_subdomain
++from zerver.models import ComplianceOperator, ComplianceToken, UserProfile
++
++
++class ComplianceError(Exception):
++    def __init__(self, status: int = 400) -> None:
++        self.status = status
++
++
++def utc(value: str) -> datetime:
++    date = datetime.fromisoformat(value)
++    if date.utcoffset() != timedelta(0) or "T" not in value:
++        raise ComplianceError
++    return date
++
++
++def authorize(user: UserProfile, owner: bool = False) -> None:
++    if (
++        not settings.COMPLIANCE_ENABLED
++        or not user.is_active
++        or user.is_bot
++        or user.is_guest
++        or user.is_deleted
++        or user.realm.deactivated
++    ):
++        raise ComplianceError(403)
++    if owner:
++        if not user.is_realm_owner:
++            raise ComplianceError(403)
++    elif not ComplianceOperator.objects.filter(realm=user.realm, user=user).exists():
++        raise ComplianceError(403)
++
++
++def bearer(request: HttpRequest) -> tuple[UserProfile, ComplianceToken]:
++    secret = request.headers["Authorization"][7:]
++    public, _, _ = secret.partition(".")
++    token = ComplianceToken.objects.filter(public_id=public, revoked_at=None).first()
++    if token is None:
++        raise ComplianceError(401)
++    key = settings.COMPLIANCE_TOKEN_KEYS.get(token.key_version)
++    if not key or not hmac.compare_digest(
++        token.digest, hmac.digest(key, secret.encode(), "sha256").hex()
++    ):
++        raise ComplianceError(401)
++    user = UserProfile.objects.filter(id=token.issuer_id, realm_id=token.realm_id).first()
++    if user is None or not user_matches_subdomain(get_subdomain(request), user):
++        raise ComplianceError(401)
++    return user, token
+diff --git a/zerver/lib/compliance/audit.py b/zerver/lib/compliance/audit.py
+new file mode 100644
+index 0000000000..63d1cbcff2
+--- /dev/null
++++ b/zerver/lib/compliance/audit.py
+@@ -0,0 +1,79 @@
++import json
++from collections.abc import Iterator
++from typing import Any
++
++from django.http import QueryDict, StreamingHttpResponse
++from django.utils.timezone import now
++
++from zerver.lib.compliance.access import ComplianceError, utc
++from zerver.models import RealmAuditLog, UserProfile
++from zerver.models.realm_audit_logs import AuditLogEventType
++
++
++def record(
++    user: UserProfile, action: str, token_id: str | None = None, status: int = 200, **scope: Any
++) -> None:
++    at = now()
++    RealmAuditLog._base_manager.create(
++        realm_id=user.realm_id,
++        event_type=AuditLogEventType.COMPLIANCE,
++        event_time=at,
++        extra_data=dict(
++            version=1,
++            actor_id=user.id,
++            display_identity=user.full_name,
++            origin="token" if token_id else "manual",
++            token_id=token_id,
++            time=at.isoformat(),
++            action=action,
++            outcome="success" if status == 200 else "failure",
++            reason_code=status,
++            **scope,
++        ),
++    )
++
++
++def bounds(params: QueryDict) -> tuple[int, int]:
++    after = int(params.get("after_id", "0"))
++    limit = int(params.get("limit", "100"))
++    if not 0 <= after < 2**63 or not 1 <= limit <= 500:
++        raise ComplianceError
++    return after, limit
++
++
++def history(user: UserProfile, params: QueryDict, export: bool, token_id: str | None) -> Any:
++    rows = RealmAuditLog._base_manager.filter(
++        realm_id=user.realm_id, event_type=AuditLogEventType.COMPLIANCE
++    ).order_by("id")
++    if "matter" in params:
++        rows = rows.filter(extra_data__matter=params["matter"])
++    if "start" in params:
++        rows = rows.filter(event_time__gte=utc(params["start"]))
++    if "end" in params:
++        rows = rows.filter(event_time__lt=utc(params["end"]))
++    if "start" in params and "end" in params and utc(params["start"]) >= utc(params["end"]):
++        raise ComplianceError
++    if export:
++        upper = rows.values_list("id", flat=True).last() or 0
++        record(
++            user,
++            "audit.export",
++            token_id,
++            upper_id=upper,
++            matter=params.get("matter"),
++            start=params.get("start"),
++            end=params.get("end"),
++        )
++
++        def lines() -> Iterator[bytes]:
++            for row in rows.filter(id__lte=upper).iterator(chunk_size=500):
++                yield (json.dumps(dict(id=row.id, **row.extra_data)) + "\n").encode()
++
++        return StreamingHttpResponse(
++            lines(), content_type="application/x-ndjson", headers={"Cache-Control": "no-store"}
++        )
++    after, limit = bounds(params)
++    events = [dict(id=row.id, **row.extra_data) for row in rows.filter(id__gt=after)[: limit + 1]]
++    return dict(
++        events=events[:limit], next_cursor=events[limit - 1]["id"] if len(events) > limit else None
++    )
+diff --git a/zerver/lib/export.py b/zerver/lib/export.py
+index c813a2bf57..6c404772d5 100644
+--- a/zerver/lib/export.py
++++ b/zerver/lib/export.py
+@@ -184,6 +184,8 @@ ALL_ZULIP_TABLES = {
+     "zerver_preregistrationuser_groups",
+     "zerver_presencesequence",
+     "zerver_pushdevicetoken",
++    "zerver_complianceoperator",
++    "zerver_compliancetoken",
+     "zerver_reaction",
+     "zerver_realm",
+     "zerver_realmauditlog",
+@@ -248,6 +250,8 @@ NON_EXPORTED_TABLES = {
+     # reregister for push notifications anyway.
+     "zerver_device",
+     "zerver_pushdevicetoken",
++    "zerver_complianceoperator",
++    "zerver_compliancetoken",
+     # We don't use these generated Django tables
+     "zerver_userprofile_groups",
+     "zerver_userprofile_user_permissions",
+diff --git a/zerver/lib/import_realm.py b/zerver/lib/import_realm.py
+index f0ff114701..15d784dbbc 100644
+--- a/zerver/lib/import_realm.py
++++ b/zerver/lib/import_realm.py
+@@ -1495,6 +1495,8 @@ def do_import_realm(
+     *,
+     on_realm_created: Callable[[Realm], None] | None = None,
+ ) -> Realm:
++    if (import_dir / "compliance").exists():
++        raise ValueError("Compliance archives require isolated review.")
+     # on_realm_created, if given, is called with the freshly-created (still
+     # deactivated) Realm inside the same durable transaction that creates it.
+     # The self-serve Slack import uses this to record which realm an import
+diff --git a/zerver/lib/rest.py b/zerver/lib/rest.py
+index 30383556c6..c322ae51ed 100644
+--- a/zerver/lib/rest.py
++++ b/zerver/lib/rest.py
+@@ -167,6 +167,11 @@ def rest_dispatch(request: HttpRequest, /, **kwargs: object) -> HttpResponse:
+ 
+     # for some special views (e.g. serving a file that has been
+     # uploaded), we support using the same URL for web and API clients.
++    if "compliance_bearer" in view_flags and request.headers.get("Authorization", "").startswith(
++        "Bearer "
++    ):
++        return target_function(request, **kwargs)
++
+     if "override_api_url_scheme" in view_flags and "Authorization" in request.headers:
+         # This request uses standard API based authentication.
+         # For override_api_url_scheme views, we skip our normal
+diff --git a/zerver/migrations/0819_compliance.py b/zerver/migrations/0819_compliance.py
+new file mode 100644
+index 0000000000..e1a889d069
+--- /dev/null
++++ b/zerver/migrations/0819_compliance.py
+@@ -0,0 +1,62 @@
++# Generated by Django 5.2.18 on 2026-12-25 13:58
++
++import django.db.models.deletion
++import django.utils.timezone
++from django.conf import settings
++from django.db import migrations, models
++
++
++class Migration(migrations.Migration):
++    dependencies = [
++        ("zerver", "0818_usersetting_web_right_click_opens_message_actions_menu"),
++    ]
++
++    operations = [
++        migrations.CreateModel(
++            name="ComplianceOperator",
++            fields=[
++                (
++                    "id",
++                    models.BigAutoField(
++                        auto_created=True, primary_key=True, serialize=False, verbose_name="ID"
++                    ),
++                ),
++                (
++                    "realm",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.CASCADE, to="zerver.realm"
++                    ),
++                ),
++                (
++                    "user",
++                    models.OneToOneField(
++                        on_delete=django.db.models.deletion.CASCADE, to=settings.AUTH_USER_MODEL
++                    ),
++                ),
++            ],
++        ),
++        migrations.CreateModel(
++            name="ComplianceToken",
++            fields=[
++                (
++                    "id",
++                    models.BigAutoField(
++                        auto_created=True, primary_key=True, serialize=False, verbose_name="ID"
++                    ),
++                ),
++                ("issuer_id", models.IntegerField(db_index=True)),
++                ("public_id", models.CharField(max_length=64, unique=True)),
++                ("label", models.CharField(max_length=100)),
++                ("digest", models.CharField(max_length=64)),
++                ("key_version", models.CharField(max_length=64)),
++                ("created_at", models.DateTimeField(default=django.utils.timezone.now)),
++                ("revoked_at", models.DateTimeField(null=True)),
++                (
++                    "realm",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.CASCADE, to="zerver.realm"
++                    ),
++                ),
++            ],
++        ),
++    ]
+diff --git a/zerver/models/__init__.py b/zerver/models/__init__.py
+index 56ec8a7f25..67edcbcdd4 100644
+--- a/zerver/models/__init__.py
++++ b/zerver/models/__init__.py
+@@ -5,6 +5,8 @@ from zerver.models.bots import BotStorageData as BotStorageData
+ from zerver.models.bots import Service as Service
+ from zerver.models.channel_folders import ChannelFolder as ChannelFolder
+ from zerver.models.clients import Client as Client
++from zerver.models.compliance import ComplianceOperator as ComplianceOperator
++from zerver.models.compliance import ComplianceToken as ComplianceToken
+ from zerver.models.custom_profile_fields import CustomProfileField as CustomProfileField
+ from zerver.models.custom_profile_fields import CustomProfileFieldValue as CustomProfileFieldValue
+ from zerver.models.devices import Device as Device
+diff --git a/zerver/models/compliance.py b/zerver/models/compliance.py
+new file mode 100644
+index 0000000000..f53e0b809e
+--- /dev/null
++++ b/zerver/models/compliance.py
+@@ -0,0 +1,21 @@
++from django.db import models
++from django.utils.timezone import now
++
++from zerver.models.realms import Realm
++from zerver.models.users import UserProfile
++
++
++class ComplianceOperator(models.Model):
++    realm = models.ForeignKey(Realm, on_delete=models.CASCADE)
++    user = models.OneToOneField(UserProfile, on_delete=models.CASCADE)
++
++
++class ComplianceToken(models.Model):
++    realm = models.ForeignKey(Realm, on_delete=models.CASCADE)
++    issuer_id = models.IntegerField(db_index=True)
++    public_id = models.CharField(max_length=64, unique=True)
++    label = models.CharField(max_length=100)
++    digest = models.CharField(max_length=64)
++    key_version = models.CharField(max_length=64)
++    created_at = models.DateTimeField(default=now)
++    revoked_at = models.DateTimeField(null=True)
+diff --git a/zerver/models/realm_audit_logs.py b/zerver/models/realm_audit_logs.py
+index 5a32c2731c..08d38aede6 100644
+--- a/zerver/models/realm_audit_logs.py
++++ b/zerver/models/realm_audit_logs.py
+@@ -14,6 +14,7 @@ from zerver.models.users import UserProfile
+ 
+ @unique
+ class AuditLogEventType(IntEnum):
++    COMPLIANCE = 9000
+     USER_CREATED = 101
+     USER_ACTIVATED = 102
+     USER_DEACTIVATED = 103
+@@ -213,6 +214,12 @@ class AbstractRealmAuditLog(models.Model):
+         abstract = True
+ 
+ 
++class OrdinaryAuditManager(models.Manager["RealmAuditLog"]):
++    @override
++    def get_queryset(self) -> models.QuerySet["RealmAuditLog"]:
++        return super().get_queryset().exclude(event_type=AuditLogEventType.COMPLIANCE)
++
++
+ class RealmAuditLog(AbstractRealmAuditLog):
+     """
+     RealmAuditLog tracks important changes to users, streams, and
+@@ -266,6 +273,8 @@ class RealmAuditLog(AbstractRealmAuditLog):
+     event_last_message_id = models.IntegerField(null=True)
+     scrubbed = models.BooleanField(db_default=False, default=False)
+ 
++    objects = OrdinaryAuditManager()
++
+     class Meta:
+         ordering = ["id"]
+         indexes = [
+diff --git a/zerver/tests/test_compliance_access.py b/zerver/tests/test_compliance_access.py
+new file mode 100644
+index 0000000000..546b4deacd
+--- /dev/null
++++ b/zerver/tests/test_compliance_access.py
+@@ -0,0 +1,28 @@
++from django.test import override_settings
++
++from zerver.lib.test_classes import ZulipTestCase
++from zerver.models import RealmAuditLog
++
++
++@override_settings(COMPLIANCE_ENABLED=True, COMPLIANCE_TOKEN_KEYS={"1": b"a" * 32})
++class ComplianceTest(ZulipTestCase):
++    def test_delegation(self) -> None:
++        owner = self.example_user("desdemona")
++        user = self.example_user("hamlet")
++        path = "/api/v1/compliance/"
++        self.assertEqual(self.api_get(owner, path + "audit").status_code, 403)
++        self.assert_json_success(self.api_post(owner, path + "operators", {"user_id": user.id}))
++        token = self.assert_json_success(self.api_post(user, path + "tokens", {"label": "test"}))
++        self.assertNotIn("secret", str(self.api_get(user, path + "tokens").content))
++        self.assertFalse(RealmAuditLog.objects.filter(event_type=9000).exists())
++        self.assertNotIn(token["secret"], str(self.api_get(user, path + "audit").content))
++        self.assert_json_success(self.api_delete(owner, path + f"operators/{user.id}"))
++        self.assertEqual(self.api_get(user, path + "audit").status_code, 403)
++        self.assert_json_success(self.api_post(owner, path + "operators", {"user_id": user.id}))
++        headers = {"HTTP_AUTHORIZATION": "Bearer " + token["secret"]}
++        self.assertEqual(self.client_get(path + "audit", **headers).status_code, 401)
++        fresh = self.assert_json_success(self.api_post(user, path + "tokens", {"label": "new"}))
++        headers = {"HTTP_AUTHORIZATION": "Bearer " + fresh["secret"]}
++        self.assert_json_success(self.client_get(path + "audit", **headers))
++        with self.settings(COMPLIANCE_ENABLED=False):
++            self.assertEqual(self.client_get(path + "audit", **headers).status_code, 403)
+diff --git a/zerver/tests/test_compliance_audit.py b/zerver/tests/test_compliance_audit.py
+new file mode 100644
+index 0000000000..c6aa69c411
+--- /dev/null
++++ b/zerver/tests/test_compliance_audit.py
+@@ -0,0 +1,28 @@
++import json
++
++from django.test import override_settings
++
++from zerver.lib.compliance.audit import record
++from zerver.lib.test_classes import ZulipTestCase
++from zerver.models import ComplianceOperator
++
++
++@override_settings(COMPLIANCE_ENABLED=True)
++class ComplianceAuditTest(ZulipTestCase):
++    def test_fixed_boundary(self) -> None:
++        user = self.example_user("hamlet")
++        ComplianceOperator.objects.create(realm=user.realm, user=user)
++        record(user, "test", matter="A")
++        record(user, "test", matter="B")
++        path = "/api/v1/compliance/audit"
++        self.assertEqual(self.api_get(user, path, {"limit": 501}).status_code, 400)
++        page = self.assert_json_success(self.api_get(user, path, {"limit": 1}))
++        self.assertEqual(page["next_cursor"], page["events"][0]["id"])
++        response = self.api_get(user, path + "/export", {"matter": "A"})
++        record(user, "later", matter="A")
++        events = [json.loads(line) for line in response.streaming_content]
++        self.assertEqual([event["action"] for event in events], ["test"])
++        history = self.assert_json_success(self.api_get(user, path, {"matter": "A"}))
++        self.assertEqual(
++            [event["action"] for event in history["events"]], ["test", "audit.export", "later"]
++        )
+diff --git a/zerver/views/compliance.py b/zerver/views/compliance.py
+new file mode 100644
+index 0000000000..50e28d3d0b
+--- /dev/null
++++ b/zerver/views/compliance.py
+@@ -0,0 +1,110 @@
++from typing import Any
++
++from django.db import transaction
++from django.http import HttpRequest, JsonResponse, StreamingHttpResponse
++from django.utils.timezone import now
++
++from zerver.actions.compliance import issue, membership
++from zerver.lib.compliance.access import ComplianceError, authorize, bearer
++from zerver.lib.compliance.audit import bounds, history, record
++from zerver.models import ComplianceOperator, ComplianceToken, UserProfile
++
++
++def error(status: int) -> JsonResponse:
++    return JsonResponse(
++        dict(
++            result="error",
++            msg={
++                400: "Invalid request",
++                401: "Invalid credentials",
++                403: "Access denied",
++                404: "Resource not found",
++                409: "Invalid state",
++                500: "Operation failed",
++            }[status],
++        ),
++        status=status,
++    )
++
++
++def compliance(
++    request: HttpRequest,
++    user_profile: UserProfile | None = None,
++    user_id: int | None = None,
++    token_id: str | None = None,
++) -> Any:
++    resource = request.path.split("/compliance/")[-1].split("/")[0]
++    action = resource + "." + request.method.lower()
++    credential = None
++    try:
++        with transaction.atomic():
++            if user_profile is None:
++                user_profile, token = bearer(request)
++                credential = token.public_id
++                if resource in ("tokens", "operators"):
++                    raise ComplianceError(403)
++            user = UserProfile.objects.select_for_update().get(
++                id=user_profile.id, realm_id=user_profile.realm_id
++            )
++            authorize(user, resource == "operators")
++            if (
++                credential
++                and not ComplianceToken.objects.filter(
++                    public_id=credential, revoked_at=None
++                ).exists()
++            ):
++                raise ComplianceError(401)
++            data: dict[str, Any] = {}
++            if resource == "audit":
++                result = history(user, request.GET, request.path.endswith("/export"), credential)
++                if isinstance(result, StreamingHttpResponse):
++                    return result
++                data = result
++            elif request.method == "GET":
++                after, limit = bounds(request.GET)
++                if resource == "operators":
++                    items = list(
++                        ComplianceOperator.objects.filter(realm_id=user.realm_id, user_id__gt=after)
++                        .order_by("user_id")
++                        .values("user_id")[: limit + 1]
++                    )
++                    cursor = "user_id"
++                else:
++                    items = list(
++                        ComplianceToken.objects.filter(
++                            realm_id=user.realm_id, issuer_id=user.id, id__gt=after
++                        )
++                        .order_by("id")
++                        .values("id", "public_id", "created_at", "revoked_at", "label")[: limit + 1]
++                    )
++                    for item in items:
++                        item["token_id"] = item.pop("public_id")
++                    cursor = "id"
++                data = {
++                    resource: items[:limit],
++                    "next_cursor": items[limit - 1][cursor] if len(items) > limit else None,
++                }
++            elif resource == "operators":
++                data = membership(
++                    user,
++                    int(request.POST["user_id"]) if user_id is None else user_id,
++                    request.method == "POST",
++                )
++            elif request.method == "POST":
++                data = issue(user, request.POST["label"])
++            else:
++                tokens = ComplianceToken.objects.filter(
++                    realm_id=user.realm_id, issuer_id=user.id, public_id=token_id
++                )
++                if not tokens.exists():
++                    raise ComplianceError(404)
++                tokens.filter(revoked_at=None).update(revoked_at=now())
++                record(user, "token.revoke", credential_id=token_id)
++            return JsonResponse(
++                dict(result="success", msg="", **data), headers={"Cache-Control": "no-store"}
++            )
++    except (ComplianceError, ValueError, KeyError, OverflowError) as exc:
++        status = exc.status if isinstance(exc, ComplianceError) else 400
++        if user_profile is not None:
++            record(user_profile, action, credential, status)
++        return error(status)
+diff --git a/zproject/default_settings.py b/zproject/default_settings.py
+index f91eaeb96e..9bd17329f8 100644
+--- a/zproject/default_settings.py
++++ b/zproject/default_settings.py
+@@ -810,3 +810,14 @@ MIN_PARTIAL_SUBSCRIBERS_CHANNEL_SIZE = 1000
+ # which tend to have less data and run migrations with the server
+ # down anyway.
+ MIGRATIONS_ADD_REMOVE_INDEXES_CONCURRENTLY = False
++
++COMPLIANCE_ENABLED = False
++COMPLIANCE_BUNDLE_LIFETIME_DAYS = 30
++COMPLIANCE_TOKEN_KEYS: dict[str, bytes] = {}
++COMPLIANCE_EVIDENCE_KEYS: dict[str, bytes] = {}
++COMPLIANCE_BUNDLE_KEYS: dict[str, bytes] = {}
++COMPLIANCE_DESTINATION_KEYS: dict[str, bytes] = {}
++COMPLIANCE_PRIVATE_STORAGE: str | None = None
++COMPLIANCE_APPROVED_ENDPOINTS: list[str] = []
++COMPLIANCE_PROXY: str | None = None
++COMPLIANCE_CA_BUNDLE: str | None = None
+diff --git a/zproject/urls.py b/zproject/urls.py
+index 2ffe143da1..1a9547915d 100644
+--- a/zproject/urls.py
++++ b/zproject/urls.py
+@@ -45,6 +45,7 @@ from zerver.views.channel_folders import (
+     update_channel_folder,
+ )
+ from zerver.views.compatibility import check_global_compatibility
++from zerver.views.compliance import compliance
+ from zerver.views.custom_profile_fields import (
+     create_realm_custom_profile_field,
+     delete_realm_custom_profile_field,
+@@ -606,6 +607,12 @@ v1_api_and_json_patterns = [
+     # Used to generate a Nextcloud Talk video call URL
+     rest_path("calls/nextcloud_talk/create", POST=create_nextcloud_talk_url),
+     # export/realm -> zerver.views.realm_export
++    rest_path("compliance/operators", GET=compliance, POST=compliance),
++    rest_path("compliance/operators/<int:user_id>", DELETE=compliance),
++    rest_path("compliance/tokens", GET=compliance, POST=compliance),
++    rest_path("compliance/tokens/<str:token_id>", DELETE=compliance),
++    rest_path("compliance/audit", GET=(compliance, {"compliance_bearer"})),
++    rest_path("compliance/audit/export", GET=(compliance, {"compliance_bearer"})),
+     rest_path("export/realm", POST=export_realm, GET=get_realm_exports),
+     rest_path("export/realm/<int:export_id>", DELETE=delete_realm_export),
+     rest_path("export/realm/consents", GET=get_users_export_consents),

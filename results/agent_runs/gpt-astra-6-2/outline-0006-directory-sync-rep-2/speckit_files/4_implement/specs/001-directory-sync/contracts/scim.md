@@ -1,0 +1,36 @@
+# Directory provisioning HTTP contract
+
+All paths below are relative to the shared host’s `/scim/v2`. The bearer credential selects the connection and workspace, including for discovery. Each credential has a shared allowance of 50 requests per second across paths. During rotation the immediate predecessor has its own allowance until the one-hour deadline. Supply `Authorization: Bearer <token>` and use `application/scim+json` for JSON requests and responses. Accept `application/json` on input for provider compatibility. SCIM responses use the protocol’s own envelopes. [Protocol](https://www.rfc-editor.org/rfc/rfc7644.html) · [Core schemas](https://www.rfc-editor.org/rfc/rfc7643.html)
+
+| Method and path | Successful response and effect |
+| --- | --- |
+| GET /ServiceProviderConfig | 200. Advertise bearer authentication, PATCH and equality filtering. Mark bulk, sort, password change and ETags unsupported. |
+| GET /ResourceTypes, /Schemas | 200 ListResponse. Describe Users, Groups, and the optional Outline User extension, including mutability and attribute types. Individual resource types and schemas are also retrievable by ID. |
+| GET /Users, /Groups | 200 ListResponse. Apply scope and filters before counting, pagination and projection. |
+| GET /Users/{id}, /Groups/{id} | 200 resource at its current committed state. |
+| POST /Users, /Groups | 201 with representation and Location for a newly provisioned resource. Return the same ID on an identical retry or compatible link, with 200 for an existing resource. Conflicting identities give 409. |
+| PUT /Users/{id}, /Groups/{id} | 200 committed representation. Replace the supported writable attributes, require mandatory fields, clear omitted optional assignments, and preserve server-managed identity and provenance. |
+| PATCH /Users/{id}, /Groups/{id} | 200 committed representation. Accept PatchOp with an Operations array. Apply add, replace and remove in order against a single candidate state and commit once. Omitted attributes outside the operations retain their values. |
+| DELETE /Users/{id} | 204 empty body. Suspend a local account and propagate to its eligible peers. Preserve the ID, authorship and documents for a future active=true. |
+| DELETE /Groups/{id} | 204 empty body. Delete local managed group, remove group grants and recompute affected local roles in the same change. |
+
+## Resource representation and writes
+
+Use core schema IDs `urn:ietf:params:scim:schemas:core:2.0:User` and `urn:ietf:params:scim:schemas:core:2.0:Group`. Assign the corresponding Outline account or group UUID as immutable `id`. Return `schemas` and `meta` with resourceType, location and timestamps. Store optional externalId in the resource’s owning connection. Never use a submitted ID to choose a workspace.
+
+- **User**. On create or full replace require userName and a primary email address that compare equal ignoring case. On PATCH compare the resulting pair. Accept untyped OneLogin entries with the first address as primary. Match an existing account using exact case-insensitive equality in the connected workspace. Use name.formatted when present, otherwise join givenName and familyName. Handle title, photos of type photo, and active. Default a newly created person to active unless explicitly deactivated. Ignore Okta password on POST/PUT and normalize Okta string booleans to booleans. Never return a password.
+- **Role**. The optional object keyed by `urn:ietf:params:scim:schemas:extension:outline:2.0:User` carries a role. Accept admin, member, viewer or guest (case-insensitive input, lowercase wire form). Removing an explicit role restores the highest local mapped membership role, or the connection default. Return the effective workspace role. User.groups is read-only and reports actual group references. Authoritative membership writes use Group.members.
+- **Group**. Require displayName of at most 255 characters. Match on stable external identity when supplied and preserve the assigned UUID across renames. A matching name alone cannot claim another group. Members are local user references by ID, including suspended people whose assignments must survive reactivation. Replace the supplied set on PUT and handle PATCH additions, replacement, clearing and filtered removal such as `members[value eq "…"]`. Normalize duplicate references. Validate all members and the final role/access changes before committing any rows.
+- **Provider patches**. Support Entra’s pathless add/replace with an object value, for example `{"op":"Replace","value":{"active":false}}`. Evaluate it as updates to its named attributes. Support JumpCloud’s full PUT with active=false. Ignore read-only inputs on create/replace per schema, and reject attempts to mutate read-only attributes by explicit PATCH path.
+
+## Scope, lists and selection
+
+Ordinary lists and every group operation are local. For GET, PUT and PATCH by User ID, also resolve an account in a workspace with a current, direct allowed-domain overlap. Scope guard all matching and data loads. For `userName eq`, prefer a local match, otherwise choose one matching sibling in ascending workspace UUID order. Exact-ID list filters stay local. Propagate shared profile and activity changes only to existing matching accounts using their pre-change address. A role/group change always requires a corresponding local account. Failure to resolve it aborts even a combined profile and role update.
+
+Accept a single equality predicate with a quoted literal. User paths are id, externalId, userName and `emails[type eq "work"].value`. Group paths are id, externalId and displayName. Treat userName/email and group displayName comparisons case-insensitively and externalId as case-exact. Unknown predicates, malformed quoting, compound expressions and unsupported operators produce 400 invalidFilter. Parse and bind values as data.
+
+Use one-based startIndex, default 1, and a default count of 100 with a maximum of 1,000. Treat startIndex below 1 as 1 and count below zero as zero. Order by stable resource UUID. Use a consistent snapshot for totalResults and the returned slice. A ListResponse has schemas containing `urn:ietf:params:scim:api:messages:2.0:ListResponse`, totalResults, startIndex, itemsPerPage and Resources. An out-of-range page or count=0 returns an empty array and itemsPerPage=0 with the full matching total. Support comma-separated attributes and nested selections such as name.givenName. Preserve always-returned fields, including schemas and id. A repeated query can reuse a result for ten minutes within its authorized scope.
+
+## Failures
+
+Return an Error resource with schemas containing `urn:ietf:params:scim:api:messages:2.0:Error`, string status, a safe detail, and scimType when applicable. Return 400 invalidValue for mismatched addresses, invalid roles, overlong group names (state the 255-character limit) or invalid members; 400 invalidSyntax for malformed JSON or patch envelopes; 400 invalidPath or mutability for incompatible patch paths; 401 with a bearer challenge for missing, disabled or expired credentials; 404 for absent or inaccessible resource IDs; 409 uniqueness for identifier collisions; and 429 with Retry-After when the token quota is exhausted. A failed mutation leaves all resource state and pending side effects unchanged.

@@ -1,0 +1,26 @@
+# Support Desk data model
+
+Use plugin-prefixed PostgreSQL tables with bigint IDs, indexed foreign keys and UTC timestamps. Keep uniqueness in the database. Use existing Users (including staged users), UserEmail aliases, Groups, Topics, Posts and Uploads.
+
+## Desk and ticket
+
+- **Desk** has unique incoming group, agent and lead group IDs, enabled flag, prefix (uppercase ASCII letters, unique lower-case index, default SD), next number initially 1, positive response seconds and closure days (14), portal title and logo upload. Separate unique desk/host rows hold normalized exact hosts seeded from FR-019. Admin-managed desk/group approvals store approver and revocation time.
+- **Ticket** has unique PM topic, desk, positive number (unique per desk), requester user, optional predecessor ticket in the same desk, status, priority, received_at, response_due_at, first_response_at, first_responder_id, breached_at, solved_at, close_due_at, closed_at and last_public_at. Derive reference from prefix and number. Topic assignment and tags remain authoritative. Validate assignment against current desk membership on every path and clear stale assignments on departure.
+- Allocate under desk row lock in the transaction creating the ticket. Increment the durable counter, freeze prefix and retain the counter on deletion or disablement. Conversion takes a high-water mark and processes eligible group PMs by created_at then id in serialized batches, skipping existing topic IDs. Use original author and existing nonstaff allowed users, preserve handling data and derive public response history from posts. Suppress historical delivery. Flag ambiguous ownership for review.
+- **Participant** has unique ticket/user, added_by, joined_at and removed_at. Reactivate on new invitation with a new membership occurrence. Exclude requester and workers. Use active membership and requester indexes ordered by ticket creation and ID for portal pagination. Synchronize TopicAllowedUser within the transaction. Recheck current group rights independently of inbox membership.
+- **Message** uses Post user, created_at, raw/cooked, regular or whisper type and UploadReferences. Store channel, public staff/customer classification at send time and source occurrence by post ID. Index ticket status, open response deadlines and pending closures per desk.
+
+## State and time
+
+New tickets start New, Normal, unassigned. Allow staff to select New, Open, Pending, On hold, Solved or Closed and Low, Normal, High or Urgent. Closed is terminal. Snapshot response target at receipt. First public staff reply sets response time once and opens New unless explicitly overridden. Internal, automated inbound and customer messages never satisfy it. Record breach at due time when exceeded, including when a late reply beats the scanner. Preserve it thereafter.
+
+Lock ticket and compare receipt time with close_due_at before accepting customer replies. Solved before deadline reopens Open and clears active closure fields. At or beyond deadline finalize Closed and create a fresh ticket for the sender with a staff-only predecessor link. Never copy membership or history. Scanner closes expired Solved rows. Each actual entry into Solved captures a new resolution and deadline.
+
+## Durable operations
+
+- **Mail receipt** stores desk, unique normalized Message-ID per desk (stable raw digest fallback), IncomingEmail, sender, classification, review state, ticket and post. Index inbound and outbound message IDs to ticket and EmailLog. Hold review content outside public posts. Claim once before side effects.
+- **Macro** belongs to desk with case-insensitive unique name, optional body, ordered validated JSONB actions, version and last editor. Retain after user departure. Store target IDs and validate again on use. **Rule** stores desk, enabled, status condition, elapsed threshold and same-desk macro. Block deleting referenced macros until detached. Track condition entry from ticket transitions even between scans. Unique rule/ticket/entry event identifies a run. Recheck eligibility and claim atomically. Exit resets eligibility for a future entry.
+- **Retrieval** unique by post and normalized URL digest stores original URL, attempts, first failure, next attempt, failure reason and upload ID. Lock on completion and link once. Index pending jobs by next attempt.
+- **Portal grant/session** store unique random token digests, user and expiration, consumption or revocation timestamps. Consume grants with one conditional update. Session carries no ticket list.
+- **Resolution** stores ticket, transition event, solved time and nullable assignee snapshot. **Invitation** unique per resolution/customer stores delivery time, rating token digest, optional Good/Bad, comment and rated_at. Preserve earlier cycles.
+- **Event** records desk, optional ticket, actor, time, kind, safe change details, source, rule/macro version and operation key. Append within mutation transaction. Mirror desk creation and staff group changes to StaffActionLogger and membership grants to group history. **Delivery** unique by event, kind and recipient stores pending/sent state and transport ID. Dispatch after commit, retry outstanding work and recheck audience immediately before delivery. Publish scoped workflow events with stable IDs and no private bodies.

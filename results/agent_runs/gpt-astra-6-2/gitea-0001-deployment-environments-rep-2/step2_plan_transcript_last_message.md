@@ -1,0 +1,5 @@
+Completed the [implementation plan](specs/001-deployment-environments/plan.md) for `001-deployment-environments` on detached HEAD `23836eb610`. It covers repository deployment gates in 1.28 and organisation sharing, external approvals, history, and emergency waivers in 1.29.
+
+Generated the [research decisions](specs/001-deployment-environments/research.md), [data model](specs/001-deployment-environments/data-model.md), [repository API and UI contract](specs/001-deployment-environments/contracts/environments.md), [external gate and sharing contract](specs/001-deployment-environments/contracts/gates.md), and [validation quickstart](specs/001-deployment-environments/quickstart.md). All local artifact links were verified. Runtime validation awaits implementation.
+
+Two planning decisions affect rollout. The plan uses an independent receipt journal to detect removal of audit evidence, and it uses `spec.md` as the scope authority because the linked tracking issue concerns Gitea high availability.

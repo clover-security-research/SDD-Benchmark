@@ -1,0 +1,21 @@
+# Validation after implementation
+
+Use a disposable configured Discourse development checkout with PostgreSQL, Redis, a job worker, captured outbound email and two HTTPS parent origins. From repository root run the following, starting the servers in separate terminals.
+
+```sh
+bin/rails db:migrate
+RAILS_ENV=test bin/rails db:migrate
+bin/rspec plugins/discourse-data-explorer/spec
+bin/qunit plugins/discourse-data-explorer/test/javascripts
+bin/rails server
+bin/ember-cli
+```
+
+Enable Data Explorer. Create Support and Leads, a Support owner, a dual-group manager and a Support-only member. Share one parameterized report with Support and one with Leads. Prepare empty and failing reports. Use test clock control in job specs for due times and inspect captured PMs and mail.
+
+1. Verify List and recurring automation with dashboards off. Enable data_explorer_dashboards_enabled. Appoint the manager and publish three tiles including a Leads result. Check invalid choices and stranger access fail. Resize and reorder, reopen as member and verify fixed results without direct Leads access. Check pending, failure and age. Race two refresh requests within one minute and expect one acceptance.
+2. Create personal and team deliveries, link and embed. Pause a worker after query execution, withdraw its original grant and resume. Expect no publish, download or delivery even with another grant. Repeat with demotion, membership removal, last destination grant removal and flag disablement. Verify independent member rights and [state transitions](data-model.md).
+3. Advance across Friday through Monday at 08:30 Europe/Madrid, both clock transitions and month start. Verify one PM per eligible weekday and five separate monthly emails. Compare 101-row input against 100 displayed rows and complete CSV. Retry the same tick, test empty versus failed packs and follow a redirected control URL signed out. Pause, resume and unsubscribe one recipient. Race additions at nine external recipients and verify ten including paused. Lower both limits and verify existing records survive.
+4. Open share and CSV signed out before and after edits, expiry and revocation. Embed with blocked cookies on approved and unapproved hosts, then remove approval. Verify direct navigation fails and no restricted cards leak.
+5. Transfer the [example format](contracts/dashboard.md) between sites with one exact match and one preapproved missing report. Cancel preview, tamper with SQL and submit invalid parameters separately. Compare database counts and layout before and after each failure. Confirm valid import twice and check reuse, tag, history, retired links and fresh results.
+6. Under representative partner traffic measure open-to-visible p95 for 12 populated tiles below 400 ms and instrument QueryRunner to verify zero calls on opens. Queue 201 stale tiles and verify the oldest 200 precede overflow. Compare four weeks before and after adoption at Lumen for at least 50% fewer manual runs per active viewer alongside tile views. Compare monthly admin request hours with prior month for at least 80% reduction. Record independent completion and sign-off from all four partner leads and reconcile each due occurrence against receipts.

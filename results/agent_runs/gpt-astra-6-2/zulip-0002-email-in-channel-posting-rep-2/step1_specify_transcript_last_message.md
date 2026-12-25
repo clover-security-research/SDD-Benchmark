@@ -1,0 +1,3 @@
+Created the [feature specification](./specs/001-email-in-channel-posting/spec.md) in `specs/001-email-in-channel-posting/`. All 16 [requirements checklist](./specs/001-email-in-channel-posting/checklists/requirements.md) items passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The specification records four decisions that narrow the PRD: attribution requires a verified sender mailbox, external partners need an authorized guest identity, enterprise image sources require organization approval, and delivery errors disclose private targets only to authorized recipients. Catch-all routing applies to unknown mailboxes and cannot override a failed permission check.

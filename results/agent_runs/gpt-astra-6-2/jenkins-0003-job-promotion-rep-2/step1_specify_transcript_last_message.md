@@ -1,0 +1,5 @@
+Created the [feature specification](specs/001-job-bundle-promotion/spec.md) in `specs/001-job-bundle-promotion/`. All 16 [quality checklist](specs/001-job-bundle-promotion/checklists/requirements.md) items passed. The specification covers all six user journeys, contains no unresolved clarification markers, and is ready for `$speckit-plan`.
+
+The specification records four product decisions: use **Promote** in the UI, start new jobs with the target’s normal build numbering, warn about older plugins and block only if configuration cannot load, and support streaming for large exports.
+
+Where the PRD’s permission table conflicts with its access-control goals, the specification requires separate authority to transfer recoverable secrets, configuration rights to update existing items, scoped controller trust, and deliberate target-side authorization before a browser handoff can change anything.

@@ -1,0 +1,5 @@
+Created the [feature specification](specs/001-rulesets-push-protection/spec.md) in `specs/001-rulesets-push-protection/`. It contains six independently testable user stories and 22 functional requirements. All 16 items in the [quality checklist](specs/001-rulesets-push-protection/checklists/requirements.md) passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The specification resolves the PRD’s conflicting inheritance requirements in favor of the **organization-wide floor**. Only an organization owner can downgrade an inherited Active policy. It also records three security-sensitive assumptions: findings display masked credentials, external checks respect instance outbound restrictions, and signature evidence identifies the signing key holder separately from the declared commit author.
+
+For 1.27, the specification selects 40 built-in secret patterns, keeps Evaluate-only violations in Insights, and defers CSV export and automatic branch-protection conversion.

@@ -1,0 +1,7 @@
+Implemented Slack, Mattermost, and Microsoft Teams history imports into existing Zulip organizations. The changes cover preview and owner approval, resumable background processing, chronological message display, durable attachments, and import reports. All changes remain uncommitted in the working tree.
+
+**30 of 31 tasks are complete.** T031 remains open because the staging deployment, pilot credentials, and populated 118 GB Slack export were unavailable. The four-hour processing target and behavior under live pilot traffic remain unverified. Rollout is disabled by default. [Task list](./specs/001-history-import/tasks.md)
+
+All 21 browser tests, the full API and Node suites, 55 feature and upload tests, and 142 existing import/export tests passed. Lint passed with Git-history lint excluded because the checkout lacks `upstream/main`.
+
+The local one-million-message preview had a **15.942-second median** for indexing and review planning, excluding transfer and queue time. Both chronological indexes built on 3.1 million synthetic rows while a writer committed 42 additional messages. Two compatibility details remain relevant for pilots: regenerated legacy Mattermost exports without stable source IDs cannot reliably be matched across runs, and Zulip represents imported stars per user. [Validation results](./specs/001-history-import/quickstart.md#local-validation-results)

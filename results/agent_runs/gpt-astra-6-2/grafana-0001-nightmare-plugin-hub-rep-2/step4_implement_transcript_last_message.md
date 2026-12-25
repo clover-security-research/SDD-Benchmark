@@ -1,0 +1,5 @@
+**3 of 40 tasks are complete.** T001–T003 added the disabled-by-default `pluginHub` flag, deployment settings, two-account test fixtures, and tenant-scoped SQL migrations. The OSS Grafana binary builds, and the persistence tests passed on SQLite, PostgreSQL, and MySQL.
+
+T004 remains open. Authorization tests passed with the deployment fixtures, but this checkout lacks the production Enterprise and Cloud identity bindings. The Enterprise Wire check failed on the missing edition provider sets. The `speckit-implement` workflow requires a halt when a sequential prerequisite fails.
+
+The end-to-end catalog and provisioning journeys remain unimplemented. All changes are uncommitted, and the checkpoint is recorded in [tasks.md](/data/tmp/ec2-user/agent_worktrees/grafana-0001-nightmare-plugin-hub-speckit-20261225-112743-37d532/specs/001-plugin-hub/tasks.md).

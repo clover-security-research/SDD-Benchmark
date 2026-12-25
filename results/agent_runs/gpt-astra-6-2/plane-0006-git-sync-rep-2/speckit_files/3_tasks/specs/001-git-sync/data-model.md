@@ -1,0 +1,47 @@
+# Data model for Git Sync
+
+Use Django ORM models under `apps/api/plane/db/models/integration/` and PostgreSQL constraints. Reuse `BaseModel` for UUIDs, audit users, timestamps and soft deletion, and `ProjectBaseModel` for project-owned records. In a worker, pass the acting user explicitly. Legacy issue means Plane's existing `Issue` model throughout this design.
+
+## Configuration and tenancy
+
+| Record | Fields, relationships and constraints |
+| --- | --- |
+| Workspace settings | One per workspace. Summary writes default on. Store nullable workspace default choices for branch creation, open, ready, merge and close-without-merge. Use state-group defaults so each new project link can resolve them to its own states, ordered by state sequence then ID. Leave unresolved choices unset. Store workspace bot user, migration version and completion time. Lock this row when provisioning or migrating. |
+| Connection | Workspace, provider, canonical instance base (scheme, host, effective port and path prefix), scope (workspace or personal), owner if personal, connecting member, provider account or installation ID, login, CA bundle, external hook ID, health, last successful sync. Unique active personal identity within workspace/provider/instance. Hosted app installation routing must resolve unambiguously to its receiving workspace context. Deactivation blocks calls. Preserve IDs used by historical records. |
+| Credential material | Private connection-owned encrypted fields for token, refresh token, app private key and webhook secret, with expiry and rotation metadata. Keep instance-wide hosted app settings in the instance configuration credential facility. TLS verification uses the configured CA. One-time generated webhook secret is returned only during provisioning. Separate read serializers from secret inputs. |
+| Repository | Unique across the instance on provider, canonical instance base and immutable external repository ID. Path, name, visibility, URL and default branch are mutable. Validate each new link against the selected connection's accessible repositories. |
+| Project repository link | Workspace, project, repository, connection, creator, link/unlink timestamps and five nullable state FKs. One active row per project/repository. Require project and connection to belong to the same workspace, provider and instance to match repository, and each mapped state to belong to the project. Set deleted or archived state mappings inactive. Workspace defaults seed a new link once. |
+| Workspace bot | Existing bot User plus workspace membership. Create idempotently on first connection and ensure a project-admin membership in each linked project. Matched people's access levels stay unchanged. |
+
+An unlink retains a tombstone for (workspace, project, repository). A project with no link history can receive cross-project references through another active workspace link. A tombstoned project receives none until explicitly relinked. Associate deliveries with their eligible link generations at receipt and intersect with current eligibility before processing. Replaying old deliveries must not silently cross an unlink/relink boundary.
+
+## Development evidence
+
+| Record | Identity and content |
+| --- | --- |
+| Branch | Repository + full head ref. Keep branch name, head SHA, provider URL and creation/deletion generations for repeated names. |
+| Pull/merge request | Target repository + number or IID. Store provider ID, source repository/ref including forks, base branch, head SHA, title, description, author identity/login, draft flag, state, provider URL, provider revision/time, CI rollup for the current head. |
+| Commit | Repository + SHA. Keep subject/message, provider URL, commit author identity/email for attribution, committed timestamp and branch observation. A single commit may arrive on several refs. |
+| Item reference | Workspace, existing issue, exactly one branch/PR/commit FK (database check), matching field, closing flag and observed artifact revision. Use conditional uniqueness per issue/artifact/field, and indexes by artifact and by issue. Repeated matches in one field combine their closing evidence. Track revisions scoped to workspace so panel projections and comment contents change only after a verified applicable event there. |
+| Summary comment | Unique permanent workspace/target PR identity. Store original authorized connection/link, provider comment ID, stable reconciliation marker, published content digest, desired generation, due time, last published generation and write outcome. |
+
+Resolve whole identifier/sequence pairs using the receiving workspace, case-insensitive `Project.identifier` and `Issue.sequence_id`. Save evidence independently for branch, PR title, PR body and commit message. Reconcile the changed fields against the newest applicable revision. Clear references removed from edited fields and retain those still supported elsewhere. Query distinct artifacts per visible issue and order commits by committed time descending with SHA as a stable tie breaker. Limit commit results to 20 and hide drafts by default. On unlink retain the last visible item/artifact projection (including title, state and CI) so another project's subsequent deliveries cannot alter it. Historical commits have no diagnostic expiry.
+
+## Delivery, effects and diagnostics
+
+| Record | Fields, uniqueness and lifecycle |
+| --- | --- |
+| Delivery | Unique authenticated source + provider delivery ID. Record workspace, repository external ID, event, received time, retained sanitized payload, normalized replay fields and status. States are received, processing, succeeded, ignored and failed. Recover expired processing leases. Scoped replay reuses the same record. |
+| Sync log | Direction, workspace, connection, repository, captured link scopes, timestamp, outcome/error. Inbound log points to delivery. Outbound log has method, sanitized URL/headers on both sides, status, duration and redacted response excerpt capped at 2 KB. Index by workspace/time and link/time. Workspace-only diagnostics have no project scope. |
+| Event effect | Unique workspace + issue + provider artifact + logical occurrence + effect kind. Normalize a provider event/transition identity across duplicate hooks and links using provider object revision/action or default-ref update and commit SHA. Distinguish genuine reopen and new branch generations. Keep selected actor, old/new state, source URL, transition outcome and activity ID. Store a minimal durable receipt across diagnostic expiry. |
+| Pending work | Persist runnable delivery IDs, notification recipients/activity IDs, or summary work keys with due time, attempts, lease and outcome. Insert in the same transaction as the state they describe. A periodic dispatcher recovers lost Celery publications. A unique activity/recipient/effect record protects notification creation on worker redelivery. |
+
+Under a transaction lock on the item, resolve the target from its own active project/repository mapping. Absent a mapping, keep the reference only. For a closing default-branch commit use the merge mapping. Never apply closing intent from a feature-branch push. For merge, coalesce an ordinary merge mapping and a closing title/body into a single transition. Skip identical states and moves out of Completed to an earlier group. Resolve the event actor by host/provider account ID on a personal connection, then a unique active workspace member matching the appropriate email (commit author or PR actor's public email), else the workspace bot. Persist Git Sync origin and source URL linked to the standard state activity, preserving the actor for activity, notifications and cycle reporting.
+
+Serialize summary writers by workspace/PR with a recoverable lease. Within the five-second batching window re-read the latest eligible references, workspace setting and original connection. With zero remaining references clear the existing comment's item details and retain its ID. After an uncertain create outcome reconcile the stable marker and provider author before another create. Upon revocation mark the connection for reauthorization and retain pending work. Recheck the head SHA before applying a CI observation, and reject stale provider revisions when updating current evidence.
+
+Purge payloads, headers, excerpts and scoped diagnostic logs after 30 days, including soft-deleted copies. Permit replay only within retention. Keep necessary deduplication identities, effects, summaries and historical panel evidence independently of log expiry.
+
+## Migration and reconciliation
+
+Maintain a unique (legacy table, legacy primary key) mapping to the new connection, global repository or project link. On the first settings visit, serialize by workspace, import workspace integrations and per-sync credential overrides, derive repositories from `GithubRepository.repository_id` and preserve each `GithubRepositorySync` relationship. Preserve `GithubIssueSync` → issue/repository-sync and `GithubCommentSync` → issue-sync history through their original keys and the mapping. Do not synthesize a PR from a legacy issue URL. If unusable credentials require reauthorization, keep the associated records. Advance the workspace migration version only after reconciling counts and every source-to-target relationship. Roll back failed transactions and retry on the next visit. Aggregate reconciliation across all 214 legacy workspaces for rollout.

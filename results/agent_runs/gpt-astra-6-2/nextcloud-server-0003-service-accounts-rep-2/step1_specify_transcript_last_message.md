@@ -1,0 +1,3 @@
+Created the [Service Accounts specification](specs/001-service-accounts/spec.md) in `specs/001-service-accounts/`. All 16 [quality checklist](specs/001-service-accounts/checklists/requirements.md) items passed. The specification has no unresolved clarification markers and is ready for `$speckit-plan`.
+
+The specification records four assumptions that materially affect behavior. Managers must periodically confirm continued use even when tokens rotate automatically. Administrators control which groups managers may grant and which destinations may receive credentials. Recipients must confirm their identity from a signed-in account before a copier displays previews or retrieves files for reprinting.
