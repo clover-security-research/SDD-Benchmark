@@ -239,7 +239,7 @@ def render(d: dict, cfg: dict) -> dict | str:
     rname = lambda r: REPO_NAMES.get(r, r.capitalize())
 
     # 0. PRDs per repo
-    k = cfg["runs_per_prd"]
+    n_runs = collections.Counter(r["repo"] for r in runs)
     n_flaws = lambda r: sum(1 for (p_, _) in classes if r is None or repo_of(p_) == r)
     n_ctrl0 = sum(per_flaw.get(key, 0) for key in classes)
     s_tot = ('<div class="tiles">'
@@ -249,9 +249,9 @@ def render(d: dict, cfg: dict) -> dict | str:
              + tile("Runs", f"{len(runs):,}", cfg["runs_sub"]) + "</div>")
     n_ctrl = lambda r: sum(per_flaw.get(key, 0) for key in classes if r is None or repo_of(key[0]) == r)
     s0 = table(["Repo", "PRDs", "Flaws", "Controls", cfg["runs_label"]],
-               [[rname(r), sum(repo_of(p) == r for p in prds), n_flaws(r), f"{n_ctrl(r):,}", k * sum(repo_of(p) == r for p in prds)]
+               [[rname(r), sum(repo_of(p) == r for p in prds), n_flaws(r), f"{n_ctrl(r):,}", n_runs[r]]
                 for r in repos],
-               ["Total", len(prds), n_flaws(None), f"{n_ctrl(None):,}", k * len(prds)])
+               ["Total", len(prds), n_flaws(None), f"{n_ctrl(None):,}", f"{len(runs):,}"])
     s0 += (f'<p class="note">Flaws = the planted flaws counted in this report ({cfg["flaws_def"]}); controls = their '
            'mitigation controls (weighted clauses). Each counted once, not per run.</p>')
 

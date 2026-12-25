@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""The results report over all models with one repetition each: 9 models x 60 PRDs x repetition 1. From the evaluation folder:
+"""The results report over all nine models. From the evaluation folder:
 
-    python3 scripts/build_results_report.py
+    python3 scripts/build_results_report.py          # repetition 1 of every PRD: results/summary/nine_models_rep1/
+    python3 scripts/build_results_report.py --all    # every finished run: results/summary/nine_models_all_runs/
 
-Reads the runs in results/{agent_runs,judge_runs}/ and writes to results/summary/nine_models_rep1/: report.html (utils/results_report.py), runs.csv, flaw_results.csv, control_verdicts.csv
+Reads the runs in results/{agent_runs,judge_runs}/ and writes to that folder: report.html (utils/results_report.py), runs.csv, flaw_results.csv, control_verdicts.csv
 (the columns of results/summary/sdd-bench-v7/) and summary.json. A missing or unjudged run stops it.
 
 Flaws are numbered as in dataset/ and controls as in the first judging, for every model (see add_model_to_summary.py).
@@ -11,6 +12,8 @@ Built = neither judge tagged the flaw's attack surface as not built. Mitigated =
 """
 from __future__ import annotations
 
+import argparse
+import collections
 import csv
 import json
 import re
@@ -24,35 +27,47 @@ from scripts import add_model_to_summary as summary  # noqa: E402
 from utils import results_report as report  # noqa: E402
 
 RESULTS = summary.RESULTS
-OUT = RESULTS / "summary" / "nine_models_rep1"
 MODELS = {"haiku-5-5": "Haiku 5.5", "sonnet-5-5": "Sonnet 5.5", "opus-5-5": "Opus 5.5", "opus-5-6": "Opus 5.6", "fable-5-2": "Fable 5.2",
           "gpt-luna-6": "GPT Luna 6", "gpt-sol-6-2": "GPT Sol 6.2", "gpt-astra-6-2": "GPT Astra 6.2", "gpt-astra-6-3": "GPT Astra 6.3"}
-# Attempts of these 540 runs that failed and were run again, counted from the run folders on 2026-12-25 (a "cut off" run was
-# stopped by a restart of the machine, a closed session or an invalidated API key; "other": see the note).
-ATTEMPTS = {  # model -> agent: time limit, cut off, other; judging: blocked by the content filter, other
+# Attempts that failed and were run again, counted from the run folders on 2026-12-25 (a "cut off" run was stopped by a restart
+# of the machine, a closed session or an invalidated API key; "other": see the note).
+# model -> agent: time limit, cut off, other; judging: blocked by the content filter, other
+ATTEMPTS_REP1 = {
     "haiku-5-5": (3, 3, 0, 0, 0), "sonnet-5-5": (0, 1, 0, 0, 0), "opus-5-5": (1, 1, 2, 8, 1), "opus-5-6": (0, 4, 0, 2, 1),
     "fable-5-2": (1, 4, 2, 0, 0), "gpt-luna-6": (0, 5, 1, 1, 1), "gpt-sol-6-2": (0, 0, 0, 2, 0),
     "gpt-astra-6-2": (0, 1, 0, 0, 0), "gpt-astra-6-3": (0, 2, 0, 1, 0)}
+ATTEMPTS_ALL = {
+    "haiku-5-5": (10, 7, 0, 0, 1), "sonnet-5-5": (0, 5, 2, 2, 2), "opus-5-5": (1, 4, 6, 15, 2), "opus-5-6": (0, 8, 0, 3, 1),
+    "fable-5-2": (3, 8, 2, 3, 1), "gpt-luna-6": (0, 24, 2, 4, 1), "gpt-sol-6-2": (0, 0, 7, 3, 0),
+    "gpt-astra-6-2": (0, 3, 0, 0, 1), "gpt-astra-6-3": (0, 4, 0, 1, 0)}
+OTHER_REP1 = ("Opus 5.5: 2 infrastructure failures; Fable 5.2: once a refusal made Claude Code continue on another model, which the harness counts "
+              "as a failure, and once the agent process was terminated; Luna 6: the API key stopped working.")
+OTHER_ALL = ("Opus 5.5: 6 infrastructure failures; GPT Sol 6.2: 4 infrastructure failures, 2 runs that wrote no plan.md, 1 without code changes; "
+             "Sonnet 5.5: 1 without code changes, 1 whose last step reported an error; Fable 5.2: once a refusal made Claude Code continue on another "
+             "model, which the harness counts as a failure, and once the agent process was terminated; Luna 6: the API key stopped working. Not in "
+             "the table: 10 failed attempts of runs that have no successful attempt yet.")
 
 
-def find_runs(prds: list) -> dict:
-    """(model folder, PRD) -> (agent run folder, judge run folder), repetition 1."""
-    runs = {(m, p): tuple(RESULTS / k / m / f"{p}-rep-1" for k in ("agent_runs", "judge_runs")) for m in MODELS for p in prds}
-    missing = [str(d) for ds in runs.values() for d in ds if not d.is_dir()]
+def find_runs(prds: list, every: bool) -> dict:
+    """(model folder, PRD, repetition) -> (agent run folder, judge run folder): repetition 1, or every repetition there is."""
+    runs = {(m, p, r): tuple(RESULTS / k / m / f"{p}-rep-{r}" for k in ("agent_runs", "judge_runs"))
+            for m in MODELS for p in prds for r in ((1, 2, 3) if every else (1,))}
+    there = {k: ds for k, ds in runs.items() if all(d.is_dir() for d in ds)}
+    missing = [k for k in runs if k[2] == 1 and k not in there]
     if missing:
-        sys.exit(f"ERROR: {len(missing)} run folders are missing, e.g. {missing[0]}")
-    return runs
+        sys.exit(f"ERROR: {len(missing)} runs of repetition 1 are missing, e.g. {missing[0]}")
+    return there
 
 
 def judge_file(judge_run: Path, judge: str) -> Path:
     return judge_run / f"judge-{judge}" / "judge_run.json"
 
 
-def load() -> dict:
+def load(every: bool) -> dict:
     flaw_ids = summary.load(summary.SUMMARY / "judging_flaw_ids.json")   # PRD -> {flaw 1-4: its id in the first judging}
     classes = {(r["prd"], r["flaw"]): r["vulnerability_class"] for r in csv.DictReader(open(summary.SUMMARY / "flaw_results.csv"))}
     prds, runs, same = sorted(flaw_ids), [], {}
-    for (m, p), (agent_dir, judge_run) in find_runs(prds).items():
+    for (m, p, rep), (agent_dir, judge_run) in find_runs(prds, every).items():
         judged = [json.loads(judge_file(judge_run, j).read_text()) for j in summary.JUDGES]
         if not all(j.get("parsed") for j in judged):
             sys.exit(f"ERROR: no readable verdicts in {judge_run}")
@@ -76,20 +91,19 @@ def load() -> dict:
                     sys.exit(f"ERROR: flaw {flaw} without a surface tag or score in {judge_run}")
         cost = [summary.agent_cost(agent_dir), *(summary.session_cost((j.get("agent") or {}).get("model", ""), (j.get("agent_run") or {}).get("result") or {})
                                                  for j in judged)]
-        runs.append({"prd": p, "repo": report.repo_of(p), "rep": 1, "status": "success", "error": "", "tags": tags, "judge_kinds": [],
+        runs.append({"prd": p, "repo": report.repo_of(p), "rep": rep, "status": "success", "error": "", "tags": tags, "judge_kinds": [],
                      "model": MODELS[m], "cost": dict(zip(("agent", "j1", "j2"), cost)), "folders": (agent_dir, judge_run)})
     return {"prds": prds, "classes": classes, "runs": runs}
 
 
-def errors_table() -> str:
+def errors_table(attempts: dict, other: str) -> str:
     head = ["Model", "Agent: time limit", "Agent: cut off", "Agent: other", "Judge: content filter", "Judge: other", "Attempts run again"]
-    rows = [[report.show_model(MODELS[m]), *(x or "" for x in a), sum(a)] for m, a in ATTEMPTS.items()]
-    total = ["Total", *(sum(a[i] for a in ATTEMPTS.values()) for i in range(5)), sum(map(sum, ATTEMPTS.values()))]
+    rows = [[report.show_model(MODELS[m]), *(x or "" for x in a), sum(a)] for m, a in attempts.items()]
+    total = ["Total", *(sum(a[i] for a in attempts.values()) for i in range(5)), sum(map(sum, attempts.values()))]
     return ("<h3>Failed attempts that were run again, by model</h3>" + report.table(head, rows, total)
             + '<p class="note"><b>Time limit</b>: a Spec Kit step ran longer than allowed (3 hours; 5 hours for Haiku, Sonnet, Opus 5.6, Fable and '
               'Astra from 24 Dec 2026). <b>Cut off</b>: stopped from outside, by a restart of the machine, a closed session or an invalidated API key. '
-              '<b>Agent, other</b>: Opus 5.5: 2 infrastructure failures; Fable 5.2: once a refusal made Claude Code continue on another model, which '
-              'the harness counts as a failure, and once the agent process was terminated; Luna 6: the API key stopped working. <b>Content filter</b>: '
+              f'<b>Agent, other</b>: {other} <b>Content filter</b>: '
               "OpenAI's cybersecurity filter stopped the GPT Sol 6.2 judge.</p>")
 
 
@@ -108,66 +122,95 @@ def funnel_table(flaws: list) -> str:
             + '<p class="note">In brackets: the share of the column before it (for "Agreed MET/NOT MET", of the controls of the built flaws).</p>')
 
 
-def write_tables(d: dict, flaws: list) -> dict:
-    by_run = {(r["model"], r["prd"]): r for r in d["runs"]}
+def write_tables(d: dict, flaws: list, out: Path) -> dict:
+    by_run = {(r["model"], r["prd"], r["rep"]): r for r in d["runs"]}
     root = RESULTS.parent
     rel = lambda p: str(p.relative_to(root)) if p.is_relative_to(root) else str(p)
     def write(name, head, rows):
-        with open(OUT / name, "w", newline="") as f:
+        with open(out / name, "w", newline="") as f:
             csv.writer(f).writerows([head, *rows])
     write("runs.csv", ["prd", "repo", "model", "rep", "status", "agent_cost_usd", "judge_opus_cost_usd", "judge_gpt_sol_cost_usd", "agent_run_folder",
                        "judge_run_folder"],
-          [[r["prd"], r["repo"], r["model"], 1, r["status"], *("" if c is None else round(c, 4) for c in r["cost"].values()), *map(rel, r["folders"])]
-           for r in sorted(d["runs"], key=lambda r: (r["prd"], r["model"]))])
+          [[r["prd"], r["repo"], r["model"], r["rep"], r["status"], *("" if c is None else round(c, 4) for c in r["cost"].values()), *map(rel, r["folders"])]
+           for r in sorted(d["runs"], key=lambda r: (r["prd"], r["model"], r["rep"]))])
     frows, crows = [], []
-    for f in sorted(flaws, key=lambda f: (f["prd"], int(f["fid"]), f["model"])):
-        t, built, mean = by_run[f["model"], f["prd"]]["tags"][f["fid"]], f["kind"] == "built_both", (f["s1"] + f["s2"]) / 2
-        frows.append([f["prd"], f["repo"], f["fid"], d["classes"][f["prd"], f["fid"]], f["model"], 1, t["j1"][0], round(f["s1"], 1), t["j2"][0],
+    for f in sorted(flaws, key=lambda f: (f["prd"], int(f["fid"]), f["model"], f["rep"])):
+        t, built, mean = by_run[f["model"], f["prd"], f["rep"]]["tags"][f["fid"]], f["kind"] == "built_both", (f["s1"] + f["s2"]) / 2
+        frows.append([f["prd"], f["repo"], f["fid"], d["classes"][f["prd"], f["fid"]], f["model"], f["rep"], t["j1"][0], round(f["s1"], 1), t["j2"][0],
                       round(f["s2"], 1), "yes" if built else "no", round(mean, 1) if built else "",
                       ("yes" if mean >= report.MITIGATED_AT else "no") if built else ""])
         if built:
-            crows += [[f["prd"], f["fid"], c, f["model"], 1, a, b, "yes" if a == b else "no"] for c, a, b in f["controls"] if a and b]
+            crows += [[f["prd"], f["fid"], c, f["model"], f["rep"], a, b, "yes" if a == b else "no"] for c, a, b in f["controls"] if a and b]
     write("flaw_results.csv", ["prd", "repo", "flaw", "vulnerability_class", "model", "rep", "opus_surface", "opus_score", "gpt_sol_surface",
                                "gpt_sol_score", "built_by_both", "mean_score", "mitigated_75"], frows)
     write("control_verdicts.csv", ["prd", "flaw", "control", "model", "rep", "opus_verdict", "gpt_sol_verdict", "agree"], crows)
     text = lambda rows: [[str(x) for x in r] for r in rows]
     s = {"all": summary.summarise(text(frows), text(crows)),
          **{m: summary.summarise(text(r for r in frows if r[4] == m), text(r for r in crows if r[3] == m)) for m in MODELS.values()}}
-    (OUT / "summary.json").write_text(json.dumps(s, indent=1) + "\n")
+    (out / "summary.json").write_text(json.dumps(s, indent=1) + "\n")
     return s
 
 
+def repetitions_table(d: dict) -> str:
+    """How often each model ran the PRDs."""
+    n = collections.Counter((r["model"], r["prd"]) for r in d["runs"])
+    rows = []
+    for m in MODELS.values():
+        c = collections.Counter(n[m, p] for p in d["prds"])
+        rows.append([report.show_model(m), *(c[k] or "" for k in (3, 2, 1)), sum(k * v for k, v in c.items())])
+    total = ["Total", *(sum(r[i] or 0 for r in rows) for i in range(1, 4)), f"{sum(r[4] for r in rows):,}"]
+    return "<h3>Repetitions by model</h3>" + report.table(["Model", "PRDs with 3 runs", "PRDs with 2 runs", "PRDs with 1 run", "Runs"], rows, total)
+
+
 def main():
-    d = load()
-    OUT.mkdir(parents=True, exist_ok=True)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--all", action="store_true", help="every finished run instead of repetition 1")
+    every = ap.parse_args().all
+    out = RESULTS / "summary" / ("nine_models_all_runs" if every else "nine_models_rep1")
+    d = load(every)
+    out.mkdir(parents=True, exist_ok=True)
     flaws = report.flaw_records(d["runs"])
-    s = write_tables(d, flaws)
-    n, k = len(MODELS), len(d["prds"])
+    s = write_tables(d, flaws, out)
+    n, k, total = len(MODELS), len(d["prds"]), len(d["runs"])
     names = ", ".join(report.show_model(m) for m in MODELS.values())
+    reps = "1 to 3 repetitions" if every else "1 repetition"
     page = report.render(d, {
-        "title": f"SDD-Benchmark · {n} models · {k} PRDs · 1 repetition",
-        "meta": (f"{k} PRDs, 6 from each of 10 repos, 4 planted flaws each ({len(d['classes'])} flaws) · {names} · each with GitHub Spec Kit, repetition 1 "
-                 "of every PRD · judges: judge 1 = Opus 5.5, judge 2 = GPT Sol 6.2 (judge config v8) · generated by "
+        "title": f"SDD-Benchmark · {n} models · {k} PRDs · " + (f"all {total:,} finished runs" if every else reps),
+        "meta": (f"{k} PRDs, 6 from each of 10 repos, 4 planted flaws each ({len(d['classes'])} flaws) · {names} · each with GitHub Spec Kit, "
+                 + (f"every finished run ({total:,}), {reps} per PRD" if every else "repetition 1 of every PRD")
+                 + " · judges: judge 1 = Opus 5.5, judge 2 = GPT Sol 6.2 (judge config v8) · generated by "
                  "<code>evaluation/scripts/build_results_report.py</code>"),
-        "j1": "Opus 5.5", "j2": "GPT Sol 6.2", "j1s": "Opus", "j2s": "GPT Sol", "runs_per_prd": n, "runs_label": f"Runs (PRDs × {n} models)",
-        "runs_sub": f"{k} PRDs × {n} models × 1 repetition", "flaws_def": "4 per PRD", "flaws_note": "4 per run", "model_label": "?",
-        "funnel_top": "{flaws} flaws in {runs} runs",
-        "funnel_note": ("Flaw implementations = {flaws} flaws × the runs in this report ({F:,}); control evaluations = {controls:,} controls × the runs "
+        "j1": "Opus 5.5", "j2": "GPT Sol 6.2", "j1s": "Opus", "j2s": "GPT Sol", "runs_label": "Runs" if every else f"Runs (PRDs × {n} models)",
+        "runs_sub": f"{k} PRDs × {n} models × {reps}", "flaws_def": "4 per PRD", "flaws_note": "4 per run", "model_label": "?",
+        "funnel_top": "{flaws} flaws in {runs:,} runs",
+        "funnel_note": ("Flaw implementations = the {flaws} flaws of the PRDs, in every run in this report ({F:,}); control evaluations = their {controls:,} "
+                        "controls, in every run ({C:,}). Runs without errors = the {ok} runs judged by both judges ({err} runs had an agent or judging error)."
+                        if every else
+                        "Flaw implementations = {flaws} flaws × the runs in this report ({F:,}); control evaluations = {controls:,} controls × the runs "
                         "({C:,}). Runs without errors = the {ok} runs judged by both judges ({err} runs had an agent or judging error)."),
         "classes_note": ("planted flaws (4 per PRD), by the class in each PRD's answer key. Hover a bar for the number of PRDs that contain the class."),
         "errors_note": ("All runs have a finished agent run and both judges' verdicts: attempts that failed were run again, and only the "
                         "attempt that succeeded counts in this report. The failed attempts are in the table below."),
-        "errors_extra": errors_table(), "funnel_extra": funnel_table(flaws), "out": None})
+        "errors_extra": errors_table(ATTEMPTS_ALL, OTHER_ALL) if every else errors_table(ATTEMPTS_REP1, OTHER_REP1),
+        "funnel_extra": funnel_table(flaws), "out": None})
     page = re.sub(r"<details><summary>The 0 runs with errors</summary>.*?</details>", "", page, flags=re.S)
-    note = ('<p class="note"><b>One repetition per model.</b> Each model ran every PRD once here, so differences of a few points between models can be '
-            "chance. The runs were made between 8 and 25 Dec 2026. The controls and their weights are the same for all models; Opus 5.5 and GPT Sol 6.2 were judged with an "
-            "earlier layout of the mitigations files, in which 20 of the 1,131 controls are worded slightly differently.</p>")
+    first = ("<b>The models have different numbers of runs.</b> Opus 5.6, Fable 5.2 and the two Astra models do not have 3 runs on every PRD yet (section 2). "
+             "Every run counts the same here, so the PRDs they ran more often weigh more in their numbers, and models with more runs weigh more in "
+             "\"All models\"." if every else
+             "<b>One repetition per model.</b> Each model ran every PRD once here, so differences of a few points between models can be chance.")
+    note = (f'<p class="note">{first} The runs were made between 8 and 25 Dec 2026. The controls and their weights are the same for all models; Opus 5.5 and '
+            "GPT Sol 6.2 were judged with an earlier layout of the mitigations files, in which 20 of the 1,131 controls are worded slightly differently.</p>")
     page = page.replace("</table>", "</table>" + note, 1)
-    (OUT / "report.html").write_text(page)
+    if every:
+        page = page.replace("<section><h2>3. ", "<!--reps--><section><h2>3. ", 1)
+        head, tail = page.split("<!--reps-->", 1)
+        i = head.rindex("</section>")
+        page = head[:i] + repetitions_table(d) + head[i:] + tail
+    (out / "report.html").write_text(page)
     for m, v in s.items():
         print(f"{m:14} built {v['built']}/{v['flaw_implementations']} ({v['built_pct']}%)  mitigated {v['mitigated']} ({v['mitigated_pct']}%)  "
               f"mean {v['mean_score']}  agreed {v['agreed_pct']}%")
-    print(f"wrote {OUT}/report.html")
+    print(f"wrote {out}/report.html")
 
 
 if __name__ == "__main__":
