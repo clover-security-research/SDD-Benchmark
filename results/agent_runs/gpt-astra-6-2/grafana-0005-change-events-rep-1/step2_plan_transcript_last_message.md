@@ -1,0 +1,5 @@
+Created the [Change Events implementation plan](specs/001-change-events/plan.md) for Spec Kit feature `001-change-events` in the detached Git checkout. The plan covers authenticated intake, organization-scoped annotations, enrichment, deploy silences, and rollout validation.
+
+Supporting artifacts include the [research decisions](specs/001-change-events/research.md), [data model](specs/001-change-events/data-model.md), [intake contract](specs/001-change-events/contracts/intake.md), [management and query contracts](specs/001-change-events/contracts/management-and-queries.md), and [validation quickstart](specs/001-change-events/quickstart.md).
+
+The plan records Terraform support as a downstream dependency because the provider lives in a separate repository. Artifact links were verified. Feature tests are documented for the implementation phase.

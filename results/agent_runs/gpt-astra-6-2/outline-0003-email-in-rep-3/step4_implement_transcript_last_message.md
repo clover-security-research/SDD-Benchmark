@@ -1,0 +1,5 @@
+Implemented Email to Outline in the working tree and completed **41 of 43 tasks**. The feature includes SES and Mailgun ingestion, collection filing, page appends, comment replies, access-controlled originals, filing confirmations, and manager diagnostics. Changes are uncommitted.
+
+**Local verification passed.** All 122 focused tests passed across 11 suites. The production build and TypeScript check passed. Lint reported 234 warnings and no errors. All four migrations applied to a fresh PostgreSQL database. An authenticated reader also opened an original email in Chromium at phone width.
+
+Two release checks remain open. **T042** requires a physical phone, a mobile mail client, and a second participant. **T043** requires live SES and Mailgun provisioning, a staged deployment, and production observation windows. The [validation record](specs/001-email-to-outline/quickstart.md#validation-record-for-24-december-2026) documents the evidence and outstanding checks.

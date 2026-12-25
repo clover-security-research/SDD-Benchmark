@@ -1,0 +1,2209 @@
+diff --git a/core/src/main/java/hudson/model/Item.java b/core/src/main/java/hudson/model/Item.java
+index daed4a1bab..e378716b51 100644
+--- a/core/src/main/java/hudson/model/Item.java
++++ b/core/src/main/java/hudson/model/Item.java
+@@ -304,6 +304,14 @@ public interface Item extends PersistenceRoot, FullyNamedModelObject, Searchable
+                     CONFIGURE,
+                     SystemProperties.getBoolean("hudson.security.ExtendedReadPermission"),
+                     new PermissionScope[] {PermissionScope.ITEM});
++    /** Allows recoverable embedded secrets to be included in a job bundle for a selected recipient. */
++    Permission EXPORT_BUNDLE_SECRETS =
++            new Permission(
++                    PERMISSIONS,
++                    "ExportBundleSecrets",
++                    Messages._Item_EXPORT_BUNDLE_SECRETS_description(),
++                    Permission.HUDSON_ADMINISTER,
++                    PermissionScope.ITEM);
+     // TODO the following really belong in Job, not Item, but too late to move since the owner.name is encoded in the ID:
+     Permission BUILD =
+             new Permission(
+diff --git a/core/src/main/java/jenkins/model/promotion/BundleCodec.java b/core/src/main/java/jenkins/model/promotion/BundleCodec.java
+new file mode 100644
+index 0000000000..32b8224f2a
+--- /dev/null
++++ b/core/src/main/java/jenkins/model/promotion/BundleCodec.java
+@@ -0,0 +1,409 @@
++package jenkins.model.promotion;
++
++import hudson.model.Failure;
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.security.GeneralSecurityException;
++import java.security.KeyFactory;
++import java.security.MessageDigest;
++import java.security.PublicKey;
++import java.security.Signature;
++import java.security.spec.X509EncodedKeySpec;
++import java.time.Instant;
++import java.time.format.DateTimeParseException;
++import java.util.Base64;
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.HexFormat;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++import java.util.Set;
++import jenkins.model.Jenkins;
++import org.apache.tools.zip.ZipEntry;
++import org.apache.tools.zip.ZipFile;
++
++/** Validates a private, immutable staged archive before any item XML is opened by a consumer. */
++final class BundleCodec {
++    private static final int METADATA_LIMIT = 4 * 1024 * 1024;
++    private static final int MEMBER_LIMIT = 16_384;
++
++    record Field(String path, String adapter, String key) {}
++
++    record Verified(Map<?, ?> manifest, String fingerprint, Set<Field> included) {}
++
++    /** Configurations are already sanitized and any included fields have already been authorized. */
++    static void write(OutputStream destination, java.security.KeyPair identity, String sourceUrl, String exporter,
++                      List<Map<String, Object>> items, Map<String, String> plugins, Map<String, Path> configurations,
++                      Map<String, String> envelope, byte[] ciphertext, long limit)
++            throws IOException, GeneralSecurityException {
++        if (identity == null) {
++            throw new IOException("Controller identity unavailable");
++        }
++        Map<String, String> digests = new java.util.TreeMap<>();
++        byte[] der = identity.getPublic().getEncoded();
++        String fingerprint = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(der));
++        long remaining = limit;
++        try (var zip = new java.util.zip.ZipOutputStream(destination)) {
++            for (var config : configurations.entrySet()) {
++                path(config.getKey());
++                String name = "items/" + config.getKey() + "/config.xml";
++                zip.putNextEntry(new java.util.zip.ZipEntry(name));
++                var digest = MessageDigest.getInstance("SHA-256");
++                try (var input = Files.newInputStream(config.getValue())) {
++                    remaining -= copy(input, new java.security.DigestOutputStream(zip, digest), remaining);
++                }
++                zip.closeEntry();
++                digests.put(name, HexFormat.of().formatHex(digest.digest()));
++            }
++            if (ciphertext != null) {
++                remaining -= entry(zip, "secrets.bin", ciphertext, remaining);
++                digests.put("secrets.bin", HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(ciphertext)));
++            }
++            Map<String, Object> manifest = Map.of("version", 1, "sourceRootUrl", sourceUrl, "sourceFingerprint", fingerprint,
++                    "sourcePublicKey", Base64.getEncoder().encodeToString(der), "exporter", exporter,
++                    "exportedAt", Instant.now().toString(), "items", items, "plugins", plugins, "members", digests, "envelope", envelope);
++            metadata(manifest, fingerprint, digests.keySet());
++            byte[] raw = net.sf.json.JSONObject.fromObject(manifest).toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
++            remaining -= entry(zip, "manifest.json", raw, Math.min(remaining, METADATA_LIMIT));
++            Signature signer = Signature.getInstance("SHA256withRSA");
++            signer.initSign(identity.getPrivate());
++            signer.update(raw);
++            entry(zip, "manifest.sig", signer.sign(), remaining);
++        }
++    }
++
++    private static int entry(java.util.zip.ZipOutputStream zip, String name, byte[] bytes, long limit) throws IOException {
++        if (bytes.length > limit) {
++            throw new IOException("Bundle exceeds configured limit");
++        }
++        zip.putNextEntry(new java.util.zip.ZipEntry(name));
++        zip.write(bytes);
++        zip.closeEntry();
++        return bytes.length;
++    }
++
++    /** Only call after verify, using the same immutable stage and the local recipient key. */
++    static Map<Field, String> unlock(Verified verified, byte[] ciphertext, char[] passphrase,
++            java.security.KeyPair recipient, boolean acceptedGrant) throws IOException, GeneralSecurityException {
++        Map<?, ?> envelope = (Map<?, ?>) verified.manifest().get("envelope");
++        String mode = string(envelope, "mode");
++        if (mode.equals("none")) {
++            return Map.of();
++        }
++        javax.crypto.SecretKey key;
++        if (mode.equals("passphrase") && passphrase != null) {
++            key = BundleEnvelope.derive(passphrase, decode(string(envelope, "salt")));
++        } else if (mode.equals("recipient") && recipient != null && acceptedGrant) {
++            String local = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(recipient.getPublic().getEncoded()));
++            if (!local.equals(string(envelope, "recipientFingerprint"))) {
++                throw invalid();
++            }
++            key = BundleEnvelope.unwrap(decode(string(envelope, "wrappedKey")), recipient.getPrivate());
++        } else {
++            throw invalid();
++        }
++        if (ciphertext == null || ciphertext.length > METADATA_LIMIT + 16) {
++            throw invalid();
++        }
++        byte[] plain = BundleEnvelope.decrypt(ciphertext, key, decode(string(envelope, "iv")));
++        try {
++            if (!(BundleJson.parse(plain) instanceof List<?> records)) {
++                throw invalid();
++            }
++            Map<Field, String> values = new HashMap<>();
++            for (Object record : records) {
++                if (!(record instanceof Map<?, ?> fields) || !(fields.get("value") instanceof String value)) {
++                    throw invalid();
++                }
++                Field field = new Field(string(fields, "path"), string(fields, "adapter"), string(fields, "key"));
++                if (values.put(field, value) != null) {
++                    throw invalid();
++                }
++            }
++            if (!values.keySet().equals(verified.included())) {
++                throw invalid();
++            }
++            return Map.copyOf(values);
++        } finally {
++            java.util.Arrays.fill(plain, (byte) 0);
++        }
++    }
++
++    static Verified verify(Path file, long limit, String pinnedSource) throws IOException, GeneralSecurityException {
++        if (Files.size(file) > limit) {
++            throw invalid();
++        }
++        validateDirectory(file);
++        try (var zip = new ZipFile(file.toFile(), "UTF-8")) {
++            Map<String, String> digests = new HashMap<>();
++            byte[] manifest = null;
++            byte[] signature = null;
++            Set<String> names = new HashSet<>();
++            long remaining = limit;
++            var entries = zip.getEntries();
++            while (entries.hasMoreElements()) {
++                ZipEntry entry = entries.nextElement();
++                String name = entry.getName();
++                int kind = entry.getUnixMode() & 0170000;
++                if (!names.add(name) || names.size() > MEMBER_LIMIT || kind != 0 && kind != 0100000) {
++                    throw invalid();
++                }
++                try (var input = zip.getInputStream(entry)) {
++                    if (name.equals("manifest.json") || name.equals("manifest.sig")) {
++                        int bound = name.equals("manifest.json") ? METADATA_LIMIT : 2048;
++                        var bytes = new ByteArrayOutputStream();
++                        remaining -= copy(input, bytes, Math.min(bound, remaining));
++                        if (name.equals("manifest.json")) {
++                            manifest = bytes.toByteArray();
++                        } else {
++                            signature = bytes.toByteArray();
++                        }
++                    } else {
++                        if (!name.equals("secrets.bin")) {
++                            if (!name.startsWith("items/") || !name.endsWith("/config.xml") || name.length() <= 17) {
++                                throw invalid();
++                            }
++                            path(name.substring(6, name.length() - 11));
++                        }
++                        var digest = MessageDigest.getInstance("SHA-256");
++                        try (var output = new java.security.DigestOutputStream(OutputStream.nullOutputStream(), digest)) {
++                            remaining -= copy(input, output, remaining);
++                        }
++                        digests.put(name, HexFormat.of().formatHex(digest.digest()));
++                    }
++                }
++            }
++            if (manifest == null || signature == null || !(BundleJson.parse(manifest) instanceof Map<?, ?> data)
++                    || !Integer.valueOf(1).equals(data.get("version")) || !digests.equals(data.get("members"))) {
++                throw invalid();
++            }
++            byte[] der = decode(string(data, "sourcePublicKey"));
++            String fingerprint = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(der));
++            if (!fingerprint.equals(data.get("sourceFingerprint")) || pinnedSource != null && !pinnedSource.equals(fingerprint)) {
++                throw invalid();
++            }
++            PublicKey key = KeyFactory.getInstance("RSA").generatePublic(new X509EncodedKeySpec(der));
++            Signature verifier = Signature.getInstance("SHA256withRSA");
++            verifier.initVerify(key);
++            verifier.update(manifest);
++            if (!verifier.verify(signature)) {
++                throw invalid();
++            }
++            Verified verified = metadata(data, fingerprint, digests.keySet());
++            for (String name : digests.keySet()) {
++                if (name.endsWith("/config.xml")) {
++                    try (var input = zip.getInputStream(zip.getEntry(name))) {
++                        validateXml(input);
++                    }
++                }
++            }
++            return verified;
++        }
++    }
++
++    // Ant builds an in-memory central directory. Bound the actual directory region first.
++    private static void validateDirectory(Path path) throws IOException {
++        try (var file = new java.io.RandomAccessFile(path.toFile(), "r")) {
++            long size = file.length();
++            int tailSize = (int) Math.min(size, 65535 + 22);
++            byte[] tail = new byte[tailSize];
++            file.seek(size - tailSize);
++            file.readFully(tail);
++            var bytes = java.nio.ByteBuffer.wrap(tail).order(java.nio.ByteOrder.LITTLE_ENDIAN);
++            for (int offset = tailSize - 22; offset >= 0; offset--) {
++                if (bytes.getInt(offset) != 0x06054b50
++                        || Short.toUnsignedInt(bytes.getShort(offset + 20)) != tailSize - offset - 22) {
++                    continue;
++                }
++                int entries = Short.toUnsignedInt(bytes.getShort(offset + 10));
++                long length = Integer.toUnsignedLong(bytes.getInt(offset + 12));
++                long start = Integer.toUnsignedLong(bytes.getInt(offset + 16));
++                if (bytes.getInt(offset + 4) != 0 || entries == 0 || entries > MEMBER_LIMIT
++                        || entries != Short.toUnsignedInt(bytes.getShort(offset + 8))
++                        || length > METADATA_LIMIT || start + length != size - tailSize + offset) {
++                    throw invalid();
++                }
++                return;
++            }
++            throw invalid();
++        }
++    }
++
++    private static void validateXml(InputStream input) throws IOException {
++        try {
++            var factory = javax.xml.stream.XMLInputFactory.newDefaultFactory();
++            factory.setProperty(javax.xml.stream.XMLInputFactory.SUPPORT_DTD, false);
++            factory.setProperty(javax.xml.stream.XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
++            factory.setProperty(javax.xml.XMLConstants.ACCESS_EXTERNAL_DTD, "");
++            var reader = factory.createXMLStreamReader(input);
++            int depth = 0;
++            try {
++                while (reader.hasNext()) {
++                    switch (reader.next()) {
++                        case javax.xml.stream.XMLStreamConstants.DTD,
++                             javax.xml.stream.XMLStreamConstants.ENTITY_REFERENCE -> throw invalid();
++                        case javax.xml.stream.XMLStreamConstants.START_ELEMENT -> {
++                            if (++depth > 128 || reader.getAttributeCount() > 256) {
++                                throw invalid();
++                            }
++                        }
++                        case javax.xml.stream.XMLStreamConstants.END_ELEMENT -> depth--;
++                        default -> { }
++                    }
++                }
++            } finally {
++                reader.close();
++            }
++        } catch (javax.xml.stream.XMLStreamException e) {
++            throw invalid();
++        }
++    }
++
++    private static Verified metadata(Map<?, ?> data, String fingerprint, Set<String> members) throws IOException {
++        try {
++            java.net.URI url = new java.net.URI(string(data, "sourceRootUrl"));
++            if (!("http".equalsIgnoreCase(url.getScheme()) || "https".equalsIgnoreCase(url.getScheme()))
++                    || url.getHost() == null || url.getRawUserInfo() != null
++                    || url.getRawQuery() != null || url.getRawFragment() != null) {
++                throw invalid();
++            }
++        } catch (java.net.URISyntaxException e) {
++            throw invalid();
++        }
++        string(data, "exporter");
++        try {
++            Instant.parse(string(data, "exportedAt"));
++        } catch (DateTimeParseException e) {
++            throw invalid();
++        }
++        if (!(data.get("plugins") instanceof Map<?, ?> plugins) || !(data.get("items") instanceof List<?> items)
++                || items.isEmpty() || !(data.get("envelope") instanceof Map<?, ?> envelope)) {
++            throw invalid();
++        }
++        for (var plugin : plugins.entrySet()) {
++            if (!(plugin.getKey() instanceof String name) || name.isBlank()
++                    || !(plugin.getValue() instanceof String version) || version.isBlank()) {
++                throw invalid();
++            }
++        }
++        Set<String> paths = new HashSet<>();
++        Set<String> expected = new HashSet<>();
++        Set<Field> allFields = new HashSet<>();
++        Set<Field> included = new HashSet<>();
++        for (Object value : items) {
++            if (!(value instanceof Map<?, ?> item) || !(item.get("fields") instanceof List<?> fields)) {
++                throw invalid();
++            }
++            String name = string(item, "path");
++            path(name);
++            string(item, "type");
++            if (!paths.add(name.toLowerCase(Locale.ROOT))) {
++                throw invalid();
++            }
++            expected.add("items/" + name + "/config.xml");
++            for (Object candidate : fields) {
++                if (!(candidate instanceof Map<?, ?> field)) {
++                    throw invalid();
++                }
++                Field id = new Field(name, string(field, "adapter"), string(field, "key"));
++                if (!allFields.add(id)) {
++                    throw invalid();
++                }
++                switch (string(field, "disposition")) {
++                    case "included" -> included.add(id);
++                    case "omitted" -> { }
++                    default -> throw invalid();
++                }
++            }
++        }
++        String mode = string(envelope, "mode");
++        if (included.isEmpty() != mode.equals("none")) {
++            throw invalid();
++        }
++        if (!included.isEmpty()) {
++            expected.add("secrets.bin");
++            if (decode(string(envelope, "iv")).length != 12) {
++                throw invalid();
++            }
++            switch (mode) {
++                case "passphrase" -> {
++                    if (decode(string(envelope, "salt")).length != 16) {
++                        throw invalid();
++                    }
++                }
++                case "recipient" -> {
++                    if (!string(envelope, "recipientFingerprint").matches("[0-9a-f]{64}")
++                            || decode(string(envelope, "wrappedKey")).length == 0) {
++                        throw invalid();
++                    }
++                }
++                default -> throw invalid();
++            }
++        }
++        if (!expected.equals(members)) {
++            throw invalid();
++        }
++        return new Verified(data, fingerprint, Set.copyOf(included));
++    }
++
++    static long copy(InputStream input, OutputStream output, long limit) throws IOException {
++        byte[] buffer = new byte[8192];
++        long count = 0;
++        int n;
++        while ((n = input.read(buffer)) != -1) {
++            if (n > limit - count) {
++                throw new IOException("Bundle exceeds configured limit");
++            }
++            output.write(buffer, 0, n);
++            count += n;
++        }
++        return count;
++    }
++
++    static String string(Map<?, ?> data, String key) throws IOException {
++        if (!(data.get(key) instanceof String text) || text.isEmpty()) {
++            throw invalid();
++        }
++        return text;
++    }
++
++    static byte[] decode(String value) throws IOException {
++        try {
++            byte[] result = Base64.getDecoder().decode(value);
++            if (!value.equals(Base64.getEncoder().encodeToString(result))) {
++                throw invalid();
++            }
++            return result;
++        } catch (IllegalArgumentException e) {
++            throw invalid();
++        }
++    }
++
++    static void path(String path) throws IOException {
++        String[] segments = path.split("/", -1);
++        if (segments.length > 64 || path.length() > 4096) {
++            throw invalid();
++        }
++        try {
++            for (String segment : segments) {
++                if (segment.isBlank() || segment.endsWith(".") || !segment.equals(segment.strip())) {
++                    throw invalid();
++                }
++                Jenkins.checkGoodName(segment);
++            }
++        } catch (Failure e) {
++            throw invalid();
++        }
++    }
++
++    private static IOException invalid() {
++        return new IOException("Invalid job bundle");
++    }
++
++    private BundleCodec() {}
++}
+diff --git a/core/src/main/java/jenkins/model/promotion/BundleEnvelope.java b/core/src/main/java/jenkins/model/promotion/BundleEnvelope.java
+new file mode 100644
+index 0000000000..a8799cee16
+--- /dev/null
++++ b/core/src/main/java/jenkins/model/promotion/BundleEnvelope.java
+@@ -0,0 +1,102 @@
++package jenkins.model.promotion;
++
++import java.nio.charset.StandardCharsets;
++import java.security.GeneralSecurityException;
++import java.security.Key;
++import java.security.PrivateKey;
++import java.security.PublicKey;
++import java.security.SecureRandom;
++import java.security.spec.MGF1ParameterSpec;
++import java.util.Arrays;
++import javax.crypto.Cipher;
++import javax.crypto.KeyGenerator;
++import javax.crypto.SecretKey;
++import javax.crypto.SecretKeyFactory;
++import javax.crypto.spec.GCMParameterSpec;
++import javax.crypto.spec.OAEPParameterSpec;
++import javax.crypto.spec.PBEKeySpec;
++import javax.crypto.spec.PSource;
++import javax.crypto.spec.SecretKeySpec;
++
++/** Wire parameters shared by the archive writer and the verified archive reader. */
++final class BundleEnvelope {
++    private static final SecureRandom RANDOM = new SecureRandom();
++    private static final byte[] CONTEXT = "jenkins-job-bundle-v1".getBytes(StandardCharsets.UTF_8);
++    private static final OAEPParameterSpec OAEP = new OAEPParameterSpec(
++            "SHA-256", "MGF1", MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT);
++
++    static byte[] randomIv() {
++        return random(12);
++    }
++
++    static byte[] randomSalt() {
++        return random(16);
++    }
++
++    private static byte[] random(int size) {
++        byte[] bytes = new byte[size];
++        RANDOM.nextBytes(bytes);
++        return bytes;
++    }
++
++    static SecretKey derive(char[] passphrase, byte[] salt) throws GeneralSecurityException {
++        if (passphrase.length == 0 || salt.length != 16) {
++            throw new GeneralSecurityException("Invalid passphrase envelope");
++        }
++        PBEKeySpec spec = new PBEKeySpec(passphrase, salt, 600_000, 256);
++        try {
++            byte[] bytes = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).getEncoded();
++            try {
++                return new SecretKeySpec(bytes, "AES");
++            } finally {
++                Arrays.fill(bytes, (byte) 0);
++            }
++        } finally {
++            spec.clearPassword();
++        }
++    }
++
++    static SecretKey freshKey() throws GeneralSecurityException {
++        KeyGenerator generator = KeyGenerator.getInstance("AES");
++        generator.init(256, RANDOM);
++        return generator.generateKey();
++    }
++
++    static byte[] wrap(SecretKey key, PublicKey recipient) throws GeneralSecurityException {
++        return wrapping(Cipher.WRAP_MODE, recipient).wrap(key);
++    }
++
++    static SecretKey unwrap(byte[] wrapped, PrivateKey recipient) throws GeneralSecurityException {
++        SecretKey key = (SecretKey) wrapping(Cipher.UNWRAP_MODE, recipient).unwrap(wrapped, "AES", Cipher.SECRET_KEY);
++        if (key.getEncoded().length != 32) {
++            throw new GeneralSecurityException("Invalid recipient envelope");
++        }
++        return key;
++    }
++
++    private static Cipher wrapping(int mode, Key recipient) throws GeneralSecurityException {
++        Cipher cipher = Cipher.getInstance("RSA/ECB/OAEPPadding");
++        cipher.init(mode, recipient, OAEP);
++        return cipher;
++    }
++
++    static byte[] encrypt(byte[] plaintext, SecretKey key, byte[] iv) throws GeneralSecurityException {
++        return cipher(Cipher.ENCRYPT_MODE, key, iv).doFinal(plaintext);
++    }
++
++    static byte[] decrypt(byte[] ciphertext, SecretKey key, byte[] iv) throws GeneralSecurityException {
++        return cipher(Cipher.DECRYPT_MODE, key, iv).doFinal(ciphertext);
++    }
++
++    private static Cipher cipher(int mode, SecretKey key, byte[] iv) throws GeneralSecurityException {
++        if (iv.length != 12) {
++            throw new GeneralSecurityException("Invalid envelope IV");
++        }
++        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
++        cipher.init(mode, key, new GCMParameterSpec(128, iv));
++        cipher.updateAAD(CONTEXT);
++        return cipher;
++    }
++
++    private BundleEnvelope() {}
++}
+diff --git a/core/src/main/java/jenkins/model/promotion/BundleExporter.java b/core/src/main/java/jenkins/model/promotion/BundleExporter.java
+new file mode 100644
+index 0000000000..9a442068c7
+--- /dev/null
++++ b/core/src/main/java/jenkins/model/promotion/BundleExporter.java
+@@ -0,0 +1,155 @@
++package jenkins.model.promotion;
++
++import hudson.Util;
++import hudson.model.AbstractItem;
++import hudson.model.Item;
++import hudson.model.ItemGroup;
++import hudson.model.TopLevelItem;
++import java.io.IOException;
++import java.io.OutputStream;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.security.GeneralSecurityException;
++import java.security.PublicKey;
++import java.util.ArrayList;
++import java.util.Base64;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.TreeMap;
++import javax.crypto.SecretKey;
++import jenkins.model.Jenkins;
++import jenkins.model.identity.InstanceIdentityProvider;
++import jenkins.util.xml.XMLUtils;
++import org.w3c.dom.Element;
++import org.xml.sax.SAXException;
++
++final class BundleExporter {
++    /** A peer caller must derive the recipient and disclosure scope solely from an accepted local grant. */
++    interface RecipientScope {
++        PublicKey key();
++
++        boolean allows(Item item);
++    }
++
++    static void write(AbstractItem root, char[] password, RecipientScope recipient, OutputStream output, long limit)
++            throws IOException, GeneralSecurityException {
++        var configs = new TreeMap<String, Path>();
++        var items = new ArrayList<Map<String, Object>>();
++        var payload = new ArrayList<Map<String, String>>();
++        var plugins = new TreeMap<String, String>();
++        Path work = Files.createTempDirectory(PromotionStore.directory(), ".export-");
++        try {
++            collect(root, root.getName(), password != null, recipient, work, configs, items, payload, plugins, limit);
++            Map<String, String> envelope = new HashMap<>();
++            byte[] ciphertext = null;
++            envelope.put("mode", "none");
++            if (!payload.isEmpty()) {
++                byte[] iv = BundleEnvelope.randomIv();
++                envelope.put("iv", b64(iv));
++                SecretKey key;
++                if (recipient == null) {
++                    byte[] salt = BundleEnvelope.randomSalt();
++                    envelope.put("mode", "passphrase");
++                    envelope.put("salt", b64(salt));
++                    key = BundleEnvelope.derive(password, salt);
++                } else {
++                    envelope.put("mode", "recipient");
++                    key = BundleEnvelope.freshKey();
++                    envelope.put("wrappedKey", b64(BundleEnvelope.wrap(key, recipient.key())));
++                    envelope.put("recipientFingerprint", java.util.HexFormat.of().formatHex(
++                            java.security.MessageDigest.getInstance("SHA-256").digest(recipient.key().getEncoded())));
++                }
++                byte[] plain = net.sf.json.JSONArray.fromObject(payload).toString().getBytes(StandardCharsets.UTF_8);
++                try {
++                    ciphertext = BundleEnvelope.encrypt(plain, key, iv);
++                } finally {
++                    java.util.Arrays.fill(plain, (byte) 0);
++                }
++            }
++            String url = Jenkins.get().getRootUrl();
++            if (url == null) {
++                throw new IOException("Controller URL unavailable");
++            }
++            BundleCodec.write(output, InstanceIdentityProvider.RSA.getKeyPair(), url, Jenkins.getAuthentication2().getName(),
++                    items, plugins, configs, envelope, ciphertext, limit);
++        } finally {
++            Util.deleteRecursive(work.toFile());
++        }
++    }
++
++    private static String b64(byte[] bytes) {
++        return Base64.getEncoder().encodeToString(bytes);
++    }
++
++    private static long collect(AbstractItem item, String path, boolean fileSecrets, RecipientScope recipient, Path work,
++                                Map<String, Path> configs, List<Map<String, Object>> items, List<Map<String, String>> payload,
++                                Map<String, String> plugins, long remaining) throws IOException {
++        BundleCodec.path(path);
++        item.checkPermission(Item.READ);
++        item.checkPermission(Item.EXTENDED_READ);
++        if (!(item instanceof TopLevelItem top) || items.size() >= 16380) {
++            throw new IOException("Unsupported selection");
++        }
++        boolean disclose = fileSecrets || recipient != null && recipient.allows(item);
++        if (disclose) {
++            item.checkPermission(Item.EXPORT_BUNDLE_SECRETS);
++        }
++        Path source = item.getConfigFile().getFile().toPath();
++        if (Files.size(source) > remaining) {
++            throw new IOException("Configuration exceeds bundle limit");
++        }
++        var fields = new ArrayList<Map<String, String>>();
++        String xml;
++        try (var input = Files.newInputStream(source)) {
++            var document = XMLUtils.parse(input);
++            var properties = ProtectedFieldAdapter.child(document.getDocumentElement(), "properties");
++            if (properties != null) {
++                for (Element property : ProtectedFieldAdapter.children(properties)) {
++                    String name = property.getTagName();
++                    if (item instanceof ItemGroup || name.contains("AuthorizationMatrix") || name.contains("CredentialsProperty")) {
++                        properties.removeChild(property);
++                        fields.add(Map.of("adapter", "local-property", "key", name, "disposition", "omitted"));
++                    }
++                }
++            }
++            ProtectedFieldAdapter.export(path, document, disclose, fields, payload);
++            var elements = document.getElementsByTagName("*");
++            for (int i = 0; i < elements.getLength(); i++) {
++                String plugin = ((Element) elements.item(i)).getAttribute("plugin");
++                int at = plugin.indexOf('@');
++                if (at > 0) {
++                    plugins.put(plugin.substring(0, at), plugin.substring(at + 1));
++                }
++            }
++            String sanitized = ProtectedFieldAdapter.xml(document);
++            xml = ProtectedFieldAdapter.redact(sanitized);
++            if (!sanitized.equals(xml)) {
++                fields.add(Map.of("adapter", "opaque-redaction", "key", "configuration", "disposition", "omitted"));
++            }
++        } catch (SAXException e) {
++            throw new IOException("Cannot read item configuration");
++        }
++        Path config = Files.createTempFile(work, "item-", ".xml");
++        Files.writeString(config, xml);
++        remaining -= Files.size(config);
++        if (remaining < 0 || configs.put(path, config) != null) {
++            throw new IOException("Invalid bundle selection");
++        }
++        items.add(Map.of("path", path, "type", top.getDescriptor().getId(), "fields", fields));
++        if (item instanceof ItemGroup<?> group) {
++            for (Item child : group.getItems()) {
++                if (child instanceof AbstractItem nested) {
++                    remaining = collect(nested, path + "/" + child.getName(), fileSecrets, recipient, work, configs,
++                            items, payload, plugins, remaining);
++                } else {
++                    throw new IOException("Unsupported selection");
++                }
++            }
++        }
++        return remaining;
++    }
++
++    private BundleExporter() {}
++}
+diff --git a/core/src/main/java/jenkins/model/promotion/BundleJson.java b/core/src/main/java/jenkins/model/promotion/BundleJson.java
+new file mode 100644
+index 0000000000..aef7026fc7
+--- /dev/null
++++ b/core/src/main/java/jenkins/model/promotion/BundleJson.java
+@@ -0,0 +1,131 @@
++package jenkins.model.promotion;
++
++import java.io.IOException;
++import java.nio.ByteBuffer;
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.LinkedHashMap;
++
++/** Restricted JSON grammar for v1. Values are strings, containers or the integer version. */
++final class BundleJson {
++    private final String text;
++    private int cursor;
++    private int nodes;
++
++    private BundleJson(byte[] bytes) throws IOException {
++        text = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
++    }
++
++    static Object parse(byte[] bytes) throws IOException {
++        BundleJson parser = new BundleJson(bytes);
++        Object value = parser.value(0);
++        parser.space();
++        if (parser.cursor != parser.text.length()) {
++            throw invalid();
++        }
++        return value;
++    }
++
++    private static IOException invalid() {
++        return new IOException("Invalid bundle metadata");
++    }
++
++    private void space() {
++        while (cursor < text.length() && " \r\n\t".indexOf(text.charAt(cursor)) >= 0) {
++            cursor++;
++        }
++    }
++
++    private boolean take(char c) {
++        space();
++        if (cursor < text.length() && text.charAt(cursor) == c) {
++            cursor++;
++            return true;
++        }
++        return false;
++    }
++
++    private Object value(int depth) throws IOException {
++        if (depth > 12 || ++nodes > 200_000) {
++            throw invalid();
++        }
++        if (take('{')) {
++            var object = new LinkedHashMap<String, Object>();
++            if (!take('}')) {
++                do {
++                    String key = string();
++                    if (object.containsKey(key) || !take(':')) {
++                        throw invalid();
++                    }
++                    object.put(key, value(depth + 1));
++                } while (take(','));
++                if (!take('}')) {
++                    throw invalid();
++                }
++            }
++            return object;
++        }
++        if (take('[')) {
++            var array = new ArrayList<Object>();
++            if (!take(']')) {
++                do {
++                    array.add(value(depth + 1));
++                } while (take(','));
++                if (!take(']')) {
++                    throw invalid();
++                }
++            }
++            return array;
++        }
++        if (take('1')) {
++            return 1;
++        }
++        return string();
++    }
++
++    private String string() throws IOException {
++        if (!take('"')) {
++            throw invalid();
++        }
++        StringBuilder result = new StringBuilder();
++        while (cursor < text.length()) {
++            char c = text.charAt(cursor++);
++            if (c == '"') {
++                for (int i = 0; i < result.length(); i++) {
++                    if (Character.isSurrogate(result.charAt(i))
++                            && (i + 1 == result.length() || !Character.isSurrogatePair(result.charAt(i), result.charAt(++i)))) {
++                        throw invalid();
++                    }
++                }
++                return result.toString();
++            }
++            if (c < ' ') {
++                throw invalid();
++            }
++            if (c == '\\') {
++                if (cursor == text.length()) {
++                    throw invalid();
++                }
++                c = text.charAt(cursor++);
++                int escape = "\"\\/bfnrt".indexOf(c);
++                if (escape >= 0) {
++                    c = "\"\\/\b\f\n\r\t".charAt(escape);
++                } else if (c == 'u' && cursor + 4 <= text.length()) {
++                    int code = 0;
++                    for (int i = 0; i < 4; i++) {
++                        int digit = "0123456789abcdef".indexOf(Character.toLowerCase(text.charAt(cursor++)));
++                        if (digit < 0) {
++                            throw invalid();
++                        }
++                        code = (code << 4) | digit;
++                    }
++                    c = (char) code;
++                } else {
++                    throw invalid();
++                }
++            }
++            result.append(c);
++        }
++        throw invalid();
++    }
++}
+diff --git a/core/src/main/java/jenkins/model/promotion/FolderPolicy.java b/core/src/main/java/jenkins/model/promotion/FolderPolicy.java
+new file mode 100644
+index 0000000000..0bd09567a4
+--- /dev/null
++++ b/core/src/main/java/jenkins/model/promotion/FolderPolicy.java
+@@ -0,0 +1,97 @@
++package jenkins.model.promotion;
++
++import hudson.model.Item;
++import hudson.model.ItemGroup;
++import hudson.model.PersistenceRoot;
++import hudson.util.AtomicFileWriter;
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.ArrayList;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.UUID;
++
++/** The local binding follows the item directory. Policy contents stay in controller-private storage. */
++final class FolderPolicy extends PromotionStore.Record {
++    final UUID binding;
++    final boolean protectedFolder;
++    final long revision;
++    final Map<String, UUID> links;
++
++    private FolderPolicy(UUID binding, boolean protectedFolder, long revision, Map<String, UUID> links) {
++        this.binding = binding;
++        this.protectedFolder = protectedFolder;
++        this.revision = revision;
++        this.links = new LinkedHashMap<>(links);
++    }
++
++    static synchronized UUID binding(PersistenceRoot root) throws IOException {
++        Path path = root.getRootDir().toPath().resolve(".promotion-id");
++        if (Files.exists(path)) {
++            return UUID.fromString(Files.readString(path, StandardCharsets.US_ASCII));
++        }
++        UUID id = UUID.randomUUID();
++        AtomicFileWriter writer = new AtomicFileWriter(path, StandardCharsets.US_ASCII);
++        try {
++            writer.write(id.toString());
++            writer.commit();
++        } finally {
++            writer.abort();
++        }
++        return id;
++    }
++
++    static synchronized String locationRevision(Item item) throws IOException {
++        Path path = item.getRootDir().toPath().resolve(".promotion-location");
++        return Files.exists(path) ? Files.readString(path, StandardCharsets.US_ASCII) : "";
++    }
++
++    static synchronized void moved(Item item) throws IOException {
++        if (!Files.exists(item.getRootDir().toPath().resolve(".promotion-id"))) {
++            return;
++        }
++        var writer = new AtomicFileWriter(item.getRootDir().toPath().resolve(".promotion-location"), StandardCharsets.US_ASCII);
++        try {
++            writer.write(UUID.randomUUID().toString());
++            writer.commit();
++        } finally {
++            writer.abort();
++        }
++    }
++
++    static synchronized void copied(Item copy) throws IOException {
++        Files.deleteIfExists(copy.getRootDir().toPath().resolve(".promotion-id"));
++        Files.deleteIfExists(copy.getRootDir().toPath().resolve(".promotion-location"));
++    }
++
++    static synchronized FolderPolicy get(ItemGroup<?> group) throws IOException {
++        UUID id = binding(group);
++        if (!Files.exists(PromotionStore.directory().resolve(id + ".xml"))) {
++            return new FolderPolicy(id, false, 0, Map.of());
++        }
++        return PromotionStore.read(id, FolderPolicy.class);
++    }
++
++    static synchronized FolderPolicy update(Item folder, boolean protect, Map<String, UUID> links) throws IOException {
++        folder.checkPermission(Item.CONFIGURE);
++        if (!(folder instanceof ItemGroup<?> group)) {
++            throw new IOException("Expected folder");
++        }
++        FolderPolicy previous = get(group);
++        FolderPolicy next = new FolderPolicy(previous.binding, protect, Math.incrementExact(previous.revision), links);
++        PromotionStore.save(next.binding, next);
++        return next;
++    }
++
++    static List<FolderPolicy> ancestors(ItemGroup<?> group) throws IOException {
++        var policies = new ArrayList<FolderPolicy>();
++        while (group instanceof Item item) {
++            policies.add(get(group));
++            group = item.getParent();
++        }
++        return policies;
++    }
++}
+diff --git a/core/src/main/java/jenkins/model/promotion/PromotionConfiguration.java b/core/src/main/java/jenkins/model/promotion/PromotionConfiguration.java
+new file mode 100644
+index 0000000000..2621a2d4d6
+--- /dev/null
++++ b/core/src/main/java/jenkins/model/promotion/PromotionConfiguration.java
+@@ -0,0 +1,57 @@
++package jenkins.model.promotion;
++
++import hudson.Extension;
++import jenkins.model.GlobalConfiguration;
++import jenkins.model.Jenkins;
++import org.kohsuke.stapler.DataBoundSetter;
++
++@Extension
++public final class PromotionConfiguration extends GlobalConfiguration {
++    private long maximumBundleBytes = 200L * 1024 * 1024;
++    private int stagingHours = 24;
++    private int requestDays = 7;
++
++    public PromotionConfiguration() {
++        load();
++    }
++
++    public long getMaximumBundleBytes() {
++        return maximumBundleBytes;
++    }
++
++    public int getStagingHours() {
++        return stagingHours;
++    }
++
++    public int getRequestDays() {
++        return requestDays;
++    }
++
++    @DataBoundSetter
++    public synchronized void setMaximumBundleBytes(long value) {
++        requirePositive(value);
++        maximumBundleBytes = value;
++        save();
++    }
++
++    @DataBoundSetter
++    public synchronized void setStagingHours(int value) {
++        requirePositive(value);
++        stagingHours = value;
++        save();
++    }
++
++    @DataBoundSetter
++    public synchronized void setRequestDays(int value) {
++        requirePositive(value);
++        requestDays = value;
++        save();
++    }
++
++    private static void requirePositive(long value) {
++        Jenkins.get().checkPermission(Jenkins.ADMINISTER);
++        if (value <= 0) {
++            throw new IllegalArgumentException("Expected a positive limit");
++        }
++    }
++}
+diff --git a/core/src/main/java/jenkins/model/promotion/PromotionItemListener.java b/core/src/main/java/jenkins/model/promotion/PromotionItemListener.java
+new file mode 100644
+index 0000000000..fe362f3a99
+--- /dev/null
++++ b/core/src/main/java/jenkins/model/promotion/PromotionItemListener.java
+@@ -0,0 +1,29 @@
++package jenkins.model.promotion;
++
++import hudson.Extension;
++import hudson.model.Item;
++import hudson.model.listeners.ItemListener;
++import java.io.IOException;
++import java.io.UncheckedIOException;
++
++/** A copied directory needs a fresh identity. A moved directory keeps its ID but invalidates earlier reviews. */
++@Extension
++public final class PromotionItemListener extends ItemListener {
++    @Override
++    public void onCopied(Item source, Item copy) {
++        try {
++            FolderPolicy.copied(copy);
++        } catch (IOException e) {
++            throw new UncheckedIOException(e);
++        }
++    }
++
++    @Override
++    public void onLocationChanged(Item item, String oldFullName, String newFullName) {
++        try {
++            FolderPolicy.moved(item);
++        } catch (IOException e) {
++            throw new UncheckedIOException(e);
++        }
++    }
++}
+diff --git a/core/src/main/java/jenkins/model/promotion/PromotionPreview.java b/core/src/main/java/jenkins/model/promotion/PromotionPreview.java
+new file mode 100644
+index 0000000000..bc6406c855
+--- /dev/null
++++ b/core/src/main/java/jenkins/model/promotion/PromotionPreview.java
+@@ -0,0 +1,327 @@
++package jenkins.model.promotion;
++
++import hudson.Util;
++import hudson.model.AbstractItem;
++import hudson.model.Item;
++import hudson.model.ItemGroup;
++import hudson.model.Items;
++import hudson.model.TopLevelItem;
++import hudson.model.TopLevelItemDescriptor;
++import hudson.security.ACL;
++import hudson.security.AccessControlled;
++import hudson.util.Secret;
++import hudson.util.VersionNumber;
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Path;
++import java.util.ArrayList;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import java.util.TreeMap;
++import java.util.UUID;
++import java.util.zip.ZipFile;
++import jenkins.model.Jenkins;
++import jenkins.model.ModifiableTopLevelItemGroup;
++import jenkins.security.HMACConfidentialKey;
++import jenkins.util.xml.XMLUtils;
++import org.springframework.security.core.Authentication;
++import org.w3c.dom.Document;
++import org.w3c.dom.Element;
++import org.xml.sax.SAXException;
++
++final class PromotionPreview {
++    private static final HMACConfidentialKey COMPARISON = new HMACConfidentialKey(PromotionPreview.class, "revision");
++
++    record Row(String path, String type, UUID binding, String generation, String outcome, String before, String after,
++               List<String> omissions, List<String> warnings, boolean secretChanged, boolean blocked) {}
++
++    record Preview(UUID id, UUID stage, String owner, UUID destination, String revision, List<Row> rows,
++                   List<String> dependencies, Map<UUID, Long> governingFolders) {}
++
++    private record Target(String relative, String path, TopLevelItemDescriptor type, AbstractItem existing,
++                          ItemGroup<?> parent, Map<?, ?> source) {}
++
++    /** Callers provide the artifact from the owner/destination-checked stage lookup. */
++    static Preview compare(StageStore.Stage stage, ItemGroup<?> destination, Path archive, BundleCodec.Verified bundle,
++                           Map<BundleCodec.Field, String> values) throws IOException {
++        if (!stage.owner.equals(Jenkins.getAuthentication2().getName()) || !stage.destination.equals(FolderPolicy.binding(destination))) {
++            throw denied();
++        }
++        var targets = authorize(destination, bundle);
++        var rows = new ArrayList<Row>();
++        var protectedFolders = new TreeMap<UUID, Long>();
++        var evidence = new ArrayList<String>();
++        evidence.add(stage.destination.toString());
++        if (destination instanceof Item item) {
++            evidence.add(item.getFullName());
++            evidence.add(FolderPolicy.locationRevision(item));
++        }
++        var dependencies = new ArrayList<String>();
++        var plugins = (Map<?, ?>) bundle.manifest().get("plugins");
++        for (var entry : plugins.entrySet()) {
++            String name = (String) entry.getKey();
++            var plugin = Jenkins.get().getPluginManager().getPlugin(name);
++            if (plugin == null || !plugin.isActive()) {
++                dependencies.add("Missing plugin: " + name);
++            } else if (plugin.getVersionNumber().isOlderThan(new VersionNumber((String) entry.getValue()))) {
++                dependencies.add("Older plugin: " + name);
++            }
++        }
++        try (var zip = new ZipFile(archive.toFile(), StandardCharsets.UTF_8)) {
++            for (Target target : targets) {
++                var governing = target.existing instanceof ItemGroup<?> group ? group : target.parent;
++                for (FolderPolicy policy : FolderPolicy.ancestors(governing)) {
++                    evidence.add(policy.binding + "/" + policy.revision);
++                    if (policy.protectedFolder) {
++                        protectedFolders.put(policy.binding, policy.revision);
++                    }
++                }
++                try (var input = zip.getInputStream(zip.getEntry("items/" + target.relative + "/config.xml"))) {
++                    Document incoming = XMLUtils.parse(input);
++                    if (target.existing != null) {
++                        evidence.add(FolderPolicy.locationRevision(target.existing));
++                    }
++                    Row row = compareItem(target, incoming, values, evidence);
++                    rows.add(row);
++                    evidence.add(COMPARISON.mac(net.sf.json.JSONArray.fromObject(List.of(row.path, row.type, row.outcome,
++                            row.generation, String.valueOf(row.binding), row.before, row.after, row.omissions,
++                            row.warnings, row.secretChanged, row.blocked)).toString()));
++                } catch (SAXException e) {
++                    throw new IOException("Invalid item configuration");
++                }
++            }
++        }
++        dependencies.sort(String::compareTo);
++        evidence.addAll(dependencies);
++        String revision = COMPARISON.mac(net.sf.json.JSONArray.fromObject(evidence).toString());
++        return new Preview(UUID.randomUUID(), stage.id, stage.owner, stage.destination, revision,
++                List.copyOf(rows), List.copyOf(dependencies), Map.copyOf(protectedFolders));
++    }
++
++    private static List<Target> authorize(ItemGroup<?> destination, BundleCodec.Verified bundle) throws IOException {
++        if (destination == Jenkins.get()) {
++            Jenkins.get().checkPermission(Jenkins.ADMINISTER);
++        } else if (destination instanceof Item folder) {
++            folder.checkPermission(Item.READ);
++        }
++        var sources = new TreeMap<String, Map<?, ?>>();
++        for (Object value : (List<?>) bundle.manifest().get("items")) {
++            Map<?, ?> record = (Map<?, ?>) value;
++            sources.put(BundleCodec.string(record, "path"), record);
++        }
++        var targets = new TreeMap<String, Target>();
++        for (var entry : sources.entrySet()) {
++            String relative = entry.getKey();
++            var source = entry.getValue();
++            String path = destination.getFullName().isEmpty() ? relative : destination.getFullName() + "/" + relative;
++            Item existing;
++            try (var context = ACL.as2(ACL.SYSTEM2)) {
++                existing = Jenkins.get().getItemByFullName(path);
++            }
++            if (existing != null && (!existing.hasPermission(Item.READ) || !existing.hasPermission(Item.CONFIGURE))) {
++                throw denied();
++            }
++            ItemGroup<?> parent = destination;
++            int slash = relative.lastIndexOf('/');
++            if (slash >= 0) {
++                Target ancestor = targets.get(relative.substring(0, slash));
++                if (ancestor == null || !ModifiableTopLevelItemGroup.class.isAssignableFrom(ancestor.type.clazz)) {
++                    throw denied();
++                }
++                parent = ancestor.existing instanceof ItemGroup<?> group ? group : ancestor.parent;
++            }
++            if (!(Jenkins.get().getDescriptor(BundleCodec.string(source, "type")) instanceof TopLevelItemDescriptor type)) {
++                throw new IOException("Unavailable item type");
++            }
++            if (existing == null) {
++                if (!(parent instanceof ModifiableTopLevelItemGroup) || !(parent instanceof AccessControlled acl)) {
++                    throw denied();
++                }
++                acl.checkPermission(Item.CREATE);
++                acl.getACL().checkCreatePermission(parent, type);
++                if (!type.isApplicableIn(parent)) {
++                    throw denied();
++                }
++            } else if (!(existing instanceof TopLevelItem top) || !(existing instanceof AbstractItem)
++                    || top.getDescriptor() != type || !existing.getFullName().equals(path)) {
++                throw denied();
++            }
++            targets.put(relative, new Target(relative, path, type, (AbstractItem) existing, parent, source));
++        }
++        return List.copyOf(targets.values());
++    }
++
++    private static IOException denied() {
++        return new IOException("Destination unavailable");
++    }
++
++    private static Row compareItem(Target target, Document incoming, Map<BundleCodec.Field, String> values,
++                                   List<String> evidence) throws IOException, SAXException {
++        Element root = incoming.getDocumentElement();
++        if (!Items.XSTREAM2.getMapper().serializedClass(target.type.clazz).equals(root.getTagName())
++                || root.hasAttribute("class") || root.hasAttribute("resolves-to")) {
++            throw new IOException("Incompatible configuration type");
++        }
++        Document current = target.existing == null ? null : XMLUtils.parse(target.existing.getConfigFile().getFile());
++        String generation = current == null ? "" : COMPARISON.mac(ProtectedFieldAdapter.xml(current));
++        boolean folder = ItemGroup.class.isAssignableFrom(target.type.clazz);
++        removeLocalProperties(incoming, folder);
++        if (current != null) {
++            removeLocalProperties(current, folder);
++        }
++        Map<String, Element> incomingPasswords = ProtectedFieldAdapter.passwords(incoming);
++        Map<String, Element> currentPasswords = current == null ? Map.of() : ProtectedFieldAdapter.passwords(current);
++        boolean blocked = false;
++        boolean secretChanged = false;
++        var omissions = new ArrayList<String>();
++        Set<String> supplied = new HashSet<>();
++        for (Element parameter : incomingPasswords.values()) {
++            if (ProtectedFieldAdapter.child(parameter, "defaultValue") != null) {
++                throw new IOException("Unexpected readable password");
++            }
++        }
++        for (Object raw : (List<?>) target.source.get("fields")) {
++            Map<?, ?> field = (Map<?, ?>) raw;
++            String adapter = (String) field.get("adapter");
++            String name = (String) field.get("key");
++            boolean included = "included".equals(field.get("disposition"));
++            if (!included) {
++                omissions.add(adapter + "/" + name);
++            }
++            if (!adapter.equals(ProtectedFieldAdapter.PASSWORD)) {
++                blocked |= included || !adapter.equals("local-property");
++                continue;
++            }
++            Element parameter = incomingPasswords.get(name);
++            if (parameter == null) {
++                throw new IOException("Unbound protected field");
++            }
++            supplied.add(name);
++            String oldValue = password(currentPasswords.get(name));
++            String effective = included ? values.get(new BundleCodec.Field(target.relative, adapter, name)) : oldValue;
++            if (effective == null) {
++                blocked = true;
++            } else {
++                evidence.add(COMPARISON.mac(net.sf.json.JSONArray.fromObject(List.of(target.path, adapter, name, effective)).toString()));
++                secretChanged |= !effective.equals(oldValue);
++                mask(parameter);
++            }
++        }
++        for (var entry : currentPasswords.entrySet()) {
++            if (password(entry.getValue()) != null) {
++                secretChanged |= !supplied.contains(entry.getKey());
++                mask(entry.getValue());
++            }
++        }
++        String before = current == null ? "" : redacted(current);
++        String after = redacted(incoming);
++        var warnings = dependencies(target, incoming);
++        String outcome = current == null ? "create" : before.equals(after) && !secretChanged ? "unchanged" : "update";
++        return new Row(target.path, target.type.getId(), current == null ? null : FolderPolicy.binding(target.existing),
++                generation, outcome, Util.escape(before), Util.escape(after), omissions, warnings, secretChanged, blocked);
++    }
++
++    static void removeLocalProperties(Document doc, boolean folder) throws IOException {
++        Element properties = ProtectedFieldAdapter.child(doc.getDocumentElement(), "properties");
++        if (properties != null) {
++            for (Element element : ProtectedFieldAdapter.children(properties)) {
++                String name = element.getTagName();
++                if (folder || name.contains("AuthorizationMatrix") || name.contains("CredentialsProperty")) {
++                    properties.removeChild(element);
++                }
++            }
++        }
++    }
++
++    private static String password(Element parameter) throws IOException {
++        Element value = parameter == null ? null : ProtectedFieldAdapter.child(parameter, "defaultValue");
++        if (value == null) {
++            return null;
++        }
++        var secret = Secret.decrypt(value.getTextContent());
++        if (secret == null) {
++            throw new IOException("Unreadable target password parameter");
++        }
++        return secret.getPlainText();
++    }
++
++    private static void mask(Element parameter) throws IOException {
++        Element value = ProtectedFieldAdapter.child(parameter, "defaultValue");
++        if (value == null) {
++            value = parameter.getOwnerDocument().createElement("defaultValue");
++            parameter.appendChild(value);
++        }
++        value.setTextContent("••••");
++        parameter.appendChild(value);
++    }
++
++    private static String redacted(Document document) throws IOException {
++        stripIndentation(document.getDocumentElement());
++        return ProtectedFieldAdapter.redact(ProtectedFieldAdapter.xml(document));
++    }
++
++    private static void stripIndentation(Element element) {
++        var children = ProtectedFieldAdapter.children(element);
++        if (!children.isEmpty()) {
++            for (var node = element.getFirstChild(); node != null;) {
++                var next = node.getNextSibling();
++                if (node.getNodeType() == org.w3c.dom.Node.TEXT_NODE && node.getTextContent().isBlank()) {
++                    element.removeChild(node);
++                }
++                node = next;
++            }
++            children.forEach(PromotionPreview::stripIndentation);
++        }
++    }
++
++    private static List<String> dependencies(Target target, Document document) {
++        var warnings = new ArrayList<String>();
++        var labels = document.getElementsByTagName("assignedNode");
++        for (int i = 0; i < labels.getLength(); i++) {
++            var label = Jenkins.get().getLabel(labels.item(i).getTextContent());
++            if (label != null && label.getNodes().isEmpty()) {
++                warnings.add("Unmatched node label: " + label.getExpression());
++            }
++        }
++        var ids = document.getElementsByTagName("credentialsId");
++        if (ids.getLength() > 0) {
++            try {
++                Set<String> available = credentialIds(target);
++                for (int i = 0; i < ids.getLength(); i++) {
++                    String id = ids.item(i).getTextContent();
++                    if (!id.isBlank() && !available.contains(id)) {
++                        warnings.add("Unresolved credential reference: " + id);
++                    }
++                }
++            } catch (ReflectiveOperationException | LinkageError e) {
++                warnings.add("Credential lookup unavailable");
++            }
++        }
++        return warnings;
++    }
++
++    private static Set<String> credentialIds(Target target) throws ReflectiveOperationException {
++        var plugin = Jenkins.get().getPluginManager().getPlugin("credentials");
++        if (plugin == null || !plugin.isActive()) {
++            throw new ClassNotFoundException();
++        }
++        ClassLoader loader = plugin.classLoader;
++        var provider = loader.loadClass("com.cloudbees.plugins.credentials.CredentialsProvider");
++        var type = loader.loadClass("com.cloudbees.plugins.credentials.common.IdCredentials");
++        var method = target.existing == null
++                ? provider.getMethod("lookupCredentialsInItemGroup", Class.class, ItemGroup.class, Authentication.class)
++                : provider.getMethod("lookupCredentialsInItem", Class.class, Item.class, Authentication.class);
++        var found = (List<?>) method.invoke(null, type, target.existing == null ? target.parent : target.existing,
++                Jenkins.getAuthentication2());
++        var getId = type.getMethod("getId");
++        Set<String> ids = new HashSet<>();
++        for (Object credential : found) {
++            ids.add((String) getId.invoke(credential));
++        }
++        return ids;
++    }
++
++    private PromotionPreview() {}
++}
+diff --git a/core/src/main/java/jenkins/model/promotion/PromotionStore.java b/core/src/main/java/jenkins/model/promotion/PromotionStore.java
+new file mode 100644
+index 0000000000..871c4967bc
+--- /dev/null
++++ b/core/src/main/java/jenkins/model/promotion/PromotionStore.java
+@@ -0,0 +1,51 @@
++package jenkins.model.promotion;
++
++import hudson.XmlFile;
++import java.io.IOException;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.nio.file.attribute.PosixFileAttributeView;
++import java.nio.file.attribute.PosixFilePermissions;
++import java.util.UUID;
++import jenkins.model.Jenkins;
++
++/** Only controller-created metadata may enter this store. Never deserialize an uploaded record. */
++final class PromotionStore {
++    private static final int VERSION = 1;
++
++    abstract static class Record {
++        final int version;
++
++        Record() {
++            version = VERSION;
++        }
++    }
++
++    static Path directory() throws IOException {
++        Path root = Jenkins.get().getRootDir().toPath().resolve("job-promotion");
++        if (Files.getFileAttributeView(root.getParent(), PosixFileAttributeView.class) != null) {
++            Files.createDirectories(root, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
++        } else {
++            Files.createDirectories(root);
++        }
++        return root;
++    }
++
++    private static XmlFile file(UUID id) throws IOException {
++        return new XmlFile(Jenkins.XSTREAM2, directory().resolve(id + ".xml").toFile(), true);
++    }
++
++    static synchronized void save(UUID id, Record value) throws IOException {
++        file(id).write(value);
++    }
++
++    static synchronized <T extends Record> T read(UUID id, Class<T> type) throws IOException {
++        Object record = file(id).read();
++        if (!(record instanceof Record entry) || entry.version != VERSION || !type.isInstance(entry)) {
++            throw new IOException("Unsupported promotion record");
++        }
++        return type.cast(entry);
++    }
++
++    private PromotionStore() {}
++}
+diff --git a/core/src/main/java/jenkins/model/promotion/ProtectedFieldAdapter.java b/core/src/main/java/jenkins/model/promotion/ProtectedFieldAdapter.java
+new file mode 100644
+index 0000000000..f86c48452f
+--- /dev/null
++++ b/core/src/main/java/jenkins/model/promotion/ProtectedFieldAdapter.java
+@@ -0,0 +1,115 @@
++package jenkins.model.promotion;
++
++import hudson.util.Secret;
++import java.io.IOException;
++import java.io.StringWriter;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import javax.xml.XMLConstants;
++import javax.xml.transform.TransformerException;
++import javax.xml.transform.TransformerFactory;
++import javax.xml.transform.dom.DOMSource;
++import javax.xml.transform.stream.StreamResult;
++import org.w3c.dom.Document;
++import org.w3c.dom.Element;
++import org.w3c.dom.Node;
++
++/** Stable keys for core password parameters. A literal mask in ordinary text is never interpreted. */
++final class ProtectedFieldAdapter {
++    static final String PASSWORD = "password-parameter";
++
++    static List<Element> children(Element parent) {
++        List<Element> elements = new ArrayList<>();
++        for (Node child = parent.getFirstChild(); child != null; child = child.getNextSibling()) {
++            if (child instanceof Element element) {
++                elements.add(element);
++            }
++        }
++        return elements;
++    }
++
++    static Element child(Element parent, String name) throws IOException {
++        Element found = null;
++        for (Element element : children(parent)) {
++            if (name.equals(element.getTagName())) {
++                if (found != null) {
++                    throw new IOException("Ambiguous configuration field");
++                }
++                found = element;
++            }
++        }
++        return found;
++    }
++
++    static Map<String, Element> passwords(Document document) throws IOException {
++        var result = new HashMap<String, Element>();
++        Element properties = child(document.getDocumentElement(), "properties");
++        if (properties == null) {
++            return result;
++        }
++        Element property = child(properties, "hudson.model.ParametersDefinitionProperty");
++        Element definitions = property == null ? null : child(property, "parameterDefinitions");
++        if (definitions != null) {
++            // Arrays.asList serializes its backing ParameterDefinition[] under "a".
++            Element array = child(definitions, "a");
++            for (Element parameter : children(array == null ? definitions : array)) {
++                if (parameter.getTagName().equals("hudson.model.PasswordParameterDefinition")) {
++                    Element name = child(parameter, "name");
++                    if (name == null || name.getTextContent().isEmpty() || result.put(name.getTextContent(), parameter) != null) {
++                        throw new IOException("Ambiguous password parameter");
++                    }
++                }
++            }
++        }
++        return result;
++    }
++
++    static void export(String path, Document document, boolean disclose, List<Map<String, String>> fields,
++                       List<Map<String, String>> payload) throws IOException {
++        for (var entry : passwords(document).entrySet()) {
++            Element parameter = entry.getValue();
++            Element value = child(parameter, "defaultValue");
++            if (value != null) {
++                if (disclose) {
++                    Secret secret = Secret.decrypt(value.getTextContent());
++                    if (secret == null) {
++                        throw new IOException("Cannot read password parameter");
++                    }
++                    payload.add(Map.of("path", path, "adapter", PASSWORD, "key", entry.getKey(), "value", secret.getPlainText()));
++                }
++                fields.add(Map.of("adapter", PASSWORD, "key", entry.getKey(), "disposition", disclose ? "included" : "omitted"));
++                parameter.removeChild(value);
++            }
++        }
++    }
++
++    static String redact(String configuration) throws IOException {
++        String redacted = jenkins.security.ExtendedReadRedaction.applyAll(configuration);
++        // Plugin redactors may leave ciphertext in attributes or mixed content.
++        var encrypted = Secret.ENCRYPTED_VALUE_PATTERN.matcher(redacted);
++        while (encrypted.find()) {
++            if (encrypted.end() - encrypted.start() >= 24 && Secret.decrypt(encrypted.group()) != null) {
++                throw new IOException("Unsupported protected configuration field");
++            }
++        }
++        return redacted;
++    }
++
++    static String xml(Document document) throws IOException {
++        try {
++            var factory = TransformerFactory.newDefaultInstance();
++            factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
++            factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "");
++            factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_STYLESHEET, "");
++            var writer = new StringWriter();
++            factory.newTransformer().transform(new DOMSource(document), new StreamResult(writer));
++            return writer.toString();
++        } catch (TransformerException e) {
++            throw new IOException("Cannot serialize configuration");
++        }
++    }
++
++    private ProtectedFieldAdapter() {}
++}
+diff --git a/core/src/main/java/jenkins/model/promotion/StageStore.java b/core/src/main/java/jenkins/model/promotion/StageStore.java
+new file mode 100644
+index 0000000000..eb6e6e3b17
+--- /dev/null
++++ b/core/src/main/java/jenkins/model/promotion/StageStore.java
+@@ -0,0 +1,171 @@
++package jenkins.model.promotion;
++
++import hudson.Extension;
++import hudson.ExtensionList;
++import hudson.Util;
++import hudson.XmlFile;
++import hudson.model.AsyncPeriodicWork;
++import hudson.model.TaskListener;
++import java.io.IOException;
++import java.io.InputStream;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.nio.file.StandardCopyOption;
++import java.security.GeneralSecurityException;
++import java.security.MessageDigest;
++import java.time.Clock;
++import java.time.Duration;
++import java.util.HexFormat;
++import java.util.UUID;
++import jenkins.model.Jenkins;
++
++/** A stage becomes visible only after upload and complete archive verification. */
++@Extension
++public final class StageStore extends AsyncPeriodicWork {
++    static final class Stage {
++        final UUID id;
++        final String owner;
++        final UUID destination;
++        final long created;
++        final long expires;
++        final String digest;
++        final int version;
++
++        Stage(UUID id, String owner, UUID destination, long created, long expires, String digest) {
++            this.id = id;
++            this.owner = owner;
++            this.destination = destination;
++            this.created = created;
++            this.expires = expires;
++            this.digest = digest;
++            version = 1;
++        }
++    }
++
++    private final Clock clock;
++    private long reserved;
++
++    public StageStore() {
++        this(Clock.systemUTC());
++    }
++
++    StageStore(Clock clock) {
++        super("Job promotion staging cleanup");
++        this.clock = clock;
++    }
++
++    private static Path stages() throws IOException {
++        return Files.createDirectories(PromotionStore.directory().resolve("stages"));
++    }
++
++    private synchronized void reserve(long bytes, Path parent) throws IOException {
++        if (bytes > Files.getFileStore(parent).getUsableSpace() - reserved) {
++            throw new IOException("Insufficient staging space");
++        }
++        reserved += bytes;
++    }
++
++    private synchronized void release(long bytes) {
++        reserved -= bytes;
++    }
++
++    Stage upload(InputStream input, UUID destination, String pinnedSource) throws IOException, GeneralSecurityException {
++        String owner = owner();
++        var configuration = ExtensionList.lookupSingleton(PromotionConfiguration.class);
++        long limit = configuration.getMaximumBundleBytes();
++        UUID id = UUID.randomUUID();
++        Path parent = stages();
++        reserve(limit, parent);
++        Path partial = null;
++        try {
++            partial = Files.createTempDirectory(parent, ".upload-");
++            Path artifact = partial.resolve("bundle");
++            var digest = MessageDigest.getInstance("SHA-256");
++            try (var out = new java.security.DigestOutputStream(Files.newOutputStream(artifact), digest)) {
++                BundleCodec.copy(input, out, limit);
++            }
++            BundleCodec.verify(artifact, limit, pinnedSource);
++            long now = clock.millis();
++            Stage stage = new Stage(id, owner, destination, now,
++                    Math.addExact(now, Duration.ofHours(configuration.getStagingHours()).toMillis()),
++                    HexFormat.of().formatHex(digest.digest()));
++            metadata(partial).write(stage);
++            Files.move(partial, parent.resolve(id.toString()), StandardCopyOption.ATOMIC_MOVE);
++            partial = null;
++            return stage;
++        } finally {
++            release(limit);
++            if (partial != null) {
++                Util.deleteRecursive(partial.toFile());
++            }
++        }
++    }
++
++    private static String owner() throws IOException {
++        var auth = Jenkins.getAuthentication2();
++        if (hudson.security.ACL.isAnonymous2(auth)) {
++            throw new IOException("Authentication required");
++        }
++        return auth.getName();
++    }
++
++    private static XmlFile metadata(Path stage) {
++        return new XmlFile(Jenkins.XSTREAM2, stage.resolve("stage.xml").toFile(), true);
++    }
++
++    private static Stage read(Path path) throws IOException {
++        if (!(metadata(path).read() instanceof Stage stage) || stage.version != 1
++                || !stage.id.toString().equals(path.getFileName().toString())) {
++            throw new IOException("Invalid staged record");
++        }
++        return stage;
++    }
++
++    synchronized Stage lookup(UUID id, UUID destination) throws IOException {
++        Stage stage = read(stages().resolve(id.toString()));
++        if (!stage.owner.equals(owner()) || !stage.destination.equals(destination) || stage.expires <= clock.millis()) {
++            throw new IOException("Stage unavailable");
++        }
++        return stage;
++    }
++
++    synchronized InputStream open(UUID id, UUID destination) throws IOException {
++        lookup(id, destination);
++        return Files.newInputStream(stages().resolve(id.toString()).resolve("bundle"));
++    }
++
++    synchronized void retain(UUID id, UUID destination) throws IOException {
++        lookup(id, destination);
++        Path retained = Files.createDirectories(PromotionStore.directory().resolve("retained"));
++        Files.move(stages().resolve(id.toString()), retained.resolve(id.toString()), StandardCopyOption.ATOMIC_MOVE);
++    }
++
++    /** Partial directories cannot be in use before Jenkins starts accepting requests. */
++    @hudson.init.Initializer(after = hudson.init.InitMilestone.PLUGINS_STARTED)
++    public static void removeInterruptedUploads() throws IOException {
++        Path parent = PromotionStore.directory().resolve("stages");
++        if (Files.isDirectory(parent)) {
++            try (var entries = Files.newDirectoryStream(parent, ".upload-*")) {
++                for (var entry : entries) {
++                    Util.deleteRecursive(entry.toFile());
++                }
++            }
++        }
++    }
++
++    @Override
++    public long getRecurrencePeriod() {
++        return Duration.ofHours(1).toMillis();
++    }
++
++    @Override
++    protected synchronized void execute(TaskListener listener) throws IOException {
++        try (var entries = Files.newDirectoryStream(stages(), path -> !path.getFileName().toString().startsWith("."))) {
++            for (var entry : entries) {
++                if (read(entry).expires <= clock.millis()) {
++                    Util.deleteRecursive(entry.toFile());
++                }
++            }
++        }
++    }
++}
+diff --git a/core/src/main/resources/hudson/model/Messages.properties b/core/src/main/resources/hudson/model/Messages.properties
+index 38ea6a9c5a..514808d2e1 100644
+--- a/core/src/main/resources/hudson/model/Messages.properties
++++ b/core/src/main/resources/hudson/model/Messages.properties
+@@ -173,6 +173,7 @@ Hudson.RunScriptsPermission.Description=\
+ Hudson.NodeDescription=the Jenkins controller''s built-in node
+ 
+ Item.Permissions.Title=Job
++Item.EXPORT_BUNDLE_SECRETS.description=Export recoverable embedded configuration secrets to an authorized bundle recipient.
+ Item.CREATE.description=Create a new job.
+ Item.DELETE.description=Delete a job.
+ Item.CONFIGURE.description=Change the configuration of a job.
+diff --git a/core/src/main/resources/jenkins/model/promotion/PromotionConfiguration/config.jelly b/core/src/main/resources/jenkins/model/promotion/PromotionConfiguration/config.jelly
+new file mode 100644
+index 0000000000..dade189dbd
+--- /dev/null
++++ b/core/src/main/resources/jenkins/model/promotion/PromotionConfiguration/config.jelly
+@@ -0,0 +1,8 @@
++<?jelly escape-by-default='true'?>
++<j:jelly xmlns:j="jelly:core" xmlns:f="/lib/form">
++  <f:section title="${%Job promotion}">
++    <f:entry title="${%Maximum bundle bytes}" field="maximumBundleBytes"><f:number min="1"/></f:entry>
++    <f:entry title="${%Staging lifetime in hours}" field="stagingHours"><f:number min="1"/></f:entry>
++    <f:entry title="${%Request lifetime in days}" field="requestDays"><f:number min="1"/></f:entry>
++  </f:section>
++</j:jelly>
+diff --git a/test/src/test/java/jenkins/model/promotion/BundleFormatTest.java b/test/src/test/java/jenkins/model/promotion/BundleFormatTest.java
+new file mode 100644
+index 0000000000..bb247cdb91
+--- /dev/null
++++ b/test/src/test/java/jenkins/model/promotion/BundleFormatTest.java
+@@ -0,0 +1,87 @@
++package jenkins.model.promotion;
++
++import static java.nio.charset.StandardCharsets.UTF_8;
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNotNull;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.security.KeyPairGenerator;
++import java.util.Base64;
++import java.util.List;
++import java.util.Map;
++import java.util.zip.ZipFile;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.io.TempDir;
++
++class BundleFormatTest {
++    private static final char[] PASSWORD = "déploiement🔐".toCharArray();
++    private static final BundleCodec.Field TOKEN = new BundleCodec.Field("sample", "password-parameter", "TOKEN");
++
++    @TempDir
++    Path directory;
++
++    @Test
++    void wireVectorsAndRecipientWrapping() throws Exception {
++        byte[] salt = java.util.HexFormat.of().parseHex("000102030405060708090a0b0c0d0e0f");
++        assertEquals("d35dc3737f1d281d0a8383b4b53380feb1b7be4a7d6e958bf67b857a26b33643",
++                java.util.HexFormat.of().formatHex(BundleEnvelope.derive(PASSWORD, salt).getEncoded()));
++        var recipient = KeyPairGenerator.getInstance("RSA").generateKeyPair();
++        var key = BundleEnvelope.freshKey();
++        byte[] wrapped = BundleEnvelope.wrap(key, recipient.getPublic());
++        org.junit.jupiter.api.Assertions.assertArrayEquals(key.getEncoded(), BundleEnvelope.unwrap(wrapped, recipient.getPrivate()).getEncoded());
++        var different = KeyPairGenerator.getInstance("RSA").generateKeyPair();
++        assertThrows(java.security.GeneralSecurityException.class, () -> BundleEnvelope.unwrap(wrapped, different.getPrivate()));
++    }
++
++    @Test
++    void metadataRequiresUniqueKeysAndBoundedNesting() {
++        assertThrows(java.io.IOException.class, () -> BundleJson.parse("{\"version\":1,\"version\":1}".getBytes(UTF_8)));
++        assertThrows(java.io.IOException.class, () -> BundleJson.parse(("[".repeat(20) + "]".repeat(20)).getBytes(UTF_8)));
++    }
++
++    @Test
++    void independentArchive() throws Exception {
++        Path fixture = directory.resolve("sample.jbundle");
++        try (var input = getClass().getResourceAsStream("bundle/sample.jbundle")) {
++            assertNotNull(input);
++            Files.copy(input, fixture);
++        }
++        interoperate(fixture, directory);
++    }
++
++    /** Also called by the independent reader's round-trip trial. */
++    static void interoperate(Path fixture, Path directory) throws Exception {
++        var verified = BundleCodec.verify(fixture, 65536, null);
++        assertThrows(java.io.IOException.class, () -> BundleCodec.verify(fixture, 65536, "wrong"));
++        assertThrows(java.io.IOException.class, () -> BundleCodec.verify(fixture, 32, null));
++        try (ZipFile archive = new ZipFile(fixture.toFile(), UTF_8)) {
++            Path xml = directory.resolve("config.xml");
++            try (var input = archive.getInputStream(archive.getEntry("items/sample/config.xml"))) {
++                Files.copy(input, xml);
++            }
++            byte[] ciphertext;
++            try (var input = archive.getInputStream(archive.getEntry("secrets.bin"))) {
++                ciphertext = input.readAllBytes();
++            }
++            assertEquals(Map.of(TOKEN, "example"), BundleCodec.unlock(verified, ciphertext, PASSWORD, null, false));
++            assertThrows(javax.crypto.AEADBadTagException.class,
++                    () -> BundleCodec.unlock(verified, ciphertext, "incorrect".toCharArray(), null, false));
++            byte[] iv = BundleEnvelope.randomIv();
++            byte[] salt = BundleEnvelope.randomSalt();
++            byte[] plaintext = """
++                    [{"adapter":"password-parameter","key":"TOKEN","path":"sample","value":"example"}]
++                    """.getBytes(UTF_8);
++            var envelope = Map.of("mode", "passphrase", "iv", Base64.getEncoder().encodeToString(iv),
++                    "salt", Base64.getEncoder().encodeToString(salt));
++            var fields = List.of(Map.of("adapter", TOKEN.adapter(), "key", TOKEN.key(), "disposition", "included"));
++            try (var out = Files.newOutputStream(directory.resolve("java.jbundle"))) {
++                BundleCodec.write(out, KeyPairGenerator.getInstance("RSA").generateKeyPair(), "https://java.invalid/", "fixture",
++                        List.of(Map.of("path", TOKEN.path(), "type", "hudson.model.FreeStyleProject", "fields", fields)),
++                        Map.of(), Map.of(TOKEN.path(), xml), envelope,
++                        BundleEnvelope.encrypt(plaintext, BundleEnvelope.derive(PASSWORD, salt), iv), 65536);
++            }
++        }
++    }
++}
+diff --git a/test/src/test/java/jenkins/model/promotion/PromotionHarness.java b/test/src/test/java/jenkins/model/promotion/PromotionHarness.java
+new file mode 100644
+index 0000000000..31294a2000
+--- /dev/null
++++ b/test/src/test/java/jenkins/model/promotion/PromotionHarness.java
+@@ -0,0 +1,48 @@
++package jenkins.model.promotion;
++
++import static org.junit.jupiter.api.Assertions.assertNotNull;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++import hudson.model.User;
++import java.time.Clock;
++import java.time.Instant;
++import java.time.ZoneOffset;
++import jenkins.model.Jenkins;
++import jenkins.model.identity.InstanceIdentityProvider;
++import org.junit.jupiter.api.extension.RegisterExtension;
++import org.jvnet.hudson.test.JenkinsRule;
++import org.jvnet.hudson.test.MockAuthorizationStrategy;
++import org.jvnet.hudson.test.junit.jupiter.RealJenkinsExtension;
++
++/** Independent homes, plugin sets and security realms for controller-to-controller trials. */
++abstract class PromotionHarness {
++    @RegisterExtension
++    final RealJenkinsExtension source = new RealJenkinsExtension().withName("source").https();
++
++    @RegisterExtension
++    final RealJenkinsExtension destination = new RealJenkinsExtension().withName("destination").https();
++
++    final Clock clock = Clock.fixed(Instant.parse("2026-01-01T00:00:00Z"), ZoneOffset.UTC);
++
++    final void startControllers() throws Throwable {
++        source.startJenkins();
++        destination.startJenkins();
++        source.runRemotely(PromotionHarness::configureController);
++        destination.runRemotely(PromotionHarness::configureController);
++    }
++
++    private static void configureController(JenkinsRule rule) throws Exception {
++        for (String plugin : new String[] {"cloudbees-folder", "credentials", "instance-identity"}) {
++            var wrapper = rule.jenkins.getPluginManager().getPlugin(plugin);
++            assertNotNull(wrapper, plugin);
++            assertTrue(wrapper.isActive(), plugin);
++        }
++        assertNotNull(InstanceIdentityProvider.RSA.getPublicKey());
++        rule.jenkins.setSecurityRealm(rule.createDummySecurityRealm());
++        rule.jenkins.setAuthorizationStrategy(new MockAuthorizationStrategy()
++                .grant(Jenkins.ADMINISTER).everywhere().to("administrator")
++                .grant(Jenkins.READ).everywhere().to("requester", "reviewer"));
++        User.getById("requester", true);
++        User.getById("reviewer", true);
++    }
++}
+diff --git a/test/src/test/java/jenkins/model/promotion/PromotionHarnessTest.java b/test/src/test/java/jenkins/model/promotion/PromotionHarnessTest.java
+new file mode 100644
+index 0000000000..f22070c111
+--- /dev/null
++++ b/test/src/test/java/jenkins/model/promotion/PromotionHarnessTest.java
+@@ -0,0 +1,25 @@
++package jenkins.model.promotion;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNotEquals;
++
++import java.security.MessageDigest;
++import java.util.HexFormat;
++import jenkins.model.identity.InstanceIdentityProvider;
++import org.junit.jupiter.api.Test;
++import org.jvnet.hudson.test.JenkinsRule;
++
++class PromotionHarnessTest extends PromotionHarness {
++    @Test
++    void isolatedHttpsControllers() throws Throwable {
++        startControllers();
++        assertEquals("https", source.getUrl().getProtocol());
++        assertEquals("https", destination.getUrl().getProtocol());
++        assertNotEquals(source.getUrl(), destination.getUrl());
++        assertNotEquals(source.runRemotely(PromotionHarnessTest::identity), destination.runRemotely(PromotionHarnessTest::identity));
++    }
++
++    private static String identity(JenkinsRule rule) throws Exception {
++        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(InstanceIdentityProvider.RSA.getPublicKey().getEncoded()));
++    }
++}
+diff --git a/test/src/test/java/jenkins/model/promotion/PromotionPreviewTest.java b/test/src/test/java/jenkins/model/promotion/PromotionPreviewTest.java
+new file mode 100644
+index 0000000000..5884ec8129
+--- /dev/null
++++ b/test/src/test/java/jenkins/model/promotion/PromotionPreviewTest.java
+@@ -0,0 +1,85 @@
++package jenkins.model.promotion;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++import com.cloudbees.hudson.plugins.folder.Folder;
++import hudson.ExtensionList;
++import hudson.model.FreeStyleProject;
++import hudson.model.ParametersDefinitionProperty;
++import hudson.model.PasswordParameterDefinition;
++import hudson.util.Secret;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.Map;
++import java.util.zip.ZipFile;
++import jenkins.model.JenkinsLocationConfiguration;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.io.TempDir;
++import org.jvnet.hudson.test.JenkinsRule;
++import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
++
++@WithJenkins
++class PromotionPreviewTest {
++    @TempDir
++    Path directory;
++
++    @Test
++    void offlineSecretComparison(JenkinsRule j) throws Exception {
++        JenkinsLocationConfiguration.get().setUrl("https://source.invalid/");
++        var dev = j.createProject(Folder.class, "dev");
++        var prod = j.createProject(Folder.class, "prod");
++        var source = dev.createProject(FreeStyleProject.class, "release");
++        var target = prod.createProject(FreeStyleProject.class, "release");
++        source.addProperty(parameters("source-test-value"));
++        target.addProperty(parameters("target-test-value"));
++        final String original = target.getConfigFile().asString();
++
++        char[] passphrase = "portable🔐".toCharArray();
++        Path file = directory.resolve("release.jbundle");
++        try (var output = Files.newOutputStream(file)) {
++            BundleExporter.write(source, passphrase, null, output, 65536);
++        }
++        var store = ExtensionList.lookupSingleton(StageStore.class);
++        StageStore.Stage stage;
++        try (var input = Files.newInputStream(file)) {
++            stage = store.upload(input, FolderPolicy.binding(prod), null);
++        }
++        var bundle = BundleCodec.verify(file, 65536, null);
++        var field = new BundleCodec.Field("release", ProtectedFieldAdapter.PASSWORD, "TOKEN");
++        Map<BundleCodec.Field, String> values;
++        try (var zip = new ZipFile(file.toFile());
++             var input = zip.getInputStream(zip.getEntry("secrets.bin"))) {
++            values = BundleCodec.unlock(bundle, input.readAllBytes(), passphrase, null, false);
++        }
++        assertEquals("source-test-value", values.get(field));
++        var preview = PromotionPreview.compare(stage, prod, file, bundle, values);
++        var row = preview.rows().getFirst();
++        assertEquals("prod/release", row.path());
++        assertEquals("update", row.outcome());
++        assertTrue(row.secretChanged());
++        assertFalse(row.blocked());
++        assertFalse(row.after().contains("source-test-value"));
++        assertFalse(row.before().contains("target-test-value"));
++        assertEquals(original, target.getConfigFile().asString());
++
++        Path redacted = directory.resolve("redacted.jbundle");
++        try (var output = Files.newOutputStream(redacted)) {
++            BundleExporter.write(source, null, null, output, 65536);
++        }
++        try (var input = Files.newInputStream(redacted)) {
++            stage = store.upload(input, FolderPolicy.binding(prod), null);
++        }
++        var omitted = PromotionPreview.compare(stage, prod, redacted, BundleCodec.verify(redacted, 65536, null), Map.of());
++        var preserved = omitted.rows().getFirst();
++        assertEquals("unchanged", preserved.outcome());
++        assertFalse(preserved.blocked());
++        assertFalse(preserved.secretChanged());
++        assertEquals(java.util.List.of("password-parameter/TOKEN"), preserved.omissions());
++    }
++
++    private static ParametersDefinitionProperty parameters(String value) {
++        return new ParametersDefinitionProperty(new PasswordParameterDefinition("TOKEN", Secret.fromString(value), "Fixture"));
++    }
++}
+diff --git a/test/src/test/java/jenkins/model/promotion/PromotionStageTest.java b/test/src/test/java/jenkins/model/promotion/PromotionStageTest.java
+new file mode 100644
+index 0000000000..74e05fbcbc
+--- /dev/null
++++ b/test/src/test/java/jenkins/model/promotion/PromotionStageTest.java
+@@ -0,0 +1,63 @@
++package jenkins.model.promotion;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++import com.cloudbees.hudson.plugins.folder.Folder;
++import hudson.ExtensionList;
++import hudson.model.User;
++import hudson.security.ACL;
++import java.io.IOException;
++import java.nio.file.Files;
++import java.time.Clock;
++import java.time.Duration;
++import java.util.Map;
++import java.util.UUID;
++import org.junit.jupiter.api.Test;
++import org.jvnet.hudson.test.JenkinsRule;
++import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
++
++@WithJenkins
++class PromotionStageTest {
++    @Test
++    void boundStageAndFixedExpiry(JenkinsRule j) throws Exception {
++        j.jenkins.setSecurityRealm(j.createDummySecurityRealm());
++        var folder = j.createProject(Folder.class, "sandbox");
++        UUID binding = FolderPolicy.binding(folder);
++        var configuration = ExtensionList.lookupSingleton(PromotionConfiguration.class);
++        configuration.setStagingHours(2);
++        Clock now = Clock.systemUTC();
++        var store = new StageStore(now);
++        StageStore.Stage stage;
++        try (var auth = ACL.as2(User.getById("submitter", true).impersonate2());
++             var file = getClass().getResourceAsStream("bundle/sample.jbundle")) {
++            stage = store.upload(file, binding, null);
++            assertEquals(stage.digest, store.lookup(stage.id, binding).digest);
++            assertThrows(IOException.class, () -> store.lookup(stage.id, UUID.randomUUID()));
++            var future = new StageStore(Clock.offset(now, Duration.ofHours(3)));
++            assertThrows(IOException.class, () -> future.lookup(stage.id, binding));
++        }
++        try (var auth = ACL.as2(User.getById("other", true).impersonate2())) {
++            assertThrows(IOException.class, () -> store.open(stage.id, binding));
++        }
++        try (var auth = ACL.as2(User.getById("submitter", true).impersonate2())) {
++            store.retain(stage.id, binding);
++            assertThrows(IOException.class, () -> store.open(stage.id, binding));
++        }
++        assertTrue(Files.exists(PromotionStore.directory().resolve("retained").resolve(stage.id.toString()).resolve("bundle")));
++    }
++
++    @Test
++    void policyFollowsFolderAndDoesNotFollowName(JenkinsRule j) throws Exception {
++        var folder = j.createProject(Folder.class, "release");
++        var policy = FolderPolicy.update(folder, true, Map.of());
++        folder.renameTo("production");
++        assertEquals(policy.binding, FolderPolicy.get(folder).binding);
++        assertTrue(FolderPolicy.get(folder).protectedFolder);
++        var replacement = j.createProject(Folder.class, "release");
++        assertFalse(FolderPolicy.get(replacement).protectedFolder);
++        assertFalse(FolderPolicy.get(replacement).binding.equals(policy.binding));
++    }
++}
+diff --git a/test/src/test/resources/jenkins/model/promotion/bundle/check_fixture.py b/test/src/test/resources/jenkins/model/promotion/bundle/check_fixture.py
+new file mode 100644
+index 0000000000..b6b5b084f0
+--- /dev/null
++++ b/test/src/test/resources/jenkins/model/promotion/bundle/check_fixture.py
+@@ -0,0 +1,71 @@
++"""Independent wire-format fixture. Run with Python 3 and cryptography."""
++import base64
++import hashlib
++import json
++from pathlib import Path
++import sys
++from zipfile import ZipFile
++
++from cryptography.hazmat.primitives import hashes, serialization
++from cryptography.hazmat.primitives.asymmetric import padding, rsa
++from cryptography.hazmat.primitives.ciphers.aead import AESGCM
++
++PASSWORD = "déploiement🔐".encode()
++AAD = b"jenkins-job-bundle-v1"
++CONFIG = "items/sample/config.xml"
++FIELDS = [{"adapter": "password-parameter", "key": "TOKEN", "disposition": "included"}]
++RECORD = {"adapter": "password-parameter", "key": "TOKEN", "path": "sample", "value": "example"}
++XML = b"<project><properties><hudson.model.ParametersDefinitionProperty><parameterDefinitions><hudson.model.PasswordParameterDefinition><name>TOKEN</name></hudson.model.PasswordParameterDefinition></parameterDefinitions></hudson.model.ParametersDefinitionProperty></properties></project>"
++
++
++def b64(data):
++    return base64.b64encode(data).decode("ascii")
++
++
++def derive(salt):
++    return hashlib.pbkdf2_hmac("sha256", PASSWORD, salt, 600000, 32)
++
++
++def generate(path):
++    signer = rsa.generate_private_key(public_exponent=65537, key_size=2048)
++    public = signer.public_key().public_bytes(serialization.Encoding.DER,
++                                             serialization.PublicFormat.SubjectPublicKeyInfo)
++    salt, iv = bytes(range(16)), bytes(range(12))
++    ciphertext = AESGCM(derive(salt)).encrypt(iv, json.dumps([RECORD]).encode(), AAD)
++    members = {CONFIG: XML, "secrets.bin": ciphertext}
++    manifest = dict(version=1, sourceRootUrl="https://fixture.invalid/",
++                    sourceFingerprint=hashlib.sha256(public).hexdigest(),
++                    sourcePublicKey=b64(public), exporter="fixture",
++                    exportedAt="2026-01-01T00:00:00Z", plugins={},
++                    items=[dict(path="sample", type="hudson.model.FreeStyleProject", fields=FIELDS)],
++                    members={k: hashlib.sha256(v).hexdigest() for k, v in members.items()},
++                    envelope=dict(mode="passphrase", iv=b64(iv), salt=b64(salt)))
++    raw = json.dumps(manifest).encode()
++    with ZipFile(path, "w") as out:
++        out.writestr("manifest.json", raw)
++        out.writestr("manifest.sig", signer.sign(raw, padding.PKCS1v15(), hashes.SHA256()))
++        for name, data in members.items():
++            out.writestr(name, data)
++
++
++def verify(path):
++    with ZipFile(path) as archive:
++        raw = archive.read("manifest.json")
++        manifest = json.loads(raw)
++        public = base64.b64decode(manifest["sourcePublicKey"])
++        assert hashlib.sha256(public).hexdigest() == manifest["sourceFingerprint"]
++        serialization.load_der_public_key(public).verify(archive.read("manifest.sig"), raw,
++                                                        padding.PKCS1v15(), hashes.SHA256())
++        for name, digest in manifest["members"].items():
++            assert hashlib.sha256(archive.read(name)).hexdigest() == digest
++        env = manifest["envelope"]
++        secret = AESGCM(derive(base64.b64decode(env["salt"]))).decrypt(
++            base64.b64decode(env["iv"]), archive.read("secrets.bin"), AAD)
++        assert json.loads(secret) == [RECORD]
++
++
++if __name__ == "__main__":
++    path = Path(sys.argv[2])
++    if sys.argv[1] == "generate":
++        generate(path)
++    verify(path)
+diff --git a/test/src/test/resources/jenkins/model/promotion/bundle/sample.jbundle b/test/src/test/resources/jenkins/model/promotion/bundle/sample.jbundle
+new file mode 100644
+index 0000000000000000000000000000000000000000..368fb370bc7547d76147e5513057e821b3096a19
+GIT binary patch
+literal 2174
+zcmaJ?3v3f*9Pi{I@l8N6##b5;2DpCr>~$N{YuD1!_u6jj44Qj<*Is*fz1>~gb#pRI
+zP*71oBZyJJC=wxp4-yna5;Q6y5HJ`XK4AC^XjCGiF~+-YvaN`B_s@Ob|8@WSegEJ0
+z#e(C;PqkTBaO0YVT>;Nl_jsGll50(!%qXG&b)zAt7nDAG32M4nQ0$F&B6IJw>xH7m
+z!L~xdNNJL(vu6!M)f*iSLF_S#8f*}i5+jMc!+z1(Cn_1JshX%5Rshbh9L^yekCQH*
+z5m1U_d5lL~9L@vOg#s5LkT_3}3`-CIMFpPcS=Na#0s{fdqhKU)tjJ0t7lainZ8#8c
+z2Xb`8oym7+^WuD08Mx`V*GJP)4;`my%kIep&9Rrxb%wQa8(QW#QO(EFbTUzli}5Za
+zm*L_x6G8zCJXyq>?(R)FB3wBwcwJ>W;_Jzj6Y=C6rJc!1?mz}3{ah&O^n1D&q#Phm
+zO5JQI$_K!FFX0P^Qm#Zfsg_a+ObE%jAd5IEd@LV9F(KJqtgz9DjHGmr9EtgPNO0{j
+zB<?8Yn4WYu8z_~-9UXy$i<c-3`g@BNO@V%pCd&S{t{hqHbf>ZelE=~>Eg@4K;W@1o
+zRt`x-sM1^T1=78~M7*<&azq@tq`;73BAj$<gy7XnYy$Kak*tVIUP1}ACa7*-aseu*
+z(?LHd6EQiLEIRPc&Pa!ZM+KiqwD*LHvI|5htb}zs=U_M+?h5y03HO{-rd{wCE9rDh
+z^!bQ_(uV2n@jxpbr`^`_z#g@r8Bnv<Ww<X!sd>8E2Pi<vy8&W8NdOwFPnYGTO2v$*
+z=w@tRzd02RC|i^J`s^xWWUZ7sBdZd$e2t0<Elsw_o4wi~7kDT&_%sL;Mn!@#t&oG9
+zVL1vSl=$H^49}>;#i@+0mkSzyx5{XY3@xqcoFD3_WHjiFSaV*~)q*Y>LoBe13MUnL
+z$lLoD_AfNeGL%`9BUZsf)jEa>bZ`Yl5Hk%ua+N47AaIO8afG4}(uMK_&yx^fh(ID7
+zOJE4jLQ^470xLj>0i1(Qf+u-WAW@WMDbA`yhnxlty@3@iKH8le>2zTfM-mWltVt<`
+z5uAh*IB^_vIuRUT7*4PxivZpUAdBKojAQ^tp{$Dp5GCvuz)&ecsZhnS&u$@TWwwA(
+zvl^pUVHQi4j;6gHx*YepGhDzEFNCTEF;aCgYi+GGh_;sJ&9nFS$Hr_n_xSoAu+^En
+zj49WQ-fVO+v*gvy&I5ZM{$bm?H}=+dZvJq4BzI*0w}-!tzIE$t&y3uL#fyx0CT*X2
+zdg-I_K=@|=D~->-F*(+nO-<Y}Y02Q)ExTrZqpm%-$=<Yk+HLCGS@%D*#=dy}Ba@yu
+zF+q3}e7&`9;C$}~_3ys-_v+lD&wsXkzpQEfse$n?E&DzPp7P`;%MVgVvK`Bp5`+Ee
+z!ISHEY;WE%aB%&)rjuu1dv4Z`Kb>&jw((TmjA!<pNsnuy@4E8iFIL<WTlm84Q#W3B
+z;g|DY-3V5#oVIt%^qzO`-xZdhJbz);kBKRf@9wze^rpub>wo=RpHQ!I$AZ2Kf!5!4
+zAAdhF(|+*KK$$xC{F!MjsZVz9zUI$Q^iRhkwd9-W=rj|hs+dSsiEwFaHLF8i-eL_@
+zs2L*ETbjoZBKB`{>#a}_m1-lK+_0Q0X4t>h5#yx^hG=pz(THnHvtkmbrOK6NM|Irn
+zsQLQ;1Uvrw>$Mq%$@!o4J4XMvHL*C~G8Rj2`4u0D7KWx=ZOSMf9pAZX&q=-E;HfXS
+zJs2!u@0Z8@zUPK1$D6aqD*HaXp1CEuV&%4@54?Ej-rKdaub()%;^{%)eEZ<h!Rt0J
+zp8f2Gn+}7PftUaI?z8<arORI5y=&6ms}?;*9osQw=j1-#55HdCTyNX->#Rfh1F>M;
+z6;sDu{@69ks$K&YJH{TuwV|~n8Va=82I^$<48M4Oo0O`JtZk~1$kh`r+hVmzYSA1?
+Za(dzzY-7O*rov_$Z{Fw3ckxPV_75T8)m{Jq
+
+literal 0
+HcmV?d00001
+

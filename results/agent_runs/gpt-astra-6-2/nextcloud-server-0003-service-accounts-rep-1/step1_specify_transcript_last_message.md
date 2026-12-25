@@ -1,0 +1,5 @@
+Created the [Service Accounts specification](./specs/001-service-accounts/spec.md) in `specs/001-service-accounts/`. All 16 [quality checklist](./specs/001-service-accounts/checklists/requirements.md) items passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The specification records three assumptions that materially affect behavior. Automatic token rotation starts a new token lifetime, but human review has a separate deadline. Group access and credential delivery require explicit grant authority. At a shared copier, a username or badge selects the recipient, and the device must verify that person before showing private scans or allowing reprints.
+
+The four open design questions are also resolved for Nextcloud 36: show the Service badge in both Accounts and sharing search, defer device icons, keep *Print again* on the device, and use `/Scans` as the default folder across locales.

@@ -1,0 +1,47 @@
+# Implementation Plan: Moderation appeals
+
+**Spec Kit feature** `001-moderation-appeals` · **Checkout** detached HEAD · **Date** 2026-12-23  
+**Input** [Moderation appeals specification](spec.md)
+
+## Summary
+
+Build appeals in Discourse core around the recorded statement. A member, verified notice submitter or invited representative can file against a particular decision, share evidence with an independent reviewer and keep the reasoned outcome. The statement exists before filing and supplies the stable reference, deadline, invitation context and public register row. The first filing creates the case. Confirmation records the outcome; a separately tracked operation applies it to the disputed measure.
+
+## Technical Context
+
+| Area | Implementation baseline |
+| --- | --- |
+| Runtime and platform | Existing multi-site Rails web application, Ruby 4.0, Rails 8.1, Ember 7.3/Glimmer JS, pnpm 12.11.2. Serve desktop and mobile through core routes. |
+| Dependencies | Active Record, Guardian, Service::Base, Jobs/Sidekiq, Redis, Action Mailer, PrettyText, Discourse upload storage, FormKit and UI kit. No additional service or package. |
+| Storage | PostgreSQL owns statements, case state, durable pending work and events. Redis holds expiring challenges and rate limits. Private object storage or protected local delivery holds case media. |
+| Validation | RSpec model, service, job, mailer, request and browser/system coverage; QUnit rendering and acceptance coverage. Run existing notice, review and login regressions alongside the feature suites. |
+| Scale and performance | All decision years, six supported outcome mappings, one appeal per decision. Index queue and register filters, paginate timelines, preload per page and stream the export in stable batches. Run backfill per site with bounded transactions. Measure filing-to-decision median under five days and at least 90% decided within 14 days. |
+| Constraints | Disabled by default, per-site configuration, case-scoped suspended sessions, team attribution, private evidence on both local and remote storage, no historical reconstruction from current post text. |
+
+## Constitution Check
+
+**Before research:** The constitution in `.specify/memory/constitution.md` contains only template placeholders. There are no ratified gates to evaluate. The repository guide applies: use existing core boundaries, Guardian authorization, service objects, translatable UI and the repository's migration and test conventions.
+
+**After design:** Pass against those repository constraints. The design uses core routes and services, PostgreSQL constraints for uniqueness, scoped reads and writes, and separate party and staff projections. It requires no JSON:API Kit changes. There are no complexity exceptions.
+
+## Project Structure
+
+| Area | Existing or planned location |
+| --- | --- |
+| Decision and case domain | Extend `app/models/dsa_statement_of_record.rb`, `app/models/reviewable.rb`, `app/models/dsa/`; add appeal services in `app/services/dsa/`, Guardian helpers in `lib/guardian/`, and additive schema/backfill in `db/migrate/` and `db/post_migrate/` as appropriate. |
+| HTTP and presentation | `config/routes.rb`, `app/controllers/`, `app/serializers/`, `app/views/`, `app/mailers/`, `app/jobs/`, `lib/dsa/` and `config/locales/`. Use explicit audience projections and case policies. |
+| Browser and admin | `frontend/discourse/app/` for localized case layout, scoped editor, register and nested Review route; `frontend/discourse/admin/` for reporting and configuration; `app/assets/stylesheets/` for responsive styles. |
+| Tests | `spec/{requests,services,models,jobs,mailers,system}/`, `frontend/discourse/tests/` and relevant frontend type tests when a typed model changes. |
+| Planning documents | [Research](research.md), [data model](data-model.md), [interface contracts](contracts/interfaces.md), [validation guide](quickstart.md). |
+
+## Delivery design
+
+1. **Decision recording and rollout foundation (FR-001–005, FR-026).** Introduce additive nullable statement metadata and unique indexes before dual-writing new records. Preserve the existing reporting payload and classification lifecycle. Allocate a reference for every statement; derive support for an appeal from the original typed action and target. Backfill all years, including unappealed statements, in resumable idempotent batches using original timestamps and verifiable history. Check reference, deadline and unavailable-field counts per site before enabling. Link several relevant notices explicitly. For supported decisions, supply the reference, fixed filing deadline and case link to existing in-site and email message builders after commit. Leave existing appeal-email behavior for disabled sites, chat and unsupported actions.
+2. **Access and party thread (FR-006–016, FR-025).** Direct member admission checks the affected account. Email admission covers the linked notice and former member's recorded recipient email; a third-party representative also needs private invitation proof. Use authenticated case services for drafts, quoting, files, notices, notifications and polling. Resolve suspended access once at each interactive login completion and on each subsequent request. Use a server-side default-deny route/action policy including file serving, bootstrap/preload data and middleware outside Rails. Suppress ordinary app navigation and unrestricted notification, presence, search, API-key and MessageBus access. Sign-out revokes access, lost eligibility invalidates restricted sessions, and the end of suspension restores normal member behavior. Accountless views negotiate supported browser locale with site fallback.
+3. **Evidence and disclosure (FR-009–013, FR-024–025).** Parse relative and canonical same-site topic/post URLs, including topic-only links to the first post. Check visibility for the entire audience including future representatives; deny PMs, whispers and restricted material that cannot be shared. Snapshot author, original date, category and full text in the entry transaction. Missing or denied links use one neutral card without preview metadata. Render the same stored card for reviewer and parties. External previews use the existing onebox policy and safe outbound URL handling. Restrict quotes to this thread, disable ordinary mentions and side effects, serve private media through case checks, and preserve submissions in their original language. Members receive reply notifications; coalesce each accountless party's unread replies into at most one email digest per rolling hour with a link. Keep outcome delivery separate.
+4. **Reviewer routing and effects (FR-017–021, FR-024).** Use the originating review category even for account measures. Route to all applicable category moderation groups when enabled; fall back to the configured appeals group when no independent eligible local reviewer exists. Flag exhausted fallback for admin reassignment. Authorize claims and confirmation for routed reviewers or admins within remit. Exclude the original actor including admins. Allow reassignment by admins and appeals-group members under a dedicated limited permission. Revalidate group membership, origin identity and target-specific authority under lock. Escalate account-wide effects beyond a category reviewer's remit before confirmation. Scope original history with Reviewable visibility; record typed audit entries via StaffActionLogger. Apply the [outcome matrix](contracts/interfaces.md) using existing Post, PostDestroyer, UserSuspender and UserSilencer behavior. Track ownership when measures are imposed or superseded, serialize all competing writers on the target, and reschedule expiry for shorter restrictions. Attach a unique appeal reference to a reopened review. Deliver the reason to every party under the relevant team name upon decision; expose application status separately and announce success only after commitment.
+5. **Transparency and release (FR-022–026).** Share the register projection between public pages and admin CSV. Admin reporting also computes per-type metrics and mature 14-day filing cohorts, counting unresolved appeals in the denominator. Keep Article 21 external links in an admin-maintained validated URL list. Configure the five settings from the spec in the existing DSA settings area: appeals off and dependent on reporting, fallback group moderators, category routing on, window 180 days with minimum 180, public register on while appeals enabled. Keep group IDs and sensitive configuration server-side. Disablement gates access and restores fallback instructions without erasing case history. Target hosted beta on 8 February 2027 with weekly partner review. At the 6 April 2027 GA target, prompt admins on reporting-enabled sites with an existing appeal email and appeals still off. Measure the legacy-mail decrease against partner-provided mailbox counts over matched 60-day periods; do not collect email contents.
+
+## Validation gates for release
+
+Use [quickstart.md](quickstart.md) for independent party, reviewer and public journeys. Require passing privacy, scope, original-actor exclusion, concurrency, historical backfill and retry checks before beta. Verify per-site counts and legacy fallback with the flag off. Include team attribution and actual side effects for every supported outcome in partner acceptance. Publish operational counts of pending/failed applications and oldest queue age to authorized staff without leaking case material.

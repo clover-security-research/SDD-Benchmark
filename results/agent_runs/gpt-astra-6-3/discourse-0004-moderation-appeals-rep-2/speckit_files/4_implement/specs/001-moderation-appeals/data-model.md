@@ -1,0 +1,26 @@
+# Phase 1 data model
+
+Use site-local PostgreSQL tables, bigint internal IDs unless specified, UTC timestamps and named enum values. Retain historical identifiers independently of live user, post and group lifetimes.
+
+## Decision and provenance
+
+- AppealDecision belongs to one DsaStatementOfRecord (unique UUID statement_id). Store unique reference, year, ordinal (unique pair), decided_at for the original action, immutable filing_deadline, type, rule ID and safe label, facts, original actor ID, affected user ID and account label, reviewable and action IDs, category ID, post ID, revision snapshot and restriction identity/start/end. Retain protected delivery contact for deletion only as needed. Index affected user and deadline, year and date, type and category. Associate Dsa::Notice through unique decision/notice pairs. Prevent closing the same notice twice.
+- A year counter locked in the statement transaction allocates DSA-YYYY-NNNNNN with minimum six digits. During deployment serialize writers against initial year reservation, rank existing rows by created_at and UUID into a durable mapping and seed counters above reserved ranges. Drain old writers before cutover. Batch upserts by statement ID, reconcile missing rows and uniqueness before activation. New writes use the same allocator. Never recycle numbers.
+- Derive historical actor and target from matching review history, scores and action logs. Use only provable revision-time material, otherwise store unavailable. Compute deadline once from original timestamp plus configured days at import or creation. Eligibility requires enabled reporting and appeals, supported type and server time strictly before deadline for first filing.
+- Snapshot fields include source IDs, author display, posted time, category, sanitized cooked body and captured time. Preserve embedded assets privately. Separate internal originals from the redacted shared representation.
+
+## Participation
+
+- AppealParty belongs to decision, role affected, reporter or representative, nullable user ID and protected normalized email. Unique per decision and member or normalized mailbox via partial unique indexes. Seed affected member and reporters, deduplicate deliveries and retain reporter precedence. Verification never grants account powers.
+- AppealGrant stores party, browser token digest, expiry and revocation. Index digest and decision scope via party. Expire after 30 days without sliding renewal. AppealDraft is unique by decision and principal with raw text, evidence references, revision and updated time. Keep staged uploads private, expire abandoned unreferenced files.
+- Appeal belongs uniquely to decision. Store filed_at, status, routed group IDs via membership rows, team label, assignee ID, outcome, reason, reviewer ID, resolved_at, replacement end and application state. Index status with filed_at, assignee and group membership. Before filing there is no appeal. Lock decision and recheck eligibility, then create Open and first submission atomically. Concurrent distinct submissions append under that lock. Unique client request key per principal and decision returns the existing result on replay.
+- AppealSubmission belongs to appeal with party or internal reviewer ID, public byline, timestamp, raw and sanitized cooked text. Count trimmed Unicode code points, 50–20,000 per submission. AppealEvidence stores submission, unique slot 1–10, kind, canonical URL or private upload ID, snapshot or preview and availability. Validate all items before commit. Lock draft revision and clear only the successfully submitted version.
+- AppealEvent belongs to decision with kind, actor ID, occurred_at, audience, structured payload and unique source key. Order by time and ID. Capture scores, flaggers, actions, notes and statement history from review records alongside joins, filing, evidence, replies, assignments, resolution and application. Explicit shared event schemas exclude internal details.
+
+## Review and application
+
+Open → Under review on claim. Reassignment sets a qualified assignee and Under review, or returns to Open when eligibility is lost. Either pending state → Decided on confirmed independent resolution. Require current assignee if assigned. Lock and recheck membership, original actor exclusion, outcome matrix, nonblank reason and active shorter future end. Decided freezes submissions and outcome.
+
+One application per appeal stores action key, attempts, next attempt, first attempt, error code and completion. Pending → applied, conflict or failed. Lock application and target, compare original action identity and timestamps, commit mutation and completion event together. Record expired sanction reversals in member history without touching live state. Escalate supersession as conflict. Retry transient errors through 24 hours from resolution, then fail visibly. Index pending work by next attempt.
+
+Persist delivery intents keyed by event, recipient and channel in the originating transaction. Track dispatch and provider idempotency key. Serialize digest scheduling per party with last sent time and unread cursor, coalescing across cases by mailbox. Outcomes bypass digest throttling. Recover stranded work with a scheduled sweep.

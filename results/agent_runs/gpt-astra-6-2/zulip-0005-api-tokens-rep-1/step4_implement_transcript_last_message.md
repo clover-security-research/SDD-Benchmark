@@ -1,0 +1,5 @@
+Implemented scoped API tokens and connected apps, including personal and bot issuance, channel restrictions, delegated approval, rotation, activity history, and admin revocation. All changes are in the working tree, uncommitted and unpushed.
+
+**42 of 43 tasks are complete.** T043 remains open for independent security and online-migration reviews, partner validation, and the 2027 client and release milestones. Those gates are recorded in the [release plan](specs/001-api-tokens-apps/plan.md#release-evidence).
+
+The final Django regression run passed **1,256 tests**. The password-reset regression, full Node suite, browser scenarios, TypeScript build, and changed-file lint also passed. Django detected no migration drift. Git commit lint was excluded because the checkout lacks its upstream reference. [Verification details](specs/001-api-tokens-apps/quickstart.md#implementation-verification-december-25-2026)

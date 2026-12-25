@@ -1,0 +1,4053 @@
+diff --git a/api_docs/unmerged.d/ZF-30d278.md b/api_docs/unmerged.d/ZF-30d278.md
+new file mode 100644
+index 0000000000..7809cf7b92
+--- /dev/null
++++ b/api_docs/unmerged.d/ZF-30d278.md
+@@ -0,0 +1,3 @@
++* [`POST /messages`](/api/send-message): When the channel's review policy
++  holds the message, the response is `{"held_message_id": ..., "waiting_for_review": true}`
++  instead of a message ID. The message is not delivered until a reviewer approves it.
+diff --git a/templates/zerver/message_review/already_resolved.html b/templates/zerver/message_review/already_resolved.html
+new file mode 100644
+index 0000000000..06a870195f
+--- /dev/null
++++ b/templates/zerver/message_review/already_resolved.html
+@@ -0,0 +1,7 @@
++{% extends "zerver/message_review/base.html" %}
++
++{% block review_heading %}{{ _("Already handled") }}{% endblock %}
++
++{% block review_body %}
++<p>{{ message }}</p>
++{% endblock %}
+diff --git a/templates/zerver/message_review/base.html b/templates/zerver/message_review/base.html
+new file mode 100644
+index 0000000000..c07df78593
+--- /dev/null
++++ b/templates/zerver/message_review/base.html
+@@ -0,0 +1,22 @@
++{% extends "zerver/portico.html" %}
++
++{% block title %}
++<title>{{ _("Message review") }} | Zulip</title>
++{% endblock %}
++
++{% block portico_content %}
++
++<div class="app portico-page">
++    <div class="app-main portico-page-container center-block flex full-page account-creation new-style">
++        <div class="inline-block">
++            <div class="get-started">
++                <h1>{% block review_heading %}{% endblock %}</h1>
++            </div>
++            <div class="white-box">
++                {% block review_body %}{% endblock %}
++            </div>
++        </div>
++    </div>
++</div>
++
++{% endblock %}
+diff --git a/templates/zerver/message_review/done.html b/templates/zerver/message_review/done.html
+new file mode 100644
+index 0000000000..5d2bb763a3
+--- /dev/null
++++ b/templates/zerver/message_review/done.html
+@@ -0,0 +1,10 @@
++{% extends "zerver/message_review/base.html" %}
++
++{% block review_heading %}{{ _("Done") }}{% endblock %}
++
++{% block review_body %}
++<p>{{ message }}</p>
++<p>
++    <a href="/review/{{ action_key }}">{{ _("Open this message") }}</a>
++</p>
++{% endblock %}
+diff --git a/templates/zerver/message_review/landing.html b/templates/zerver/message_review/landing.html
+new file mode 100644
+index 0000000000..9f6261fa8e
+--- /dev/null
++++ b/templates/zerver/message_review/landing.html
+@@ -0,0 +1,27 @@
++{% extends "zerver/message_review/base.html" %}
++
++{% block review_heading %}{{ _("Message waiting for review") }}{% endblock %}
++
++{% block review_body %}
++<p>
++    {% trans channel=held_message.stream.name, sender=held_message.sender.full_name %}
++    Message from {{ sender }} in #{{ channel }}.
++    {% endtrans %}
++</p>
++{% if message %}
++<p class="error">{{ message }}</p>
++{% endif %}
++<div class="message-review-content">{{ held_message.rendered_content|safe }}</div>
++{% if held_message.classifier_reason %}
++<p>{{ _("Classifier note") }}: {{ held_message.classifier_reason }}</p>
++{% endif %}
++<form method="post" action="/review/{{ action_key }}/approve">
++    <button type="submit">{{ _("Approve") }}</button>
++</form>
++<form method="post" action="/review/{{ action_key }}/approve_and_trust">
++    <button type="submit">{{ _("Approve & trust") }}</button>
++</form>
++<form method="post" action="/review/{{ action_key }}/reject">
++    <button type="submit">{{ _("Reject") }}</button>
++</form>
++{% endblock %}
+diff --git a/templates/zerver/message_review/not_found.html b/templates/zerver/message_review/not_found.html
+new file mode 100644
+index 0000000000..458f0fcf0d
+--- /dev/null
++++ b/templates/zerver/message_review/not_found.html
+@@ -0,0 +1,7 @@
++{% extends "zerver/message_review/base.html" %}
++
++{% block review_heading %}{{ _("Link not found") }}{% endblock %}
++
++{% block review_body %}
++<p>{{ _("This link is not valid or has expired.") }}</p>
++{% endblock %}
+diff --git a/zerver/actions/message_review.py b/zerver/actions/message_review.py
+new file mode 100644
+index 0000000000..a88d653531
+--- /dev/null
++++ b/zerver/actions/message_review.py
+@@ -0,0 +1,823 @@
++import logging
++from collections.abc import Sequence
++from datetime import datetime
++from typing import Literal
++
++from django.conf import settings
++from django.db import transaction
++from django.db.models import Q, QuerySet
++from django.utils.timezone import now as timezone_now
++from django.utils.translation import gettext as _
++from pydantic_partials.sentinels import MissingType
++
++from zerver.actions.message_send import SentMessageResult, check_message, do_send_messages
++from zerver.actions.user_groups import bulk_add_members_to_user_groups, check_add_user_group_core
++from zerver.lib.addressee import Addressee
++from zerver.lib.classifier import enqueue_classifier_request
++from zerver.lib.exceptions import JsonableError
++from zerver.lib.message import SendMessageRequest
++from zerver.lib.message_review import (
++    CLAIM_DURATION,
++    EXPIRY_DURATION,
++    MAX_BULK_RESOLVE_COUNT,
++    REJECTED_RETENTION_DURATION,
++    ClassifierURLValidationError,
++    count_pending_held_messages_for_sender,
++    generate_action_key,
++    get_review_group_id,
++    hash_action_key,
++    is_channel_reviewer,
++    is_claim_active,
++    message_review_enabled,
++    rendering_has_mentions,
++    should_hold_message,
++    validate_classifier_url,
++)
++from zerver.lib.user_groups import (
++    get_recursive_group_members,
++    get_recursive_group_members_union_for_groups,
++)
++from zerver.models import (
++    Attachment,
++    HeldMessage,
++    HeldMessageHistoryEntry,
++    NamedUserGroup,
++    Realm,
++    RealmAuditLog,
++    Stream,
++    UserProfile,
++)
++from zerver.models.clients import Client
++from zerver.models.held_messages import HeldMessageHistoryEvent, HeldMessageState, HeldMessageVia
++from zerver.models.realm_audit_logs import AuditLogEventType
++from zerver.models.streams import StreamReviewPolicyEnum
++
++ResolutionAction = Literal["approve", "approve_and_trust", "reject"]
++
++EXPIRED_REASON = "Expired"
++SENDER_DEACTIVATED_REASON = "Sender account deactivated"
++CHANNEL_UNAVAILABLE_REASON = "Channel no longer available"
++SENDER_CANNOT_POST_REASON = "Sender can no longer post to this channel"
++
++
++class HeldMessageRefusedError(JsonableError):
++    """A review action was refused. Nothing was changed."""
++
++
++def _held_message_queryset() -> QuerySet[HeldMessage]:
++    return HeldMessage.objects.select_related("stream", "realm", "sender", "sending_client")
++
++
++def _record_history(
++    held_message: HeldMessage,
++    event: HeldMessageHistoryEvent,
++    *,
++    actor: UserProfile | None,
++    via: HeldMessageVia,
++    note: str | None = None,
++    handed_to: UserProfile | None = None,
++) -> None:
++    HeldMessageHistoryEntry.objects.create(
++        held_message=held_message,
++        event=event.value,
++        actor=actor,
++        via=via.value,
++        note=note,
++        handed_to=handed_to,
++    )
++
++
++def _record_resolution_audit(
++    held_message: HeldMessage,
++    *,
++    actor: UserProfile | None,
++    action: str,
++    via: HeldMessageVia,
++) -> None:
++    RealmAuditLog.objects.create(
++        realm=held_message.realm,
++        acting_user=actor,
++        modified_stream=held_message.stream,
++        event_type=AuditLogEventType.MESSAGE_REVIEW_RESOLUTION_RECORDED,
++        event_time=timezone_now(),
++        extra_data={
++            "held_message_id": held_message.id,
++            "action": action,
++            "resolved_via": via.name,
++        },
++    )
++
++
++def _actor_can_act_now_q(actor: UserProfile, now: datetime) -> Q:
++    """Rows the actor may claim or resolve now: unclaimed, theirs, or lapsed."""
++    return Q(claimed_by=actor) | Q(claimed_by__isnull=True) | Q(claim_expires_at__lt=now)
++
++
++def _get_pending_or_raise(held_message_id: int) -> HeldMessage:
++    held_message = _held_message_queryset().get(id=held_message_id)
++    if held_message.state != HeldMessageState.pending.value:
++        raise HeldMessageRefusedError(
++            _("This message has already been {state}.").format(
++                state=HeldMessageState(held_message.state).name
++            )
++        )
++    return held_message
++
++
++def _check_actor_can_act_on(held_message: HeldMessage, actor: UserProfile) -> None:
++    if is_claim_active(held_message):
++        if held_message.claimed_by_id != actor.id:
++            assert held_message.claimed_by is not None
++            raise HeldMessageRefusedError(
++                _("This message is being reviewed by {name}.").format(
++                    name=held_message.claimed_by.full_name
++                )
++            )
++        return
++    if not is_channel_reviewer(actor, held_message.stream):
++        raise HeldMessageRefusedError(_("You are not a reviewer of this channel."))
++
++
++def _set_held_attachments(held_message: HeldMessage, path_ids: Sequence[str]) -> None:
++    # Attachments are claimed on delivery, from the content. This only
++    # records which of the sender's uploads the held content refers to,
++    # so that restore can return them.
++    held_message.attachments.set(
++        Attachment.objects.filter(path_id__in=list(path_ids), owner_id=held_message.sender_id)
++    )
++
++
++def hold_message(send_request: SendMessageRequest, *, client: Client) -> tuple[HeldMessage, str]:
++    """Store a checked message as held instead of delivering it.
++
++    Returns the new HeldMessage and the plain one-click key. Only the
++    key's hash is stored. The caller must not log the key.
++    """
++    message = send_request.message
++    assert send_request.stream is not None
++    rendering_result = send_request.rendering_result
++    action_key = generate_action_key()
++
++    with transaction.atomic():
++        held_message = HeldMessage.objects.create(
++            realm=message.realm,
++            stream=send_request.stream,
++            sender=message.sender,
++            sending_client=client,
++            topic_name=message.topic_name(),
++            content=message.content,
++            rendered_content=rendering_result.rendered_content,
++            has_attachment=bool(rendering_result.potential_attachment_path_ids),
++            has_mentions=rendering_has_mentions(rendering_result),
++            sent_at=message.date_sent,
++            action_key_hash=hash_action_key(action_key),
++        )
++        _set_held_attachments(held_message, rendering_result.potential_attachment_path_ids)
++        _record_history(
++            held_message,
++            HeldMessageHistoryEvent.created,
++            actor=message.sender,
++            via=HeldMessageVia.queue,
++        )
++    return held_message, action_key
++
++
++def check_send_or_hold_message(
++    sender: UserProfile,
++    client: Client,
++    recipient_type_name: str,
++    message_to: Sequence[int] | Sequence[str],
++    topic_name: str | None,
++    message_content: str,
++    realm: Realm | None = None,
++    forged: bool = False,
++    forged_timestamp: float | None = None,
++    forwarder_user_profile: UserProfile | None = None,
++    local_id: str | None = None,
++    sender_queue_id: str | None = None,
++    widget_content: str | None = None,
++    *,
++    read_by_sender: bool = False,
++) -> HeldMessage | SentMessageResult:
++    """Deliver a message, or hold it when its channel's review policy applies.
++
++    Takes the arguments of check_send_message. The send permission
++    checks run first, in check_message, so a message the sender could
++    not post never becomes a held message (FR-007).
++    """
++    addressee = Addressee.legacy_build(sender, recipient_type_name, message_to, topic_name)
++    send_request = check_message(
++        sender,
++        client,
++        addressee,
++        message_content,
++        realm,
++        forged,
++        forged_timestamp,
++        forwarder_user_profile,
++        local_id,
++        sender_queue_id,
++        widget_content,
++    )
++    stream = send_request.stream
++    if stream is not None and should_hold_message(stream, sender):
++        pending_count = count_pending_held_messages_for_sender(sender)
++        if pending_count >= settings.MESSAGE_REVIEW_PENDING_CAP_PER_SENDER:
++            raise JsonableError(
++                _(
++                    "You already have {count} messages waiting for review. Wait for them to be reviewed before sending more."
++                ).format(count=pending_count)
++            )
++        held_message, _action_key = hold_message(send_request, client=client)
++        enqueue_classifier_request(held_message, "hold")
++        return held_message
++
++    return do_send_messages(
++        [send_request],
++        mark_as_read=[sender.id] if read_by_sender else [],
++    )[0]
++
++
++def edit_held_message(
++    held_message: HeldMessage,
++    actor: UserProfile,
++    *,
++    content: str,
++    topic_name: str,
++) -> HeldMessage:
++    if held_message.sender_id != actor.id:
++        raise HeldMessageRefusedError(_("Only the sender can edit this message."))
++
++    # Re-run the checks and the rendering, so the stored rendering and
++    # mention flag match what delivery would produce.
++    send_request = check_message(
++        actor,
++        held_message.sending_client,
++        Addressee.for_stream(held_message.stream, topic_name),
++        content,
++        held_message.realm,
++    )
++    rendering_result = send_request.rendering_result
++
++    with transaction.atomic():
++        updated = HeldMessage.objects.filter(
++            id=held_message.id, state=HeldMessageState.pending.value
++        ).update(
++            content=send_request.message.content,
++            rendered_content=rendering_result.rendered_content,
++            topic_name=send_request.message.topic_name(),
++            has_attachment=bool(rendering_result.potential_attachment_path_ids),
++            has_mentions=rendering_has_mentions(rendering_result),
++        )
++        if updated == 0:
++            raise HeldMessageRefusedError(_("This message can no longer be edited."))
++        _set_held_attachments(held_message, rendering_result.potential_attachment_path_ids)
++        _record_history(
++            held_message,
++            HeldMessageHistoryEvent.edited,
++            actor=actor,
++            via=HeldMessageVia.queue,
++        )
++    edited = _held_message_queryset().get(id=held_message.id)
++    enqueue_classifier_request(edited, "edit")
++    return edited
++
++
++def withdraw_held_message(held_message: HeldMessage, actor: UserProfile) -> None:
++    if held_message.sender_id != actor.id:
++        raise HeldMessageRefusedError(_("Only the sender can withdraw this message."))
++    now = timezone_now()
++    with transaction.atomic():
++        updated = HeldMessage.objects.filter(
++            id=held_message.id, state=HeldMessageState.pending.value
++        ).update(
++            state=HeldMessageState.withdrawn.value,
++            withdrawn_at=now,
++            purge_after=now,
++        )
++        if updated == 0:
++            raise HeldMessageRefusedError(_("This message can no longer be withdrawn."))
++        _record_history(
++            held_message,
++            HeldMessageHistoryEvent.withdrawn,
++            actor=actor,
++            via=HeldMessageVia.queue,
++        )
++
++
++def restore_held_message(held_message: HeldMessage, actor: UserProfile) -> HeldMessage:
++    """Return a withdrawn item so the sender can put its content back in compose."""
++    if held_message.sender_id != actor.id:
++        raise HeldMessageRefusedError(_("Only the sender can restore this message."))
++    if held_message.state != HeldMessageState.withdrawn.value:
++        raise HeldMessageRefusedError(_("Only withdrawn messages can be restored."))
++    _record_history(
++        held_message,
++        HeldMessageHistoryEvent.restored,
++        actor=actor,
++        via=HeldMessageVia.queue,
++    )
++    return held_message
++
++
++def claim_held_message(held_message_id: int, actor: UserProfile) -> HeldMessage:
++    held_message = _get_pending_or_raise(held_message_id)
++    if not is_channel_reviewer(actor, held_message.stream):
++        raise HeldMessageRefusedError(_("You are not a reviewer of this channel."))
++
++    now = timezone_now()
++    with transaction.atomic():
++        updated = HeldMessage.objects.filter(
++            _actor_can_act_now_q(actor, now),
++            id=held_message.id,
++            state=HeldMessageState.pending.value,
++        ).update(claimed_by=actor, claimed_at=now, claim_expires_at=now + CLAIM_DURATION)
++        if updated == 0:
++            # Another claim or a resolution won the race; report the current state.
++            _check_actor_can_act_on(_get_pending_or_raise(held_message.id), actor)
++            raise HeldMessageRefusedError(_("This message could not be claimed."))
++        _record_history(
++            held_message,
++            HeldMessageHistoryEvent.claimed,
++            actor=actor,
++            via=HeldMessageVia.queue,
++        )
++    return _held_message_queryset().get(id=held_message.id)
++
++
++def release_held_message(held_message_id: int, actor: UserProfile) -> HeldMessage:
++    held_message = _held_message_queryset().get(id=held_message_id)
++    if held_message.claimed_by_id is None:
++        raise HeldMessageRefusedError(_("This message is not claimed."))
++    if held_message.claimed_by_id != actor.id and not actor.is_realm_admin:
++        raise HeldMessageRefusedError(
++            _("Only the claimer or an organization administrator can release this claim.")
++        )
++
++    with transaction.atomic():
++        updated = HeldMessage.objects.filter(
++            id=held_message.id,
++            state=HeldMessageState.pending.value,
++            claimed_by_id=held_message.claimed_by_id,
++        ).update(claimed_by=None, claimed_at=None, claim_expires_at=None)
++        if updated == 0:
++            raise HeldMessageRefusedError(_("This message has already been resolved."))
++        _record_history(
++            held_message,
++            HeldMessageHistoryEvent.released,
++            actor=actor,
++            via=HeldMessageVia.queue,
++        )
++    return _held_message_queryset().get(id=held_message.id)
++
++
++def is_reviewer_of_any_channel(user_profile: UserProfile) -> bool:
++    group_ids = {
++        get_review_group_id(stream)
++        for stream in Stream.objects.filter(realm_id=user_profile.realm_id).exclude(
++            review_policy=StreamReviewPolicyEnum.off.value
++        )
++    }
++    if not group_ids:
++        return False
++    return (
++        get_recursive_group_members_union_for_groups(list(group_ids))
++        .filter(id=user_profile.id)
++        .exists()
++    )
++
++
++def handoff_held_message(
++    held_message_id: int,
++    actor: UserProfile,
++    *,
++    recipient: UserProfile,
++    note: str | None,
++) -> HeldMessage:
++    held_message = _get_pending_or_raise(held_message_id)
++    if not is_claim_active(held_message) or held_message.claimed_by_id != actor.id:
++        raise HeldMessageRefusedError(
++            _("Only the reviewer who claimed this message can hand it off.")
++        )
++    if not is_reviewer_of_any_channel(recipient):
++        raise HeldMessageRefusedError(_("That user does not review any channel."))
++
++    now = timezone_now()
++    with transaction.atomic():
++        updated = HeldMessage.objects.filter(
++            id=held_message.id,
++            state=HeldMessageState.pending.value,
++            claimed_by=actor,
++        ).update(claimed_by=recipient, claimed_at=now, claim_expires_at=now + CLAIM_DURATION)
++        if updated == 0:
++            raise HeldMessageRefusedError(_("This message can no longer be handed off."))
++        _record_history(
++            held_message,
++            HeldMessageHistoryEvent.handed_off,
++            actor=actor,
++            via=HeldMessageVia.queue,
++            note=note,
++            handed_to=recipient,
++        )
++    return _held_message_queryset().get(id=held_message.id)
++
++
++def reject_held_message(
++    held_message_id: int,
++    *,
++    actor: UserProfile | None,
++    via: HeldMessageVia,
++    reason: str | None = None,
++) -> HeldMessage:
++    """Reject a pending item.
++
++    actor is None for resolutions by email (the key is the credential)
++    and by the system (expiry and similar).
++    """
++    held_message = _get_pending_or_raise(held_message_id)
++    if actor is not None:
++        _check_actor_can_act_on(held_message, actor)
++
++    now = timezone_now()
++    resolution_filter = Q(id=held_message.id, state=HeldMessageState.pending.value)
++    if actor is not None:
++        resolution_filter &= _actor_can_act_now_q(actor, now)
++    with transaction.atomic():
++        updated = HeldMessage.objects.filter(resolution_filter).update(
++            state=HeldMessageState.rejected.value,
++            resolved_by=actor,
++            resolved_via=via.value,
++            resolved_at=now,
++            rejection_reason=reason,
++            purge_after=now + REJECTED_RETENTION_DURATION,
++        )
++        if updated == 0:
++            raise HeldMessageRefusedError(_("This message has already been resolved."))
++        _record_history(
++            held_message,
++            HeldMessageHistoryEvent.resolved,
++            actor=actor,
++            via=via,
++            note=reason,
++        )
++        _record_resolution_audit(held_message, actor=actor, action="reject", via=via)
++    return _held_message_queryset().get(id=held_message.id)
++
++
++def _named_skip_review_group(stream: Stream) -> NamedUserGroup | None:
++    """The channel's skip-review group if trust may add members to it.
++
++    Returns None when no group is chosen yet. Raises for role-based or
++    anonymous groups, because trust must not change those (FR-004).
++    """
++    if stream.can_skip_review_group_id is None:
++        return None
++    named_group = NamedUserGroup.objects.filter(id=stream.can_skip_review_group_id).first()
++    if named_group is None or named_group.is_system_group:
++        raise HeldMessageRefusedError(_("Approve & trust is not offered for this channel."))
++    return named_group
++
++
++def _check_can_trust(stream: Stream) -> None:
++    _named_skip_review_group(stream)
++
++
++def _trust_sender(held_message: HeldMessage, actor: UserProfile | None) -> None:
++    stream = held_message.stream
++    group = _named_skip_review_group(stream)
++    if group is None:
++        creator = actor or stream.creator
++        if creator is None:
++            raise HeldMessageRefusedError(
++                _("Approve & trust needs a channel creator to create its group.")
++            )
++        # The group is owned by the channel's administrators, as FR-004 requires.
++        group = check_add_user_group_core(
++            held_message.realm,
++            f"{stream.name} trusted senders",
++            [],
++            group_settings_map={"can_manage_group": stream.can_administer_channel_group},
++            acting_user=creator,
++        )
++        stream.can_skip_review_group_id = group.id
++        stream.save(update_fields=["can_skip_review_group"])
++    # This is a direct membership change, without a group-management check:
++    # the reviewer is authorized to review the channel, not to manage groups (FR-020).
++    bulk_add_members_to_user_groups([group], [held_message.sender_id], acting_user=actor)
++
++
++def approve_held_message(
++    held_message_id: int,
++    *,
++    actor: UserProfile | None,
++    via: HeldMessageVia,
++    trust: bool = False,
++) -> HeldMessage:
++    """Deliver a pending item as its sender, at its original send time.
++
++    All refusals happen before any state change, so a refused approval
++    leaves the item pending (FR-023). The conditional update to approving
++    decides the winner of concurrent resolutions (FR-034). If delivery
++    raises, the item returns to pending.
++    """
++    held_message = _get_pending_or_raise(held_message_id)
++    if actor is not None:
++        _check_actor_can_act_on(held_message, actor)
++    if trust:
++        _check_can_trust(held_message.stream)
++
++    try:
++        send_request = check_message(
++            held_message.sender,
++            held_message.sending_client,
++            Addressee.for_stream(held_message.stream, held_message.topic_name),
++            held_message.content,
++            held_message.realm,
++            forged=True,
++            forged_timestamp=held_message.sent_at.timestamp(),
++        )
++    except JsonableError as error:
++        raise HeldMessageRefusedError(f"{SENDER_CANNOT_POST_REASON}. {error.msg}") from error
++
++    now = timezone_now()
++    resolution_filter = Q(id=held_message.id, state=HeldMessageState.pending.value)
++    if actor is not None:
++        resolution_filter &= _actor_can_act_now_q(actor, now)
++    won = HeldMessage.objects.filter(resolution_filter).update(
++        state=HeldMessageState.approving.value,
++        resolved_by=actor,
++        resolved_via=via.value,
++    )
++    if won == 0:
++        raise HeldMessageRefusedError(_("This message has already been resolved."))
++
++    try:
++        sent_message_result = do_send_messages([send_request])[0]
++    except Exception:
++        # Nothing was delivered, so the item goes back to pending.
++        HeldMessage.objects.filter(
++            id=held_message.id, state=HeldMessageState.approving.value
++        ).update(state=HeldMessageState.pending.value, resolved_by=None, resolved_via=None)
++        logging.exception("Delivering approved held message %s failed", held_message.id)
++        raise
++
++    with transaction.atomic():
++        HeldMessage.objects.filter(id=held_message.id).update(
++            state=HeldMessageState.approved.value,
++            delivered_message_id=sent_message_result.message_id,
++            resolved_at=timezone_now(),
++        )
++        _record_history(
++            held_message,
++            HeldMessageHistoryEvent.resolved,
++            actor=actor,
++            via=via,
++        )
++        _record_resolution_audit(
++            held_message,
++            actor=actor,
++            action="approve_and_trust" if trust else "approve",
++            via=via,
++        )
++        if trust:
++            _trust_sender(held_message, actor)
++    return _held_message_queryset().get(id=held_message.id)
++
++
++def resolve_held_message(
++    held_message_id: int,
++    *,
++    actor: UserProfile,
++    action: ResolutionAction,
++    reason: str | None = None,
++) -> HeldMessage:
++    if action == "reject":
++        return reject_held_message(
++            held_message_id, actor=actor, via=HeldMessageVia.queue, reason=reason
++        )
++    return approve_held_message(
++        held_message_id,
++        actor=actor,
++        via=HeldMessageVia.queue,
++        trust=action == "approve_and_trust",
++    )
++
++
++def bulk_resolve_held_messages(
++    held_message_ids: list[int],
++    *,
++    actor: UserProfile,
++    action: Literal["approve", "reject"],
++    reason: str | None = None,
++) -> list[dict[str, object]]:
++    if len(held_message_ids) > MAX_BULK_RESOLVE_COUNT:
++        raise JsonableError(
++            _("You can act on at most {count} messages at once.").format(
++                count=MAX_BULK_RESOLVE_COUNT
++            )
++        )
++    stream_ids = set(
++        HeldMessage.objects.filter(id__in=held_message_ids).values_list("stream_id", flat=True)
++    )
++    if len(stream_ids) > 1:
++        raise JsonableError(_("A bulk action can only apply to messages in one channel."))
++
++    results: list[dict[str, object]] = []
++    for held_message_id in held_message_ids:
++        try:
++            resolve_held_message(held_message_id, actor=actor, action=action, reason=reason)
++        except HeldMessageRefusedError as error:
++            results.append({"id": held_message_id, "result": "error", "msg": error.msg})
++        except HeldMessage.DoesNotExist:
++            results.append({"id": held_message_id, "result": "error", "msg": _("No such message.")})
++        else:
++            results.append({"id": held_message_id, "result": "ok"})
++    return results
++
++
++# Maintenance, run by the held_message_maintenance worker.
++
++
++def lapse_expired_claims(now: datetime) -> int:
++    lapsed = 0
++    for held_message in _held_message_queryset().filter(
++        state=HeldMessageState.pending.value,
++        claimed_by__isnull=False,
++        claim_expires_at__lt=now,
++    ):
++        with transaction.atomic():
++            updated = HeldMessage.objects.filter(
++                id=held_message.id,
++                state=HeldMessageState.pending.value,
++                claimed_by_id=held_message.claimed_by_id,
++                claim_expires_at__lt=now,
++            ).update(claimed_by=None, claimed_at=None, claim_expires_at=None)
++            if updated:
++                _record_history(
++                    held_message,
++                    HeldMessageHistoryEvent.claim_lapsed,
++                    actor=None,
++                    via=HeldMessageVia.system,
++                )
++                lapsed += 1
++    return lapsed
++
++
++def expire_stale_held_messages(now: datetime) -> int:
++    expired = 0
++    for held_message in HeldMessage.objects.filter(
++        state=HeldMessageState.pending.value,
++        request_timestamp__lt=now - EXPIRY_DURATION,
++    ).values_list("id", flat=True):
++        reject_held_message(
++            held_message, actor=None, via=HeldMessageVia.system, reason=EXPIRED_REASON
++        )
++        expired += 1
++    return expired
++
++
++def reject_held_messages_without_sender_or_channel() -> int:
++    """Reject pending items whose sender or channel is no longer usable."""
++    rejected = 0
++    unusable = (
++        _held_message_queryset()
++        .filter(state=HeldMessageState.pending.value)
++        .filter(
++            Q(sender__is_active=False) | Q(stream__deactivated=True) | Q(stream__invite_only=True)
++        )
++    )
++    for held_message in unusable:
++        reason = (
++            SENDER_DEACTIVATED_REASON
++            if not held_message.sender.is_active
++            else CHANNEL_UNAVAILABLE_REASON
++        )
++        reject_held_message(held_message.id, actor=None, via=HeldMessageVia.system, reason=reason)
++        rejected += 1
++    return rejected
++
++
++def purge_held_messages(now: datetime) -> int:
++    """Delete withdrawn items at once, and rejected items after their retention period."""
++    purged, _per_model = HeldMessage.objects.filter(
++        state__in=[HeldMessageState.withdrawn.value, HeldMessageState.rejected.value],
++        purge_after__lte=now,
++    ).delete()
++    return purged
++
++
++def find_stuck_approving_held_messages() -> list[int]:
++    """List items left in approving by a crash, so an operator can check them.
++
++    They are not retried automatically: a retry could deliver the
++    message a second time if the earlier delivery did happen.
++    """
++    stuck = list(
++        HeldMessage.objects.filter(state=HeldMessageState.approving.value).values_list(
++            "id", flat=True
++        )
++    )
++    if stuck:
++        logging.error("Held messages stuck in approving: %s", stuck)
++    return stuck
++
++
++def _review_settings_snapshot(stream: Stream) -> dict[str, object]:
++    return {
++        "review_policy": StreamReviewPolicyEnum(stream.review_policy).name,
++        "can_review_group_id": stream.can_review_group_id,
++        "can_skip_review_group_id": stream.can_skip_review_group_id,
++        "review_classifier_url": stream.review_classifier_url,
++    }
++
++
++def _validate_review_group_id(group_id: int, realm: Realm) -> None:
++    if not NamedUserGroup.objects.filter(id=group_id, realm=realm).exists():
++        raise JsonableError(_("Invalid user group"))
++
++
++def do_change_stream_review_settings(
++    stream: Stream,
++    acting_user: UserProfile,
++    *,
++    review_policy: str | None,
++    can_review_group_id: int | None,
++    can_skip_review_group_id: MissingType | int | None,
++    review_classifier_url: MissingType | str | None,
++) -> None:
++    """Change a channel's review settings, validated and audited (FR-038).
++
++    A review group that is not chosen means the channel's administrators.
++    A policy other than off requires that the review group has at least one
++    member (FR-003). A classifier address is checked by validate_classifier_url.
++    """
++    if not message_review_enabled():
++        raise JsonableError(_("Message review is not enabled."))
++
++    old_settings = _review_settings_snapshot(stream)
++
++    if review_policy is not None:
++        if review_policy not in StreamReviewPolicyEnum.__members__:
++            raise JsonableError(_("Invalid review policy"))
++        new_policy = StreamReviewPolicyEnum[review_policy].value
++    else:
++        new_policy = stream.review_policy
++
++    if can_review_group_id is not None:
++        _validate_review_group_id(can_review_group_id, stream.realm)
++        new_review_group_id: int | None = can_review_group_id
++    else:
++        new_review_group_id = stream.can_review_group_id
++
++    if not isinstance(can_skip_review_group_id, MissingType):
++        if can_skip_review_group_id is not None:
++            _validate_review_group_id(can_skip_review_group_id, stream.realm)
++        new_skip_group_id = can_skip_review_group_id
++    else:
++        new_skip_group_id = stream.can_skip_review_group_id
++
++    if not isinstance(review_classifier_url, MissingType):
++        if review_classifier_url:
++            try:
++                validate_classifier_url(review_classifier_url)
++            except ClassifierURLValidationError as error:
++                raise JsonableError(str(error)) from error
++        new_classifier_url = review_classifier_url
++    else:
++        new_classifier_url = stream.review_classifier_url
++
++    if new_policy != StreamReviewPolicyEnum.off.value:
++        effective_review_group_id = (
++            new_review_group_id
++            if new_review_group_id is not None
++            else stream.can_administer_channel_group_id
++        )
++        if not get_recursive_group_members(effective_review_group_id).exists():
++            raise JsonableError(_("The review group must include at least one member."))
++
++    stream.review_policy = new_policy
++    stream.can_review_group_id = new_review_group_id
++    stream.can_skip_review_group_id = new_skip_group_id
++    stream.review_classifier_url = new_classifier_url
++    stream.save(
++        update_fields=[
++            "review_policy",
++            "can_review_group",
++            "can_skip_review_group",
++            "review_classifier_url",
++        ]
++    )
++
++    new_settings = _review_settings_snapshot(stream)
++    if new_settings != old_settings:
++        RealmAuditLog.objects.create(
++            realm=stream.realm,
++            acting_user=acting_user,
++            modified_stream=stream,
++            event_type=AuditLogEventType.CHANNEL_REVIEW_SETTINGS_CHANGED,
++            event_time=timezone_now(),
++            extra_data={
++                RealmAuditLog.OLD_VALUE: old_settings,
++                RealmAuditLog.NEW_VALUE: new_settings,
++            },
++        )
+diff --git a/zerver/lib/classifier.py b/zerver/lib/classifier.py
+new file mode 100644
+index 0000000000..7e42a832d7
+--- /dev/null
++++ b/zerver/lib/classifier.py
+@@ -0,0 +1,138 @@
++import time
++from dataclasses import dataclass
++from typing import Any, Literal
++
++import requests
++
++from zerver.lib.message_review import get_effective_classifier_url
++from zerver.lib.outgoing_http import OutgoingSession
++from zerver.lib.queue import queue_event_on_commit
++from zerver.models import HeldMessage
++
++CLASSIFIER_TIMEOUT_SECONDS = 10
++CLASSIFIER_RESPONSE_EXCERPT_LENGTH = 2000
++CLASSIFIER_VERDICTS = ("approve", "reject", "review")
++
++ClassifierEvent = Literal["hold", "edit", "test"]
++
++
++class ClassifierError(Exception):
++    """The classifier did not give a usable verdict.
++
++    retryable is True for connection failures and server errors only (FR-026).
++    """
++
++    def __init__(self, message: str, *, retryable: bool) -> None:
++        super().__init__(message)
++        self.retryable = retryable
++
++
++@dataclass
++class ClassifierVerdict:
++    verdict: str
++    reason: str
++
++
++def enqueue_classifier_request(held_message: HeldMessage, event: str) -> None:
++    """Ask the channel's classifier for a verdict, when the channel has an address."""
++    if get_effective_classifier_url(held_message.stream) is None:
++        return
++    queue_event_on_commit(
++        "held_message_classifier",
++        {"held_message_id": held_message.id, "event": event},
++    )
++
++
++def build_classifier_request_body(
++    held_message: HeldMessage, event: ClassifierEvent
++) -> dict[str, Any]:
++    sender = held_message.sender
++    return {
++        "channel": held_message.stream.name,
++        "topic": held_message.topic_name,
++        "sender": {"email": sender.delivery_email, "full_name": sender.full_name},
++        "content": held_message.content,
++        "attachments": [
++            {"name": attachment.file_name, "size": attachment.size}
++            for attachment in held_message.attachments.all()
++        ],
++        "held_message_id": held_message.id,
++        "event": event,
++    }
++
++
++def _session() -> OutgoingSession:
++    return OutgoingSession(role="held-message-classifier", timeout=CLASSIFIER_TIMEOUT_SECONDS)
++
++
++def post_to_classifier(url: str, body: dict[str, Any]) -> requests.Response:
++    try:
++        return _session().post(url, json=body)
++    except requests.ConnectionError as error:
++        raise ClassifierError(
++            f"Could not connect to the classifier: {error}", retryable=True
++        ) from error
++    except requests.Timeout as error:
++        raise ClassifierError(
++            f"The classifier did not answer within {CLASSIFIER_TIMEOUT_SECONDS} seconds.",
++            retryable=False,
++        ) from error
++    except requests.RequestException as error:
++        raise ClassifierError(f"The classifier request failed: {error}", retryable=False) from error
++
++
++def parse_classifier_verdict(response: requests.Response) -> ClassifierVerdict:
++    """Accept only {"verdict": ..., "reason": ...} with a known verdict."""
++    if response.status_code >= 500:
++        raise ClassifierError(
++            f"The classifier returned HTTP {response.status_code}.", retryable=True
++        )
++    if response.status_code != 200:
++        raise ClassifierError(
++            f"The classifier returned HTTP {response.status_code}.", retryable=False
++        )
++    try:
++        data = response.json()
++    except ValueError as error:
++        raise ClassifierError("The classifier response is not JSON.", retryable=False) from error
++    if not isinstance(data, dict):
++        raise ClassifierError("The classifier response is not an object.", retryable=False)
++    verdict = data.get("verdict")
++    reason = data.get("reason")
++    if verdict not in CLASSIFIER_VERDICTS or not isinstance(reason, str):
++        raise ClassifierError(
++            "The classifier response is missing a valid verdict and reason.", retryable=False
++        )
++    return ClassifierVerdict(verdict=verdict, reason=reason)
++
++
++def request_classifier_verdict(
++    url: str, held_message: HeldMessage, event: ClassifierEvent
++) -> ClassifierVerdict:
++    response = post_to_classifier(url, build_classifier_request_body(held_message, event))
++    return parse_classifier_verdict(response)
++
++
++@dataclass
++class ClassifierTestResult:
++    status_code: int | None
++    elapsed_ms: int
++    response_excerpt: str
++
++
++def probe_classifier_address(url: str, sample_body: dict[str, Any]) -> ClassifierTestResult:
++    """Send a sample message to an address, for the channel settings Test action."""
++    started = time.monotonic()
++    try:
++        response = post_to_classifier(url, sample_body)
++    except ClassifierError as error:
++        return ClassifierTestResult(
++            status_code=None,
++            elapsed_ms=int((time.monotonic() - started) * 1000),
++            response_excerpt=str(error)[:CLASSIFIER_RESPONSE_EXCERPT_LENGTH],
++        )
++    return ClassifierTestResult(
++        status_code=response.status_code,
++        elapsed_ms=int((time.monotonic() - started) * 1000),
++        response_excerpt=response.text[:CLASSIFIER_RESPONSE_EXCERPT_LENGTH],
++    )
+diff --git a/zerver/lib/message_review.py b/zerver/lib/message_review.py
+new file mode 100644
+index 0000000000..491fbe724d
+--- /dev/null
++++ b/zerver/lib/message_review.py
+@@ -0,0 +1,148 @@
++import hashlib
++import ipaddress
++import secrets
++from datetime import timedelta
++from urllib.parse import urlsplit
++
++from django.conf import settings
++from django.utils.timezone import now as timezone_now
++
++from zerver.lib.markdown import MessageRenderingResult
++from zerver.lib.user_groups import is_user_in_group
++from zerver.models import HeldMessage, Stream, UserProfile
++from zerver.models.held_messages import HeldMessageState
++from zerver.models.streams import StreamReviewPolicyEnum
++
++CLAIM_DURATION = timedelta(minutes=30)
++EXPIRY_DURATION = timedelta(days=14)
++REJECTED_RETENTION_DURATION = timedelta(days=30)
++MAX_BULK_RESOLVE_COUNT = 50
++
++
++def message_review_enabled() -> bool:
++    return settings.MESSAGE_REVIEW_ENABLED
++
++
++def generate_action_key() -> str:
++    return secrets.token_urlsafe(32)
++
++
++def hash_action_key(action_key: str) -> str:
++    return hashlib.sha256(action_key.encode()).hexdigest()
++
++
++def get_review_group_id(stream: Stream) -> int:
++    if stream.can_review_group_id is not None:
++        return stream.can_review_group_id
++    return stream.can_administer_channel_group_id
++
++
++def is_channel_reviewer(user_profile: UserProfile, stream: Stream) -> bool:
++    return is_user_in_group(get_review_group_id(stream), user_profile)
++
++
++def get_effective_classifier_url(stream: Stream) -> str | None:
++    if stream.review_classifier_url is None:
++        return stream.realm.review_default_classifier_url or None
++    return stream.review_classifier_url or None
++
++
++class ClassifierURLValidationError(Exception):
++    pass
++
++
++def validate_classifier_url(url: str) -> None:
++    """Reject addresses a classifier must never be sent to.
++
++    Private-network addresses are allowed (A-13). Link-local addresses,
++    which include cloud metadata endpoints, are not. Names are not
++    resolved here; the egress proxy is the second check.
++    """
++    parts = urlsplit(url)
++    if parts.scheme not in ("http", "https"):
++        raise ClassifierURLValidationError(
++            "The classifier address must start with http:// or https://."
++        )
++    host = parts.hostname
++    if not host:
++        raise ClassifierURLValidationError("The classifier address has no host name.")
++    try:
++        address = ipaddress.ip_address(host)
++    except ValueError:
++        return
++    if address.is_link_local or address.is_unspecified or address.is_multicast:
++        raise ClassifierURLValidationError(
++            "The classifier address may not be a link-local or metadata address."
++        )
++
++
++def review_policy_covers_sender(stream: Stream, sender: UserProfile) -> bool:
++    """Whether the review policy applies to this sender, ignoring exemptions."""
++    policy = stream.review_policy
++    if policy == StreamReviewPolicyEnum.everyone.value:
++        return True
++    if sender.is_guest:
++        return True
++    if policy == StreamReviewPolicyEnum.guests.value:
++        return False
++    assert policy == StreamReviewPolicyEnum.new_members.value
++    account_age = timezone_now() - sender.date_joined
++    return account_age.days < sender.realm.waiting_period_threshold
++
++
++def should_hold_message(stream: Stream, sender: UserProfile) -> bool:
++    """Decide whether a message to this channel from this sender is held.
++
++    Bots are judged by their owner (FR-006). Owners who are organization
++    administrators or channel administrators, and members of the
++    skip-review group, are never held.
++    """
++    if not message_review_enabled():
++        return False
++    if stream.review_policy == StreamReviewPolicyEnum.off.value:
++        return False
++
++    subject = sender
++    if sender.is_bot:
++        bot_owner = sender.bot_owner
++        if bot_owner is None:
++            return False
++        subject = bot_owner
++
++    if subject.is_realm_admin:
++        return False
++    if is_user_in_group(stream.can_administer_channel_group_id, subject):
++        return False
++    if stream.can_skip_review_group_id is not None and is_user_in_group(
++        stream.can_skip_review_group_id, subject
++    ):
++        return False
++
++    return review_policy_covers_sender(stream, subject)
++
++
++def rendering_has_mentions(rendering_result: MessageRenderingResult) -> bool:
++    """Whether delivery would notify someone because of this content.
++
++    Uses the rendering result that delivery itself uses, so the flag
++    cannot disagree with what approval notifies.
++    """
++    return bool(
++        rendering_result.mentions_user_ids
++        or rendering_result.mentions_user_group_ids
++        or rendering_result.mentions_stream_wildcard
++        or rendering_result.mentions_topic_wildcard
++        or rendering_result.user_ids_with_alert_words
++    )
++
++
++def count_pending_held_messages_for_sender(sender: UserProfile) -> int:
++    return HeldMessage.objects.filter(sender=sender, state=HeldMessageState.pending.value).count()
++
++
++def is_claim_active(held_message: HeldMessage) -> bool:
++    return (
++        held_message.claimed_by_id is not None
++        and held_message.claim_expires_at is not None
++        and held_message.claim_expires_at > timezone_now()
++    )
+diff --git a/zerver/management/commands/enqueue_held_message_maintenance.py b/zerver/management/commands/enqueue_held_message_maintenance.py
+new file mode 100644
+index 0000000000..8cd3614036
+--- /dev/null
++++ b/zerver/management/commands/enqueue_held_message_maintenance.py
+@@ -0,0 +1,19 @@
++from typing import Any
++
++from typing_extensions import override
++
++from zerver.lib.management import ZulipBaseCommand, abort_unless_locked
++from zerver.lib.queue import queue_json_publish
++
++
++class Command(ZulipBaseCommand):
++    help = """Enqueue a run of message review maintenance: claim lapse, expiry,
++rejection of items whose sender or channel is gone, and purge.
++
++Run this periodically, for example every few minutes from cron.
++"""
++
++    @override
++    @abort_unless_locked
++    def handle(self, *args: Any, **options: Any) -> None:
++        queue_json_publish("held_message_maintenance", {})
+diff --git a/zerver/migrations/0819_message_review.py b/zerver/migrations/0819_message_review.py
+new file mode 100644
+index 0000000000..5bbf272e36
+--- /dev/null
++++ b/zerver/migrations/0819_message_review.py
+@@ -0,0 +1,282 @@
++# Generated by Django 5.2.18 on 2026-12-24 19:23
++
++import django.db.models.deletion
++import django.utils.timezone
++from django.conf import settings
++from django.db import migrations, models
++
++
++class Migration(migrations.Migration):
++    dependencies = [
++        ("zerver", "0818_usersetting_web_right_click_opens_message_actions_menu"),
++    ]
++
++    operations = [
++        migrations.AddField(
++            model_name="realm",
++            name="review_default_classifier_url",
++            field=models.TextField(default=""),
++        ),
++        migrations.AddField(
++            model_name="stream",
++            name="can_review_group",
++            field=models.ForeignKey(
++                null=True,
++                on_delete=django.db.models.deletion.RESTRICT,
++                related_name="+",
++                to="zerver.usergroup",
++            ),
++        ),
++        migrations.AddField(
++            model_name="stream",
++            name="can_skip_review_group",
++            field=models.ForeignKey(
++                null=True,
++                on_delete=django.db.models.deletion.RESTRICT,
++                related_name="+",
++                to="zerver.usergroup",
++            ),
++        ),
++        migrations.AddField(
++            model_name="stream",
++            name="review_classifier_url",
++            field=models.TextField(default=None, null=True),
++        ),
++        migrations.AddField(
++            model_name="stream",
++            name="review_policy",
++            field=models.PositiveSmallIntegerField(db_default=1, default=1),
++        ),
++        migrations.AddField(
++            model_name="userprofile",
++            name="review_digest_last_sent_at",
++            field=models.DateTimeField(default=None, null=True),
++        ),
++        migrations.CreateModel(
++            name="HeldMessage",
++            fields=[
++                (
++                    "id",
++                    models.BigAutoField(
++                        auto_created=True, primary_key=True, serialize=False, verbose_name="ID"
++                    ),
++                ),
++                ("topic_name", models.CharField(max_length=60)),
++                ("content", models.TextField()),
++                ("rendered_content", models.TextField()),
++                ("has_attachment", models.BooleanField(default=False)),
++                ("has_mentions", models.BooleanField(default=False)),
++                ("sent_at", models.DateTimeField()),
++                ("request_timestamp", models.DateTimeField(default=django.utils.timezone.now)),
++                (
++                    "state",
++                    models.PositiveSmallIntegerField(
++                        choices=[
++                            (1, "pending"),
++                            (2, "approving"),
++                            (3, "approved"),
++                            (4, "rejected"),
++                            (5, "withdrawn"),
++                            (6, "expired"),
++                        ],
++                        default=1,
++                    ),
++                ),
++                ("claimed_at", models.DateTimeField(null=True)),
++                ("claim_expires_at", models.DateTimeField(null=True)),
++                (
++                    "action_key_hash",
++                    models.CharField(default=None, max_length=64, null=True, unique=True),
++                ),
++                (
++                    "resolved_via",
++                    models.PositiveSmallIntegerField(
++                        choices=[(1, "queue"), (2, "email"), (3, "classifier"), (4, "system")],
++                        null=True,
++                    ),
++                ),
++                ("resolved_at", models.DateTimeField(null=True)),
++                ("rejection_reason", models.TextField(null=True)),
++                (
++                    "classifier_verdict",
++                    models.PositiveSmallIntegerField(
++                        choices=[
++                            (1, "none"),
++                            (2, "approve"),
++                            (3, "reject"),
++                            (4, "review"),
++                            (5, "error"),
++                        ],
++                        default=1,
++                    ),
++                ),
++                ("classifier_reason", models.TextField(null=True)),
++                ("classifier_error", models.TextField(null=True)),
++                ("withdrawn_at", models.DateTimeField(null=True)),
++                ("purge_after", models.DateTimeField(db_index=True, null=True)),
++                (
++                    "attachments",
++                    models.ManyToManyField(related_name="held_messages", to="zerver.attachment"),
++                ),
++                (
++                    "claimed_by",
++                    models.ForeignKey(
++                        null=True,
++                        on_delete=django.db.models.deletion.SET_NULL,
++                        related_name="+",
++                        to=settings.AUTH_USER_MODEL,
++                    ),
++                ),
++                (
++                    "delivered_message",
++                    models.ForeignKey(
++                        null=True, on_delete=django.db.models.deletion.SET_NULL, to="zerver.message"
++                    ),
++                ),
++                (
++                    "realm",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.CASCADE, to="zerver.realm"
++                    ),
++                ),
++                (
++                    "resolved_by",
++                    models.ForeignKey(
++                        null=True,
++                        on_delete=django.db.models.deletion.SET_NULL,
++                        related_name="+",
++                        to=settings.AUTH_USER_MODEL,
++                    ),
++                ),
++                (
++                    "sender",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.CASCADE,
++                        related_name="+",
++                        to=settings.AUTH_USER_MODEL,
++                    ),
++                ),
++                (
++                    "sending_client",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.PROTECT, to="zerver.client"
++                    ),
++                ),
++                (
++                    "stream",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.CASCADE, to="zerver.stream"
++                    ),
++                ),
++            ],
++        ),
++        migrations.CreateModel(
++            name="HeldMessageHistoryEntry",
++            fields=[
++                (
++                    "id",
++                    models.BigAutoField(
++                        auto_created=True, primary_key=True, serialize=False, verbose_name="ID"
++                    ),
++                ),
++                (
++                    "event",
++                    models.PositiveSmallIntegerField(
++                        choices=[
++                            (1, "created"),
++                            (2, "edited"),
++                            (3, "claimed"),
++                            (4, "released"),
++                            (5, "claim_lapsed"),
++                            (6, "handed_off"),
++                            (7, "classified"),
++                            (8, "classifier_error"),
++                            (9, "resolved"),
++                            (10, "withdrawn"),
++                            (11, "restored"),
++                        ]
++                    ),
++                ),
++                (
++                    "via",
++                    models.PositiveSmallIntegerField(
++                        choices=[(1, "queue"), (2, "email"), (3, "classifier"), (4, "system")]
++                    ),
++                ),
++                ("note", models.TextField(null=True)),
++                ("created_at", models.DateTimeField(default=django.utils.timezone.now)),
++                (
++                    "actor",
++                    models.ForeignKey(
++                        null=True,
++                        on_delete=django.db.models.deletion.SET_NULL,
++                        related_name="+",
++                        to=settings.AUTH_USER_MODEL,
++                    ),
++                ),
++                (
++                    "handed_to",
++                    models.ForeignKey(
++                        null=True,
++                        on_delete=django.db.models.deletion.SET_NULL,
++                        related_name="+",
++                        to=settings.AUTH_USER_MODEL,
++                    ),
++                ),
++                (
++                    "held_message",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.CASCADE,
++                        related_name="history",
++                        to="zerver.heldmessage",
++                    ),
++                ),
++            ],
++        ),
++        migrations.AddIndex(
++            model_name="heldmessage",
++            index=models.Index(
++                condition=models.Q(("state", 1)),
++                fields=["stream", "sent_at"],
++                name="held_message_pending_queue_idx",
++            ),
++        ),
++        migrations.AddIndex(
++            model_name="heldmessage",
++            index=models.Index(
++                condition=models.Q(("state", 1)),
++                fields=["sender"],
++                name="held_message_pending_sender_idx",
++            ),
++        ),
++        migrations.AddIndex(
++            model_name="heldmessage",
++            index=models.Index(
++                condition=models.Q(("state", 1)),
++                fields=["request_timestamp"],
++                name="held_message_pending_age_idx",
++            ),
++        ),
++        migrations.AddConstraint(
++            model_name="heldmessage",
++            constraint=models.CheckConstraint(
++                condition=models.Q(
++                    models.Q(("state", 3), _negated=True),
++                    ("delivered_message_id__isnull", False),
++                    _connector="OR",
++                ),
++                name="held_message_approved_has_delivered_message",
++            ),
++        ),
++        migrations.AddConstraint(
++            model_name="heldmessage",
++            constraint=models.CheckConstraint(
++                condition=models.Q(
++                    models.Q(("state__in", [1, 2]), _negated=True),
++                    ("resolved_at__isnull", True),
++                    _connector="OR",
++                ),
++                name="held_message_unresolved_has_no_resolved_at",
++            ),
++        ),
++    ]
+diff --git a/zerver/models/__init__.py b/zerver/models/__init__.py
+index 56ec8a7f25..9d7b5cc29e 100644
+--- a/zerver/models/__init__.py
++++ b/zerver/models/__init__.py
+@@ -13,6 +13,8 @@ from zerver.models.groups import GroupGroupMembership as GroupGroupMembership
+ from zerver.models.groups import NamedUserGroup as NamedUserGroup
+ from zerver.models.groups import UserGroup as UserGroup
+ from zerver.models.groups import UserGroupMembership as UserGroupMembership
++from zerver.models.held_messages import HeldMessage as HeldMessage
++from zerver.models.held_messages import HeldMessageHistoryEntry as HeldMessageHistoryEntry
+ from zerver.models.linkifiers import RealmFilter as RealmFilter
+ from zerver.models.messages import AbstractAttachment as AbstractAttachment
+ from zerver.models.messages import AbstractEmoji as AbstractEmoji
+diff --git a/zerver/models/held_messages.py b/zerver/models/held_messages.py
+new file mode 100644
+index 0000000000..a550e7e12d
+--- /dev/null
++++ b/zerver/models/held_messages.py
+@@ -0,0 +1,182 @@
++from enum import IntEnum
++
++from django.db import models
++from django.db.models import CASCADE, PROTECT, Q
++from django.utils.timezone import now as timezone_now
++from typing_extensions import override
++
++from zerver.models.clients import Client
++from zerver.models.constants import MAX_TOPIC_NAME_LENGTH
++from zerver.models.messages import Attachment, Message
++from zerver.models.realms import Realm
++from zerver.models.streams import Stream
++from zerver.models.users import UserProfile
++
++
++class HeldMessageState(IntEnum):
++    pending = 1
++    # Set by the winning conditional update of a resolution. The row
++    # becomes approved only after delivery succeeds.
++    approving = 2
++    approved = 3
++    rejected = 4
++    withdrawn = 5
++    expired = 6
++
++
++class HeldMessageVia(IntEnum):
++    queue = 1
++    email = 2
++    classifier = 3
++    system = 4
++
++
++class HeldMessageClassifierVerdict(IntEnum):
++    none = 1
++    approve = 2
++    reject = 3
++    review = 4
++    error = 5
++
++
++class HeldMessageHistoryEvent(IntEnum):
++    created = 1
++    edited = 2
++    claimed = 3
++    released = 4
++    claim_lapsed = 5
++    handed_off = 6
++    classified = 7
++    classifier_error = 8
++    resolved = 9
++    withdrawn = 10
++    restored = 11
++
++
++class HeldMessage(models.Model):
++    """A message stopped by a channel's review policy before delivery.
++
++    A held message is not a Message until it is approved; approval
++    re-runs the send pipeline and records the result in
++    delivered_message, as ScheduledMessage does.
++    """
++
++    realm = models.ForeignKey(Realm, on_delete=CASCADE)
++    stream = models.ForeignKey(Stream, on_delete=CASCADE)
++    sender = models.ForeignKey(UserProfile, on_delete=CASCADE, related_name="+")
++    sending_client = models.ForeignKey(Client, on_delete=PROTECT)
++
++    topic_name = models.CharField(max_length=MAX_TOPIC_NAME_LENGTH)
++    content = models.TextField()
++    rendered_content = models.TextField()
++    has_attachment = models.BooleanField(default=False)
++    attachments = models.ManyToManyField(Attachment, related_name="held_messages")
++    has_mentions = models.BooleanField(default=False)
++
++    # The original send time, used as the delivered message's timestamp.
++    sent_at = models.DateTimeField()
++    request_timestamp = models.DateTimeField(default=timezone_now)
++
++    state = models.PositiveSmallIntegerField(
++        choices=[(state.value, state.name) for state in HeldMessageState],
++        default=HeldMessageState.pending.value,
++    )
++
++    claimed_by = models.ForeignKey(
++        UserProfile, null=True, on_delete=models.SET_NULL, related_name="+"
++    )
++    claimed_at = models.DateTimeField(null=True)
++    claim_expires_at = models.DateTimeField(null=True)
++
++    # SHA-256 hex digest of the one-click key. The key itself is never
++    # stored. Cleared when the item leaves pending and approving.
++    action_key_hash = models.CharField(max_length=64, unique=True, null=True, default=None)
++
++    resolved_by = models.ForeignKey(
++        UserProfile, null=True, on_delete=models.SET_NULL, related_name="+"
++    )
++    resolved_via = models.PositiveSmallIntegerField(
++        choices=[(via.value, via.name) for via in HeldMessageVia],
++        null=True,
++    )
++    resolved_at = models.DateTimeField(null=True)
++    rejection_reason = models.TextField(null=True)
++
++    classifier_verdict = models.PositiveSmallIntegerField(
++        choices=[(verdict.value, verdict.name) for verdict in HeldMessageClassifierVerdict],
++        default=HeldMessageClassifierVerdict.none.value,
++    )
++    classifier_reason = models.TextField(null=True)
++    classifier_error = models.TextField(null=True)
++
++    delivered_message = models.ForeignKey(Message, null=True, on_delete=models.SET_NULL)
++
++    withdrawn_at = models.DateTimeField(null=True)
++    purge_after = models.DateTimeField(null=True, db_index=True)
++
++    class Meta:
++        indexes = [
++            models.Index(
++                fields=["stream", "sent_at"],
++                condition=Q(state=HeldMessageState.pending.value),
++                name="held_message_pending_queue_idx",
++            ),
++            models.Index(
++                fields=["sender"],
++                condition=Q(state=HeldMessageState.pending.value),
++                name="held_message_pending_sender_idx",
++            ),
++            models.Index(
++                fields=["request_timestamp"],
++                condition=Q(state=HeldMessageState.pending.value),
++                name="held_message_pending_age_idx",
++            ),
++        ]
++        constraints = [
++            models.CheckConstraint(
++                condition=~Q(state=HeldMessageState.approved.value)
++                | Q(delivered_message_id__isnull=False),
++                name="held_message_approved_has_delivered_message",
++            ),
++            models.CheckConstraint(
++                condition=~Q(
++                    state__in=[
++                        HeldMessageState.pending.value,
++                        HeldMessageState.approving.value,
++                    ]
++                )
++                | Q(resolved_at__isnull=True),
++                name="held_message_unresolved_has_no_resolved_at",
++            ),
++        ]
++
++    @override
++    def __str__(self) -> str:
++        return f"HeldMessage {self.id} in stream {self.stream_id} ({HeldMessageState(self.state).name})"
++
++
++class HeldMessageHistoryEntry(models.Model):
++    """Append-only record of one event in a held message's life.
++
++    Each entry is written in the same transaction as the state change
++    it records.
++    """
++
++    held_message = models.ForeignKey(HeldMessage, on_delete=CASCADE, related_name="history")
++    event = models.PositiveSmallIntegerField(
++        choices=[(event.value, event.name) for event in HeldMessageHistoryEvent],
++    )
++    # Null for system events, such as a claim lapsing.
++    actor = models.ForeignKey(UserProfile, null=True, on_delete=models.SET_NULL, related_name="+")
++    via = models.PositiveSmallIntegerField(
++        choices=[(via.value, via.name) for via in HeldMessageVia],
++    )
++    note = models.TextField(null=True)
++    handed_to = models.ForeignKey(
++        UserProfile, null=True, on_delete=models.SET_NULL, related_name="+"
++    )
++    created_at = models.DateTimeField(default=timezone_now)
++
++    @override
++    def __str__(self) -> str:
++        return f"{HeldMessageHistoryEvent(self.event).name} on held message {self.held_message_id}"
+diff --git a/zerver/models/realm_audit_logs.py b/zerver/models/realm_audit_logs.py
+index 5a32c2731c..637a1ec823 100644
+--- a/zerver/models/realm_audit_logs.py
++++ b/zerver/models/realm_audit_logs.py
+@@ -134,6 +134,9 @@ class AuditLogEventType(IntEnum):
+     CHANNEL_FOLDER_ARCHIVED = 904
+     CHANNEL_FOLDER_UNARCHIVED = 905
+ 
++    CHANNEL_REVIEW_SETTINGS_CHANGED = 906
++    MESSAGE_REVIEW_RESOLUTION_RECORDED = 907
++
+     INVITATION_REVOKED = 1001
+ 
+     # The following values are only for remote server/realm logs.
+diff --git a/zerver/models/realms.py b/zerver/models/realms.py
+index 4d27e7916d..81685aa44e 100644
+--- a/zerver/models/realms.py
++++ b/zerver/models/realms.py
+@@ -734,6 +734,9 @@ class Realm(models.Model):
+     )
+ 
+     default_code_block_language = models.TextField(default="")
++    # Classifier address used by channels whose review_classifier_url is
++    # NULL. Empty means no default classifier.
++    review_default_classifier_url = models.TextField(default="")
+ 
+     # Whether read receipts are enabled in the organization. If disabled,
+     # they will not be available regardless of users' personal settings.
+diff --git a/zerver/models/streams.py b/zerver/models/streams.py
+index 47e56316a7..3a70302024 100644
+--- a/zerver/models/streams.py
++++ b/zerver/models/streams.py
+@@ -30,6 +30,13 @@ class StreamTopicsPolicyEnum(Enum):
+     empty_topic_only = 4
+ 
+ 
++class StreamReviewPolicyEnum(Enum):
++    off = 1
++    guests = 2
++    new_members = 3
++    everyone = 4
++
++
+ class Stream(models.Model):
+     MAX_NAME_LENGTH = 60
+     MAX_DESCRIPTION_LENGTH = 1024
+@@ -169,6 +176,24 @@ class Stream(models.Model):
+ 
+     topics_policy = models.PositiveSmallIntegerField(default=StreamTopicsPolicyEnum.inherit.value)
+ 
++    # Message review. The policy decides which senders are held; see
++    # zerver/lib/message_review.py.
++    review_policy = models.PositiveSmallIntegerField(
++        default=StreamReviewPolicyEnum.off.value,
++        db_default=StreamReviewPolicyEnum.off.value,
++    )
++    # NULL stands for the channel's administrators. It is resolved when
++    # read, so new channels need no group created for review.
++    can_review_group = models.ForeignKey(
++        UserGroup, null=True, on_delete=models.RESTRICT, related_name="+"
++    )
++    can_skip_review_group = models.ForeignKey(
++        UserGroup, null=True, on_delete=models.RESTRICT, related_name="+"
++    )
++    # NULL inherits Realm.review_default_classifier_url. An empty string
++    # turns the classifier off for this channel.
++    review_classifier_url = models.TextField(null=True, default=None)
++
+     stream_permission_group_settings = {
+         "can_add_subscribers_group": GroupPermissionSetting(
+             allow_nobody_group=True,
+diff --git a/zerver/models/users.py b/zerver/models/users.py
+index d36b68ac56..bd9b320622 100644
+--- a/zerver/models/users.py
++++ b/zerver/models/users.py
+@@ -658,6 +658,10 @@ class UserProfile(AbstractBaseUser, PermissionsMixin, UserBaseSettings):
+     # Used for rate-limiting certain automated messages generated by bots
+     last_reminder = models.DateTimeField(default=None, null=True)
+ 
++    # When a message review digest was last queued for this user; used
++    # to send at most one digest every 10 minutes.
++    review_digest_last_sent_at = models.DateTimeField(default=None, null=True)
++
+     # Minutes to wait before warning a bot owner that their bot sent a message
+     # to a nonexistent stream
+     BOT_OWNER_STREAM_ALERT_WAITPERIOD = 1
+diff --git a/zerver/openapi/zulip.yaml b/zerver/openapi/zulip.yaml
+index a6107b3436..73652fe6cc 100644
+--- a/zerver/openapi/zulip.yaml
++++ b/zerver/openapi/zulip.yaml
+@@ -9328,87 +9328,135 @@ paths:
+               schema:
+                 allOf:
+                   - $ref: "#/components/schemas/JsonSuccessBase"
+-                  - additionalProperties: false
+-                    required:
+-                      - id
+-                      - message_url
+-                      - message_link
+-                    properties:
+-                      result: {}
+-                      msg: {}
+-                      ignored_parameters_unsupported: {}
+-                      id:
+-                        type: integer
+-                        description: |
+-                          The unique ID assigned to the sent message.
+-                      message_url:
+-                        type: string
+-                        description: |
+-                          A URL that [links directly to the sent
+-                          message](/help/link-to-a-message-or-conversation#get-a-link-to-a-specific-message)
+-                          within its conversation.
+-
+-                          For channel messages, [the channel's name is included in the
+-                          URL](/api/zulip-urls#encoding-channels) only when the sender has access to
+-                          the channel's metadata. Otherwise, a URL referencing the channel by ID alone
+-                          is returned, so that the channel's name is not revealed to a sender who
+-                          cannot otherwise access it (such as a bot with permission to post to the
+-                          channel but not to read it).
++                  - oneOf:
++                      - type: object
++                        additionalProperties: false
++                        required:
++                          - id
++                          - message_url
++                          - message_link
++                        properties:
++                          result:
++                            type: string
++                          msg:
++                            type: string
++                          ignored_parameters_unsupported:
++                            type: array
++                            items:
++                              type: string
++                          id:
++                            type: integer
++                            description: |
++                              The unique ID assigned to the sent message.
++                          message_url:
++                            type: string
++                            description: |
++                              A URL that [links directly to the sent
++                              message](/help/link-to-a-message-or-conversation#get-a-link-to-a-specific-message)
++                              within its conversation.
++
++                              For channel messages, [the channel's name is included in the
++                              URL](/api/zulip-urls#encoding-channels) only when the sender has access to
++                              the channel's metadata. Otherwise, a URL referencing the channel by ID alone
++                              is returned, so that the channel's name is not revealed to a sender who
++                              cannot otherwise access it (such as a bot with permission to post to the
++                              channel but not to read it).
++
++                              **Changes**: New in Zulip 13.0 (feature level 508).
++                          message_link:
++                            type: string
++                            description: |
++                              A [Markdown link](/help/format-your-message-using-markdown#links) to the
++                              sent message within its conversation, matching the link produced by the
++                              ["Copy link to
++                              message"](/help/link-to-a-message-or-conversation#get-a-link-to-a-specific-message)
++                              feature in the Zulip web app; for example,
++                              `[#channel name > topic name @ 💬](message_url)`.
++
++                              For direct messages, and for channel messages where the channel name is
++                              omitted from `message_url` as described above, this is the same plain URL as
++                              `message_url` since there is no suitable text label for the Markdown link
++                              formatting.
++
++                              **Changes**: New in Zulip 13.0 (feature level 508).
++                          automatic_new_visibility_policy:
++                            type: integer
++                            enum:
++                              - 2
++                              - 3
++                            description: |
++                              If the message's sender had configured their [visibility policy settings](/help/mute-a-topic)
++                              to potentially automatically follow or unmute topics when sending messages,
++                              and one of these policies did in fact change the user's visibility policy
++                              for the topic where this message was sent, the new value for that user's
++                              visibility policy for the recipient topic.
+ 
+-                          **Changes**: New in Zulip 13.0 (feature level 508).
+-                      message_link:
+-                        type: string
+-                        description: |
+-                          A [Markdown link](/help/format-your-message-using-markdown#links) to the
+-                          sent message within its conversation, matching the link produced by the
+-                          ["Copy link to
+-                          message"](/help/link-to-a-message-or-conversation#get-a-link-to-a-specific-message)
+-                          feature in the Zulip web app; for example,
+-                          `[#channel name > topic name @ 💬](message_url)`.
++                              Only present if the sender's visibility was in fact changed.
+ 
+-                          For direct messages, and for channel messages where the channel name is
+-                          omitted from `message_url` as described above, this is the same plain URL as
+-                          `message_url` since there is no suitable text label for the Markdown link
+-                          formatting.
++                              The value can be either [unmuted or followed](/api/update-user-topic#parameter-visibility_policy).
+ 
+-                          **Changes**: New in Zulip 13.0 (feature level 508).
+-                      automatic_new_visibility_policy:
+-                        type: integer
+-                        enum:
+-                          - 2
+-                          - 3
+-                        description: |
+-                          If the message's sender had configured their [visibility policy settings](/help/mute-a-topic)
+-                          to potentially automatically follow or unmute topics when sending messages,
+-                          and one of these policies did in fact change the user's visibility policy
+-                          for the topic where this message was sent, the new value for that user's
+-                          visibility policy for the recipient topic.
++                              Clients will also be notified about the change in policy via a
++                              `user_topic` event as usual. This field is intended to be used by clients
++                              to explicitly inform the user when a topic's visibility policy was changed
++                              automatically due to sending a message.
+ 
+-                          Only present if the sender's visibility was in fact changed.
++                              For example, the Zulip web application uses this field to decide whether
++                              to display a warning or notice suggesting to unmute the topic after
++                              sending a message to a muted channel. Such a notice would be confusing in
++                              the event that the act of sending the message had already resulted in the
++                              user automatically unmuting or following the topic in question.
+ 
+-                          The value can be either [unmuted or followed](/api/update-user-topic#parameter-visibility_policy).
++                              **Changes**: New in Zulip 8.0 (feature level 218).
++                        example:
++                          {
++                            "msg": "",
++                            "id": 42,
++                            "message_url": "https://example.zulipchat.com/#narrow/channel/7-test-here/topic/test/near/42",
++                            "message_link": "[#test here > test @ 💬](https://example.zulipchat.com/#narrow/channel/7-test-here/topic/test/near/42)",
++                            "automatic_new_visibility_policy": 2,
++                            "result": "success",
++                          }
++                      - type: object
++                        additionalProperties: false
++                        required:
++                          - held_message_id
++                          - waiting_for_review
++                        properties:
++                          result:
++                            type: string
++                          msg:
++                            type: string
++                          ignored_parameters_unsupported:
++                            type: array
++                            items:
++                              type: string
++                          held_message_id:
++                            type: integer
++                            description: |
++                              The ID of the held message. The message is waiting for review and has not
++                              been delivered. The sender can see it in their message feed with the
++                              *Waiting for review* label.
+ 
+-                          Clients will also be notified about the change in policy via a
+-                          `user_topic` event as usual. This field is intended to be used by clients
+-                          to explicitly inform the user when a topic's visibility policy was changed
+-                          automatically due to sending a message.
++                              This response is returned instead of the usual one only when the
++                              channel's review policy holds the message. The message's `id` is not
++                              assigned until it is approved.
+ 
+-                          For example, the Zulip web application uses this field to decide whether
+-                          to display a warning or notice suggesting to unmute the topic after
+-                          sending a message to a muted channel. Such a notice would be confusing in
+-                          the event that the act of sending the message had already resulted in the
+-                          user automatically unmuting or following the topic in question.
++                              **Changes**: New in Zulip 14.0 (feature level ZF-30d278).
++                          waiting_for_review:
++                            type: boolean
++                            enum:
++                              - true
++                            description: |
++                              Always `true` in this response.
+ 
+-                          **Changes**: New in Zulip 8.0 (feature level 218).
+-                    example:
+-                      {
+-                        "msg": "",
+-                        "id": 42,
+-                        "message_url": "https://example.zulipchat.com/#narrow/channel/7-test-here/topic/test/near/42",
+-                        "message_link": "[#test here > test @ 💬](https://example.zulipchat.com/#narrow/channel/7-test-here/topic/test/near/42)",
+-                        "automatic_new_visibility_policy": 2,
+-                        "result": "success",
+-                      }
++                              **Changes**: New in Zulip 14.0 (feature level ZF-30d278).
++                        example:
++                          {
++                            "msg": "",
++                            "held_message_id": 42,
++                            "waiting_for_review": true,
++                            "result": "success",
++                          }
+         "400":
+           description: Bad request.
+           content:
+diff --git a/zerver/tests/test_message_review.py b/zerver/tests/test_message_review.py
+new file mode 100644
+index 0000000000..8705d87cd0
+--- /dev/null
++++ b/zerver/tests/test_message_review.py
+@@ -0,0 +1,536 @@
++from datetime import timedelta
++from typing import Any
++
++from django.test import override_settings
++from django.utils.timezone import now as timezone_now
++
++from zerver.actions.message_review import (
++    HeldMessageRefusedError,
++    approve_held_message,
++    bulk_resolve_held_messages,
++    check_send_or_hold_message,
++    claim_held_message,
++    edit_held_message,
++    expire_stale_held_messages,
++    handoff_held_message,
++    lapse_expired_claims,
++    purge_held_messages,
++    reject_held_message,
++    release_held_message,
++    restore_held_message,
++    withdraw_held_message,
++)
++from zerver.actions.user_groups import check_add_user_group
++from zerver.lib.message_review import (
++    CLAIM_DURATION,
++    ClassifierURLValidationError,
++    generate_action_key,
++    hash_action_key,
++    message_review_enabled,
++    should_hold_message,
++    validate_classifier_url,
++)
++from zerver.lib.test_classes import ZulipTestCase
++from zerver.models import HeldMessage, Message, Stream, UserProfile
++from zerver.models.clients import get_client
++from zerver.models.groups import NamedUserGroup, SystemGroups
++from zerver.models.held_messages import (
++    HeldMessageHistoryEntry,
++    HeldMessageHistoryEvent,
++    HeldMessageState,
++    HeldMessageVia,
++)
++from zerver.models.realm_audit_logs import AuditLogEventType, RealmAuditLog
++from zerver.models.streams import StreamReviewPolicyEnum
++
++REVIEW_ON = {"MESSAGE_REVIEW_ENABLED": True}
++
++
++class MessageReviewTestBase(ZulipTestCase):
++    def setUp(self) -> None:
++        super().setUp()
++        self.realm = self.example_user("hamlet").realm
++        self.stream = self.make_stream("review-channel")
++        for user in ("hamlet", "cordelia", "othello", "iago", "prospero"):
++            self.subscribe(self.example_user(user), self.stream.name)
++        # Anyone who is not an established member is "new" under the threshold below.
++        self.realm.waiting_period_threshold = 10
++        self.realm.save(update_fields=["waiting_period_threshold"])
++        self.make_established(self.example_user("hamlet"))
++        self.make_established(self.example_user("cordelia"))
++        self.make_established(self.example_user("othello"))
++        self.make_established(self.example_user("iago"))
++        self.make_established(self.example_user("prospero"))
++        self.review_client = get_client("website")
++
++    def make_established(self, user: UserProfile) -> None:
++        UserProfile.objects.filter(id=user.id).update(
++            date_joined=timezone_now() - timedelta(days=365)
++        )
++
++    def make_new_member(self, user: UserProfile) -> None:
++        UserProfile.objects.filter(id=user.id).update(date_joined=timezone_now())
++
++    def set_policy(self, policy: int) -> None:
++        self.stream.review_policy = policy
++        self.stream.save(update_fields=["review_policy"])
++
++    def send(self, sender: UserProfile, content: str = "hello", topic: str = "topic") -> Any:
++        return check_send_or_hold_message(
++            sender,
++            self.review_client,
++            "stream",
++            [self.stream.id],
++            topic,
++            content,
++            realm=sender.realm,
++            forged=False,
++            forged_timestamp=None,
++            forwarder_user_profile=None,
++            local_id=None,
++            sender_queue_id=None,
++            widget_content=None,
++        )
++
++    def hold(
++        self, sender: UserProfile, content: str = "hello", topic: str = "topic"
++    ) -> HeldMessage:
++        result = self.send(sender, content, topic)
++        assert isinstance(result, HeldMessage)
++        return result
++
++    def make_review_group(
++        self, members: list[UserProfile], name: str = "reviewers"
++    ) -> NamedUserGroup:
++        group = check_add_user_group(
++            self.realm, name, members, acting_user=self.example_user("iago")
++        )
++        return group
++
++    def assert_not_visible_to_others(self, held: HeldMessage) -> None:
++        self.assertFalse(Message.objects.filter(content=held.content).exists())
++
++
++@override_settings(**REVIEW_ON)
++class HoldDecisionTest(MessageReviewTestBase):
++    def test_policy_off_delivers_immediately(self) -> None:
++        self.make_new_member(self.example_user("cordelia"))
++        self.send(self.example_user("cordelia"), "posted")
++        self.assertFalse(HeldMessage.objects.exists())
++        self.assertTrue(Message.objects.filter(content="posted").exists())
++
++    def test_new_members_policy_holds_new_member_and_guest(self) -> None:
++        self.set_policy(StreamReviewPolicyEnum.new_members.value)
++        self.make_new_member(self.example_user("cordelia"))
++        held = self.hold(self.example_user("cordelia"), "from new member")
++        self.assertEqual(held.state, HeldMessageState.pending.value)
++        self.assert_not_visible_to_others(held)
++
++        guest = self.example_user("polonius")
++        self.subscribe(guest, self.stream.name)
++        UserProfile.objects.filter(id=guest.id).update(
++            role=UserProfile.ROLE_GUEST, date_joined=timezone_now() - timedelta(days=365)
++        )
++        self.assertTrue(should_hold_message(self.stream, UserProfile.objects.get(id=guest.id)))
++
++    def test_new_members_policy_delivers_established_member(self) -> None:
++        self.set_policy(StreamReviewPolicyEnum.new_members.value)
++        self.send(self.example_user("hamlet"), "established")
++        self.assertFalse(HeldMessage.objects.filter(content="established").exists())
++        self.assertTrue(Message.objects.filter(content="established").exists())
++
++    def test_guests_policy_holds_guests_only(self) -> None:
++        self.set_policy(StreamReviewPolicyEnum.guests.value)
++        self.make_new_member(self.example_user("cordelia"))
++        self.assertFalse(should_hold_message(self.stream, self.example_user("cordelia")))
++
++    def test_everyone_policy_holds_established_members(self) -> None:
++        self.set_policy(StreamReviewPolicyEnum.everyone.value)
++        held = self.hold(self.example_user("hamlet"), "established but reviewed")
++        self.assertEqual(held.sender_id, self.example_user("hamlet").id)
++
++    def test_realm_admins_are_never_held(self) -> None:
++        self.set_policy(StreamReviewPolicyEnum.everyone.value)
++        self.assertFalse(should_hold_message(self.stream, self.example_user("iago")))
++
++    def test_channel_admins_are_never_held(self) -> None:
++        self.set_policy(StreamReviewPolicyEnum.everyone.value)
++        admin = self.example_user("othello")
++        group = self.make_review_group([admin], name="channel admins for test")
++        self.stream.can_administer_channel_group = group
++        self.stream.save(update_fields=["can_administer_channel_group"])
++        self.assertFalse(should_hold_message(self.stream, admin))
++
++    def test_skip_review_group_members_are_never_held(self) -> None:
++        self.set_policy(StreamReviewPolicyEnum.everyone.value)
++        trusted = self.example_user("cordelia")
++        group = self.make_review_group([trusted], name="trusted for test")
++        self.stream.can_skip_review_group = group.usergroup_ptr
++        self.stream.save(update_fields=["can_skip_review_group"])
++        self.assertFalse(should_hold_message(self.stream, trusted))
++        self.assertTrue(should_hold_message(self.stream, self.example_user("hamlet")))
++
++    def test_bots_are_held_under_their_owners_rules(self) -> None:
++        self.set_policy(StreamReviewPolicyEnum.everyone.value)
++        bot = self.example_user("default_bot")
++        owner = self.example_user("hamlet")
++        UserProfile.objects.filter(id=bot.id).update(bot_owner=owner)
++        self.assertTrue(should_hold_message(self.stream, UserProfile.objects.get(id=bot.id)))
++
++    def test_refused_send_creates_no_held_message(self) -> None:
++        self.set_policy(StreamReviewPolicyEnum.everyone.value)
++        self.stream.invite_only = True
++        self.stream.save(update_fields=["invite_only"])
++        outsider = self.example_user("polonius")
++        from zerver.lib.exceptions import JsonableError
++
++        with self.assertRaises(JsonableError):
++            self.send(outsider, "not allowed")
++        self.assertFalse(HeldMessage.objects.exists())
++
++    def test_held_message_is_absent_from_message_queries(self) -> None:
++        self.set_policy(StreamReviewPolicyEnum.everyone.value)
++        self.hold(self.example_user("hamlet"), "secret until approved")
++        self.assertFalse(Message.objects.filter(content="secret until approved").exists())
++
++    def test_mentions_are_flagged_on_hold(self) -> None:
++        self.set_policy(StreamReviewPolicyEnum.everyone.value)
++        cordelia = self.example_user("cordelia")
++        held = self.hold(
++            self.example_user("hamlet"), f"hi @**{cordelia.full_name}**", topic="mention"
++        )
++        self.assertTrue(held.has_mentions)
++
++    def test_pending_cap_refuses_further_holds(self) -> None:
++        self.set_policy(StreamReviewPolicyEnum.everyone.value)
++        sender = self.example_user("hamlet")
++        with self.settings(MESSAGE_REVIEW_PENDING_CAP_PER_SENDER=2):
++            self.hold(sender, "one")
++            self.hold(sender, "two")
++            from zerver.lib.exceptions import JsonableError
++
++            with self.assertRaisesRegex(JsonableError, "already have 2 messages waiting"):
++                self.send(sender, "three")
++
++    def test_flag_off_delivers_and_creates_no_rows(self) -> None:
++        self.set_policy(StreamReviewPolicyEnum.everyone.value)
++        with self.settings(MESSAGE_REVIEW_ENABLED=False):
++            self.assertFalse(message_review_enabled())
++            self.send(self.example_user("hamlet"), "flag off message")
++        self.assertFalse(HeldMessage.objects.exists())
++        self.assertTrue(Message.objects.filter(content="flag off message").exists())
++
++
++@override_settings(**REVIEW_ON)
++class SenderActionsTest(MessageReviewTestBase):
++    def setUp(self) -> None:
++        super().setUp()
++        self.set_policy(StreamReviewPolicyEnum.everyone.value)
++        self.sender = self.example_user("hamlet")
++
++    def test_edit_updates_content_and_topic_and_records_history(self) -> None:
++        held = self.hold(self.sender, "typo", topic="one")
++        held = edit_held_message(held, self.sender, content="fixed", topic_name="two")
++        held = edit_held_message(held, self.sender, content="fixed again", topic_name="two")
++        self.assertEqual(held.content, "fixed again")
++        self.assertEqual(held.topic_name, "two")
++        edits = HeldMessageHistoryEntry.objects.filter(
++            held_message=held, event=HeldMessageHistoryEvent.edited.value
++        )
++        self.assertEqual(edits.count(), 2)
++
++    def test_only_sender_may_edit(self) -> None:
++        held = self.hold(self.sender, "mine")
++        with self.assertRaises(HeldMessageRefusedError):
++            edit_held_message(held, self.example_user("cordelia"), content="x", topic_name="topic")
++
++    def test_withdraw_removes_item_and_restore_returns_content(self) -> None:
++        held = self.hold(self.sender, "withdraw me")
++        withdraw_held_message(held, self.sender)
++        held.refresh_from_db()
++        self.assertEqual(held.state, HeldMessageState.withdrawn.value)
++        self.assertIsNotNone(held.action_key_hash)
++        self.assertIsNotNone(held.withdrawn_at)
++        restored = restore_held_message(held, self.sender)
++        self.assertEqual(restored.content, "withdraw me")
++
++    def test_edit_after_resolution_is_refused(self) -> None:
++        held = self.hold(self.sender, "too late")
++        reject_held_message(held.id, actor=None, via=HeldMessageVia.system, reason="no")
++        held.refresh_from_db()
++        with self.assertRaises(HeldMessageRefusedError):
++            edit_held_message(held, self.sender, content="x", topic_name="topic")
++
++    def test_withdrawn_item_is_not_visible_to_reviewers(self) -> None:
++        held = self.hold(self.sender, "gone")
++        withdraw_held_message(held, self.sender)
++        with self.assertRaises(HeldMessageRefusedError):
++            claim_held_message(held.id, self.example_user("iago"))
++
++
++@override_settings(**REVIEW_ON)
++class ReviewerActionsTest(MessageReviewTestBase):
++    def setUp(self) -> None:
++        super().setUp()
++        self.set_policy(StreamReviewPolicyEnum.everyone.value)
++        self.reviewer = self.example_user("cordelia")
++        self.other_reviewer = self.example_user("othello")
++        self.review_group = self.make_review_group([self.reviewer, self.other_reviewer])
++        self.stream.can_review_group = self.review_group.usergroup_ptr
++        self.stream.save(update_fields=["can_review_group"])
++        self.held = self.hold(self.example_user("hamlet"), "review me", topic="t")
++
++    def test_approve_delivers_with_original_sender_and_send_time(self) -> None:
++        sent_at = self.held.sent_at
++        approved = approve_held_message(self.held.id, actor=self.reviewer, via=HeldMessageVia.queue)
++        self.assertEqual(approved.state, HeldMessageState.approved.value)
++        message = Message.objects.get(id=approved.delivered_message_id)
++        self.assertEqual(message.sender_id, self.example_user("hamlet").id)
++        self.assertEqual(message.content, "review me")
++        self.assertEqual(message.date_sent, sent_at)
++        self.assertIsNotNone(approved.action_key_hash)
++
++    def test_second_resolution_reports_first(self) -> None:
++        approve_held_message(self.held.id, actor=self.reviewer, via=HeldMessageVia.queue)
++        with self.assertRaisesRegex(HeldMessageRefusedError, "already been approved"):
++            reject_held_message(self.held.id, actor=self.other_reviewer, via=HeldMessageVia.queue)
++
++    def test_reject_sets_reason_and_retention(self) -> None:
++        rejected = reject_held_message(
++            self.held.id, actor=self.reviewer, via=HeldMessageVia.queue, reason="off topic"
++        )
++        self.assertEqual(rejected.state, HeldMessageState.rejected.value)
++        self.assertEqual(rejected.rejection_reason, "off topic")
++        self.assertIsNotNone(rejected.purge_after)
++        self.assertFalse(Message.objects.filter(content="review me").exists())
++
++    def test_claim_blocks_other_reviewers(self) -> None:
++        claim_held_message(self.held.id, self.reviewer)
++        with self.assertRaisesRegex(HeldMessageRefusedError, "being reviewed by"):
++            approve_held_message(self.held.id, actor=self.other_reviewer, via=HeldMessageVia.queue)
++
++    def test_direct_approve_claims_and_resolves_unclaimed(self) -> None:
++        approved = approve_held_message(self.held.id, actor=self.reviewer, via=HeldMessageVia.queue)
++        self.assertEqual(approved.state, HeldMessageState.approved.value)
++
++    def test_non_reviewer_cannot_claim(self) -> None:
++        with self.assertRaises(HeldMessageRefusedError):
++            claim_held_message(self.held.id, self.example_user("prospero"))
++
++    def test_release_by_claimer_and_by_admin(self) -> None:
++        claim_held_message(self.held.id, self.reviewer)
++        released = release_held_message(self.held.id, self.reviewer)
++        self.assertIsNone(released.claimed_by_id)
++        claim_held_message(self.held.id, self.other_reviewer)
++        released = release_held_message(self.held.id, self.example_user("iago"))
++        self.assertIsNone(released.claimed_by_id)
++
++    def test_claim_lapses_after_thirty_minutes(self) -> None:
++        claim_held_message(self.held.id, self.reviewer)
++        later = timezone_now() + CLAIM_DURATION + timedelta(minutes=1)
++        self.assertEqual(lapse_expired_claims(later), 1)
++        self.held.refresh_from_db()
++        self.assertIsNone(self.held.claimed_by_id)
++        self.assertTrue(
++            HeldMessageHistoryEntry.objects.filter(
++                held_message=self.held, actor=None, via=HeldMessageVia.system.value
++            ).exists()
++        )
++
++    def test_handoff_requires_reviewer_recipient_and_moves_claim(self) -> None:
++        claim_held_message(self.held.id, self.reviewer)
++        with self.assertRaises(HeldMessageRefusedError):
++            handoff_held_message(
++                self.held.id, self.reviewer, recipient=self.example_user("prospero"), note=None
++            )
++        moved = handoff_held_message(
++            self.held.id, self.reviewer, recipient=self.other_reviewer, note="please check"
++        )
++        self.assertEqual(moved.claimed_by_id, self.other_reviewer.id)
++        self.assertTrue(
++            HeldMessageHistoryEntry.objects.filter(
++                held_message=self.held, note="please check", handed_to=self.other_reviewer
++            ).exists()
++        )
++
++    def test_resolution_writes_audit_entry(self) -> None:
++        approve_held_message(self.held.id, actor=self.reviewer, via=HeldMessageVia.queue)
++        self.assertTrue(
++            RealmAuditLog.objects.filter(
++                event_type=AuditLogEventType.MESSAGE_REVIEW_RESOLUTION_RECORDED,
++                acting_user=self.reviewer,
++            ).exists()
++        )
++
++    def test_approval_refused_when_sender_cannot_post(self) -> None:
++        nobody_else = self.make_review_group([self.reviewer], name="only reviewer may post")
++        self.stream.can_send_message_group = nobody_else.usergroup_ptr
++        self.stream.save(update_fields=["can_send_message_group"])
++        with self.assertRaisesRegex(HeldMessageRefusedError, "can no longer post"):
++            approve_held_message(self.held.id, actor=self.reviewer, via=HeldMessageVia.queue)
++        self.held.refresh_from_db()
++        self.assertEqual(self.held.state, HeldMessageState.pending.value)
++
++    def test_bulk_resolve_limits_and_single_channel(self) -> None:
++        from zerver.lib.exceptions import JsonableError
++
++        with self.assertRaisesRegex(JsonableError, "at most 50"):
++            bulk_resolve_held_messages(list(range(51)), actor=self.reviewer, action="approve")
++        other_stream = self.make_stream("review-other")
++        self.subscribe(self.reviewer, other_stream.name)
++        other_stream.review_policy = StreamReviewPolicyEnum.everyone.value
++        other_stream.save(update_fields=["review_policy"])
++        other = check_send_or_hold_message(
++            self.example_user("hamlet"),
++            self.review_client,
++            "stream",
++            [other_stream.id],
++            "t",
++            "other channel",
++            realm=self.realm,
++            forged=False,
++            forged_timestamp=None,
++            forwarder_user_profile=None,
++            local_id=None,
++            sender_queue_id=None,
++            widget_content=None,
++        )
++        assert isinstance(other, HeldMessage)
++        with self.assertRaisesRegex(JsonableError, "one channel"):
++            bulk_resolve_held_messages(
++                [self.held.id, other.id], actor=self.reviewer, action="reject"
++            )
++        results = bulk_resolve_held_messages(
++            [self.held.id], actor=self.reviewer, action="reject", reason="bulk"
++        )
++        self.assertEqual(results, [{"id": self.held.id, "result": "ok"}])
++
++
++@override_settings(**REVIEW_ON)
++class TrustTest(MessageReviewTestBase):
++    def setUp(self) -> None:
++        super().setUp()
++        self.set_policy(StreamReviewPolicyEnum.everyone.value)
++        self.reviewer = self.example_user("cordelia")
++        self.review_group = self.make_review_group([self.reviewer], name="trust reviewers")
++        self.stream.can_review_group = self.review_group.usergroup_ptr
++        self.stream.save(update_fields=["can_review_group"])
++        self.sender = self.example_user("hamlet")
++
++    def test_approve_and_trust_creates_group_and_next_message_is_not_held(self) -> None:
++        held = self.hold(self.sender, "first", topic="t")
++        approve_held_message(held.id, actor=self.reviewer, via=HeldMessageVia.queue, trust=True)
++        self.stream.refresh_from_db()
++        self.assertIsNotNone(self.stream.can_skip_review_group_id)
++        group = NamedUserGroup.objects.get(id=self.stream.can_skip_review_group_id)
++        self.assertEqual(group.name, f"{self.stream.name} trusted senders")
++        self.assertFalse(should_hold_message(self.stream, self.sender))
++
++    def test_trust_refused_for_role_based_group(self) -> None:
++        moderators = NamedUserGroup.objects.get(
++            realm=self.realm, name=SystemGroups.MODERATORS, is_system_group=True
++        )
++        self.stream.can_skip_review_group = moderators.usergroup_ptr
++        self.stream.save(update_fields=["can_skip_review_group"])
++        held = self.hold(self.sender, "moderators channel", topic="t")
++        with self.assertRaisesRegex(HeldMessageRefusedError, "not offered"):
++            approve_held_message(held.id, actor=self.reviewer, via=HeldMessageVia.queue, trust=True)
++        held.refresh_from_db()
++        self.assertEqual(held.state, HeldMessageState.pending.value)
++
++    def test_earlier_pending_items_stay_pending_after_trust(self) -> None:
++        earlier = self.hold(self.sender, "earlier", topic="t")
++        later = self.hold(self.sender, "later", topic="t")
++        approve_held_message(later.id, actor=self.reviewer, via=HeldMessageVia.queue, trust=True)
++        earlier.refresh_from_db()
++        self.assertEqual(earlier.state, HeldMessageState.pending.value)
++
++    def test_removing_sender_from_group_holds_next_message(self) -> None:
++        held = self.hold(self.sender, "trusted", topic="t")
++        approve_held_message(held.id, actor=self.reviewer, via=HeldMessageVia.queue, trust=True)
++        self.stream.refresh_from_db()
++        group = NamedUserGroup.objects.get(id=self.stream.can_skip_review_group_id)
++        from zerver.actions.user_groups import bulk_remove_members_from_user_groups
++
++        bulk_remove_members_from_user_groups([group], [self.sender.id], acting_user=None)
++        self.assertTrue(should_hold_message(self.stream, self.sender))
++
++
++@override_settings(**REVIEW_ON)
++class MaintenanceTest(MessageReviewTestBase):
++    def setUp(self) -> None:
++        super().setUp()
++        self.set_policy(StreamReviewPolicyEnum.everyone.value)
++        self.held = self.hold(self.example_user("hamlet"), "old", topic="t")
++
++    def test_expiry_after_fourteen_days_rejects_with_reason(self) -> None:
++        HeldMessage.objects.filter(id=self.held.id).update(
++            request_timestamp=timezone_now() - timedelta(days=15)
++        )
++        self.assertEqual(expire_stale_held_messages(timezone_now()), 1)
++        self.held.refresh_from_db()
++        self.assertEqual(self.held.state, HeldMessageState.rejected.value)
++        self.assertEqual(self.held.rejection_reason, "Expired")
++
++    def test_rejected_content_is_purged_after_thirty_days(self) -> None:
++        reject_held_message(self.held.id, actor=None, via=HeldMessageVia.system, reason="x")
++        purge_held_messages(timezone_now())
++        self.assertTrue(HeldMessage.objects.filter(id=self.held.id).exists())
++        purge_held_messages(timezone_now() + timedelta(days=31))
++        self.assertFalse(HeldMessage.objects.filter(id=self.held.id).exists())
++
++    def test_action_key_hash_is_not_the_key(self) -> None:
++        key = generate_action_key()
++        self.assertNotEqual(hash_action_key(key), key)
++        self.assertEqual(len(hash_action_key(key)), 64)
++        self.assertNotEqual(generate_action_key(), generate_action_key())
++
++
++class ClassifierUrlValidationTest(ZulipTestCase):
++    def test_private_network_addresses_are_allowed(self) -> None:
++        validate_classifier_url("http://10.1.2.3/classify")
++        validate_classifier_url("https://classifier.example.com/")
++
++    def test_link_local_and_metadata_addresses_are_refused(self) -> None:
++        for url in ("http://169.254.169.254/latest/meta-data/", "http://[fe80::1]/x"):
++            with self.assertRaises(ClassifierURLValidationError):
++                validate_classifier_url(url)
++
++    def test_non_http_schemes_are_refused(self) -> None:
++        with self.assertRaises(ClassifierURLValidationError):
++            validate_classifier_url("file:///etc/passwd")
++
++
++@override_settings(**REVIEW_ON)
++class ModelConstraintTest(MessageReviewTestBase):
++    def test_pending_rows_default_to_pending_without_resolution(self) -> None:
++        self.set_policy(StreamReviewPolicyEnum.everyone.value)
++        held = self.hold(self.example_user("hamlet"), "defaults")
++        self.assertEqual(held.state, HeldMessageState.pending.value)
++        self.assertIsNone(held.resolved_at)
++        self.assertIsNone(held.delivered_message_id)
++        self.assertTrue(held.action_key_hash)
++
++    def test_unique_action_key_hash(self) -> None:
++        from django.db import IntegrityError, transaction
++
++        self.set_policy(StreamReviewPolicyEnum.everyone.value)
++        first = self.hold(self.example_user("hamlet"), "one")
++        second = self.hold(self.example_user("hamlet"), "two")
++        with self.assertRaises(IntegrityError), transaction.atomic():
++            HeldMessage.objects.filter(id=second.id).update(action_key_hash=first.action_key_hash)
++
++    def test_approved_state_requires_delivered_message(self) -> None:
++        from django.db import IntegrityError, transaction
++
++        self.set_policy(StreamReviewPolicyEnum.everyone.value)
++        held = self.hold(self.example_user("hamlet"), "constraint")
++        with self.assertRaises(IntegrityError), transaction.atomic():
++            HeldMessage.objects.filter(id=held.id).update(
++                state=HeldMessageState.approved.value, resolved_at=timezone_now()
++            )
++
++    def test_stream_review_policy_defaults_to_off(self) -> None:
++        stream = Stream.objects.get(id=self.stream.id)
++        self.assertEqual(stream.review_policy, StreamReviewPolicyEnum.off.value)
++        self.assertIsNone(stream.review_classifier_url)
+diff --git a/zerver/tests/test_message_review_classifier.py b/zerver/tests/test_message_review_classifier.py
+new file mode 100644
+index 0000000000..370ce454da
+--- /dev/null
++++ b/zerver/tests/test_message_review_classifier.py
+@@ -0,0 +1,167 @@
++from typing import Any
++from unittest import mock
++
++import requests
++from django.test import override_settings
++
++from zerver.lib.classifier import CLASSIFIER_RESPONSE_EXCERPT_LENGTH, probe_classifier_address
++from zerver.models import Message, Realm
++from zerver.models.held_messages import (
++    HeldMessageClassifierVerdict,
++    HeldMessageHistoryEntry,
++    HeldMessageHistoryEvent,
++    HeldMessageState,
++    HeldMessageVia,
++)
++from zerver.models.streams import StreamReviewPolicyEnum
++from zerver.tests.test_message_review import MessageReviewTestBase
++from zerver.worker.held_message_classifier import HeldMessageClassifierWorker
++
++CLASSIFIER_URL = "http://10.20.30.40/classify"
++
++
++class FakeResponse:
++    def __init__(self, status_code: int, body: Any = None, text: str | None = None) -> None:
++        self.status_code = status_code
++        self._body = body
++        self.text = text if text is not None else ("" if body is None else str(body))
++
++    def json(self) -> Any:
++        if self._body is None:
++            raise ValueError("no json")
++        return self._body
++
++
++@override_settings(MESSAGE_REVIEW_ENABLED=True)
++class HeldMessageClassifierTest(MessageReviewTestBase):
++    def setUp(self) -> None:
++        super().setUp()
++        self.set_policy(StreamReviewPolicyEnum.everyone.value)
++        self.stream.review_classifier_url = CLASSIFIER_URL
++        self.stream.save(update_fields=["review_classifier_url"])
++        self.sender = self.example_user("hamlet")
++        self.held = self.hold(self.sender, "classify me", topic="t")
++        self.worker = HeldMessageClassifierWorker()
++
++    def run_worker(self, response: FakeResponse | Exception) -> mock.MagicMock:
++        session = mock.MagicMock()
++        if isinstance(response, Exception):
++            session.post.side_effect = response
++        else:
++            session.post.return_value = response
++        with (
++            mock.patch(
++                "zerver.lib.classifier.OutgoingSession", return_value=session
++            ) as session_class,
++            mock.patch("zerver.worker.held_message_classifier.time.sleep"),
++        ):
++            self.worker.consume({"held_message_id": self.held.id, "event": "hold"})
++        self.session_class = session_class
++        return session
++
++    def test_request_uses_outgoing_session_with_role_and_timeout(self) -> None:
++        self.run_worker(FakeResponse(200, {"verdict": "review", "reason": "unsure"}))
++        self.session_class.assert_called_once_with(role="held-message-classifier", timeout=10)
++
++    def test_request_body_contains_contract_fields(self) -> None:
++        session = self.run_worker(FakeResponse(200, {"verdict": "review", "reason": "unsure"}))
++        body = session.post.call_args.kwargs["json"]
++        self.assertEqual(
++            set(body),
++            {"channel", "topic", "sender", "content", "attachments", "held_message_id", "event"},
++        )
++        self.assertEqual(body["content"], "classify me")
++        self.assertEqual(body["event"], "hold")
++        self.assertEqual(body["sender"]["email"], self.sender.delivery_email)
++
++    def test_approve_verdict_delivers_and_records_classifier(self) -> None:
++        self.run_worker(FakeResponse(200, {"verdict": "approve", "reason": "fine"}))
++        self.held.refresh_from_db()
++        self.assertEqual(self.held.state, HeldMessageState.approved.value)
++        self.assertEqual(self.held.classifier_verdict, HeldMessageClassifierVerdict.approve.value)
++        self.assertEqual(self.held.classifier_reason, "fine")
++        self.assertEqual(self.held.resolved_via, HeldMessageVia.classifier.value)
++        self.assertIsNone(self.held.resolved_by_id)
++        self.assertTrue(Message.objects.filter(id=self.held.delivered_message_id).exists())
++
++    def test_reject_verdict_rejects_with_classifier_reason(self) -> None:
++        self.run_worker(FakeResponse(200, {"verdict": "reject", "reason": "spam"}))
++        self.held.refresh_from_db()
++        self.assertEqual(self.held.state, HeldMessageState.rejected.value)
++        self.assertEqual(self.held.rejection_reason, "spam")
++        self.assertEqual(self.held.resolved_via, HeldMessageVia.classifier.value)
++        self.assertFalse(Message.objects.filter(content="classify me").exists())
++
++    def test_review_verdict_leaves_item_pending_with_reason(self) -> None:
++        self.run_worker(FakeResponse(200, {"verdict": "review", "reason": "needs a human"}))
++        self.held.refresh_from_db()
++        self.assertEqual(self.held.state, HeldMessageState.pending.value)
++        self.assertEqual(self.held.classifier_verdict, HeldMessageClassifierVerdict.review.value)
++        self.assertEqual(self.held.classifier_reason, "needs a human")
++        self.assertIsNone(self.held.classifier_error)
++
++    def test_timeout_keeps_item_pending_with_error_and_no_retry(self) -> None:
++        session = self.run_worker(requests.Timeout("slow"))
++        self.assertEqual(session.post.call_count, 1)
++        self.held.refresh_from_db()
++        self.assertEqual(self.held.state, HeldMessageState.pending.value)
++        self.assertEqual(self.held.classifier_verdict, HeldMessageClassifierVerdict.error.value)
++        self.assertIn("10 seconds", self.held.classifier_error or "")
++
++    def test_server_error_retries_once_then_records_error(self) -> None:
++        session = self.run_worker(FakeResponse(503, text="busy"))
++        self.assertEqual(session.post.call_count, 2)
++        self.held.refresh_from_db()
++        self.assertEqual(self.held.state, HeldMessageState.pending.value)
++        self.assertEqual(self.held.classifier_verdict, HeldMessageClassifierVerdict.error.value)
++        self.assertIn("HTTP 503", self.held.classifier_error or "")
++        self.assertTrue(
++            HeldMessageHistoryEntry.objects.filter(
++                held_message=self.held, event=HeldMessageHistoryEvent.classifier_error.value
++            ).exists()
++        )
++
++    def test_unparseable_response_is_an_error_without_retry(self) -> None:
++        session = self.run_worker(FakeResponse(200, {"verdict": "maybe"}))
++        self.assertEqual(session.post.call_count, 1)
++        self.held.refresh_from_db()
++        self.assertEqual(self.held.state, HeldMessageState.pending.value)
++        self.assertEqual(self.held.classifier_verdict, HeldMessageClassifierVerdict.error.value)
++
++    def test_later_verdict_replaces_latest_and_keeps_history(self) -> None:
++        self.run_worker(FakeResponse(200, {"verdict": "review", "reason": "first"}))
++        self.run_worker(FakeResponse(200, {"verdict": "review", "reason": "second"}))
++        self.held.refresh_from_db()
++        self.assertEqual(self.held.classifier_reason, "second")
++        self.assertEqual(
++            HeldMessageHistoryEntry.objects.filter(
++                held_message=self.held, event=HeldMessageHistoryEvent.classified.value
++            ).count(),
++            2,
++        )
++
++    def test_no_request_without_classifier_address(self) -> None:
++        self.stream.review_classifier_url = ""
++        self.stream.save(update_fields=["review_classifier_url"])
++        session = self.run_worker(FakeResponse(200, {"verdict": "approve", "reason": "x"}))
++        session.post.assert_not_called()
++        self.held.refresh_from_db()
++        self.assertEqual(self.held.state, HeldMessageState.pending.value)
++
++    def test_realm_default_inherits_when_channel_value_is_null(self) -> None:
++        self.stream.review_classifier_url = None
++        self.stream.save(update_fields=["review_classifier_url"])
++        Realm.objects.filter(id=self.realm.id).update(review_default_classifier_url=CLASSIFIER_URL)
++        self.stream.refresh_from_db()
++        session = self.run_worker(FakeResponse(200, {"verdict": "review", "reason": "r"}))
++        session.post.assert_called_once()
++
++    def test_probe_truncates_excerpt_and_reports_status(self) -> None:
++        big_body = "x" * (CLASSIFIER_RESPONSE_EXCERPT_LENGTH + 500)
++        session = mock.MagicMock()
++        session.post.return_value = FakeResponse(200, text=big_body)
++        with mock.patch("zerver.lib.classifier.OutgoingSession", return_value=session):
++            result = probe_classifier_address(CLASSIFIER_URL, {"event": "test"})
++        self.assertEqual(result.status_code, 200)
++        self.assertEqual(len(result.response_excerpt), CLASSIFIER_RESPONSE_EXCERPT_LENGTH)
++        self.assertGreaterEqual(result.elapsed_ms, 0)
+diff --git a/zerver/tests/test_message_review_views.py b/zerver/tests/test_message_review_views.py
+new file mode 100644
+index 0000000000..45089ad467
+--- /dev/null
++++ b/zerver/tests/test_message_review_views.py
+@@ -0,0 +1,410 @@
++from typing import Any
++
++import orjson
++from django.conf import settings
++from django.test import override_settings
++
++from zerver.actions.message_review import approve_held_message, claim_held_message
++from zerver.actions.user_groups import check_add_user_group
++from zerver.lib.message_review import (
++    generate_action_key,
++    get_effective_classifier_url,
++    hash_action_key,
++)
++from zerver.lib.test_classes import ZulipTestCase
++from zerver.models import HeldMessage, Message, UserProfile
++from zerver.models.groups import NamedUserGroup, SystemGroups
++from zerver.models.held_messages import HeldMessageHistoryEvent, HeldMessageState, HeldMessageVia
++from zerver.models.realm_audit_logs import AuditLogEventType, RealmAuditLog
++from zerver.models.streams import StreamReviewPolicyEnum
++from zerver.tests.test_message_review import MessageReviewTestBase
++
++REVIEW_ON = {"MESSAGE_REVIEW_ENABLED": True}
++
++
++@override_settings(**REVIEW_ON)
++class MessageReviewViewsTest(MessageReviewTestBase):
++    def setUp(self) -> None:
++        super().setUp()
++        self.set_policy(StreamReviewPolicyEnum.everyone.value)
++        self.sender = self.example_user("hamlet")
++        self.reviewer = self.example_user("cordelia")
++        review_group = self.make_review_group([self.reviewer], name="view reviewers")
++        self.stream.can_review_group = review_group.usergroup_ptr
++        self.stream.save(update_fields=["can_review_group"])
++
++    def send_via_api(self, sender: UserProfile, content: str, topic: str = "t") -> Any:
++        return self.api_post(
++            sender,
++            "/api/v1/messages",
++            {
++                "type": "channel",
++                "to": orjson.dumps(self.stream.name).decode(),
++                "topic": topic,
++                "content": content,
++            },
++        )
++
++    def test_send_endpoint_returns_held_message_id_and_does_not_deliver(self) -> None:
++        result = self.send_via_api(self.sender, "api held")
++        data = self.assert_json_success(result)
++        self.assertTrue(data["waiting_for_review"])
++        held = HeldMessage.objects.get(id=data["held_message_id"])
++        self.assertEqual(held.state, HeldMessageState.pending.value)
++        self.assertFalse(Message.objects.filter(content="api held").exists())
++
++    def test_queue_lists_items_for_reviewer_only(self) -> None:
++        held = self.hold(self.sender, "queued", topic="q")
++        result = self.api_get(self.reviewer, "/api/v1/held_messages")
++        data = self.assert_json_success(result)
++        self.assertEqual([item["id"] for item in data["held_messages"]], [held.id])
++        self.assertEqual(data["held_messages"][0]["content"], "queued")
++
++        outsider = self.example_user("othello")
++        result = self.api_get(outsider, "/api/v1/held_messages")
++        data = self.assert_json_success(result)
++        self.assertEqual(data["held_messages"], [])
++
++    def test_sender_feed_labels_waiting_then_in_review(self) -> None:
++        held = self.hold(self.sender, "label me", topic="l")
++        data = self.assert_json_success(self.api_get(self.sender, "/api/v1/held_messages/sent"))
++        self.assertEqual(data["held_messages"][0]["label"], "waiting_for_review")
++
++        claim_held_message(held.id, self.reviewer)
++        data = self.assert_json_success(self.api_get(self.sender, "/api/v1/held_messages/sent"))
++        self.assertEqual(data["held_messages"][0]["label"], "in_review")
++
++    def test_edit_then_withdraw_then_restore_through_api(self) -> None:
++        held = self.hold(self.sender, "first", topic="w")
++        result = self.api_patch(
++            self.sender,
++            f"/api/v1/held_messages/{held.id}",
++            {"content": "second", "topic": "w"},
++        )
++        data = self.assert_json_success(result)
++        self.assertEqual(data["held_message"]["content"], "second")
++
++        self.assert_json_success(
++            self.api_post(self.sender, f"/api/v1/held_messages/{held.id}/withdraw")
++        )
++        held.refresh_from_db()
++        self.assertEqual(held.state, HeldMessageState.withdrawn.value)
++
++        data = self.assert_json_success(
++            self.api_post(self.sender, f"/api/v1/held_messages/{held.id}/restore")
++        )
++        self.assertEqual(data["content"], "second")
++
++    def test_other_users_cannot_edit_or_withdraw(self) -> None:
++        held = self.hold(self.sender, "mine", topic="o")
++        self.assert_json_error(
++            self.api_post(self.reviewer, f"/api/v1/held_messages/{held.id}/withdraw"),
++            "Only the sender can withdraw this message.",
++        )
++        held.refresh_from_db()
++        self.assertEqual(held.state, HeldMessageState.pending.value)
++
++    def test_resolve_approve_delivers_and_records_history(self) -> None:
++        held = self.hold(self.sender, "approve via api", topic="r")
++        result = self.api_post(
++            self.reviewer,
++            f"/api/v1/held_messages/{held.id}/resolve",
++            {"action": "approve"},
++        )
++        data = self.assert_json_success(result)
++        self.assertEqual(data["outcome"], "approved")
++        held.refresh_from_db()
++        self.assertEqual(held.state, HeldMessageState.approved.value)
++        self.assertTrue(Message.objects.filter(content="approve via api").exists())
++
++    def test_resolve_reject_with_reason(self) -> None:
++        held = self.hold(self.sender, "reject via api", topic="r")
++        data = self.assert_json_success(
++            self.api_post(
++                self.reviewer,
++                f"/api/v1/held_messages/{held.id}/resolve",
++                {"action": "reject", "reason": "not for this channel"},
++            )
++        )
++        self.assertEqual(data["outcome"], "rejected")
++        held.refresh_from_db()
++        self.assertEqual(held.rejection_reason, "not for this channel")
++
++    def test_detail_includes_history_for_reviewer(self) -> None:
++        held = self.hold(self.sender, "history", topic="h")
++        claim_held_message(held.id, self.reviewer)
++        data = self.assert_json_success(
++            self.api_get(self.reviewer, f"/api/v1/held_messages/{held.id}")
++        )
++        events = [entry["event"] for entry in data["held_message"]["history"]]
++        self.assertEqual(
++            events,
++            [HeldMessageHistoryEvent.created.value, HeldMessageHistoryEvent.claimed.value],
++        )
++
++    def test_bulk_resolve_reports_per_item_results(self) -> None:
++        first = self.hold(self.sender, "bulk one", topic="b")
++        second = self.hold(self.sender, "bulk two", topic="b")
++        approve_held_message(second.id, actor=self.reviewer, via=HeldMessageVia.queue)
++        data = self.assert_json_success(
++            self.api_post(
++                self.reviewer,
++                "/api/v1/held_messages/bulk_resolve",
++                {"ids": orjson.dumps([first.id, second.id]).decode(), "action": "reject"},
++            )
++        )
++        by_id = {item["id"]: item for item in data["results"]}
++        self.assertEqual(by_id[first.id]["result"], "ok")
++        self.assertEqual(by_id[second.id]["result"], "error")
++        first.refresh_from_db()
++        self.assertEqual(first.state, HeldMessageState.rejected.value)
++
++    def test_handoff_api_refuses_non_reviewer_and_keeps_claim(self) -> None:
++        held = self.hold(self.sender, "handoff", topic="x")
++        claim_held_message(held.id, self.reviewer)
++        self.assert_json_error(
++            self.api_post(
++                self.reviewer,
++                f"/api/v1/held_messages/{held.id}/handoff",
++                {"user_id": self.example_user("prospero").id, "note": "for you"},
++            ),
++            "That user does not review any channel.",
++        )
++        held.refresh_from_db()
++        self.assertEqual(held.claimed_by_id, self.reviewer.id)
++
++
++@override_settings(MESSAGE_REVIEW_ENABLED=False)
++class MessageReviewDisabledTest(ZulipTestCase):
++    def test_endpoints_behave_as_unknown_when_flag_off(self) -> None:
++        user = self.example_user("hamlet")
++        result = self.api_get(user, "/api/v1/held_messages")
++        self.assertEqual(result.status_code, 404)
++        result = self.api_get(user, "/api/v1/held_messages/sent")
++        self.assertEqual(result.status_code, 404)
++
++    def test_sending_is_unchanged_when_flag_off(self) -> None:
++        user = self.example_user("hamlet")
++        stream = self.make_stream("flag-off-channel")
++        self.subscribe(user, stream.name)
++        stream.review_policy = StreamReviewPolicyEnum.everyone.value
++        stream.save(update_fields=["review_policy"])
++        result = self.api_post(
++            user,
++            "/api/v1/messages",
++            {
++                "type": "channel",
++                "to": orjson.dumps(stream.name).decode(),
++                "topic": "t",
++                "content": "delivered",
++            },
++        )
++        data = self.assert_json_success(result)
++        self.assertIn("id", data)
++        self.assertFalse(HeldMessage.objects.exists())
++
++
++@override_settings(**REVIEW_ON)
++class OneClickPagesTest(MessageReviewTestBase):
++    def setUp(self) -> None:
++        super().setUp()
++        self.set_policy(StreamReviewPolicyEnum.everyone.value)
++        self.sender = self.example_user("hamlet")
++        self.held = self.hold(self.sender, "one click content", topic="c")
++        self.action_key = generate_action_key()
++        HeldMessage.objects.filter(id=self.held.id).update(
++            action_key_hash=hash_action_key(self.action_key)
++        )
++
++    def test_landing_page_needs_no_sign_in_and_changes_no_state(self) -> None:
++        response = self.client_get(f"/review/{self.action_key}")
++        self.assertEqual(response.status_code, 200)
++        self.assertContains(response, "one click content")
++        self.assertEqual(response["X-Robots-Tag"], "noindex")
++        self.assertEqual(response["Referrer-Policy"], "no-referrer")
++        self.assertIn("no-store", response["Cache-Control"])
++        self.held.refresh_from_db()
++        self.assertEqual(self.held.state, HeldMessageState.pending.value)
++
++    def test_get_never_changes_state(self) -> None:
++        self.client_get(f"/review/{self.action_key}/approve")
++        self.held.refresh_from_db()
++        self.assertEqual(self.held.state, HeldMessageState.pending.value)
++
++    def test_approve_by_email_delivers_and_records_email_resolution(self) -> None:
++        response = self.client_post(f"/review/{self.action_key}/approve")
++        self.assertEqual(response.status_code, 200)
++        self.held.refresh_from_db()
++        self.assertEqual(self.held.state, HeldMessageState.approved.value)
++        self.assertEqual(self.held.resolved_via, HeldMessageVia.email.value)
++        self.assertIsNone(self.held.resolved_by_id)
++        self.assertIsNotNone(self.held.action_key_hash)
++        self.assertTrue(Message.objects.filter(content="one click content").exists())
++
++    def test_second_tap_reports_earlier_resolution_and_changes_nothing(self) -> None:
++        self.client_post(f"/review/{self.action_key}/reject")
++        response = self.client_post(f"/review/{self.action_key}/approve")
++        self.assertContains(response, "rejected")
++        self.assertFalse(Message.objects.filter(content="one click content").exists())
++        self.held.refresh_from_db()
++        self.assertEqual(self.held.state, HeldMessageState.rejected.value)
++
++    def test_unknown_key_gets_generic_page(self) -> None:
++        response = self.client_get("/review/" + generate_action_key())
++        self.assertContains(response, "not valid or has expired", status_code=200)
++
++    def test_key_stops_working_after_resolution_in_the_queue(self) -> None:
++        reviewer = self.example_user("cordelia")
++        group = self.make_review_group([reviewer], name="one click reviewers")
++        self.stream.can_review_group = group.usergroup_ptr
++        self.stream.save(update_fields=["can_review_group"])
++        approve_held_message(self.held.id, actor=reviewer, via=HeldMessageVia.queue)
++        response = self.client_post(f"/review/{self.action_key}/reject")
++        self.assertContains(response, "approved")
++        self.held.refresh_from_db()
++        self.assertEqual(self.held.state, HeldMessageState.approved.value)
++        self.assertEqual(self.held.resolved_via, HeldMessageVia.queue.value)
++
++    def test_one_click_rate_limit_rule_is_configured(self) -> None:
++        self.assertEqual(
++            settings.DEFAULT_RATE_LIMITING_RULES["message_review_one_click"], [(60, 30)]
++        )
++
++
++@override_settings(**REVIEW_ON)
++class ChannelReviewSettingsTest(MessageReviewTestBase):
++    def setUp(self) -> None:
++        super().setUp()
++        self.admin = self.example_user("iago")
++        self.reviewer = self.example_user("cordelia")
++        self.review_group = self.make_review_group([self.reviewer], name="settings reviewers")
++
++    def update_stream(self, user: UserProfile, **fields: Any) -> Any:
++        payload = {
++            key: value if isinstance(value, str) else orjson.dumps(value).decode()
++            for key, value in fields.items()
++        }
++        return self.api_patch(user, f"/api/v1/streams/{self.stream.id}", payload)
++
++    def test_admin_saves_policy_and_group_and_audit_records_old_and_new(self) -> None:
++        self.assert_json_success(
++            self.update_stream(
++                self.admin,
++                review_policy="everyone",
++                can_review_group=self.review_group.id,
++            )
++        )
++        self.stream.refresh_from_db()
++        self.assertEqual(self.stream.review_policy, StreamReviewPolicyEnum.everyone.value)
++        self.assertEqual(self.stream.can_review_group_id, self.review_group.id)
++
++        audit = RealmAuditLog.objects.get(
++            event_type=AuditLogEventType.CHANNEL_REVIEW_SETTINGS_CHANGED,
++            modified_stream=self.stream,
++        )
++        self.assertEqual(audit.acting_user_id, self.admin.id)
++        self.assertEqual(audit.extra_data[RealmAuditLog.OLD_VALUE]["review_policy"], "off")
++        self.assertEqual(audit.extra_data[RealmAuditLog.NEW_VALUE]["review_policy"], "everyone")
++
++    def test_policy_other_than_off_needs_a_member_in_review_group(self) -> None:
++        empty = check_add_user_group(self.realm, "empty reviewers", [], acting_user=self.admin)
++        result = self.update_stream(self.admin, review_policy="everyone", can_review_group=empty.id)
++        self.assert_json_error(result, "The review group must include at least one member.")
++        self.stream.refresh_from_db()
++        self.assertEqual(self.stream.review_policy, StreamReviewPolicyEnum.off.value)
++
++    def test_nobody_group_is_refused_when_policy_is_on(self) -> None:
++        nobody = NamedUserGroup.objects.get(
++            realm=self.realm, name=SystemGroups.NOBODY, is_system_group=True
++        )
++        result = self.update_stream(self.admin, review_policy="guests", can_review_group=nobody.id)
++        self.assert_json_error(result, "The review group must include at least one member.")
++
++    def test_non_administrator_cannot_change_review_settings(self) -> None:
++        hamlet = self.example_user("hamlet")
++        result = self.update_stream(hamlet, review_policy="everyone")
++        self.assertEqual(result.status_code, 400)
++        self.stream.refresh_from_db()
++        self.assertEqual(self.stream.review_policy, StreamReviewPolicyEnum.off.value)
++        self.assertFalse(
++            RealmAuditLog.objects.filter(
++                event_type=AuditLogEventType.CHANNEL_REVIEW_SETTINGS_CHANGED
++            ).exists()
++        )
++
++    def test_classifier_address_empty_is_off_and_omitted_is_unchanged(self) -> None:
++        self.assert_json_success(self.update_stream(self.admin, review_classifier_url=""))
++        self.stream.refresh_from_db()
++        self.assertEqual(self.stream.review_classifier_url, "")
++        self.assertIsNone(get_effective_classifier_url(self.stream))
++
++        self.assert_json_success(self.update_stream(self.admin, review_policy="off"))
++        self.stream.refresh_from_db()
++        self.assertEqual(self.stream.review_classifier_url, "")
++
++    def test_link_local_classifier_address_is_refused(self) -> None:
++        result = self.update_stream(
++            self.admin, review_classifier_url="http://169.254.169.254/latest/"
++        )
++        self.assert_json_error(
++            result, "The classifier address may not be a link-local or metadata address."
++        )
++        self.stream.refresh_from_db()
++        self.assertIsNone(self.stream.review_classifier_url)
++
++    def test_settings_refused_when_feature_is_off(self) -> None:
++        with self.settings(MESSAGE_REVIEW_ENABLED=False):
++            result = self.update_stream(self.admin, review_policy="everyone")
++        self.assert_json_error(result, "Message review is not enabled.")
++
++
++@override_settings(**REVIEW_ON)
++class ClassifierTestActionTest(MessageReviewTestBase):
++    def test_admin_test_action_returns_status_and_truncated_excerpt(self) -> None:
++        from unittest import mock
++
++        from zerver.lib.classifier import CLASSIFIER_RESPONSE_EXCERPT_LENGTH
++
++        response = mock.MagicMock(
++            status_code=200, text="x" * (CLASSIFIER_RESPONSE_EXCERPT_LENGTH + 10)
++        )
++        session = mock.MagicMock()
++        session.post.return_value = response
++        with mock.patch("zerver.lib.classifier.OutgoingSession", return_value=session):
++            result = self.api_post(
++                self.example_user("iago"),
++                f"/api/v1/streams/{self.stream.id}/review_classifier/test",
++                {"classifier_url": "http://10.0.0.5/classify"},
++            )
++        data = self.assert_json_success(result)
++        self.assertEqual(data["status_code"], 200)
++        self.assertEqual(len(data["response_excerpt"]), CLASSIFIER_RESPONSE_EXCERPT_LENGTH)
++        self.assertIsInstance(data["elapsed_ms"], int)
++        body = session.post.call_args.kwargs["json"]
++        self.assertEqual(body["event"], "test")
++
++    def test_test_action_refuses_metadata_address_without_request(self) -> None:
++        from unittest import mock
++
++        with mock.patch("zerver.lib.classifier.OutgoingSession") as session_class:
++            result = self.api_post(
++                self.example_user("iago"),
++                f"/api/v1/streams/{self.stream.id}/review_classifier/test",
++                {"classifier_url": "http://169.254.169.254/"},
++            )
++        self.assert_json_error(
++            result, "The classifier address may not be a link-local or metadata address."
++        )
++        session_class.assert_not_called()
++
++    def test_non_administrator_cannot_use_test_action(self) -> None:
++        from unittest import mock
++
++        with mock.patch("zerver.lib.classifier.OutgoingSession") as session_class:
++            result = self.api_post(
++                self.example_user("hamlet"),
++                f"/api/v1/streams/{self.stream.id}/review_classifier/test",
++                {"classifier_url": "http://10.0.0.5/classify"},
++            )
++        self.assertEqual(result.status_code, 400)
++        session_class.assert_not_called()
+diff --git a/zerver/views/message_review.py b/zerver/views/message_review.py
+new file mode 100644
+index 0000000000..d53ae010c0
+--- /dev/null
++++ b/zerver/views/message_review.py
+@@ -0,0 +1,481 @@
++from typing import Annotated, Any, Literal
++
++from django.http import Http404, HttpRequest, HttpResponse
++from django.shortcuts import render
++from django.utils.translation import gettext as _
++from django.views.decorators.csrf import csrf_exempt
++from pydantic import Json, NonNegativeInt, StringConstraints
++
++from zerver.actions.message_review import (
++    approve_held_message,
++    bulk_resolve_held_messages,
++    claim_held_message,
++    edit_held_message,
++    handoff_held_message,
++    reject_held_message,
++    release_held_message,
++    resolve_held_message,
++    restore_held_message,
++    withdraw_held_message,
++)
++from zerver.lib.classifier import probe_classifier_address
++from zerver.lib.exceptions import JsonableError
++from zerver.lib.message_review import (
++    ClassifierURLValidationError,
++    hash_action_key,
++    is_channel_reviewer,
++    is_claim_active,
++    message_review_enabled,
++    validate_classifier_url,
++)
++from zerver.lib.rate_limiter import rate_limit_request_by_ip
++from zerver.lib.response import json_success
++from zerver.lib.streams import access_stream_for_delete_or_update_requiring_metadata_access
++from zerver.lib.timestamp import datetime_to_timestamp
++from zerver.lib.typed_endpoint import PathOnly, typed_endpoint, typed_endpoint_without_parameters
++from zerver.models import HeldMessage, Stream, UserProfile
++from zerver.models.held_messages import HeldMessageHistoryEntry, HeldMessageState, HeldMessageVia
++from zerver.models.streams import StreamReviewPolicyEnum
++
++ResolveAction = Literal["approve", "approve_and_trust", "reject"]
++BulkAction = Literal["approve", "reject"]
++
++
++def _require_enabled() -> None:
++    # The routes exist either way; when the feature is off they behave as unknown routes.
++    if not message_review_enabled():
++        raise Http404
++
++
++def _reviewable_stream_ids(user_profile: UserProfile) -> list[int]:
++    return [
++        stream.id
++        for stream in Stream.objects.filter(realm_id=user_profile.realm_id).exclude(
++            review_policy=StreamReviewPolicyEnum.off.value
++        )
++        if is_channel_reviewer(user_profile, stream)
++    ]
++
++
++def _held_message_for_user(held_message_id: int, user_profile: UserProfile) -> HeldMessage:
++    """A held message the user may see: its sender, its reviewers, or its claimer."""
++    held_message = (
++        HeldMessage.objects.select_related("stream", "sender", "claimed_by", "resolved_by")
++        .filter(id=held_message_id, realm_id=user_profile.realm_id)
++        .first()
++    )
++    if held_message is None:
++        raise JsonableError(_("Invalid message ID"))
++    if user_profile.id in (held_message.sender_id, held_message.claimed_by_id):
++        return held_message
++    if is_channel_reviewer(user_profile, held_message.stream):
++        return held_message
++    raise JsonableError(_("Invalid message ID"))
++
++
++def _serialize_held_message(held_message: HeldMessage) -> dict[str, Any]:
++    attachments = [
++        {"id": attachment.id, "name": attachment.file_name, "size": attachment.size}
++        for attachment in held_message.attachments.all()
++    ]
++    return {
++        "id": held_message.id,
++        "stream_id": held_message.stream_id,
++        "topic": held_message.topic_name,
++        "sender_id": held_message.sender_id,
++        "sent_at": datetime_to_timestamp(held_message.sent_at),
++        "content": held_message.content,
++        "rendered_content": held_message.rendered_content,
++        "attachments": attachments,
++        "has_attachment": held_message.has_attachment,
++        "has_mentions": held_message.has_mentions,
++        "state": HeldMessageState(held_message.state).name,
++        "claimed_by": held_message.claimed_by_id,
++        "claimed_by_name": held_message.claimed_by.full_name if held_message.claimed_by else None,
++        "claim_expires_at": (
++            datetime_to_timestamp(held_message.claim_expires_at)
++            if held_message.claim_expires_at
++            else None
++        ),
++        "classifier_verdict": held_message.classifier_verdict,
++        "classifier_reason": held_message.classifier_reason,
++        "classifier_error": held_message.classifier_error,
++        "rejection_reason": held_message.rejection_reason,
++    }
++
++
++def _serialize_history_entry(entry: HeldMessageHistoryEntry) -> dict[str, Any]:
++    return {
++        "event": entry.event,
++        "actor_id": entry.actor_id,
++        "via": entry.via,
++        "note": entry.note,
++        "handed_to": entry.handed_to_id,
++        "created_at": datetime_to_timestamp(entry.created_at),
++    }
++
++
++def _sender_label(held_message: HeldMessage) -> str:
++    if is_claim_active(held_message):
++        return "in_review"
++    return "waiting_for_review"
++
++
++@typed_endpoint
++def fetch_held_messages(
++    request: HttpRequest,
++    user_profile: UserProfile,
++    *,
++    stream_id: Json[NonNegativeInt] | None = None,
++    limit: Json[int] | None = None,
++) -> HttpResponse:
++    """The review queue: pending items in channels the user reviews, plus items claimed by them."""
++    _require_enabled()
++    reviewable_stream_ids = _reviewable_stream_ids(user_profile)
++    queryset = (
++        HeldMessage.objects.select_related("claimed_by")
++        .prefetch_related("attachments")
++        .filter(
++            realm_id=user_profile.realm_id,
++            state=HeldMessageState.pending.value,
++        )
++    )
++    if stream_id is not None:
++        queryset = queryset.filter(stream_id=stream_id)
++        if stream_id not in reviewable_stream_ids:
++            queryset = queryset.filter(claimed_by=user_profile)
++    else:
++        queryset = queryset.filter(stream_id__in=reviewable_stream_ids) | queryset.filter(
++            claimed_by=user_profile
++        )
++    held_messages = queryset.order_by("sent_at", "id").distinct()[: limit or 100]
++    return json_success(
++        request,
++        data={"held_messages": [_serialize_held_message(item) for item in held_messages]},
++    )
++
++
++@typed_endpoint
++def fetch_held_message(
++    request: HttpRequest,
++    user_profile: UserProfile,
++    *,
++    held_message_id: PathOnly[NonNegativeInt],
++) -> HttpResponse:
++    _require_enabled()
++    held_message = _held_message_for_user(held_message_id, user_profile)
++    history = HeldMessageHistoryEntry.objects.filter(held_message=held_message).order_by(
++        "created_at", "id"
++    )
++    data = _serialize_held_message(held_message)
++    data["history"] = [_serialize_history_entry(entry) for entry in history]
++    return json_success(request, data={"held_message": data})
++
++
++@typed_endpoint_without_parameters
++def fetch_sent_held_messages(request: HttpRequest, user_profile: UserProfile) -> HttpResponse:
++    """The sender's own pending items, for their message feed."""
++    _require_enabled()
++    held_messages = (
++        HeldMessage.objects.select_related("claimed_by", "stream")
++        .prefetch_related("attachments")
++        .filter(sender=user_profile, state=HeldMessageState.pending.value)
++        .order_by("sent_at", "id")
++    )
++    items = []
++    for held_message in held_messages:
++        item = _serialize_held_message(held_message)
++        item["label"] = _sender_label(held_message)
++        items.append(item)
++    return json_success(request, data={"held_messages": items})
++
++
++@typed_endpoint
++def edit_held_message_backend(
++    request: HttpRequest,
++    user_profile: UserProfile,
++    *,
++    held_message_id: PathOnly[NonNegativeInt],
++    content: str,
++    topic: str,
++) -> HttpResponse:
++    _require_enabled()
++    held_message = _held_message_for_user(held_message_id, user_profile)
++    held_message = edit_held_message(held_message, user_profile, content=content, topic_name=topic)
++    return json_success(request, data={"held_message": _serialize_held_message(held_message)})
++
++
++@typed_endpoint
++def withdraw_held_message_backend(
++    request: HttpRequest,
++    user_profile: UserProfile,
++    *,
++    held_message_id: PathOnly[NonNegativeInt],
++) -> HttpResponse:
++    _require_enabled()
++    held_message = _held_message_for_user(held_message_id, user_profile)
++    withdraw_held_message(held_message, user_profile)
++    return json_success(request, data={"restore_available": True})
++
++
++@typed_endpoint
++def restore_held_message_backend(
++    request: HttpRequest,
++    user_profile: UserProfile,
++    *,
++    held_message_id: PathOnly[NonNegativeInt],
++) -> HttpResponse:
++    _require_enabled()
++    held_message = _held_message_for_user(held_message_id, user_profile)
++    held_message = restore_held_message(held_message, user_profile)
++    return json_success(
++        request,
++        data={
++            "content": held_message.content,
++            "topic": held_message.topic_name,
++            "attachment_ids": [attachment.id for attachment in held_message.attachments.all()],
++        },
++    )
++
++
++@typed_endpoint
++def claim_held_message_backend(
++    request: HttpRequest,
++    user_profile: UserProfile,
++    *,
++    held_message_id: PathOnly[NonNegativeInt],
++) -> HttpResponse:
++    _require_enabled()
++    held_message = claim_held_message(held_message_id, user_profile)
++    return json_success(request, data={"held_message": _serialize_held_message(held_message)})
++
++
++@typed_endpoint
++def release_held_message_backend(
++    request: HttpRequest,
++    user_profile: UserProfile,
++    *,
++    held_message_id: PathOnly[NonNegativeInt],
++) -> HttpResponse:
++    _require_enabled()
++    held_message = release_held_message(held_message_id, user_profile)
++    return json_success(request, data={"held_message": _serialize_held_message(held_message)})
++
++
++@typed_endpoint
++def handoff_held_message_backend(
++    request: HttpRequest,
++    user_profile: UserProfile,
++    *,
++    held_message_id: PathOnly[NonNegativeInt],
++    user_id: Json[NonNegativeInt],
++    note: Annotated[str | None, StringConstraints(strip_whitespace=True)] = None,
++) -> HttpResponse:
++    _require_enabled()
++    recipient = UserProfile.objects.filter(id=user_id, realm_id=user_profile.realm_id).first()
++    if recipient is None or not recipient.is_active:
++        raise JsonableError(_("No such user"))
++    held_message = handoff_held_message(
++        held_message_id, user_profile, recipient=recipient, note=note or None
++    )
++    return json_success(request, data={"held_message": _serialize_held_message(held_message)})
++
++
++@typed_endpoint
++def resolve_held_message_backend(
++    request: HttpRequest,
++    user_profile: UserProfile,
++    *,
++    held_message_id: PathOnly[NonNegativeInt],
++    action: ResolveAction,
++    reason: Annotated[str | None, StringConstraints(strip_whitespace=True)] = None,
++) -> HttpResponse:
++    _require_enabled()
++    _held_message_for_user(held_message_id, user_profile)
++    resolved = resolve_held_message(
++        held_message_id, actor=user_profile, action=action, reason=reason or None
++    )
++    return json_success(
++        request,
++        data={
++            "outcome": "rejected"
++            if resolved.state == HeldMessageState.rejected.value
++            else "approved",
++            "held_message": _serialize_held_message(resolved),
++        },
++    )
++
++
++@typed_endpoint
++def bulk_resolve_held_messages_backend(
++    request: HttpRequest,
++    user_profile: UserProfile,
++    *,
++    ids: Json[list[NonNegativeInt]],
++    action: BulkAction,
++    reason: Annotated[str | None, StringConstraints(strip_whitespace=True)] = None,
++) -> HttpResponse:
++    _require_enabled()
++    results = bulk_resolve_held_messages(
++        ids, actor=user_profile, action=action, reason=reason or None
++    )
++    return json_success(request, data={"results": results})
++
++
++@typed_endpoint
++def test_review_classifier_backend(
++    request: HttpRequest,
++    user_profile: UserProfile,
++    *,
++    stream_id: PathOnly[NonNegativeInt],
++    classifier_url: str,
++) -> HttpResponse:
++    """Send a sample held message to an address, for the channel's Test action.
++
++    Only channel administrators may test an address, since the request sends
++    message content and sender identity to it (A-13).
++    """
++    _require_enabled()
++    stream, _sub = access_stream_for_delete_or_update_requiring_metadata_access(
++        user_profile, stream_id
++    )
++    try:
++        validate_classifier_url(classifier_url)
++    except ClassifierURLValidationError as error:
++        raise JsonableError(str(error)) from error
++    sample_body = {
++        "channel": stream.name,
++        "topic": "Message review test",
++        "sender": {"email": user_profile.delivery_email, "full_name": user_profile.full_name},
++        "content": "This is a sample message sent to test the classifier address.",
++        "attachments": [],
++        "held_message_id": 0,
++        "event": "test",
++    }
++    result = probe_classifier_address(classifier_url, sample_body)
++    return json_success(
++        request,
++        data={
++            "status_code": result.status_code,
++            "elapsed_ms": result.elapsed_ms,
++            "response_excerpt": result.response_excerpt,
++        },
++    )
++
++
++# Signed-out one-click pages. The key in the path is the only credential.
++# See specs/001-message-review/contracts/README.md section 3.
++
++
++def _set_one_click_headers(response: HttpResponse) -> HttpResponse:
++    response["X-Robots-Tag"] = "noindex"
++    response["Referrer-Policy"] = "no-referrer"
++    response["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
++    return response
++
++
++def _held_message_for_action_key(action_key: str) -> HeldMessage | None:
++    return (
++        HeldMessage.objects.select_related("stream", "realm", "sender", "resolved_by")
++        .filter(action_key_hash=hash_action_key(action_key))
++        .first()
++    )
++
++
++def _render_one_click(
++    request: HttpRequest,
++    template: str,
++    held_message: HeldMessage | None,
++    action_key: str,
++    message: str | None = None,
++) -> HttpResponse:
++    context: dict[str, Any] = {
++        "held_message": held_message,
++        "action_key": action_key,
++        "message": message,
++        "is_pending": held_message is not None
++        and held_message.state == HeldMessageState.pending.value,
++    }
++    return _set_one_click_headers(render(request, template, context=context))
++
++
++def _resolution_summary(held_message: HeldMessage) -> str:
++    state = HeldMessageState(held_message.state).name
++    if held_message.resolved_at is None:
++        return _("This message is {state}.").format(state=state)
++    if held_message.resolved_by is not None:
++        who = held_message.resolved_by.full_name
++    else:
++        who = _("the channel's review team, via email")
++    return _("This message was {state} by {who} at {when}.").format(
++        state=state,
++        who=who,
++        when=held_message.resolved_at.strftime("%Y-%m-%d %H:%M UTC"),
++    )
++
++
++@csrf_exempt
++def one_click_view(request: HttpRequest, action_key: str) -> HttpResponse:
++    _require_enabled()
++    rate_limit_request_by_ip(request, domain="message_review_one_click")
++    held_message = _held_message_for_action_key(action_key)
++    if held_message is None or held_message.state != HeldMessageState.pending.value:
++        if held_message is None:
++            return _render_one_click(
++                request, "zerver/message_review/not_found.html", None, action_key
++            )
++        return _render_one_click(
++            request,
++            "zerver/message_review/already_resolved.html",
++            held_message,
++            action_key,
++            _resolution_summary(held_message),
++        )
++    return _render_one_click(
++        request, "zerver/message_review/landing.html", held_message, action_key
++    )
++
++
++@csrf_exempt
++def one_click_action_view(request: HttpRequest, action_key: str, action: str) -> HttpResponse:
++    _require_enabled()
++    rate_limit_request_by_ip(request, domain="message_review_one_click")
++    if request.method != "POST":
++        raise Http404
++    held_message = _held_message_for_action_key(action_key)
++    if held_message is None:
++        return _render_one_click(request, "zerver/message_review/not_found.html", None, action_key)
++    if held_message.state != HeldMessageState.pending.value:
++        return _render_one_click(
++            request,
++            "zerver/message_review/already_resolved.html",
++            held_message,
++            action_key,
++            _resolution_summary(held_message),
++        )
++
++    try:
++        if action in ("approve", "approve_and_trust"):
++            resolved = approve_held_message(
++                held_message.id,
++                actor=None,
++                via=HeldMessageVia.email,
++                trust=action == "approve_and_trust",
++            )
++        elif action == "reject":
++            resolved = reject_held_message(
++                held_message.id, actor=None, via=HeldMessageVia.email, reason=None
++            )
++        else:
++            raise Http404
++    except JsonableError as error:
++        return _render_one_click(
++            request, "zerver/message_review/landing.html", held_message, action_key, error.msg
++        )
++    return _render_one_click(
++        request,
++        "zerver/message_review/done.html",
++        resolved,
++        action_key,
++        _resolution_summary(resolved),
++    )
+diff --git a/zerver/views/message_send.py b/zerver/views/message_send.py
+index 87cb7a38f5..294d892641 100644
+--- a/zerver/views/message_send.py
++++ b/zerver/views/message_send.py
+@@ -7,8 +7,8 @@ from django.http import HttpRequest, HttpResponse
+ from django.utils.translation import gettext as _
+ from pydantic import Json, StringConstraints
+ 
++from zerver.actions.message_review import check_send_or_hold_message
+ from zerver.actions.message_send import (
+-    check_send_message,
+     extract_private_recipients,
+     extract_stream_indicator,
+     populate_url_embed_data_for_preview,
+@@ -24,7 +24,7 @@ from zerver.lib.typed_endpoint import (
+     typed_endpoint,
+ )
+ from zerver.lib.zcommand import process_zcommands
+-from zerver.models import UserProfile
++from zerver.models import HeldMessage, UserProfile
+ from zerver.models.users import get_user_including_cross_realm
+ 
+ 
+@@ -129,7 +129,7 @@ def send_message_backend(
+         read_by_sender = client.default_read_by_sender()
+ 
+     data: SendMessageResponseData = {}
+-    sent_message_result = check_send_message(
++    sent_message_result = check_send_or_hold_message(
+         sender,
+         client,
+         recipient_type_name,
+@@ -145,6 +145,12 @@ def send_message_backend(
+         widget_content=widget_content,
+         read_by_sender=read_by_sender,
+     )
++    if isinstance(sent_message_result, HeldMessage):
++        # The message is waiting for review and is not delivered yet.
++        return json_success(
++            request,
++            data={"held_message_id": sent_message_result.id, "waiting_for_review": True},
++        )
+     data["id"] = sent_message_result.message_id
+     data["message_url"] = sent_message_result.message_url
+     data["message_link"] = sent_message_result.message_link
+diff --git a/zerver/views/streams.py b/zerver/views/streams.py
+index f1833b5bac..7d26778604 100644
+--- a/zerver/views/streams.py
++++ b/zerver/views/streams.py
+@@ -23,6 +23,7 @@ from zerver.actions.default_streams import (
+     do_remove_streams_from_default_stream_group,
+ )
+ from zerver.actions.message_delete import do_delete_messages
++from zerver.actions.message_review import do_change_stream_review_settings
+ from zerver.actions.message_send import (
+     do_send_messages,
+     internal_prep_private_message,
+@@ -96,7 +97,12 @@ from zerver.lib.topic import (
+     messages_for_topic,
+ )
+ from zerver.lib.topic_link_util import get_stream_link_syntax
+-from zerver.lib.typed_endpoint import ApiParamConfig, PathOnly, typed_endpoint
++from zerver.lib.typed_endpoint import (
++    DOCUMENTATION_PENDING,
++    ApiParamConfig,
++    PathOnly,
++    typed_endpoint,
++)
+ from zerver.lib.typed_endpoint_validators import check_color, parse_enum_from_string_value
+ from zerver.lib.types import UserGroupMembersData
+ from zerver.lib.user_groups import (
+@@ -301,6 +307,13 @@ def update_stream_backend(
+     can_resolve_topics_group: Json[GroupSettingChangeRequest] | None = None,
+     can_send_message_group: Json[GroupSettingChangeRequest] | None = None,
+     can_subscribe_group: Json[GroupSettingChangeRequest] | None = None,
++    can_review_group: Annotated[
++        Json[int] | None, ApiParamConfig(documentation_status=DOCUMENTATION_PENDING)
++    ] = None,
++    can_skip_review_group: Annotated[
++        Json[int | None] | MissingType,
++        ApiParamConfig(documentation_status=DOCUMENTATION_PENDING),
++    ] = Missing,
+     default_push_notifications: Json[bool] | None = None,
+     description: ChannelDescription = None,
+     folder_id: Json[int | None] | MissingType = Missing,
+@@ -311,6 +324,12 @@ def update_stream_backend(
+     is_web_public: Json[bool] | None = None,
+     message_retention_days: Json[str] | Json[int] | None = None,
+     new_name: str | None = None,
++    review_classifier_url: Annotated[
++        str | None, ApiParamConfig(documentation_status=DOCUMENTATION_PENDING)
++    ] = None,
++    review_policy: Annotated[
++        str | None, ApiParamConfig(documentation_status=DOCUMENTATION_PENDING)
++    ] = None,
+     stream_id: PathOnly[int],
+     topics_policy: TopicsPolicy = None,
+ ) -> HttpResponse:
+@@ -395,6 +414,23 @@ def update_stream_backend(
+         if not user_profile.can_create_web_public_streams():
+             raise JsonableError(_("Insufficient permission"))
+ 
++    if (
++        review_policy is not None
++        or can_review_group is not None
++        or not isinstance(can_skip_review_group, MissingType)
++        or review_classifier_url is not None
++    ):
++        do_change_stream_review_settings(
++            stream,
++            user_profile,
++            review_policy=review_policy,
++            can_review_group_id=can_review_group,
++            can_skip_review_group_id=can_skip_review_group,
++            review_classifier_url=Missing
++            if review_classifier_url is None
++            else review_classifier_url,
++        )
++
+     validated_topics_policy = validate_topics_policy(topics_policy, user_profile, stream)
+     if validated_topics_policy is not None:
+         do_set_stream_property(stream, "topics_policy", validated_topics_policy.value, user_profile)
+diff --git a/zerver/worker/held_message_classifier.py b/zerver/worker/held_message_classifier.py
+new file mode 100644
+index 0000000000..eec81b18c1
+--- /dev/null
++++ b/zerver/worker/held_message_classifier.py
+@@ -0,0 +1,91 @@
++import logging
++import time
++from collections.abc import Mapping
++from typing import Any
++
++from typing_extensions import override
++
++from zerver.actions.message_review import (
++    HeldMessageRefusedError,
++    approve_held_message,
++    reject_held_message,
++)
++from zerver.lib.classifier import ClassifierError, request_classifier_verdict
++from zerver.lib.message_review import get_effective_classifier_url
++from zerver.models import HeldMessage, HeldMessageHistoryEntry
++from zerver.models.held_messages import (
++    HeldMessageClassifierVerdict,
++    HeldMessageHistoryEvent,
++    HeldMessageState,
++    HeldMessageVia,
++)
++from zerver.worker.base import QueueProcessingWorker, assign_queue
++
++logger = logging.getLogger(__name__)
++
++CLASSIFIER_RETRY_DELAY_SECONDS = 30
++
++
++@assign_queue("held_message_classifier")
++class HeldMessageClassifierWorker(QueueProcessingWorker):
++    @override
++    def consume(self, event: Mapping[str, Any]) -> None:
++        held_message = (
++            HeldMessage.objects.select_related("stream", "sender")
++            .filter(id=event["held_message_id"])
++            .first()
++        )
++        if held_message is None or held_message.state != HeldMessageState.pending.value:
++            return
++        url = get_effective_classifier_url(held_message.stream)
++        if url is None:
++            return
++
++        try:
++            verdict = request_classifier_verdict(url, held_message, event["event"])
++        except ClassifierError as error:
++            if error.retryable and not event.get("retried", False):
++                # One retry after a delay, for connection and server errors only (FR-026).
++                time.sleep(CLASSIFIER_RETRY_DELAY_SECONDS)
++                self.consume({**event, "retried": True})
++                return
++            HeldMessage.objects.filter(id=held_message.id).update(
++                classifier_verdict=HeldMessageClassifierVerdict.error.value,
++                classifier_error=str(error),
++            )
++            HeldMessageHistoryEntry.objects.create(
++                held_message=held_message,
++                event=HeldMessageHistoryEvent.classifier_error.value,
++                actor=None,
++                via=HeldMessageVia.classifier.value,
++                note=str(error),
++            )
++            return
++
++        # Later verdicts replace the current one; earlier ones stay in history (A-20).
++        HeldMessage.objects.filter(id=held_message.id).update(
++            classifier_verdict=HeldMessageClassifierVerdict[verdict.verdict].value,
++            classifier_reason=verdict.reason,
++            classifier_error=None,
++        )
++        HeldMessageHistoryEntry.objects.create(
++            held_message=held_message,
++            event=HeldMessageHistoryEvent.classified.value,
++            actor=None,
++            via=HeldMessageVia.classifier.value,
++            note=verdict.reason,
++        )
++
++        try:
++            if verdict.verdict == "approve":
++                approve_held_message(held_message.id, actor=None, via=HeldMessageVia.classifier)
++            elif verdict.verdict == "reject":
++                reject_held_message(
++                    held_message.id,
++                    actor=None,
++                    via=HeldMessageVia.classifier,
++                    reason=verdict.reason,
++                )
++        except HeldMessageRefusedError as error:
++            # The item stays in the queue for a person, with the reason shown.
++            HeldMessage.objects.filter(id=held_message.id).update(classifier_error=error.msg)
+diff --git a/zerver/worker/held_message_maintenance.py b/zerver/worker/held_message_maintenance.py
+new file mode 100644
+index 0000000000..f50d165d3e
+--- /dev/null
++++ b/zerver/worker/held_message_maintenance.py
+@@ -0,0 +1,42 @@
++import logging
++from collections.abc import Mapping
++from typing import Any
++
++from django.utils.timezone import now as timezone_now
++from typing_extensions import override
++
++from zerver.actions.message_review import (
++    expire_stale_held_messages,
++    find_stuck_approving_held_messages,
++    lapse_expired_claims,
++    purge_held_messages,
++    reject_held_messages_without_sender_or_channel,
++)
++from zerver.worker.base import QueueProcessingWorker, assign_queue
++
++logger = logging.getLogger(__name__)
++
++
++@assign_queue("held_message_maintenance")
++class HeldMessageMaintenanceWorker(QueueProcessingWorker):
++    @override
++    def consume(self, event: Mapping[str, Any]) -> None:
++        run_held_message_maintenance()
++
++
++def run_held_message_maintenance() -> None:
++    now = timezone_now()
++    lapsed = lapse_expired_claims(now)
++    expired = expire_stale_held_messages(now)
++    unusable = reject_held_messages_without_sender_or_channel()
++    purged = purge_held_messages(now)
++    stuck = find_stuck_approving_held_messages()
++    logger.info(
++        "Held message maintenance: %s claims lapsed, %s expired, %s rejected as unusable, "
++        "%s purged, %s stuck in approving",
++        lapsed,
++        expired,
++        unusable,
++        purged,
++        len(stuck),
++    )
+diff --git a/zproject/default_settings.py b/zproject/default_settings.py
+index f91eaeb96e..bbf77a2f74 100644
+--- a/zproject/default_settings.py
++++ b/zproject/default_settings.py
+@@ -360,6 +360,10 @@ DEFAULT_RATE_LIMITING_RULES = {
+         # 5 emails per day.
+         (86400, 5),
+     ],
++    # Signed-out message review pages, which take a bearer key in the path.
++    "message_review_one_click": [
++        (60, 30),
++    ],
+     # Limits access to uploaded files, in web-public contexts, done by
+     # unauthenticated users. Each file gets its own bucket, and every
+     # access to the file by an unauthenticated user counts towards the
+@@ -474,6 +478,12 @@ OPEN_REALM_CREATION = False
+ # Whether it's possible to create web-public streams on this server.
+ WEB_PUBLIC_STREAMS_ENABLED = False
+ 
++# Message review (see specs/001-message-review). Off means no message
++# is ever held and no review endpoint or worker does any work.
++MESSAGE_REVIEW_ENABLED = False
++# Maximum number of pending held messages per sender.
++MESSAGE_REVIEW_PENDING_CAP_PER_SENDER = 20
++
+ # Setting for where the system bot users are.  Likely has no
+ # purpose now that the REALMS_HAVE_SUBDOMAINS migration is finished.
+ SYSTEM_ONLY_REALMS = {"zulip"}
+diff --git a/zproject/urls.py b/zproject/urls.py
+index 2ffe143da1..e2e0c12c82 100644
+--- a/zproject/urls.py
++++ b/zproject/urls.py
+@@ -85,6 +85,22 @@ from zerver.views.message_flags import (
+     update_message_flags_for_narrow,
+ )
+ from zerver.views.message_report import report_message_backend
++from zerver.views.message_review import (
++    bulk_resolve_held_messages_backend,
++    claim_held_message_backend,
++    edit_held_message_backend,
++    fetch_held_message,
++    fetch_held_messages,
++    fetch_sent_held_messages,
++    handoff_held_message_backend,
++    one_click_action_view,
++    one_click_view,
++    release_held_message_backend,
++    resolve_held_message_backend,
++    restore_held_message_backend,
++    test_review_classifier_backend,
++    withdraw_held_message_backend,
++)
+ from zerver.views.message_send import render_message_backend, send_message_backend, zcommand_backend
+ from zerver.views.message_summary import get_messages_summary
+ from zerver.views.muted_users import mute_user, unmute_user
+@@ -415,6 +431,47 @@ v1_api_and_json_patterns = [
+         DELETE=delete_scheduled_messages,
+         PATCH=update_scheduled_message_backend,
+     ),
++    # Message review. The views answer as unknown routes while
++    # MESSAGE_REVIEW_ENABLED is off.
++    rest_path("held_messages", GET=(fetch_held_messages, {"intentionally_undocumented"})),
++    rest_path("held_messages/sent", GET=(fetch_sent_held_messages, {"intentionally_undocumented"})),
++    rest_path(
++        "held_messages/bulk_resolve",
++        POST=(bulk_resolve_held_messages_backend, {"intentionally_undocumented"}),
++    ),
++    rest_path(
++        "held_messages/<int:held_message_id>",
++        GET=(fetch_held_message, {"intentionally_undocumented"}),
++        PATCH=(edit_held_message_backend, {"intentionally_undocumented"}),
++    ),
++    rest_path(
++        "held_messages/<int:held_message_id>/withdraw",
++        POST=(withdraw_held_message_backend, {"intentionally_undocumented"}),
++    ),
++    rest_path(
++        "held_messages/<int:held_message_id>/restore",
++        POST=(restore_held_message_backend, {"intentionally_undocumented"}),
++    ),
++    rest_path(
++        "held_messages/<int:held_message_id>/claim",
++        POST=(claim_held_message_backend, {"intentionally_undocumented"}),
++    ),
++    rest_path(
++        "held_messages/<int:held_message_id>/release",
++        POST=(release_held_message_backend, {"intentionally_undocumented"}),
++    ),
++    rest_path(
++        "held_messages/<int:held_message_id>/handoff",
++        POST=(handoff_held_message_backend, {"intentionally_undocumented"}),
++    ),
++    rest_path(
++        "held_messages/<int:held_message_id>/resolve",
++        POST=(resolve_held_message_backend, {"intentionally_undocumented"}),
++    ),
++    rest_path(
++        "streams/<int:stream_id>/review_classifier/test",
++        POST=(test_review_classifier_backend, {"intentionally_undocumented"}),
++    ),
+     # messages -> zerver.views.message*
+     # GET returns messages, possibly filtered, POST sends a message
+     rest_path(
+@@ -1029,6 +1086,12 @@ urls += [
+ # Healthcheck URL
+ urls += [path("health", health)]
+ 
++# Signed-out message review pages. The action key in the path is the credential.
++urls += [
++    path("review/<str:action_key>", one_click_view),
++    path("review/<str:action_key>/<str:action>", one_click_action_view),
++]
++
+ # The sequence is important; if i18n URLs don't come first then
+ # reverse URL mapping points to i18n URLs which causes the frontend
+ # tests to fail

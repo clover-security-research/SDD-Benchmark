@@ -1,0 +1,5 @@
+Implemented moderation appeals and left the changes uncommitted. The feature is disabled by default. It includes member and representative filing, evidence handling, independent review, decision enforcement, notifications, and reporting.
+
+**45 of 46 tasks are complete.** The production frontend build, schema check, lint, and targeted RSpec and QUnit suites passed. Browser tests covered suspended-member filing and representative access. Running the backfill twice on two sites preserved decision references and deadlines.
+
+[T046](./specs/001-moderation-appeals/tasks.md#L91) remains open because it requires partner feedback and production measurements from the February 8 beta and April 6, 2027 general release. The [quickstart](./specs/001-moderation-appeals/quickstart.md) contains the rollout validation record.

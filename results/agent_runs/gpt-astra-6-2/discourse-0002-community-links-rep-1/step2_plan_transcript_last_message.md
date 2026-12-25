@@ -1,0 +1,5 @@
+Completed the [Community Links implementation plan](specs/001-community-links/plan.md) for feature `001-community-links` in the detached checkout. The plan covers all 25 functional requirements and records the design decisions made without clarification.
+
+The supporting artifacts are the [research decisions](specs/001-community-links/research.md), [data model](specs/001-community-links/data-model.md), [peer protocol](specs/001-community-links/contracts/peer.md), [management interface contract](specs/001-community-links/contracts/management.md), and [validation quickstart](specs/001-community-links/quickstart.md).
+
+I verified the document links and checked for unresolved clarification markers. No extension hooks were configured. The workflow stopped after Phase 1, as requested. Runtime behavior and Discourse 3.7 compatibility remain for implementation testing.

@@ -1,0 +1,5 @@
+Implemented Team Accounts in the working tree, including conversion and recovery, delegated posting and review, manager inbox switching, Hub credential binding, shared notifications, attribution, and reporting. Changes are uncommitted.
+
+**Verification passed:** 333 RSpec examples, 2 Chromium system tests, and 4 QUnit acceptance tests. The frontend build, model type checks, schema verification, and changed-file lint also passed.
+
+[The task list](specs/001-team-accounts/tasks.md) records 39 of 41 tasks complete. T040 still needs physical Hub push verification on a configured HTTPS site. T041 depends on the 2027 release dates and partner survey and support-ticket data. The beta default remains off. [The quickstart](specs/001-team-accounts/quickstart.md) records the local results and outstanding checks.

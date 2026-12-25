@@ -1,0 +1,22 @@
+# Team account interfaces
+
+Proposed Rails JSON contract. Identifiers below refer to site-local records. Normal authentication, CSRF rules for browser mutations, API scopes, pagination limits and error envelopes apply. The server derives the person from the credential. Clients cannot assert a writer, manager, reviewer or event audience.
+
+| Operation | Input | Successful result and authorization |
+|---|---|---|
+| POST /admin/users/:id/team-account | Exactly one of group_id or new_group_name; category_ids | Site admin only, including API calls. 201 with link and group. Suggest username-team. Validate eligibility, availability, capacity, uniqueness and email before committing. |
+| DELETE /admin/users/:id/team-account | new_email | Admin only. 204 after retirement and scheduling reset delivery to the supplied address. |
+| GET /groups/:name/team | Optional recent-post cursor | 200 for visible linked group. Categories and review state, roster subject to member-list visibility, paged posts subject to viewer access. No credit without both permissions. |
+| PUT /groups/:name/team | category_ids and/or review_required | Manager or staff, 200 with updated settings. Keep existing group membership routes and their authorization. |
+| POST /posts | Native topic/reply fields plus optional team_account_id | Actor must be a current writer. Team Guardian authorizes destination even outside picker categories. Preserve normal published or enqueued response shapes. Writers cannot delegate PMs via this selector. Switched managers use team PM flows. |
+| GET /posts/:id/raw and PUT /posts/:id | Optional team_account_id; native edit fields on PUT | Match post author to active team and authorize opening source or saving with team edit policy. Return native source or updated post. Permit edits outside configured categories, including pre-conversion posts. Whitelist editing fields independently of team's staff privileges. |
+| Existing review queue and Reviewable actions | Team reviewable id and approve/reject | Only current manager of that link or staff. Scope queue list, detail and mutations identically. Approval returns published post reference; repeat adjudication cannot publish again. Rejection leaves no post. |
+| POST /session/team and DELETE /session/team | team_account_id on entry | Enter only from a personal session with current ownership. Return active identity and switch-back state. Bind Hub grants issued in this context to the same manager/team. Return never accepts an arbitrary personal user id. |
+| GET /notifications/team and PUT /notifications/team/:id/read | Opaque cursor for list | Current team members receive titles, excerpts, source team and shared read state ordered by creation time and id. Return normal notification metadata. Read returns 204 after verifying recipient belongs to a current team. PM deep links still require switched manager access. |
+| Current user, post, session list and scoped event projections | Authenticated context or viewer Guardian | Current user includes eligible identities/categories/roles, switched identity, return capability and combined unread count. Post/recent-post credit includes username and avatar only for authorized viewers. Session owner sees actual manager in switched session list. Creation/edit subscribers receive writer/editor only through equivalent recipient-scoped authorization; omit credit for unscoped broadcasts. |
+
+Unauthenticated requests follow existing login requirements. Deny stale roles with 403 and hide inaccessible posts, groups and queue items using normal 404 responses. Use 422 for invalid inputs and 409 for conflicting links, full capacity or a completed review transition. Rejected lifecycle requests leave credentials, groups and sessions intact.
+
+## Browser and Hub
+
+The admin user Team account page confirms the backing group and categories. The group Team tab links to existing group management. A composer defaults to Me for new topics, restores the last eligible choice per personal user and topic, updates on category change, and shows the selected avatar. The personal notification menu adds Team and combines unread counts. User-menu switching appears for owners only. A persistent identity indicator and Switch back action remain accessible on every switched page, including mobile. Restore the person's preferences and menu after return. Device push registration remains tied to the selected account, manager and client, independent of personal registrations.

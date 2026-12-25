@@ -1,0 +1,5089 @@
+diff --git a/app/controllers/admin/dashboard_controller.rb b/app/controllers/admin/dashboard_controller.rb
+index e45ccd204c7..4fe607acd37 100644
+--- a/app/controllers/admin/dashboard_controller.rb
++++ b/app/controllers/admin/dashboard_controller.rb
+@@ -185,7 +185,10 @@ class Admin::DashboardController < Admin::StaffController
+   end
+ 
+   def serialized_problems
+-    serialize_data(AdminNotice.problem.order(:id), AdminNoticeSerializer)
++    problems = AdminNotice.problem.order(:id)
++    problems =
++      problems.where.not(identifier: "embed_host_team_assignment") unless current_user.admin?
++    serialize_data(problems, AdminNoticeSerializer)
+   end
+ 
+   def dashboard_sections_payload
+diff --git a/app/controllers/admin/embeddable_hosts_controller.rb b/app/controllers/admin/embeddable_hosts_controller.rb
+index 193009ec5f1..146f461097f 100644
+--- a/app/controllers/admin/embeddable_hosts_controller.rb
++++ b/app/controllers/admin/embeddable_hosts_controller.rb
+@@ -7,7 +7,7 @@ class Admin::EmbeddableHostsController < Admin::AdminController
+ 
+   def update
+     host = EmbeddableHost.where(id: params[:id]).first
+-    save_host(host, :update)
++    host.with_lock { save_host(host, :update) }
+   end
+ 
+   def destroy
+@@ -23,6 +23,9 @@ class Admin::EmbeddableHostsController < Admin::AdminController
+   protected
+ 
+   def save_host(host, action)
++    if SiteSetting.embed_conversations_enabled && params[:embeddable_host].key?(:team_group_id)
++      host.team_group_id = params[:embeddable_host][:team_group_id]
++    end
+     host.host = params[:embeddable_host][:host]
+     host.allowed_paths = params[:embeddable_host][:allowed_paths]
+     host.category_id = params[:embeddable_host][:category_id]
+@@ -40,6 +43,13 @@ class Admin::EmbeddableHostsController < Admin::AdminController
+       if host.save
+         manage_tags(host, params[:embeddable_host][:tags])
+ 
++        if host.saved_change_to_team_group_id?
++          StaffActionLogger.new(current_user).log_custom(
++            "embed_host_team_changed",
++            host_id: host.id,
++            team_group_id: host.team_group_id,
++          )
++        end
+         changes = host.saved_changes if action == :update
+         StaffActionLogger.new(current_user).log_embeddable_host(
+           host,
+diff --git a/app/controllers/embed_continuations_controller.rb b/app/controllers/embed_continuations_controller.rb
+new file mode 100644
+index 00000000000..aca1f60a249
+--- /dev/null
++++ b/app/controllers/embed_continuations_controller.rb
+@@ -0,0 +1,65 @@
++# frozen_string_literal: true
++
++class EmbedContinuationsController < ApplicationController
++  prepend_before_action :no_store
++  skip_before_action :check_xhr, :redirect_to_login_if_required, :block_if_requires_login
++
++  def redeem
++    raise Discourse::InvalidAccess unless frame_submission?
++    ticket =
++      EmbedConversations::Credentials.read(:continuation, params.require(:ticket), consume: true)
++    raise Discourse::InvalidAccess unless ticket && ticket["frame"] == params.require(:frame)
++    session_data = EmbedConversations::Credentials.read(:session, ticket.fetch("session"))
++    raise Discourse::InvalidAccess unless session_data
++    link =
++      EmbedReaderLink.find_by!(
++        id: session_data.fetch("link"),
++        host_id: session_data.fetch("host"),
++        user_id: session_data.fetch("user"),
++      )
++    article = TopicEmbed.find_by!(id: ticket.fetch("article"), embeddable_host_id: link.host_id)
++    link.host.with_lock do
++      user = link.user.reload
++      unless link.host.conversations_enabled? && user.active? && !user.suspended? &&
++               !user.staged? && !user.anonymous_shadow?
++        raise Discourse::InvalidAccess
++      end
++      raise Discourse::InvalidAccess unless user.guardian.can_see?(article.topic)
++      if current_user && current_user.id != user.id
++        return(
++          render plain: I18n.t("embed.continuation_account_mismatch", username: user.username),
++                 status: :conflict
++        )
++      end
++      raise Discourse::InvalidAccess if SiteSetting.must_approve_users && !user.approved?
++      if ScreenedIpAddress.should_block?(request.remote_ip) ||
++           ScreenedIpAddress.block_admin_login?(user, request.remote_ip)
++        raise Discourse::InvalidAccess
++      end
++      unless current_user
++        if !SiteSetting.enable_local_logins || SiteSetting.enable_discourse_connect ||
++             user.requires_second_factor_for_login? || SiteSetting.enforce_second_factor == "all" ||
++             (user.staff? && SiteSetting.enforce_second_factor == "staff")
++          server_session[:destination_url] = article.topic.relative_url
++          return redirect_to "#{Discourse.base_path}/login", status: :see_other
++        end
++        reset_session
++        log_on_user(user)
++      end
++      EmbedParticipationDay.record(link.host, user, continued: true)
++      redirect_to article.topic.relative_url, status: :see_other
++    end
++  end
++
++  private
++
++  def frame_submission?
++    request.post? && request.headers["Origin"] == URI.parse(Discourse.base_url).origin &&
++      request.headers["Sec-Fetch-Mode"] == "navigate" &&
++      request.headers["Sec-Fetch-Dest"] == "document"
++  end
++
++  def verified_request?
++    super || frame_submission?
++  end
++end
+diff --git a/app/controllers/embed_controller.rb b/app/controllers/embed_controller.rb
+index 25a64171a33..0e726987cce 100644
+--- a/app/controllers/embed_controller.rb
++++ b/app/controllers/embed_controller.rb
+@@ -84,6 +84,20 @@ class EmbedController < ApplicationController
+       raise Discourse::InvalidAccess.new("invalid embed host")
+     end
+ 
++    if !embed_topic_id && !params[:full_app].present? && embed_url.present? &&
++         (context = EmbedConversations::ArticleContext.resolve(embed_url))
++      response.headers["X-Robots-Tag"] = "noindex, indexifembedded"
++      no_store
++      unless context.article
++        Jobs.enqueue(:retrieve_topic, embed_url: embed_url, conversation_host_id: context.host.id)
++      end
++      @conversation_context = context
++      @publisher_origin = URI.parse(UrlHelper.normalized_encode(embed_url)).origin
++      @data_referer = @publisher_origin
++      @article_view = EmbedConversations::RenderArticle.call(context)
++      return render "conversation"
++    end
++
+     if embed_url.present?
+       topic_id = TopicEmbed.topic_id_for_embed(embed_url)
+     else
+diff --git a/app/controllers/embed_conversations_controller.rb b/app/controllers/embed_conversations_controller.rb
+new file mode 100644
+index 00000000000..8c90537c34e
+--- /dev/null
++++ b/app/controllers/embed_conversations_controller.rb
+@@ -0,0 +1,178 @@
++# frozen_string_literal: true
++
++class EmbedConversationsController < ApplicationController
++  prepend_before_action :no_store
++  skip_before_action :check_xhr, :redirect_to_login_if_required, :block_if_requires_login
++  before_action :require_frame_origin
++
++  def current_user
++    nil
++  end
++
++  def exchange
++    RateLimiter.new(nil, "embed-exchange-#{request.remote_ip}", 60, 1.minute).performed!
++    context = EmbedConversations::ArticleContext.resolve(params.require(:article_url))
++    raise Discourse::NotFound unless context
++    context.host.with_lock { establish_session(context) }
++  end
++
++  def show
++    context = article_context
++    render json: EmbedConversations::RenderArticle.call(context)
++  end
++
++  def create_comment
++    context = article_context(authenticated: true)
++    result =
++      EmbedConversations::Comment.create(
++        context,
++        params.require(:raw),
++        typing_duration: params[:typing_duration_msecs].to_i,
++      )
++    return render_json_error(result.errors, status: 422) unless result.success?
++    return render json: { pending: true }, status: :accepted if result.reviewable
++    render json: EmbedConversations::RenderArticle.call(context, accepted: result.post),
++           status: :created
++  end
++
++  def continuation
++    context = article_context(authenticated: true)
++    raise Discourse::InvalidAccess unless context.readable?
++    handle = request.authorization.delete_prefix("Bearer ")
++    session_data = EmbedConversations::Credentials.read(:session, handle)
++    raise Discourse::InvalidAccess unless session_data
++    expiry = session_data.fetch("expires_at")
++    ticket =
++      EmbedConversations::Credentials.issue(
++        :continuation,
++        { session: handle, article: context.article.id, frame: request.headers["X-Embed-Frame"] },
++        expires_at: [expiry, 60.seconds.from_now.to_i].min,
++      )
++    render json: { ticket: ticket }, status: :created
++  end
++
++  def update_comment
++    with_own_comment do |context, post|
++      raise Discourse::InvalidAccess unless context.guardian.can_edit?(post)
++      unless post.revise(context.guardian.user, { raw: params.require(:raw) })
++        return render_json_error(post.errors)
++      end
++      render json: EmbedConversations::RenderArticle.call(context, accepted: post)
++    end
++  end
++
++  def destroy_comment
++    with_own_comment do |context, post|
++      raise Discourse::InvalidAccess unless context.guardian.can_delete?(post)
++      PostDestroyer.rate_limit_deletion!(context.guardian, post)
++      PostDestroyer.new(context.guardian.user, post).destroy
++      head :no_content
++    end
++  end
++
++  private
++
++  def establish_session(context)
++    frame = params.require(:frame)
++    raise Discourse::InvalidParameters unless frame.is_a?(String) && frame.bytesize.between?(1, 128)
++    claims = EmbedConversations::VerifyAssertion.call(context.host, params.require(:assertion))
++    return head :unauthorized unless claims
++    return render json: { loading: true }, status: :accepted unless context.article
++    link = EmbedConversations::LinkReader.call(context.host, claims)
++    unless link
++      pending =
++        EmbedConversations::Credentials.issue(
++          :pending,
++          {
++            claims: claims.slice("email", "sub", "avatar", "iat"),
++            host: context.host.id,
++            article: context.article.id,
++            frame: frame,
++            origin: URI.parse(params[:article_url]).origin,
++          },
++          expires_at: [claims.fetch("exp"), 10.minutes.from_now.to_i].min,
++        )
++      return render json: { pending: pending }, status: :accepted
++    end
++    raise Discourse::InvalidAccess unless eligible_reader?(link.user)
++    if EmbedConversations::ArticleContext.new(
++         context.host,
++         context.article,
++         link.user.guardian,
++       ).readable?
++      EmbedParticipationDay.record(context.host, link.user)
++    end
++    bindings = { host: context.host.id, link: link.id, user: link.user_id }
++    expiry = claims.fetch("exp")
++    handle = EmbedConversations::Credentials.issue(:session, bindings, expires_at: expiry)
++    article_context =
++      EmbedConversations::Credentials.issue(
++        :article,
++        bindings.merge(
++          article: context.article.id,
++          origin: URI.parse(params[:article_url]).origin,
++          frame: frame,
++          session: Digest::SHA256.hexdigest(handle),
++        ),
++        expires_at: expiry,
++      )
++    render json: { session: handle, expires_at: expiry, context: article_context }, status: :created
++  end
++
++  def require_frame_origin
++    return if request.get? && request.headers["Origin"].blank?
++    unless request.headers["Origin"] == URI.parse(Discourse.base_url).origin
++      raise Discourse::InvalidAccess
++    end
++  end
++
++  def verified_request?
++    super ||
++      request.headers["Origin"] == URI.parse(Discourse.base_url).origin &&
++        request.media_type == "application/json"
++  end
++
++  def eligible_reader?(user)
++    user && user.id.positive? && user.active? && !user.suspended? && !user.staged? &&
++      !user.anonymous_shadow? && (!SiteSetting.must_approve_users || user.approved?) &&
++      !ScreenedIpAddress.should_block?(request.remote_ip) &&
++      !ScreenedIpAddress.block_admin_login?(user, request.remote_ip)
++  end
++
++  def article_context(authenticated: false)
++    article = TopicEmbed.find(params.require(:article_id))
++    host = article.embeddable_host
++    raise Discourse::NotFound unless host&.conversations_enabled?
++    handle = request.authorization.to_s[/\ABearer ([A-Za-z0-9_-]+)\z/, 1]
++    if authenticated || request.authorization.present?
++      session = EmbedConversations::Credentials.read(:session, handle)
++      binding = EmbedConversations::Credentials.read(:article, request.headers["X-Embed-Context"])
++      unless session && binding && session["host"] == host.id && binding["article"] == article.id &&
++               binding["session"] == Digest::SHA256.hexdigest(handle) &&
++               binding["origin"] == request.headers["X-Embed-Origin"] &&
++               binding["frame"] == request.headers["X-Embed-Frame"]
++        raise Discourse::InvalidAccess
++      end
++      link =
++        EmbedReaderLink.find_by(id: session["link"], host_id: host.id, user_id: session["user"])
++      raise Discourse::InvalidAccess unless eligible_reader?(link&.user)
++      user = link.user
++    end
++    EmbedConversations::ArticleContext.new(host, article, user ? user.guardian : Guardian.new)
++  end
++
++  def with_own_comment
++    context = article_context(authenticated: true)
++    context.host.with_lock do
++      context.article.topic.lock!
++      raise Discourse::InvalidAccess unless EmbedConversations::Comment.eligible?(context)
++      origin = EmbedReplyOrigin.find_by!(topic_embed: context.article, post_id: params[:id])
++      post = origin.post
++      unless post && post.topic_id == context.article.topic_id &&
++               post.user_id == context.guardian.user.id && context.guardian.can_see?(post)
++        raise Discourse::NotFound
++      end
++      yield context, post
++    end
++  end
++end
+diff --git a/app/controllers/embed_host_reports_controller.rb b/app/controllers/embed_host_reports_controller.rb
+new file mode 100644
+index 00000000000..e21552e64ea
+--- /dev/null
++++ b/app/controllers/embed_host_reports_controller.rb
+@@ -0,0 +1,47 @@
++# frozen_string_literal: true
++
++class EmbedHostReportsController < ApplicationController
++  requires_login
++  skip_before_action :check_xhr, only: :commenters
++  prepend_before_action :no_store
++  before_action :load_host
++
++  def show
++    today = Time.now.utc.to_date
++    render json:
++             EmbedConversations::ParticipationReport.new(@host, guardian, today - 29, today).metrics
++  end
++
++  def commenters
++    from = iso_date(:start_date)
++    to = iso_date(:end_date)
++    raise Discourse::InvalidParameters if from > to
++    report = EmbedConversations::ParticipationReport.new(@host, guardian, from, to)
++    StaffActionLogger.new(current_user).log_custom(
++      "embed_commenter_list_downloaded",
++      host_id: @host.id,
++      start_date: from,
++      end_date: to,
++    )
++    response.headers["Content-Disposition"] = 'attachment; filename="commenters.csv"'
++    response.content_type = "text/csv"
++    self.response_body = report.csv
++  end
++
++  private
++
++  def iso_date(name)
++    value = params.require(name)
++    unless value.is_a?(String) && value.match?(/\A\d{4}-\d{2}-\d{2}\z/)
++      raise Discourse::InvalidParameters
++    end
++    Date.iso8601(value)
++  rescue Date::Error
++    raise Discourse::InvalidParameters
++  end
++
++  def load_host
++    @host = EmbeddableHost.find(params[:id])
++    raise Discourse::NotFound unless guardian.can_manage_embed_host?(@host)
++  end
++end
+diff --git a/app/controllers/embed_hosts_controller.rb b/app/controllers/embed_hosts_controller.rb
+new file mode 100644
+index 00000000000..d8444f2d1da
+--- /dev/null
++++ b/app/controllers/embed_hosts_controller.rb
+@@ -0,0 +1,103 @@
++# frozen_string_literal: true
++
++class EmbedHostsController < ApplicationController
++  skip_before_action :check_xhr, only: :show
++  requires_login
++  before_action :no_store
++  before_action :load_host
++
++  def show
++    return render "default/empty" if request.format.html?
++    render json: configuration
++  end
++
++  def update
++    @host.with_lock do
++      ensure_access!
++      fields =
++        params.require(:host).permit(
++          :category_id,
++          :commenting_enabled,
++          :intranet_enabled,
++          :sign_in_url,
++          :feed_url,
++        )
++      if fields.key?(:category_id) &&
++           !guardian.embed_host_destinations(@host).exists?(id: fields[:category_id])
++        raise Discourse::InvalidAccess
++      end
++      @host.update!(fields)
++      StaffActionLogger.new(current_user).log_custom(
++        "embed_host_settings_changed",
++        host_id: @host.id,
++        fields: @host.saved_changes.keys.excluding("updated_at").sort.join(", "),
++      )
++      render json: configuration
++    end
++  end
++
++  def article
++    page = [params.fetch(:page, 1).to_i, 1].max
++    render json:
++             EmbedConversations::Moderate.new(@host, guardian).detail(
++               params.require(:article_id),
++               page,
++             )
++  end
++
++  def moderate
++    EmbedConversations::Moderate.new(@host, guardian).perform(
++      article_id: params.require(:article_id),
++      action: params.require(:operation),
++      post_id: params[:post_id],
++      review_id: params[:review_id],
++      version: params[:version],
++    )
++    head :no_content
++  end
++
++  def keys
++    @host.with_lock do
++      ensure_access!
++      key = EmbedConversations::PublisherKeys.new(@host).rotate!
++      StaffActionLogger.new(current_user).log_custom(
++        "embed_host_key_rotated",
++        host_id: @host.id,
++        generation: key[:generation],
++      )
++      render json: key, status: :created
++    end
++  end
++
++  private
++
++  def load_host
++    @host = EmbeddableHost.find(params[:id])
++    ensure_access!
++  end
++
++  def ensure_access!
++    raise Discourse::NotFound unless guardian.can_manage_embed_host?(@host)
++  end
++
++  def configuration
++    @host.slice(
++      :id,
++      :host,
++      :category_id,
++      :commenting_enabled,
++      :intranet_enabled,
++      :sign_in_url,
++      :feed_url,
++      :key_generation,
++    ).merge(
++      feed_status: EmbedFeedState.find_by(host_id: @host.id)&.safe_status,
++      destinations:
++        guardian
++          .embed_host_destinations(@host)
++          .order(:name)
++          .pluck(:id, :name)
++          .map { |id, name| { id: id, name: name } },
++    )
++  end
++end
+diff --git a/app/controllers/embed_reader_proofs_controller.rb b/app/controllers/embed_reader_proofs_controller.rb
+new file mode 100644
+index 00000000000..4f400e75ae7
+--- /dev/null
++++ b/app/controllers/embed_reader_proofs_controller.rb
+@@ -0,0 +1,39 @@
++# frozen_string_literal: true
++
++class EmbedReaderProofsController < ApplicationController
++  requires_login
++  skip_before_action :check_xhr
++  prepend_before_action :no_store
++
++  def show
++    @pending = params.require(:pending)
++    @host, @article, = proof(@pending)
++    response.headers["Referrer-Policy"] = "no-referrer"
++    render layout: false
++  end
++
++  def confirm
++    host, article, data = proof(params.require(:pending), consume: true)
++    with_authenticated_session do |user|
++      match = UserEmail.find_by_normalized(data.fetch("claims").fetch("email"))
++      raise Discourse::InvalidAccess unless match&.user_id == user.id && user.email_confirmed?
++      link = EmbedConversations::LinkReader.call(host, data.fetch("claims"), confirmed_user: user)
++      raise Discourse::InvalidAccess unless link&.user_id == user.id
++    end
++    redirect_to article.embed_url, allow_other_host: true, status: :see_other
++  end
++
++  private
++
++  def proof(handle, consume: false)
++    data = EmbedConversations::Credentials.read(:pending, handle, consume: consume)
++    raise Discourse::NotFound unless data
++    host = EmbeddableHost.find(data.fetch("host"))
++    article = TopicEmbed.find_by!(id: data.fetch("article"), embeddable_host_id: host.id)
++    unless host.conversations_enabled? &&
++             EmbeddableHost.record_for_url(article.embed_url)&.id == host.id
++      raise Discourse::InvalidAccess
++    end
++    [host, article, data]
++  end
++end
+diff --git a/app/controllers/posts_controller.rb b/app/controllers/posts_controller.rb
+index 28b6685e327..f8108521578 100644
+--- a/app/controllers/posts_controller.rb
++++ b/app/controllers/posts_controller.rb
+@@ -341,20 +341,7 @@ class PostsController < ApplicationController
+       guardian.ensure_can_delete!(post)
+     end
+ 
+-    unless guardian.can_moderate_topic?(post.topic)
+-      RateLimiter.new(
+-        current_user,
+-        "delete_post_per_min",
+-        SiteSetting.max_post_deletions_per_minute,
+-        1.minute,
+-      ).performed!
+-      RateLimiter.new(
+-        current_user,
+-        "delete_post_per_day",
+-        SiteSetting.max_post_deletions_per_day,
+-        1.day,
+-      ).performed!
+-    end
++    PostDestroyer.rate_limit_deletion!(guardian, post)
+ 
+     PostDestroyer.new(
+       current_user,
+diff --git a/app/controllers/reviewables_controller.rb b/app/controllers/reviewables_controller.rb
+index 8b6bdf09d5e..4a7b006b5e4 100644
+--- a/app/controllers/reviewables_controller.rb
++++ b/app/controllers/reviewables_controller.rb
+@@ -6,10 +6,18 @@ class ReviewablesController < ApplicationController
+   PER_PAGE = 10
+ 
+   before_action :version_required, only: %i[update perform]
+-  before_action :ensure_can_see, except: [:destroy]
++  before_action :ensure_can_see, except: %i[destroy embed_queue]
+ 
+   around_action :with_deleted_content, only: %i[index show]
+ 
++  def embed_queue
++    no_store
++    host = EmbeddableHost.find(params[:id])
++    items = EmbedConversations::Moderate.new(host, guardian).queue(id: params[:review_id])
++    raise Discourse::NotFound if params[:review_id] && items.empty?
++    render json: { reviewables: items }
++  end
++
+   def index
+     offset = params[:offset].to_i
+ 
+diff --git a/app/jobs/regular/poll_embed_host_feed.rb b/app/jobs/regular/poll_embed_host_feed.rb
+new file mode 100644
+index 00000000000..cfbece57fe5
+--- /dev/null
++++ b/app/jobs/regular/poll_embed_host_feed.rb
+@@ -0,0 +1,28 @@
++# frozen_string_literal: true
++
++module Jobs
++  class PollEmbedHostFeed < ::Jobs::Base
++    sidekiq_options retry: 2, queue: "critical"
++
++    def execute(args)
++      state = EmbedFeedState.find_by(id: args[:state_id], lease: args[:lease])
++      return unless state && state.host.conversations_enabled? && state.host.feed_url.present?
++      execution_lease = SecureRandom.uuid
++      claimed =
++        EmbedFeedState.where(id: state.id, lease: args[:lease]).update_all(lease: execution_lease)
++      return if claimed.zero?
++
++      if state.started_at
++        ActiveSupport::Notifications.instrument(
++          "embed_feed.queue_lag",
++          host_id: state.host_id,
++          seconds: Time.zone.now - state.started_at,
++        )
++      end
++      status = EmbedConversations::ImportFeed.new(state.host, state, execution_lease).run
++      EmbedFeedState.where(id: state.id, lease: execution_lease).update_all(
++        status.merge(completed_at: Time.zone.now, lease: nil),
++      )
++    end
++  end
++end
+diff --git a/app/jobs/regular/pull_hotlinked_images.rb b/app/jobs/regular/pull_hotlinked_images.rb
+index a74adf39bb9..1e85a4c8680 100644
+--- a/app/jobs/regular/pull_hotlinked_images.rb
++++ b/app/jobs/regular/pull_hotlinked_images.rb
+@@ -28,6 +28,9 @@ module Jobs
+       post = Post.find_by(id: @post_id)
+       return if post.nil? || post.topic.nil?
+ 
++      # Imported images have already been retrieved under the publisher's destination policy.
++      return if post.is_first_post? && post.custom_fields["embed_conversation_import"]
++
+       hotlinked_map = post.post_hotlinked_media.index_by { |r| r.url }
+ 
+       changed_hotlink_records = false
+diff --git a/app/jobs/regular/retrieve_topic.rb b/app/jobs/regular/retrieve_topic.rb
+index e41d3119521..b7da97d5218 100644
+--- a/app/jobs/regular/retrieve_topic.rb
++++ b/app/jobs/regular/retrieve_topic.rb
+@@ -6,6 +6,18 @@ module Jobs
+     def execute(args)
+       raise Discourse::InvalidParameters.new(:embed_url) if args[:embed_url].blank?
+ 
++      if args[:conversation_host_id]
++        host = EmbeddableHost.find_by(id: args[:conversation_host_id])
++        unless host&.conversations_enabled? &&
++                 EmbeddableHost.record_for_url(args[:embed_url])&.id == host.id
++          return
++        end
++        return if TopicEmbed.topic_id_for_embed(args[:embed_url])
++        importer = EmbedConversations::ImportArticle.new(host)
++        importer.save(args[:embed_url], importer.fetch(args[:embed_url]))
++        return
++      end
++
+       user = nil
+       user = User.find_by(id: args[:user_id]) if args[:user_id]
+       TopicRetriever.new(
+diff --git a/app/jobs/regular/update_embed_reader_avatar.rb b/app/jobs/regular/update_embed_reader_avatar.rb
+new file mode 100644
+index 00000000000..048cfdeeaee
+--- /dev/null
++++ b/app/jobs/regular/update_embed_reader_avatar.rb
+@@ -0,0 +1,37 @@
++# frozen_string_literal: true
++
++module Jobs
++  class UpdateEmbedReaderAvatar < ::Jobs::Base
++    def execute(args)
++      link = EmbedReaderLink.find_by(id: args[:link_id], avatar_revision: args[:revision])
++      return unless link && link.host.conversations_enabled? && link.avatar_url.present?
++      response =
++        EmbedConversations::DestinationPolicy.new(link.host, public_only: true).fetch(
++          link.avatar_url,
++        )
++      unless response.status == 200 &&
++               response.body.bytesize <= SiteSetting.max_image_size_kb.kilobytes
++        return
++      end
++      Tempfile.create("embed-avatar", binmode: true) do |file|
++        file.write(response.body)
++        file.rewind
++        ext = FastImage.type(file)
++        next if %i[jpeg png gif webp].exclude?(ext)
++        file.rewind
++        upload = UploadCreator.new(file, "avatar.#{ext}", type: "avatar").create_for(link.user_id)
++        next unless upload&.persisted?
++        link.with_lock do
++          unless link.avatar_revision == args[:revision] && link.host.reload.conversations_enabled?
++            next
++          end
++          link.user.with_lock do
++            avatar = link.user.user_avatar || link.user.build_user_avatar
++            avatar.update!(custom_upload_id: upload.id, selected_user_associated_account_id: nil)
++            link.user.update!(uploaded_avatar_id: upload.id)
++          end
++        end
++      end
++    end
++  end
++end
+diff --git a/app/jobs/scheduled/enqueue_embed_feed_checks.rb b/app/jobs/scheduled/enqueue_embed_feed_checks.rb
+new file mode 100644
+index 00000000000..7c81154f18a
+--- /dev/null
++++ b/app/jobs/scheduled/enqueue_embed_feed_checks.rb
+@@ -0,0 +1,42 @@
++# frozen_string_literal: true
++
++module Jobs
++  class EnqueueEmbedFeedChecks < ::Jobs::Scheduled
++    every 1.minute
++
++    def execute(_args)
++      return unless SiteSetting.embed_conversations_enabled
++      EmbeddableHost
++        .where.not(feed_url: [nil, ""])
++        .find_each do |host|
++          EmbedFeedState.find_or_create_by!(host_id: host.id) do |state|
++            state.due_at = Time.zone.now + (host.id % SiteSetting.embed_feed_poll_minutes).minutes
++          end
++        end
++      EmbedFeedState
++        .joins(:host)
++        .where.not(embeddable_hosts: { feed_url: [nil, ""] })
++        .where("due_at <= ?", Time.zone.now)
++        .order(:due_at)
++        .limit(100)
++        .each do |state|
++          state.with_lock do
++            if state.due_at.future? || !state.host.conversations_enabled? ||
++                 state.host.feed_url.blank?
++              next
++            end
++            next if state.lease && state.started_at && state.started_at > 15.minutes.ago
++            lease = SecureRandom.uuid
++            state.update!(
++              lease: lease,
++              started_at: Time.zone.now,
++              due_at: SiteSetting.embed_feed_poll_minutes.minutes.from_now,
++            )
++            DB.after_commit do
++              Jobs.enqueue(:poll_embed_host_feed, state_id: state.id, lease: lease)
++            end
++          end
++        end
++    end
++  end
++end
+diff --git a/app/models/embed_feed_entry.rb b/app/models/embed_feed_entry.rb
+new file mode 100644
+index 00000000000..dc97fc466ef
+--- /dev/null
++++ b/app/models/embed_feed_entry.rb
+@@ -0,0 +1,5 @@
++# frozen_string_literal: true
++
++class EmbedFeedEntry < ActiveRecord::Base
++  belongs_to :host, class_name: "EmbeddableHost"
++end
+diff --git a/app/models/embed_feed_state.rb b/app/models/embed_feed_state.rb
+new file mode 100644
+index 00000000000..5917f65bf0f
+--- /dev/null
++++ b/app/models/embed_feed_state.rb
+@@ -0,0 +1,9 @@
++# frozen_string_literal: true
++
++class EmbedFeedState < ActiveRecord::Base
++  belongs_to :host, class_name: "EmbeddableHost"
++
++  def safe_status
++    slice(:started_at, :completed_at, :due_at, :http_status, :entry_count, :outcome, :safe_excerpt)
++  end
++end
+diff --git a/app/models/embed_participation_day.rb b/app/models/embed_participation_day.rb
+new file mode 100644
+index 00000000000..491bef6cd2a
+--- /dev/null
++++ b/app/models/embed_participation_day.rb
+@@ -0,0 +1,16 @@
++# frozen_string_literal: true
++
++class EmbedParticipationDay < ActiveRecord::Base
++  def self.record(host, user, continued: false)
++    attributes = { host_id: host.id, user_id: user.id, day: Time.now.utc.to_date, signed_in: true }
++    if continued
++      upsert(
++        attributes.merge(continued: true),
++        unique_by: %i[host_id day user_id],
++        update_only: [:continued],
++      )
++    else
++      insert(attributes, unique_by: %i[host_id day user_id])
++    end
++  end
++end
+diff --git a/app/models/embed_reader_link.rb b/app/models/embed_reader_link.rb
+new file mode 100644
+index 00000000000..fb41f2faf94
+--- /dev/null
++++ b/app/models/embed_reader_link.rb
+@@ -0,0 +1,6 @@
++# frozen_string_literal: true
++
++class EmbedReaderLink < ActiveRecord::Base
++  belongs_to :host, class_name: "EmbeddableHost"
++  belongs_to :user
++end
+diff --git a/app/models/embed_reply_origin.rb b/app/models/embed_reply_origin.rb
+new file mode 100644
+index 00000000000..41d3f76e1cd
+--- /dev/null
++++ b/app/models/embed_reply_origin.rb
+@@ -0,0 +1,6 @@
++# frozen_string_literal: true
++
++class EmbedReplyOrigin < ActiveRecord::Base
++  belongs_to :post
++  belongs_to :topic_embed
++end
+diff --git a/app/models/embeddable_host.rb b/app/models/embeddable_host.rb
+index fb6ab545344..e248ba64f3b 100644
+--- a/app/models/embeddable_host.rb
++++ b/app/models/embeddable_host.rb
+@@ -1,8 +1,13 @@
+ # frozen_string_literal: true
+ 
+ class EmbeddableHost < ActiveRecord::Base
++  validate :conversation_urls_must_be_valid
+   validate :host_must_be_valid
+   validate :allowed_paths_must_be_valid
++  belongs_to :team_group, class_name: "Group", optional: true
++  validate { errors.add(:team_group, :invalid) if team_group&.automatic? }
++  self.filter_attributes += %i[current_key_ciphertext previous_key_ciphertext]
++
+   belongs_to :category
+   belongs_to :user, optional: true
+   has_many :embeddable_host_tags
+@@ -11,6 +16,11 @@ class EmbeddableHost < ActiveRecord::Base
+   after_destroy :clear_host_cache
+   after_save :clear_host_cache
+ 
++  def conversations_enabled?
++    SiteSetting.embed_conversations_enabled &&
++      (commenting_enabled? || key_generation.positive? || feed_url.present?)
++  end
++
+   def self.host_cache
+     @host_cache ||= DistributedCache.new("embeddable_host_urls")
+   end
+@@ -78,6 +88,16 @@ class EmbeddableHost < ActiveRecord::Base
+ 
+   private
+ 
++  def conversation_urls_must_be_valid
++    %i[sign_in_url feed_url].each do |field|
++      next if self[field].blank?
++      uri = URI.parse(self[field])
++      errors.add(field, :invalid) unless uri.is_a?(URI::HTTPS) && uri.host.present? && !uri.userinfo
++    rescue URI::Error
++      errors.add(field, :invalid)
++    end
++  end
++
+   def clear_host_cache
+     self.class.clear_cache!
+   end
+diff --git a/app/models/problem_check.rb b/app/models/problem_check.rb
+index 12db7402ddd..f8457d6577d 100644
+--- a/app/models/problem_check.rb
++++ b/app/models/problem_check.rb
+@@ -73,6 +73,7 @@ class ProblemCheck
+     ProblemCheck::BadFaviconUrl,
+     ProblemCheck::ContentSecurityPolicyDisabled,
+     ProblemCheck::EmailSendingFailures,
++    ProblemCheck::EmbedHostTeamAssignment,
+     ProblemCheck::EmailPollingErroredRecently,
+     ProblemCheck::FacebookConfig,
+     ProblemCheck::FailingEmails,
+diff --git a/app/models/reviewable_queued_post.rb b/app/models/reviewable_queued_post.rb
+index 767affa5353..6a6e7a41cbf 100644
+--- a/app/models/reviewable_queued_post.rb
++++ b/app/models/reviewable_queued_post.rb
+@@ -130,6 +130,14 @@ class ReviewableQueuedPost < Reviewable
+       )
+     opts.merge!(guardian: Guardian.new(performed_by)) if performed_by.staff?
+ 
++    if payload["embed_article_id"]
++      article = TopicEmbed.find_by(id: payload["embed_article_id"], topic_id: topic_id)
++      host = article&.embeddable_host
++      return create_result(:failure) unless host
++      context = EmbedConversations::ArticleContext.new(host, article, target_created_by.guardian)
++      return create_result(:failure) unless EmbedConversations::Comment.eligible?(context)
++    end
++
+     creator = PostCreator.new(target_created_by, opts)
+     created_post = creator.create
+ 
+@@ -137,6 +145,7 @@ class ReviewableQueuedPost < Reviewable
+       return create_result(:failure) { |r| r.errors = creator.errors }
+     end
+ 
++    EmbedReplyOrigin.create!(post: created_post, topic_embed: article) if article
+     self.target = created_post
+     self.topic_id = created_post.topic_id if topic_id.nil?
+     save
+diff --git a/app/models/topic_embed.rb b/app/models/topic_embed.rb
+index e56de2fa630..4fd2c2bfe33 100644
+--- a/app/models/topic_embed.rb
++++ b/app/models/topic_embed.rb
+@@ -6,6 +6,8 @@ class TopicEmbed < ActiveRecord::Base
+   EMBED_CONTENT_CACHE_MAX_LENGTH = 32_000
+ 
+   belongs_to :topic
++  belongs_to :embeddable_host, optional: true
++  attr_readonly :embeddable_host_id
+   belongs_to :post
+   has_many :topic_embed_aliases, dependent: :delete_all
+   validates :embed_url, presence: true
+@@ -72,6 +74,37 @@ class TopicEmbed < ActiveRecord::Base
+ 
+     url = normalize_url(url)
+ 
++    transaction do
++      canonical_url = topic_embed_by_url(url)&.embed_url || url
++      DB.exec(
++        "SELECT pg_advisory_xact_lock(hashtextextended(:url, 0))",
++        url: embed_url_key(canonical_url),
++      )
++      import_locked(
++        user,
++        url,
++        title,
++        contents,
++        original_contents,
++        content_truncated,
++        category_id,
++        cook_method,
++        tags,
++      )
++    end
++  end
++
++  def self.import_locked(
++    user,
++    url,
++    title,
++    contents,
++    original_contents,
++    content_truncated,
++    category_id,
++    cook_method,
++    tags
++  )
+     embed = topic_embed_by_url(url)
+     content_sha1 = Digest::SHA1.hexdigest(contents)
+     post = nil
+@@ -99,6 +132,7 @@ class TopicEmbed < ActiveRecord::Base
+           category: category_id || eh.try(:category_id),
+           tags: SiteSetting.tagging_enabled ? tags : nil,
+           embed_url: url,
++          embeddable_host_id: eh&.id,
+           embed_content_sha1: content_sha1,
+         }
+         create_args[:visible] = false if SiteSetting.import_embed_unlisted?
+@@ -171,6 +205,8 @@ class TopicEmbed < ActiveRecord::Base
+     post
+   end
+ 
++  private_class_method :import_locked
++
+   def self.tags_changed?(topic, user, incoming_tag_names)
+     existing_tag_names = topic.tags.pluck(:name)
+     return false if existing_tag_names.sort == incoming_tag_names
+@@ -467,7 +503,14 @@ class TopicEmbed < ActiveRecord::Base
+ 
+     raise Discourse::NotFound unless embed.content_truncated.nil?
+ 
+-    body = find_remote(embed.embed_url)&.body
++    body =
++      if embed.post&.custom_fields&.[]("embed_conversation_import") ||
++           embed.embeddable_host&.conversations_enabled?
++        raise Discourse::NotFound unless embed.embeddable_host&.conversations_enabled?
++        EmbedConversations::ImportArticle.new(embed.embeddable_host).fetch(embed.embed_url).body
++      else
++        find_remote(embed.embed_url)&.body
++      end
+     raise Discourse::NotFound if body.blank?
+ 
+     body = body.truncate(EMBED_CONTENT_CACHE_MAX_LENGTH)
+diff --git a/app/serializers/current_user_serializer.rb b/app/serializers/current_user_serializer.rb
+index e60ddec8fd0..0c48f2da1b4 100644
+--- a/app/serializers/current_user_serializer.rb
++++ b/app/serializers/current_user_serializer.rb
+@@ -63,6 +63,7 @@ class CurrentUserSerializer < BasicUserSerializer
+              :associated_account_ids,
+              :top_category_ids,
+              :groups,
++             :embed_hosts,
+              :needs_required_fields_check?,
+              :second_factor_enabled,
+              :ignored_users,
+@@ -141,6 +142,18 @@ class CurrentUserSerializer < BasicUserSerializer
+     true
+   end
+ 
++  def include_embed_hosts?
++    SiteSetting.embed_conversations_enabled
++  end
++
++  def embed_hosts
++    EmbeddableHost
++      .where(team_group_id: GroupUser.where(user_id: object.id).select(:group_id))
++      .order(:host)
++      .pluck(:id, :host)
++      .map { |id, host| { id: id, host: host } }
++  end
++
+   def groups
+     owned_group_ids = GroupUser.where(user_id: id, owner: true).pluck(:group_id).to_set
+ 
+diff --git a/app/serializers/embeddable_host_serializer.rb b/app/serializers/embeddable_host_serializer.rb
+index 185170df995..b404250a872 100644
+--- a/app/serializers/embeddable_host_serializer.rb
++++ b/app/serializers/embeddable_host_serializer.rb
+@@ -4,6 +4,11 @@ class EmbeddableHostSerializer < ApplicationSerializer
+   TO_SERIALIZE = %i[id host allowed_paths class_name category_id tags user]
+ 
+   attributes *TO_SERIALIZE
++  attributes :team_group_id
++
++  def include_team_group_id?
++    SiteSetting.embed_conversations_enabled && scope.is_admin?
++  end
+ 
+   TO_SERIALIZE.each { |attr| define_method(attr) { object.public_send(attr) } }
+ 
+diff --git a/app/services/embed_conversations/article_context.rb b/app/services/embed_conversations/article_context.rb
+new file mode 100644
+index 00000000000..2bd74361496
+--- /dev/null
++++ b/app/services/embed_conversations/article_context.rb
+@@ -0,0 +1,35 @@
++# frozen_string_literal: true
++
++module EmbedConversations
++  class ArticleContext
++    attr_reader :host, :article, :guardian
++
++    def self.resolve(url, guardian: Guardian.new)
++      return unless SiteSetting.embed_conversations_enabled
++      host = EmbeddableHost.record_for_url(url)
++      return unless host && host.conversations_enabled?
++      article = TopicEmbed.topic_embed_by_url(url)
++      return if article && article.embeddable_host_id != host.id
++      new(host, article, guardian)
++    end
++
++    def initialize(host, article, guardian)
++      @host = host
++      @article = article
++      @guardian = guardian
++    end
++
++    def readable?
++      article&.topic && guardian.can_see?(article.topic) &&
++        !(guardian.anonymous? && SiteSetting.login_required?)
++    end
++
++    def replies
++      article
++        .topic
++        .posts
++        .where(post_type: Post.types[:regular], hidden: false)
++        .where("post_number > 1")
++    end
++  end
++end
+diff --git a/app/services/embed_conversations/comment.rb b/app/services/embed_conversations/comment.rb
+new file mode 100644
+index 00000000000..933ad0efba8
+--- /dev/null
++++ b/app/services/embed_conversations/comment.rb
+@@ -0,0 +1,52 @@
++# frozen_string_literal: true
++
++module EmbedConversations
++  class Comment
++    class ReplyGuardian < Guardian
++      def initialize(user, article)
++        super(user)
++        @article = article
++      end
++
++      private
++
++      def category_allows_reply?(topic)
++        @article.topic_id == topic.id || super
++      end
++    end
++
++    def self.eligible?(context)
++      user = context.guardian.user
++      topic = context.article&.topic
++      context.guardian.authenticated? && context.readable? && context.host.conversations_enabled? &&
++        context.host.commenting_enabled? && user.active? && !user.suspended? && !user.silenced? &&
++        !user.staged? && user.trust_level >= SiteSetting.embed_comment_box_min_trust_level &&
++        !topic.closed? && !topic.archived? && !topic.private_message?
++    end
++
++    def self.create(context, raw, typing_duration: nil)
++      context.host.with_lock do
++        context.article.topic.lock!
++        raise Discourse::InvalidAccess unless eligible?(context)
++        user = context.guardian.user
++        guardian = ReplyGuardian.new(user, context.article)
++        result =
++          NewPostManager.new(
++            user,
++            {
++              topic_id: context.article.topic_id,
++              raw: raw,
++              first_post_checks: true,
++              typing_duration_msecs: typing_duration,
++              guardian: guardian,
++              embed_article: context.article,
++            },
++          ).perform
++        if result.post && result.success?
++          EmbedReplyOrigin.create!(post: result.post, topic_embed: context.article)
++        end
++        result
++      end
++    end
++  end
++end
+diff --git a/app/services/embed_conversations/import_article.rb b/app/services/embed_conversations/import_article.rb
+new file mode 100644
+index 00000000000..b891fa1929e
+--- /dev/null
++++ b/app/services/embed_conversations/import_article.rb
+@@ -0,0 +1,112 @@
++# frozen_string_literal: true
++
++module EmbedConversations
++  class ImportArticle
++    def initialize(host)
++      @host = host
++      @policy = DestinationPolicy.new(host)
++    end
++
++    def fetch(url)
++      response = @policy.fetch(url)
++      validate_article!(url)
++      validate_article!(response.url)
++      raise DestinationPolicy::Denied unless response.status == 200
++      document = Nokogiri.HTML5(response.body)
++      canonical = document.at_css("link[rel~=canonical]")&.[]("href")
++      if canonical.present?
++        canonical = URI.join(response.url, canonical).to_s
++        validate_article!(canonical)
++        if canonical != response.url
++          response = @policy.fetch(canonical)
++          validate_article!(response.url)
++          raise DestinationPolicy::Denied unless response.status == 200
++        end
++      end
++      page = TopicEmbed.parse_html(response.body, response.url, content_type: response.content_type)
++      fragment = Nokogiri::HTML5.fragment(page.body.to_s)
++      fragment.css("picture, source, iframe, video, audio").remove
++      fragment
++        .css("img")
++        .each do |image|
++          src = local_image(response.url, image["src"])
++          if src
++            image.attribute_nodes.each(&:remove)
++            image["src"] = src
++          else
++            image.remove
++          end
++        end
++      page.body = fragment.to_html
++      page.url = response.url
++      page
++    end
++
++    def save(url, page)
++      @host.with_lock do
++        validate_article!(url)
++        validate_article!(page.url)
++        originals = [url, page.url].map { |u| TopicEmbed.topic_embed_by_url(u) }.compact.uniq
++        if originals.size > 1 || originals.any? { |article| article.embeddable_host_id != @host.id }
++          raise DestinationPolicy::Denied
++        end
++        canonical = originals.first&.embed_url || page.url
++        post =
++          TopicEmbed.import(
++            @host.user || Discourse.site_contact_user,
++            canonical,
++            page.title,
++            page.body,
++          )
++        article = post&.topic&.topic_embed
++        raise DestinationPolicy::Denied unless article&.embeddable_host_id == @host.id
++        post.upsert_custom_fields("embed_conversation_import" => "true")
++        [url, page.url].each do |entry|
++          next if TopicEmbed.embed_url_key(entry) == TopicEmbed.embed_url_key(canonical)
++          alias_record =
++            TopicEmbedAlias.find_or_create_by!(TopicEmbedAlias.key_attributes(entry)) do |row|
++              row.topic_embed_id = article.id
++            end
++          raise DestinationPolicy::Denied unless alias_record.topic_embed_id == article.id
++        end
++        post
++      end
++    end
++
++    private
++
++    def validate_article!(url)
++      unless @host.conversations_enabled? && EmbeddableHost.record_for_url(url)&.id == @host.id
++        raise DestinationPolicy::Denied
++      end
++    end
++
++    def local_image(base, src)
++      return if src.blank?
++      response = @policy.fetch(URI.join(base, src).to_s)
++      unless response.status == 200 &&
++               response.body.bytesize <= SiteSetting.max_image_size_kb.kilobytes
++        return
++      end
++      Tempfile.create("embedded-image", binmode: true) do |file|
++        file.write(response.body)
++        file.rewind
++        ext = FastImage.type(file)
++        next if %i[jpeg png gif webp].exclude?(ext)
++        file.rewind
++        upload =
++          UploadCreator.new(file, "article.#{ext}").create_for(
++            (@host.user || Discourse.site_contact_user).id,
++          )
++        UrlHelper.absolute(upload.url) if upload.persisted?
++      end
++    rescue DestinationPolicy::Denied,
++           URI::Error,
++           SocketError,
++           SystemCallError,
++           Timeout::Error,
++           OpenSSL::SSL::SSLError
++      nil
++    end
++  end
++end
+diff --git a/app/services/embed_conversations/import_feed.rb b/app/services/embed_conversations/import_feed.rb
+new file mode 100644
+index 00000000000..9555f265aa1
+--- /dev/null
++++ b/app/services/embed_conversations/import_feed.rb
+@@ -0,0 +1,108 @@
++# frozen_string_literal: true
++
++module EmbedConversations
++  class ImportFeed
++    class InvalidFeed < StandardError
++    end
++
++    def initialize(host, state, lease)
++      @host = host
++      @state = state
++      @lease = lease
++      @policy = DestinationPolicy.new(host)
++    end
++
++    def run
++      source = @host.feed_url
++      response = @policy.fetch(source)
++      status = { http_status: response.status, entry_count: nil }
++      raise InvalidFeed unless response.status == 200
++      entries = parse(response.body)
++      status[:entry_count] = entries.length
++      created = 0
++      deferred = false
++      imported = 0
++      entries.each do |url, revision|
++        unless url&.start_with?("https://") && url.size <= 1000 &&
++                 EmbeddableHost.record_for_url(url)&.id == @host.id
++          next
++        end
++        normalized = TopicEmbed.normalize_url(url)
++        fingerprint = Digest::SHA256.hexdigest(revision)
++        if EmbedFeedEntry.exists?(host: @host, normalized_url: normalized, fingerprint: fingerprint)
++          next
++        end
++        article = TopicEmbed.topic_embed_by_url(url)
++        next if article && article.embeddable_host_id != @host.id
++        if !article && created >= 100
++          deferred = true
++          next
++        end
++        importer = ImportArticle.new(@host)
++        page = importer.fetch(url)
++        @host.with_lock do
++          unless @state.reload.lease == @lease && @host.conversations_enabled? &&
++                   @host.feed_url == source
++            raise InvalidFeed
++          end
++          importer.save(url, page)
++          EmbedFeedEntry.upsert(
++            { host_id: @host.id, normalized_url: normalized, fingerprint: fingerprint },
++            unique_by: %i[host_id normalized_url],
++          )
++        end
++        imported += 1
++        created += 1 unless article
++      end
++      status.merge(
++        outcome: deferred ? "more_entries" : "success",
++        safe_excerpt: I18n.t("embed.feed_check_parsed", count: entries.length),
++        etag: response.etag,
++        last_modified: response.last_modified,
++      )
++    rescue InvalidFeed,
++           DestinationPolicy::Denied,
++           SocketError,
++           SystemCallError,
++           Timeout::Error,
++           URI::Error,
++           OpenSSL::SSL::SSLError,
++           Nokogiri::XML::SyntaxError
++      (status || { http_status: nil, entry_count: nil }).merge(
++        outcome: imported.to_i.positive? ? "partial" : "failed",
++        safe_excerpt: I18n.t("embed.feed_check_failed"),
++      )
++    end
++
++    def parse(body)
++      if body.bytesize > DestinationPolicy::MAX_BYTES || body.include?("<!DOCTYPE")
++        raise InvalidFeed
++      end
++      document = Nokogiri.XML(body) { |config| config.strict.nonet }
++      raise InvalidFeed if document.internal_subset || document.external_subset
++      document.remove_namespaces!
++      case document.root&.name
++      when "rss"
++        document
++          .xpath("/rss/channel/item")
++          .map { |item| [item.at_xpath("link")&.text&.strip, item.to_xml] }
++      when "feed"
++        document
++          .xpath("/feed/entry")
++          .map do |item|
++            [item.at_xpath('link[not(@rel) or @rel="alternate"]')&.[]("href"), item.to_xml]
++          end
++      when "urlset"
++        document
++          .xpath("/urlset/url[lastmod]")
++          .filter_map do |item|
++            if item.at_xpath("lastmod").text.present?
++              [item.at_xpath("loc")&.text&.strip, item.at_xpath("lastmod").text]
++            end
++          end
++      else
++        raise InvalidFeed
++      end
++    end
++  end
++end
+diff --git a/app/services/embed_conversations/link_reader.rb b/app/services/embed_conversations/link_reader.rb
+new file mode 100644
+index 00000000000..4e76e7cc6f3
+--- /dev/null
++++ b/app/services/embed_conversations/link_reader.rb
+@@ -0,0 +1,81 @@
++# frozen_string_literal: true
++
++module EmbedConversations
++  class LinkReader
++    def self.call(host, claims, confirmed_user: nil)
++      attempts = 0
++      begin
++        host.with_lock do
++          raise Discourse::InvalidAccess unless host.conversations_enabled?
++          subject = claims.fetch("sub")
++          existing = EmbedReaderLink.find_by(host: host, subject: subject)
++          if existing
++            if claims["avatar"] &&
++                 UserEmail.find_by_normalized(claims.fetch("email"))&.user_id == existing.user_id
++              update_avatar(existing, claims)
++            end
++            return existing
++          end
++
++          email = Email.downcase(claims.fetch("email").strip)
++          normalized = UserEmail.normalize(email)
++          DB.exec("SELECT pg_advisory_xact_lock(hashtextextended(:email, 1))", email: normalized)
++          user = UserEmail.find_by_normalized(email)&.user
++          if user
++            return unless confirmed_user && confirmed_user.id == user.id && user.email_confirmed?
++          else
++            domain = email.split("@").last
++            reserved =
++              Group.where(
++                "? = ANY(string_to_array(lower(automatic_membership_email_domains), '|'))",
++                domain,
++              ).exists?
++            return if reserved || Developer.configured_email?(email)
++            return if SiteSetting.invite_only || !SiteSetting.allow_new_registrations
++            name = claims["name"].presence
++            user =
++              User.create!(
++                email: email,
++                name: name,
++                username: UserNameSuggester.suggest(name, email),
++                password: SecureRandom.base64(48),
++              )
++            user.activate
++            raise Discourse::InvalidAccess unless user.active?
++          end
++          link = EmbedReaderLink.create!(host: host, subject: subject, user: user)
++          update_avatar(link, claims)
++          link
++        end
++      rescue ActiveRecord::RecordInvalid => error
++        unless error.record.errors.of_kind?(:username, :taken) ||
++                 error.record.errors.of_kind?(:email, :taken)
++          raise
++        end
++        attempts += 1
++        retry if attempts < 3
++        raise
++      rescue ActiveRecord::RecordNotUnique
++        attempts += 1
++        retry if attempts < 3
++        raise
++      end
++    end
++
++    def self.update_avatar(link, claims)
++      url = claims["avatar"]
++      return unless url.is_a?(String) && url.bytesize <= 2048 && url != link.avatar_url
++      revision = claims["iat"]
++      return unless revision.is_a?(Integer) && revision > link.avatar_revision.to_i
++      uri = URI.parse(url)
++      return unless uri.is_a?(URI::HTTPS) && uri.host.present? && !uri.userinfo
++      link.update!(avatar_url: url, avatar_revision: revision)
++      DB.after_commit do
++        Jobs.enqueue(:update_embed_reader_avatar, link_id: link.id, revision: revision)
++      end
++    rescue URI::Error
++      nil
++    end
++    private_class_method :update_avatar
++  end
++end
+diff --git a/app/services/embed_conversations/moderate.rb b/app/services/embed_conversations/moderate.rb
+new file mode 100644
+index 00000000000..f1e6b5b2c41
+--- /dev/null
++++ b/app/services/embed_conversations/moderate.rb
+@@ -0,0 +1,169 @@
++# frozen_string_literal: true
++
++module EmbedConversations
++  class Moderate
++    FLAG_ACTIONS = %i[agree_and_keep agree_and_hide disagree ignore].freeze
++
++    class FlagGuardian < Guardian
++      def initialize(user, post_id)
++        super(user)
++        @post_id = post_id
++      end
++
++      def can_review_post?(post)
++        post.id == @post_id && can_see?(post)
++      end
++    end
++
++    def initialize(host, guardian)
++      @host = host
++      @guardian = guardian
++      raise Discourse::NotFound unless guardian.can_manage_embed_host?(host)
++    end
++
++    def detail(article_id, page)
++      article = TopicEmbed.find_by!(id: article_id, embeddable_host_id: @host.id)
++      topic = article.topic
++      raise Discourse::NotFound unless topic && @guardian.can_see?(topic) && !topic.private_message?
++      protected_topic = Discourse.static_doc_topic_ids.include?(topic.id)
++      actions = []
++      unless protected_topic
++        actions << "close" unless topic.closed?
++        actions << "pin" unless topic.pinned_at
++        actions << "unlist" if topic.visible?
++        actions << "delete"
++      end
++      posts =
++        topic
++          .posts
++          .where(post_type: Post.types[:regular])
++          .order(:post_number)
++          .offset((page - 1) * 50)
++          .limit(50)
++          .includes(:user)
++      {
++        article_id: article.id,
++        actions: actions,
++        posts:
++          posts.filter_map do |post|
++            next unless @guardian.can_see?(post)
++            allowed = []
++            unless protected_topic
++              allowed << "hide" unless post.hidden?
++              allowed << "delete" unless post.is_first_post?
++            end
++            {
++              id: post.id,
++              post_number: post.post_number,
++              username: post.user&.username,
++              excerpt: post.excerpt(150, strip_links: true),
++              actions: allowed,
++            }
++          end,
++      }
++    end
++
++    def queue(id: nil)
++      items =
++        ReviewableFlaggedPost.pending.where(
++          target_type: "Post",
++          topic_id: TopicEmbed.where(embeddable_host_id: @host.id).select(:topic_id),
++        )
++      items = items.where(id: id) if id
++      items
++        .includes(:topic, :target)
++        .order(:id)
++        .filter_map do |item|
++          post = item.target
++          next unless post && item.topic_id == post.topic_id && visible?(post)
++          actions = item.actions_for(FlagGuardian.new(@guardian.user, post.id))
++          {
++            article_id: item.topic.topic_embed.id,
++            id: item.id,
++            version: item.version,
++            topic_id: post.topic_id,
++            post_id: post.id,
++            username: post.user&.username,
++            cooked: post.cooked,
++            actions: FLAG_ACTIONS.select { |name| actions.has?(name) },
++          }
++        end
++    end
++
++    def perform(article_id:, action:, post_id: nil, review_id: nil, version: nil)
++      @host.with_lock do
++        raise Discourse::NotFound unless @guardian.can_manage_embed_host?(@host)
++        article = TopicEmbed.lock.find_by!(id: article_id, embeddable_host_id: @host.id)
++        topic = Topic.lock.find(article.topic_id)
++        unless @guardian.can_see?(topic) && !topic.private_message? &&
++                 !Discourse.static_doc_topic_ids.include?(topic.id)
++          raise Discourse::NotFound
++        end
++        if review_id
++          item =
++            ReviewableFlaggedPost.lock.pending.find_by!(
++              id: review_id,
++              topic_id: topic.id,
++              target_type: "Post",
++            )
++          post = topic.posts.find(item.target_id)
++          raise Discourse::NotFound unless visible?(post)
++          flag_action = FLAG_ACTIONS.find { |name| name.to_s == action }
++          raise Discourse::InvalidAccess unless flag_action
++          result =
++            item.perform(
++              @guardian.user,
++              flag_action,
++              guardian: FlagGuardian.new(@guardian.user, post.id),
++              version: Integer(version),
++            )
++          raise Discourse::InvalidAccess unless result.success?
++        elsif post_id
++          post = topic.posts.lock.find(post_id)
++          raise Discourse::NotFound unless visible?(post)
++          case action
++          when "hide"
++            post.hide!(PostActionType.types[:inappropriate])
++          when "delete"
++            raise Discourse::InvalidAccess if post.is_first_post?
++            PostDestroyer.new(@guardian.user, post, delete_removed_posts_after: 0).destroy
++          else
++            raise Discourse::InvalidAccess
++          end
++        else
++          case action
++          when "close"
++            topic.update_status("closed", true, @guardian.user)
++          when "pin"
++            topic.update_status("pinned", true, @guardian.user)
++          when "unlist"
++            topic.update_status("visible", false, @guardian.user)
++          when "delete"
++            PostDestroyer.new(
++              @guardian.user,
++              topic.first_post,
++              delete_removed_posts_after: 0,
++            ).destroy
++          else
++            raise Discourse::InvalidAccess
++          end
++        end
++        StaffActionLogger.new(@guardian.user).log_custom(
++          "embed_host_moderated",
++          host_id: @host.id,
++          topic_id: topic.id,
++          post_id: post_id,
++          review_id: review_id,
++          operation: action,
++        )
++      end
++    end
++
++    private
++
++    def visible?(post)
++      post.post_type == Post.types[:regular] && @guardian.can_see?(post.topic) &&
++        @guardian.can_see?(post)
++    end
++  end
++end
+diff --git a/app/services/embed_conversations/participation_report.rb b/app/services/embed_conversations/participation_report.rb
+new file mode 100644
+index 00000000000..42ea86a0052
+--- /dev/null
++++ b/app/services/embed_conversations/participation_report.rb
+@@ -0,0 +1,84 @@
++# frozen_string_literal: true
++
++require "csv"
++
++module EmbedConversations
++  class ParticipationReport
++    def initialize(host, guardian, start_date, end_date)
++      @host = host
++      @range = start_date..end_date
++      @period =
++        Time.utc(start_date.year, start_date.month, start_date.day)...(
++          Time.utc(end_date.year, end_date.month, end_date.day) + 1.day
++        )
++      @articles =
++        TopicEmbed
++          .where(embeddable_host_id: host.id)
++          .includes(:topic)
++          .select { |article| article.topic && guardian.can_see?(article.topic) }
++    end
++
++    def metrics
++      counts = replies.group(:topic_id).count
++      days = EmbedParticipationDay.where(host_id: @host.id, day: @range)
++      signed_in = days.where(signed_in: true).distinct.count(:user_id)
++      continued = days.where(continued: true).distinct.count(:user_id)
++      {
++        articles:
++          @articles.map do |a|
++            {
++              id: a.id,
++              topic_id: a.topic_id,
++              title: a.topic.title,
++              comments_count: counts.fetch(a.topic_id, 0),
++            }
++          end,
++        active_commenters: replies.distinct.count(:user_id),
++        signed_in_readers: signed_in,
++        continuation_percentage: signed_in.positive? ? 100.0 * continued / signed_in : nil,
++      }
++    end
++
++    def csv
++      Enumerator.new do |output|
++        output << CSV.generate_line(%w[username name avatar comments_count last_commented_at])
++        totals =
++          replies
++            .group(:user_id)
++            .pluck(:user_id, Arel.sql("COUNT(*)"), Arel.sql("MAX(posts.created_at)"))
++            .index_by(&:first)
++        User
++          .where(id: totals.keys)
++          .preload(:user_option, :user_stat)
++          .find_each do |user|
++            _, count, last = totals.fetch(user.id)
++            row = [
++              user.username,
++              SiteSetting.enable_names && Guardian.new.can_see_profile?(user) ? user.name : nil,
++              user.small_avatar_url,
++              count,
++              last.utc.iso8601,
++            ]
++            output << CSV.generate_line(
++              row.map { |v| v.to_s.match?(/\A[\s]*[=+@-]|\A[\t\r\n]/) ? "'#{v}" : v },
++              force_quotes: true,
++            )
++          end
++      end
++    end
++
++    private
++
++    def replies
++      Post
++        .where(
++          topic_id: @articles.map(&:topic_id),
++          post_type: Post.types[:regular],
++          hidden: false,
++          created_at: @period,
++        )
++        .where("posts.post_number > 1")
++        .joins(:user)
++    end
++  end
++end
+diff --git a/app/services/embed_conversations/publisher_keys.rb b/app/services/embed_conversations/publisher_keys.rb
+new file mode 100644
+index 00000000000..39011bcb7a9
+--- /dev/null
++++ b/app/services/embed_conversations/publisher_keys.rb
+@@ -0,0 +1,44 @@
++# frozen_string_literal: true
++
++module EmbedConversations
++  class PublisherKeys
++    def initialize(host)
++      @host = host
++    end
++
++    def rotate!
++      @host.with_lock do
++        secret = SecureRandom.urlsafe_base64(32)
++        generation = @host.key_generation + 1
++        @host.update!(
++          previous_key_ciphertext: @host.current_key_ciphertext,
++          previous_valid_until: @host.current_key_ciphertext.present? ? 1.hour.from_now : nil,
++          current_key_ciphertext: encryptor.encrypt_and_sign(secret, purpose: generation.to_s),
++          key_generation: generation,
++        )
++        { key: secret, generation: generation }
++      end
++    end
++
++    def verification_key(generation)
++      ciphertext =
++        if generation == @host.key_generation.to_s
++          @host.current_key_ciphertext
++        elsif generation == (@host.key_generation - 1).to_s && @host.previous_valid_until&.future?
++          @host.previous_key_ciphertext
++        end
++      return if ciphertext.blank?
++
++      secret = encryptor.decrypt_and_verify(ciphertext, purpose: generation)
++      Base64.urlsafe_decode64(secret) if secret
++    end
++
++    private
++
++    def encryptor
++      site = RailsMultisite::ConnectionManagement.current_db
++      key = Rails.application.key_generator.generate_key("embed publisher/#{site}/#{@host.id}", 32)
++      ActiveSupport::MessageEncryptor.new(key, cipher: "aes-256-gcm", serializer: :json)
++    end
++  end
++end
+diff --git a/app/services/embed_conversations/render_article.rb b/app/services/embed_conversations/render_article.rb
+new file mode 100644
+index 00000000000..a06b3d296b2
+--- /dev/null
++++ b/app/services/embed_conversations/render_article.rb
+@@ -0,0 +1,79 @@
++# frozen_string_literal: true
++
++module EmbedConversations
++  class RenderArticle
++    def self.call(context, accepted: nil)
++      return { loading: true } unless context.article&.topic
++      replies = context.replies
++      count = replies.count
++      return { count: count, teaser: I18n.t("embed.members_teaser") } unless context.readable?
++
++      page = replies.order(:post_number).limit(SiteSetting.embed_post_limit)
++      public_article =
++        !SiteSetting.login_required &&
++          (context.guardian.anonymous? || Guardian.new.can_see?(context.article.topic))
++      comments =
++        if public_article
++          versions = page.joins(:user).pluck("posts.id", "posts.updated_at", "users.updated_at")
++          signature =
++            Digest::SHA256.hexdigest(
++              versions
++                .map { |id, post_at, user_at| "#{id}/#{post_at.to_f}/#{user_at.to_f}" }
++                .join(","),
++            )
++          BodyCache.fetch(context.article, signature) { projection(page) }
++        else
++          projection(page)
++        end
++      if accepted && accepted.topic_id == context.article.topic_id &&
++           comments.none? { |c| c[:id] == accepted.id }
++        comments.concat(projection(replies.where(id: accepted.id))).sort_by! { |c| c[:post_number] }
++      end
++      viewer = context.guardian.user
++      own =
++        if context.guardian.authenticated?
++          Post
++            .joins("INNER JOIN embed_reply_origins ON embed_reply_origins.post_id = posts.id")
++            .where(
++              id: comments.pluck(:id),
++              user_id: viewer.id,
++              embed_reply_origins: {
++                topic_embed_id: context.article.id,
++              },
++            )
++            .index_by(&:id)
++        else
++          {}
++        end
++      comments.each do |comment|
++        post = own[comment[:id]]
++        comment[:can_edit] = !!post && context.guardian.can_edit?(post)
++        comment[:can_delete] = !!post && context.guardian.can_delete?(post)
++        comment[:raw] = post.raw if comment[:can_edit]
++      end
++      { count: count, comments: comments, can_comment: Comment.eligible?(context) }
++    end
++
++    def self.projection(posts)
++      posts
++        .preload(user: { default_featured_user_badges: :badge })
++        .filter_map do |post|
++          next unless post.user
++          {
++            id: post.id,
++            post_number: post.post_number,
++            cooked: post.cooked,
++            username: post.user.username,
++            avatar: post.user.small_avatar_url,
++            badges:
++              post
++                .user
++                .default_featured_user_badges
++                .filter_map { |ub| ub.badge.name if ub.badge.listable }
++                .first(3),
++          }
++        end
++    end
++    private_class_method :projection
++  end
++end
+diff --git a/app/services/embed_conversations/verify_assertion.rb b/app/services/embed_conversations/verify_assertion.rb
+new file mode 100644
+index 00000000000..856c0cea69f
+--- /dev/null
++++ b/app/services/embed_conversations/verify_assertion.rb
+@@ -0,0 +1,53 @@
++# frozen_string_literal: true
++
++module EmbedConversations
++  class VerifyAssertion
++    def self.call(host, token)
++      return unless host.conversations_enabled? && token.is_a?(String) && token.bytesize <= 16_384
++
++      claims, =
++        JWT.decode(
++          token,
++          nil,
++          true,
++          algorithms: ["HS256"],
++          iss: host.id.to_s,
++          verify_iss: true,
++          aud: Discourse.base_url,
++          verify_aud: true,
++          required_claims: %w[sub email email_verified iat exp iss aud],
++        ) do |header|
++          generation = header["kid"]
++          raise JWT::DecodeError unless generation.is_a?(String)
++          PublisherKeys.new(host).verification_key(generation) || raise(JWT::DecodeError)
++        end
++
++      return unless claims["aud"] == Discourse.base_url
++      if claims.key?("name")
++        return unless claims["name"].is_a?(String) && claims["name"].size <= 255
++      end
++      if claims.key?("avatar")
++        url = claims["avatar"]
++        return unless url.is_a?(String) && url.bytesize <= 2048
++        uri = URI.parse(url)
++        return unless uri.is_a?(URI::HTTPS) && uri.hostname.present? && !uri.userinfo
++      end
++      issued = claims["iat"]
++      expires = claims["exp"]
++      now = Time.now.to_i
++      unless issued.is_a?(Integer) && expires.is_a?(Integer) && issued <= now && now < expires
++        return
++      end
++      return if expires - issued > SiteSetting.embed_reader_token_max_age_hours.hours.to_i
++      unless claims["sub"].is_a?(String) && claims["sub"].present? && claims["sub"].size <= 255
++        return
++      end
++      return unless claims["email_verified"] == true && claims["email"].is_a?(String)
++      return unless EmailAddressValidator.valid_value?(claims["email"])
++
++      claims
++    rescue JWT::DecodeError, URI::Error, ActiveSupport::MessageEncryptor::InvalidMessage
++      nil
++    end
++  end
++end
+diff --git a/app/services/problem_check/embed_host_team_assignment.rb b/app/services/problem_check/embed_host_team_assignment.rb
+new file mode 100644
+index 00000000000..e2b771fc9b2
+--- /dev/null
++++ b/app/services/problem_check/embed_host_team_assignment.rb
+@@ -0,0 +1,8 @@
++# frozen_string_literal: true
++
++class ProblemCheck::EmbedHostTeamAssignment < ProblemCheck
++  def call
++    return no_problem if Time.now.utc.to_date < Date.new(2027, 3, 29) || !EmbeddableHost.exists?
++    problem
++  end
++end
+diff --git a/app/services/staff_action_logger.rb b/app/services/staff_action_logger.rb
+index 034723d007b..3565f90b860 100644
+--- a/app/services/staff_action_logger.rb
++++ b/app/services/staff_action_logger.rb
+@@ -1117,7 +1117,8 @@ class StaffActionLogger
+   end
+ 
+   def log_embeddable_host(embeddable_host, action, opts = {})
+-    old_values, new_values = get_changes(opts[:changes])
++    old_values, new_values =
++      get_changes(opts[:changes]&.slice("host", "category_id", "user_id", "team_group_id"))
+ 
+     UserHistory.create!(
+       params(opts).merge(
+diff --git a/app/views/embed/conversation.html.erb b/app/views/embed/conversation.html.erb
+new file mode 100644
+index 00000000000..e96ec5d5ef7
+--- /dev/null
++++ b/app/views/embed/conversation.html.erb
+@@ -0,0 +1,34 @@
++<section class="discourse" data-conversation
++         data-edit="<%= t("embed.edit_comment") %>"
++         data-delete="<%= t("embed.delete_comment") %>"
++         data-origin="<%= @publisher_origin %>"
++         data-article-url="<%= params[:embed_url] %>"
++         data-base="<%= Discourse.base_path %>/embed"
++         data-article-id="<%= @conversation_context.article&.id %>"
++         data-sign-in-url="<%= @conversation_context.host.sign_in_url %>" data-embed-state="<%= @article_view[:loading] ? "loading" : "loaded" %>">
++  <div data-thread>
++  <% if @article_view[:loading] %>
++    <p><%= t("embed.loading") %></p>
++  <% else %>
++    <span class="replies"><%= t("embed.replies", count: @article_view[:count]) %></span>
++    <% if @article_view[:teaser] %>
++      <p><%= @article_view[:teaser] %></p>
++    <% else %>
++      <% @article_view.fetch(:comments).each do |comment| %>
++        <article class="post">
++          <h3><%= comment.fetch(:username) %></h3>
++          <div class="cooked"><%= sanitize(comment.fetch(:cooked)) %></div>
++        </article>
++      <% end %>
++    <% end %>
++  <% end %>
++  </div>
++  <form data-composer hidden>
++    <label><%= t("embed.comment_markdown") %><textarea name="raw" required></textarea></label>
++    <button type="submit"><%= t("embed.submit_comment") %></button>
++  </form>
++  <button data-sign-in hidden><%= t("embed.sign_in_to_comment") %></button>
++  <a data-proof hidden rel="noopener noreferrer" target="_blank"><%= t("embed.confirm_reader") %></a>
++  <button data-continue hidden><%= t("embed.open_full_discussion") %></button>
++  <p role="status" data-feedback data-pending="<%= t("embed.pending_comment") %>" data-error="<%= t("embed.conversation_error") %>"></p>
++</section>
+diff --git a/app/views/embed_reader_proofs/show.html.erb b/app/views/embed_reader_proofs/show.html.erb
+new file mode 100644
+index 00000000000..a04db4f04ad
+--- /dev/null
++++ b/app/views/embed_reader_proofs/show.html.erb
+@@ -0,0 +1,14 @@
++<!doctype html>
++<html lang="<%= I18n.locale %>">
++  <head><meta charset="utf-8"><title><%= t("embed.confirm_reader") %></title></head>
++  <body>
++    <main>
++      <h1><%= t("embed.confirm_reader") %></h1>
++      <p><%= t("embed.confirm_reader_for", host: @host.host, username: current_user.username) %></p>
++      <%= form_with url: "#{Discourse.base_path}/embed/reader-proof", method: :post do %>
++        <%= hidden_field_tag :pending, @pending %>
++        <%= submit_tag t("embed.confirm_reader") %>
++      <% end %>
++    </main>
++  </body>
++</html>
+diff --git a/config/initializers/filter_parameter_logging.rb b/config/initializers/filter_parameter_logging.rb
+index 3e606e6ca23..7783b1dbbd4 100644
+--- a/config/initializers/filter_parameter_logging.rb
++++ b/config/initializers/filter_parameter_logging.rb
+@@ -7,6 +7,15 @@ Rails.application.config.filter_parameters += %i[
+   password
+   payload_url
+   token
++  assertion
++  signing_key
++  current_key_ciphertext
++  previous_key_ciphertext
++  pending
++  ticket
++  frame
++  context
++  continuation_ticket
+   verification_code
+   pop3_polling_password
+   api_key
+diff --git a/config/locales/client.en.yml b/config/locales/client.en.yml
+index 80a868bbd02..bb97d65d4ac 100644
+--- a/config/locales/client.en.yml
++++ b/config/locales/client.en.yml
+@@ -1,5 +1,37 @@
+ en:
+   js:
++    embed_hosts:
++      flagged_posts: "Flagged posts"
++      actions:
++        close: "Close topic"
++        pin: "Pin in category"
++        unlist: "Unlist topic"
++        delete: "Delete"
++        hide: "Hide post"
++        agree_and_hide: "Agree and hide"
++        agree_and_keep: "Agree and keep"
++        disagree: "Disagree"
++        ignore: "Ignore"
++      team: "Managing group"
++      sign_in_url: "Publisher sign-in URL"
++      feed_url: "Article feed URL"
++      destination: "Destination category"
++      commenting: "Allow embedded comments"
++      intranet: "Enable approved intranet destinations"
++      feed_status: "Last feed check"
++      rotate: "Generate a new signing key"
++      copy_key: "Copy this key for generation %{generation}. It is shown once."
++      participation: "Participation over the last 30 days"
++      commenters:
++        one: "%{count} active commenter"
++        other: "%{count} active commenters"
++      readers:
++        one: "%{count} signed-in reader · %{percent}% continued to the forum"
++        other: "%{count} signed-in readers · %{percent}% continued to the forum"
++      no_readers: "No signed-in readers"
++      start_date: "Start date"
++      end_date: "End date"
++      export: "Download commenter CSV"
+     dsa_notice:
+       choice_title: "It's Illegal"
+       choice_description: "Submit a detailed report explaining why this content is illegal."
+diff --git a/config/locales/server.en.yml b/config/locales/server.en.yml
+index eb39e027c9f..9d0135047fd 100644
+--- a/config/locales/server.en.yml
++++ b/config/locales/server.en.yml
+@@ -856,6 +856,20 @@ en:
+     other: "No more than %{count} consecutive replies are allowed. Please edit your previous reply, or wait for someone to reply to you."
+ 
+   embed:
++    continuation_account_mismatch: "You are signed in to a different forum account. Switch to @%{username}, then open the full discussion from the article again."
++    confirm_reader: "Link forum account"
++    confirm_reader_for: "Allow %{host} to use your forum account @%{username} for embedded discussions?"
++    comment_markdown: "Comment using Markdown"
++    edit_comment: "Edit comment"
++    delete_comment: "Delete comment"
++    submit_comment: "Post comment"
++    sign_in_to_comment: "Sign in to comment"
++    open_full_discussion: "Open full discussion"
++    pending_comment: "Your comment is waiting for review by the moderators."
++    conversation_error: "The discussion could not be updated."
++    feed_check_parsed: "Parsed %{count} feed entries."
++    feed_check_failed: "The feed check could not be completed."
++    members_teaser: "Only members with access can read this discussion."
+     start_discussion: "Start Discussion"
+     continue: "Continue Discussion"
+     error: "Error Embedding"
+@@ -2261,6 +2275,7 @@ en:
+       out_of_date_themes: "Updates are available for the following themes:%{themes_list}"
+       unreachable_themes: "We were unable to check for updates on the following themes:%{themes_list}"
+       watched_words: "The regular expression for %{action} watched words is invalid. Please check your <a href='%{base_path}/admin/customize/watched_words'>Watched Word settings</a>, or disable the 'watched words regular expressions' site setting."
++      embed_host_team_assignment: "Embedded conversations are available. <a href='%{base_path}/admin/customize/embedding'>Choose a managing group for each publisher host</a>."
+       google_analytics_version: "Your Discourse is currently using Google Analytics 3, which will no longer be supported after July 2023. <a href='https://meta.discourse.org/t/260498'>Upgrade to Google Analytics 4</a> now to continue receiving valuable insights and analytics for your website's performance."
+       category_style_deprecated: "Your Discourse is currently using a deprecated category style which will be removed before the final beta release of Discourse 3.2. Please refer to <a href='https://meta.discourse.org/t/282441'>Moving to a Single Category Style Site Setting</a> for instructions on how to keep your selected category style."
+       maxmind_db_configuration: 'The server has been configured to use MaxMind databases for reverse IP lookups but a valid MaxMind account ID has not been configured which may result in MaxMind databases failing to download in the future. <a href="https://meta.discourse.org/t/configure-maxmind-for-reverse-ip-lookups/173941" target="_blank">See this guide to learn more</a>.'
+@@ -3119,6 +3134,10 @@ en:
+     embed_full_app: "Enable full app mode for embedded comments. When enabled, embedded comments will load the full Discourse application in an iframe, allowing users to interact with topics directly"
+     embed_full_app_signin_flow: "When full app mode is enabled, intercept logged-out actions inside the iframe with a guided flow that opens a top-level sign-in tab that auto-closes on success. Only enable this when the embed is same-site to the host page (e.g. `forum.example.com` on `blog.example.com`) or when {{setting:same_site_cookies}} is set to `None` — otherwise the iframe will not receive the session cookie after sign-in."
+     suppress_third_party_analytics_in_embed: "Skip rendering third-party analytics scripts (Google Tag Manager, Google Analytics, Adobe Analytics) when Discourse is loaded inside a full app embed iframe. Prevents duplicate pageviews and tag firing when the host page already loads the same scripts."
++    embed_conversations_enabled: "Enable embedded conversations on configured publisher hosts."
++    embed_reader_token_max_age_hours: "Maximum lifetime in hours of a publisher’s reader sign-in token."
++    embed_feed_poll_minutes: "Minutes between checks of a publisher’s article feed."
++    embed_comment_box_min_trust_level: "Minimum trust level a signed-in reader needs to comment on an embedded article."
+     embed_post_limit: "Maximum number of posts to embed."
+     embed_username_required: "The username for topic creation is required."
+     notify_about_reviewable_item_after: "If there are reviewable items that haven’t been handled after this many hours, send a personal message to moderators. Set to 0 to disable."
+diff --git a/config/routes.rb b/config/routes.rb
+index f411e68f334..08125f644a3 100644
+--- a/config/routes.rb
++++ b/config/routes.rb
+@@ -1646,6 +1646,36 @@ Discourse::Application.routes.draw do
+       end
+     end
+ 
++    # The router disables the PATCH shorthand globally. This endpoint accepts publisher desk PATCH requests.
++    match "embed-hosts/:id", to: "embed_hosts#update", via: :patch # rubocop:disable Rails/MatchRoute
++    resources :embed_hosts, path: "embed-hosts", only: %i[show update] do
++      post :keys, on: :member
++      get :review, to: "reviewables#embed_queue", on: :member
++      get "articles/:article_id", action: :article, on: :member
++      post :moderate, on: :member
++      get :report, to: "embed_host_reports#show", on: :member
++      get :commenters,
++          to: "embed_host_reports#commenters",
++          on: :member,
++          constraints: {
++            format: :csv,
++          },
++          defaults: {
++            format: :csv,
++          }
++    end
++
++    get "embed/reader-proof" => "embed_reader_proofs#show"
++    post "embed/reader-proof" => "embed_reader_proofs#confirm"
++    post "embed/continuations/redeem" => "embed_continuations#redeem"
++    scope "embed/conversations", controller: :embed_conversations do
++      post "session", action: :exchange
++      get ":article_id", action: :show
++      post ":article_id/continuations", action: :continuation
++      post ":article_id/comments", action: :create_comment
++      put ":article_id/comments/:id", action: :update_comment
++      delete ":article_id/comments/:id", action: :destroy_comment
++    end
+     get "embed/topics" => "embed#topics"
+     get "embed/comments" => "embed#comments"
+     get "embed/status" => "embed#status"
+diff --git a/config/site_settings.yml b/config/site_settings.yml
+index 557ee4568c4..93d2ebf0129 100644
+--- a/config/site_settings.yml
++++ b/config/site_settings.yml
+@@ -3728,6 +3728,23 @@ embedding:
+     default: false
+     client: true
+     area: "embedding"
++  embed_conversations_enabled:
++    default: false
++    area: "embedding"
++  embed_reader_token_max_age_hours:
++    default: 24
++    min: 1
++    max: 168
++    area: "embedding"
++  embed_feed_poll_minutes:
++    default: 15
++    min: 5
++    area: "embedding"
++  embed_comment_box_min_trust_level:
++    default: 0
++    min: 0
++    max: 4
++    area: "embedding"
+   embed_full_app_signin_flow:
+     default: true
+     client: true
+diff --git a/db/migrate/20261223000100_extend_conversation_hosts.rb b/db/migrate/20261223000100_extend_conversation_hosts.rb
+new file mode 100644
+index 00000000000..88062d02f51
+--- /dev/null
++++ b/db/migrate/20261223000100_extend_conversation_hosts.rb
+@@ -0,0 +1,22 @@
++# frozen_string_literal: true
++
++class ExtendConversationHosts < ActiveRecord::Migration[8.0]
++  def change
++    change_table :embeddable_hosts, bulk: true do |t|
++      t.references :team_group,
++                   type: :integer,
++                   foreign_key: {
++                     to_table: :groups,
++                     on_delete: :nullify,
++                   }
++      t.boolean :commenting_enabled, null: false, default: false
++      t.boolean :intranet_enabled, null: false, default: false
++      t.string :sign_in_url
++      t.string :feed_url
++      t.text :current_key_ciphertext
++      t.text :previous_key_ciphertext
++      t.integer :key_generation, null: false, default: 0
++      t.datetime :previous_valid_until
++    end
++  end
++end
+diff --git a/db/migrate/20261223000200_add_origin_to_topic_embeds.rb b/db/migrate/20261223000200_add_origin_to_topic_embeds.rb
+new file mode 100644
+index 00000000000..4879a719f8a
+--- /dev/null
++++ b/db/migrate/20261223000200_add_origin_to_topic_embeds.rb
+@@ -0,0 +1,17 @@
++# frozen_string_literal: true
++
++class AddOriginToTopicEmbeds < ActiveRecord::Migration[8.0]
++  disable_ddl_transaction!
++
++  def up
++    add_column :topic_embeds, :embeddable_host_id, :integer, if_not_exists: true
++    remove_index :topic_embeds, :embeddable_host_id, if_exists: true, algorithm: :concurrently
++    add_index :topic_embeds, :embeddable_host_id, algorithm: :concurrently
++    add_foreign_key :topic_embeds, :embeddable_hosts, on_delete: :nullify, validate: false
++    validate_foreign_key :topic_embeds, :embeddable_hosts
++  end
++
++  def down
++    remove_column :topic_embeds, :embeddable_host_id
++  end
++end
+diff --git a/db/migrate/20261223000400_create_embed_reader_links.rb b/db/migrate/20261223000400_create_embed_reader_links.rb
+new file mode 100644
+index 00000000000..2645af2f2d4
+--- /dev/null
++++ b/db/migrate/20261223000400_create_embed_reader_links.rb
+@@ -0,0 +1,22 @@
++# frozen_string_literal: true
++
++class CreateEmbedReaderLinks < ActiveRecord::Migration[8.0]
++  def change
++    create_table :embed_reader_links do |t|
++      t.references :host,
++                   null: false,
++                   type: :integer,
++                   index: false,
++                   foreign_key: {
++                     to_table: :embeddable_hosts,
++                     on_delete: :cascade,
++                   }
++      t.references :user, null: false, type: :integer, foreign_key: { on_delete: :cascade }
++      t.string :subject, null: false, limit: 255
++      t.string :avatar_url
++      t.bigint :avatar_revision
++      t.timestamps
++      t.index %i[host_id subject], unique: true
++    end
++  end
++end
+diff --git a/db/migrate/20261223000500_create_embed_reply_origins.rb b/db/migrate/20261223000500_create_embed_reply_origins.rb
+new file mode 100644
+index 00000000000..f4337cad829
+--- /dev/null
++++ b/db/migrate/20261223000500_create_embed_reply_origins.rb
+@@ -0,0 +1,18 @@
++# frozen_string_literal: true
++
++class CreateEmbedReplyOrigins < ActiveRecord::Migration[8.0]
++  def change
++    create_table :embed_reply_origins do |t|
++      t.references :post,
++                   null: false,
++                   type: :integer,
++                   index: {
++                     unique: true,
++                   },
++                   foreign_key: {
++                     on_delete: :cascade,
++                   }
++      t.references :topic_embed, null: false, type: :integer, foreign_key: { on_delete: :cascade }
++    end
++  end
++end
+diff --git a/db/migrate/20261223000600_create_embed_feed_states.rb b/db/migrate/20261223000600_create_embed_feed_states.rb
+new file mode 100644
+index 00000000000..311c0caf84d
+--- /dev/null
++++ b/db/migrate/20261223000600_create_embed_feed_states.rb
+@@ -0,0 +1,42 @@
++# frozen_string_literal: true
++
++class CreateEmbedFeedStates < ActiveRecord::Migration[8.0]
++  def change
++    create_table :embed_feed_states do |t|
++      t.references :host,
++                   type: :integer,
++                   null: false,
++                   index: {
++                     unique: true,
++                   },
++                   foreign_key: {
++                     to_table: :embeddable_hosts,
++                     on_delete: :cascade,
++                   }
++      t.datetime :started_at
++      t.datetime :completed_at
++      t.datetime :due_at, index: true
++      t.integer :http_status
++      t.integer :entry_count
++      t.string :outcome
++      t.text :safe_excerpt
++      t.string :etag
++      t.string :last_modified
++      t.string :lease
++    end
++
++    create_table :embed_feed_entries do |t|
++      t.references :host,
++                   type: :integer,
++                   null: false,
++                   index: false,
++                   foreign_key: {
++                     to_table: :embeddable_hosts,
++                     on_delete: :cascade,
++                   }
++      t.string :normalized_url, limit: 1000, null: false
++      t.string :fingerprint, null: false
++      t.index %i[host_id normalized_url], unique: true
++    end
++  end
++end
+diff --git a/db/migrate/20261223000700_create_embed_participation_days.rb b/db/migrate/20261223000700_create_embed_participation_days.rb
+new file mode 100644
+index 00000000000..b5e532ef63f
+--- /dev/null
++++ b/db/migrate/20261223000700_create_embed_participation_days.rb
+@@ -0,0 +1,21 @@
++# frozen_string_literal: true
++
++class CreateEmbedParticipationDays < ActiveRecord::Migration[8.0]
++  def change
++    create_table :embed_participation_days do |t|
++      t.references :host,
++                   type: :integer,
++                   null: false,
++                   index: false,
++                   foreign_key: {
++                     to_table: :embeddable_hosts,
++                     on_delete: :cascade,
++                   }
++      t.references :user, type: :integer, null: false, foreign_key: { on_delete: :cascade }
++      t.date :day, null: false
++      t.boolean :signed_in, null: false, default: true
++      t.boolean :continued, null: false, default: false
++      t.index %i[host_id day user_id], unique: true
++    end
++  end
++end
+diff --git a/db/post_migrate/20261223000300_backfill_topic_embed_origins.rb b/db/post_migrate/20261223000300_backfill_topic_embed_origins.rb
+new file mode 100644
+index 00000000000..c5c87ca37d1
+--- /dev/null
++++ b/db/post_migrate/20261223000300_backfill_topic_embed_origins.rb
+@@ -0,0 +1,65 @@
++# frozen_string_literal: true
++
++class BackfillTopicEmbedOrigins < ActiveRecord::Migration[8.0]
++  disable_ddl_transaction!
++
++  def up
++    last_id = 0
++    loop do
++      articles = DB.query(<<~SQL, last_id: last_id)
++        SELECT id, embed_url, created_at
++        FROM topic_embeds
++        WHERE id > :last_id AND embeddable_host_id IS NULL
++        ORDER BY id LIMIT 500
++      SQL
++      break if articles.empty?
++
++      transaction do
++        hosts =
++          DB.query("SELECT id, host, allowed_paths, updated_at FROM embeddable_hosts FOR SHARE")
++        aliases = DB.query(<<~SQL, ids: articles.map(&:id)).group_by(&:topic_embed_id)
++          SELECT topic_embed_id, url_key FROM topic_embed_aliases WHERE topic_embed_id IN (:ids)
++        SQL
++        articles.each do |article|
++          urls = [
++            article.embed_url,
++            *Array(aliases[article.id]).map { |row| "https://#{row.url_key}" },
++          ]
++          owners = urls.map { |url| matching_hosts(hosts, url) }
++          next unless owners.all?(&:one?)
++          host = owners.first.first
++          next unless owners.all? { |matches| matches.first.id == host.id }
++          next if host.updated_at > article.created_at
++
++          DB.exec(<<~SQL, host: host.id, article: article.id)
++            UPDATE topic_embeds SET embeddable_host_id = :host
++            WHERE id = :article AND embeddable_host_id IS NULL
++          SQL
++        end
++      end
++      last_id = articles.last.id
++    end
++  end
++
++  def down
++    raise ActiveRecord::IrreversibleMigration
++  end
++
++  private
++
++  def matching_hosts(hosts, url)
++    uri = URI.parse(url)
++    return [] unless uri.is_a?(URI::HTTP) && uri.host
++
++    authority = uri.host
++    authority = "#{authority}:#{uri.port}" if [80, 443].exclude?(uri.port)
++    hosts.select do |host|
++      next false unless authority.casecmp?(host.host)
++      next true if host.allowed_paths.blank?
++      rule = Regexp.new(host.allowed_paths)
++      rule.match?(uri.request_uri) || rule.match?(URI::DEFAULT_PARSER.unescape(uri.request_uri))
++    end
++  rescue URI::Error, RegexpError, ArgumentError
++    []
++  end
++end
+diff --git a/db/structure.sql b/db/structure.sql
+index b30b6c82982..5157b946c83 100644
+--- a/db/structure.sql
++++ b/db/structure.sql
+@@ -6714,6 +6714,174 @@ CREATE SEQUENCE public.email_tokens_id_seq
+ ALTER SEQUENCE public.email_tokens_id_seq OWNED BY public.email_tokens.id;
+ 
+ 
++--
++-- Name: embed_feed_entries; Type: TABLE; Schema: public; Owner: -
++--
++
++CREATE TABLE public.embed_feed_entries (
++    id bigint NOT NULL,
++    host_id integer NOT NULL,
++    normalized_url character varying(1000) NOT NULL,
++    fingerprint character varying NOT NULL
++);
++
++
++--
++-- Name: embed_feed_entries_id_seq; Type: SEQUENCE; Schema: public; Owner: -
++--
++
++CREATE SEQUENCE public.embed_feed_entries_id_seq
++    START WITH 1
++    INCREMENT BY 1
++    NO MINVALUE
++    NO MAXVALUE
++    CACHE 1;
++
++
++--
++-- Name: embed_feed_entries_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
++--
++
++ALTER SEQUENCE public.embed_feed_entries_id_seq OWNED BY public.embed_feed_entries.id;
++
++
++--
++-- Name: embed_feed_states; Type: TABLE; Schema: public; Owner: -
++--
++
++CREATE TABLE public.embed_feed_states (
++    id bigint NOT NULL,
++    host_id integer NOT NULL,
++    started_at timestamp(6) without time zone,
++    completed_at timestamp(6) without time zone,
++    due_at timestamp(6) without time zone,
++    http_status integer,
++    entry_count integer,
++    outcome character varying,
++    safe_excerpt text,
++    etag character varying,
++    last_modified character varying,
++    lease character varying
++);
++
++
++--
++-- Name: embed_feed_states_id_seq; Type: SEQUENCE; Schema: public; Owner: -
++--
++
++CREATE SEQUENCE public.embed_feed_states_id_seq
++    START WITH 1
++    INCREMENT BY 1
++    NO MINVALUE
++    NO MAXVALUE
++    CACHE 1;
++
++
++--
++-- Name: embed_feed_states_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
++--
++
++ALTER SEQUENCE public.embed_feed_states_id_seq OWNED BY public.embed_feed_states.id;
++
++
++--
++-- Name: embed_participation_days; Type: TABLE; Schema: public; Owner: -
++--
++
++CREATE TABLE public.embed_participation_days (
++    id bigint NOT NULL,
++    host_id integer NOT NULL,
++    user_id integer NOT NULL,
++    day date NOT NULL,
++    signed_in boolean DEFAULT true NOT NULL,
++    continued boolean DEFAULT false NOT NULL
++);
++
++
++--
++-- Name: embed_participation_days_id_seq; Type: SEQUENCE; Schema: public; Owner: -
++--
++
++CREATE SEQUENCE public.embed_participation_days_id_seq
++    START WITH 1
++    INCREMENT BY 1
++    NO MINVALUE
++    NO MAXVALUE
++    CACHE 1;
++
++
++--
++-- Name: embed_participation_days_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
++--
++
++ALTER SEQUENCE public.embed_participation_days_id_seq OWNED BY public.embed_participation_days.id;
++
++
++--
++-- Name: embed_reader_links; Type: TABLE; Schema: public; Owner: -
++--
++
++CREATE TABLE public.embed_reader_links (
++    id bigint NOT NULL,
++    host_id integer NOT NULL,
++    user_id integer NOT NULL,
++    subject character varying(255) NOT NULL,
++    avatar_url character varying,
++    avatar_revision bigint,
++    created_at timestamp(6) without time zone NOT NULL,
++    updated_at timestamp(6) without time zone NOT NULL
++);
++
++
++--
++-- Name: embed_reader_links_id_seq; Type: SEQUENCE; Schema: public; Owner: -
++--
++
++CREATE SEQUENCE public.embed_reader_links_id_seq
++    START WITH 1
++    INCREMENT BY 1
++    NO MINVALUE
++    NO MAXVALUE
++    CACHE 1;
++
++
++--
++-- Name: embed_reader_links_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
++--
++
++ALTER SEQUENCE public.embed_reader_links_id_seq OWNED BY public.embed_reader_links.id;
++
++
++--
++-- Name: embed_reply_origins; Type: TABLE; Schema: public; Owner: -
++--
++
++CREATE TABLE public.embed_reply_origins (
++    id bigint NOT NULL,
++    post_id integer NOT NULL,
++    topic_embed_id integer NOT NULL
++);
++
++
++--
++-- Name: embed_reply_origins_id_seq; Type: SEQUENCE; Schema: public; Owner: -
++--
++
++CREATE SEQUENCE public.embed_reply_origins_id_seq
++    START WITH 1
++    INCREMENT BY 1
++    NO MINVALUE
++    NO MAXVALUE
++    CACHE 1;
++
++
++--
++-- Name: embed_reply_origins_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
++--
++
++ALTER SEQUENCE public.embed_reply_origins_id_seq OWNED BY public.embed_reply_origins.id;
++
++
+ --
+ -- Name: embeddable_host_tags; Type: TABLE; Schema: public; Owner: -
+ --
+@@ -6758,7 +6926,16 @@ CREATE TABLE public.embeddable_hosts (
+     updated_at timestamp without time zone NOT NULL,
+     class_name character varying,
+     allowed_paths character varying,
+-    user_id integer
++    user_id integer,
++    team_group_id integer,
++    commenting_enabled boolean DEFAULT false NOT NULL,
++    intranet_enabled boolean DEFAULT false NOT NULL,
++    sign_in_url character varying,
++    feed_url character varying,
++    current_key_ciphertext text,
++    previous_key_ciphertext text,
++    key_generation integer DEFAULT 0 NOT NULL,
++    previous_valid_until timestamp(6) without time zone
+ );
+ 
+ 
+@@ -12116,7 +12293,8 @@ CREATE TABLE public.topic_embeds (
+     deleted_at timestamp without time zone,
+     deleted_by_id integer,
+     embed_content_cache text,
+-    content_truncated boolean
++    content_truncated boolean,
++    embeddable_host_id integer
+ );
+ 
+ 
+@@ -15691,6 +15869,41 @@ ALTER TABLE ONLY public.email_logs ALTER COLUMN id SET DEFAULT nextval('public.e
+ ALTER TABLE ONLY public.email_tokens ALTER COLUMN id SET DEFAULT nextval('public.email_tokens_id_seq'::regclass);
+ 
+ 
++--
++-- Name: embed_feed_entries id; Type: DEFAULT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.embed_feed_entries ALTER COLUMN id SET DEFAULT nextval('public.embed_feed_entries_id_seq'::regclass);
++
++
++--
++-- Name: embed_feed_states id; Type: DEFAULT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.embed_feed_states ALTER COLUMN id SET DEFAULT nextval('public.embed_feed_states_id_seq'::regclass);
++
++
++--
++-- Name: embed_participation_days id; Type: DEFAULT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.embed_participation_days ALTER COLUMN id SET DEFAULT nextval('public.embed_participation_days_id_seq'::regclass);
++
++
++--
++-- Name: embed_reader_links id; Type: DEFAULT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.embed_reader_links ALTER COLUMN id SET DEFAULT nextval('public.embed_reader_links_id_seq'::regclass);
++
++
++--
++-- Name: embed_reply_origins id; Type: DEFAULT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.embed_reply_origins ALTER COLUMN id SET DEFAULT nextval('public.embed_reply_origins_id_seq'::regclass);
++
++
+ --
+ -- Name: embeddable_host_tags id; Type: DEFAULT; Schema: public; Owner: -
+ --
+@@ -18510,6 +18723,46 @@ ALTER TABLE ONLY public.email_tokens
+     ADD CONSTRAINT email_tokens_pkey PRIMARY KEY (id);
+ 
+ 
++--
++-- Name: embed_feed_entries embed_feed_entries_pkey; Type: CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.embed_feed_entries
++    ADD CONSTRAINT embed_feed_entries_pkey PRIMARY KEY (id);
++
++
++--
++-- Name: embed_feed_states embed_feed_states_pkey; Type: CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.embed_feed_states
++    ADD CONSTRAINT embed_feed_states_pkey PRIMARY KEY (id);
++
++
++--
++-- Name: embed_participation_days embed_participation_days_pkey; Type: CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.embed_participation_days
++    ADD CONSTRAINT embed_participation_days_pkey PRIMARY KEY (id);
++
++
++--
++-- Name: embed_reader_links embed_reader_links_pkey; Type: CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.embed_reader_links
++    ADD CONSTRAINT embed_reader_links_pkey PRIMARY KEY (id);
++
++
++--
++-- Name: embed_reply_origins embed_reply_origins_pkey; Type: CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.embed_reply_origins
++    ADD CONSTRAINT embed_reply_origins_pkey PRIMARY KEY (id);
++
++
+ --
+ -- Name: embeddable_host_tags embeddable_host_tags_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+ --
+@@ -23146,6 +23399,69 @@ CREATE UNIQUE INDEX index_email_tokens_on_token_hash ON public.email_tokens USIN
+ CREATE INDEX index_email_tokens_on_user_id ON public.email_tokens USING btree (user_id);
+ 
+ 
++--
++-- Name: index_embed_feed_entries_on_host_id_and_normalized_url; Type: INDEX; Schema: public; Owner: -
++--
++
++CREATE UNIQUE INDEX index_embed_feed_entries_on_host_id_and_normalized_url ON public.embed_feed_entries USING btree (host_id, normalized_url);
++
++
++--
++-- Name: index_embed_feed_states_on_due_at; Type: INDEX; Schema: public; Owner: -
++--
++
++CREATE INDEX index_embed_feed_states_on_due_at ON public.embed_feed_states USING btree (due_at);
++
++
++--
++-- Name: index_embed_feed_states_on_host_id; Type: INDEX; Schema: public; Owner: -
++--
++
++CREATE UNIQUE INDEX index_embed_feed_states_on_host_id ON public.embed_feed_states USING btree (host_id);
++
++
++--
++-- Name: index_embed_participation_days_on_host_id_and_day_and_user_id; Type: INDEX; Schema: public; Owner: -
++--
++
++CREATE UNIQUE INDEX index_embed_participation_days_on_host_id_and_day_and_user_id ON public.embed_participation_days USING btree (host_id, day, user_id);
++
++
++--
++-- Name: index_embed_participation_days_on_user_id; Type: INDEX; Schema: public; Owner: -
++--
++
++CREATE INDEX index_embed_participation_days_on_user_id ON public.embed_participation_days USING btree (user_id);
++
++
++--
++-- Name: index_embed_reader_links_on_host_id_and_subject; Type: INDEX; Schema: public; Owner: -
++--
++
++CREATE UNIQUE INDEX index_embed_reader_links_on_host_id_and_subject ON public.embed_reader_links USING btree (host_id, subject);
++
++
++--
++-- Name: index_embed_reader_links_on_user_id; Type: INDEX; Schema: public; Owner: -
++--
++
++CREATE INDEX index_embed_reader_links_on_user_id ON public.embed_reader_links USING btree (user_id);
++
++
++--
++-- Name: index_embed_reply_origins_on_post_id; Type: INDEX; Schema: public; Owner: -
++--
++
++CREATE UNIQUE INDEX index_embed_reply_origins_on_post_id ON public.embed_reply_origins USING btree (post_id);
++
++
++--
++-- Name: index_embed_reply_origins_on_topic_embed_id; Type: INDEX; Schema: public; Owner: -
++--
++
++CREATE INDEX index_embed_reply_origins_on_topic_embed_id ON public.embed_reply_origins USING btree (topic_embed_id);
++
++
+ --
+ -- Name: index_embeddable_host_tags_on_embeddable_host_id; Type: INDEX; Schema: public; Owner: -
+ --
+@@ -23167,6 +23483,13 @@ CREATE UNIQUE INDEX index_embeddable_host_tags_on_embeddable_host_id_and_tag_id
+ CREATE INDEX index_embeddable_host_tags_on_tag_id ON public.embeddable_host_tags USING btree (tag_id);
+ 
+ 
++--
++-- Name: index_embeddable_hosts_on_team_group_id; Type: INDEX; Schema: public; Owner: -
++--
++
++CREATE INDEX index_embeddable_hosts_on_team_group_id ON public.embeddable_hosts USING btree (team_group_id);
++
++
+ --
+ -- Name: index_embedding_definitions_on_ai_secret_id; Type: INDEX; Schema: public; Owner: -
+ --
+@@ -25442,6 +25765,13 @@ CREATE UNIQUE INDEX index_topic_embed_aliases_on_url_hash ON public.topic_embed_
+ CREATE UNIQUE INDEX index_topic_embeds_on_embed_url ON public.topic_embeds USING btree (embed_url);
+ 
+ 
++--
++-- Name: index_topic_embeds_on_embeddable_host_id; Type: INDEX; Schema: public; Owner: -
++--
++
++CREATE INDEX index_topic_embeds_on_embeddable_host_id ON public.topic_embeds USING btree (embeddable_host_id);
++
++
+ --
+ -- Name: index_topic_embeds_on_lower_embed_url; Type: INDEX; Schema: public; Owner: -
+ --
+@@ -26759,6 +27089,14 @@ ALTER TABLE ONLY public.user_profiles
+     ADD CONSTRAINT fk_rails_1d362f2e97 FOREIGN KEY (profile_background_upload_id) REFERENCES public.uploads(id);
+ 
+ 
++--
++-- Name: embed_feed_states fk_rails_22ab74de30; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.embed_feed_states
++    ADD CONSTRAINT fk_rails_22ab74de30 FOREIGN KEY (host_id) REFERENCES public.embeddable_hosts(id) ON DELETE CASCADE;
++
++
+ --
+ -- Name: discourse_kanban_cards fk_rails_23a074d40f; Type: FK CONSTRAINT; Schema: public; Owner: -
+ --
+@@ -26767,6 +27105,22 @@ ALTER TABLE ONLY public.discourse_kanban_cards
+     ADD CONSTRAINT fk_rails_23a074d40f FOREIGN KEY (column_id) REFERENCES public.discourse_kanban_columns(id) ON DELETE SET NULL;
+ 
+ 
++--
++-- Name: topic_embeds fk_rails_282275dc3e; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.topic_embeds
++    ADD CONSTRAINT fk_rails_282275dc3e FOREIGN KEY (embeddable_host_id) REFERENCES public.embeddable_hosts(id) ON DELETE SET NULL;
++
++
++--
++-- Name: embed_reader_links fk_rails_2d20b5b276; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.embed_reader_links
++    ADD CONSTRAINT fk_rails_2d20b5b276 FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE;
++
++
+ --
+ -- Name: reviewable_notes fk_rails_2fe5fa5cd0; Type: FK CONSTRAINT; Schema: public; Owner: -
+ --
+@@ -26823,6 +27177,22 @@ ALTER TABLE ONLY public.javascript_caches
+     ADD CONSTRAINT fk_rails_58f94aecc4 FOREIGN KEY (theme_id) REFERENCES public.themes(id) ON DELETE CASCADE;
+ 
+ 
++--
++-- Name: embed_participation_days fk_rails_5faec373f4; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.embed_participation_days
++    ADD CONSTRAINT fk_rails_5faec373f4 FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE;
++
++
++--
++-- Name: embed_reply_origins fk_rails_74519ceab8; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.embed_reply_origins
++    ADD CONSTRAINT fk_rails_74519ceab8 FOREIGN KEY (topic_embed_id) REFERENCES public.topic_embeds(id) ON DELETE CASCADE;
++
++
+ --
+ -- Name: anonymous_mode_sessions fk_rails_75ec4f4b22; Type: FK CONSTRAINT; Schema: public; Owner: -
+ --
+@@ -26927,6 +27297,14 @@ ALTER TABLE ONLY public.polls
+     ADD CONSTRAINT fk_rails_b50b782d08 FOREIGN KEY (post_id) REFERENCES public.posts(id);
+ 
+ 
++--
++-- Name: embed_feed_entries fk_rails_b635dff105; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.embed_feed_entries
++    ADD CONSTRAINT fk_rails_b635dff105 FOREIGN KEY (host_id) REFERENCES public.embeddable_hosts(id) ON DELETE CASCADE;
++
++
+ --
+ -- Name: poll_votes fk_rails_b64de9b025; Type: FK CONSTRAINT; Schema: public; Owner: -
+ --
+@@ -26967,6 +27345,14 @@ ALTER TABLE ONLY public.ad_plugin_house_ads_categories
+     ADD CONSTRAINT fk_rails_c6e88d8af5 FOREIGN KEY (category_id) REFERENCES public.categories(id) ON DELETE CASCADE;
+ 
+ 
++--
++-- Name: embed_participation_days fk_rails_c9c853bcbc; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.embed_participation_days
++    ADD CONSTRAINT fk_rails_c9c853bcbc FOREIGN KEY (host_id) REFERENCES public.embeddable_hosts(id) ON DELETE CASCADE;
++
++
+ --
+ -- Name: user_profiles fk_rails_ca64aa462b; Type: FK CONSTRAINT; Schema: public; Owner: -
+ --
+@@ -26983,6 +27369,22 @@ ALTER TABLE ONLY public.ai_reviewable_suggestions
+     ADD CONSTRAINT fk_rails_d1e9158c31 FOREIGN KEY (reviewable_id) REFERENCES public.reviewables(id) ON DELETE CASCADE;
+ 
+ 
++--
++-- Name: embed_reply_origins fk_rails_dfcfdec0f9; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.embed_reply_origins
++    ADD CONSTRAINT fk_rails_dfcfdec0f9 FOREIGN KEY (post_id) REFERENCES public.posts(id) ON DELETE CASCADE;
++
++
++--
++-- Name: embed_reader_links fk_rails_e12fba0e5e; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.embed_reader_links
++    ADD CONSTRAINT fk_rails_e12fba0e5e FOREIGN KEY (host_id) REFERENCES public.embeddable_hosts(id) ON DELETE CASCADE;
++
++
+ --
+ -- Name: ask_ai_report_subject_asks fk_rails_e54eb07de5; Type: FK CONSTRAINT; Schema: public; Owner: -
+ --
+@@ -27015,6 +27417,14 @@ ALTER TABLE ONLY public.discourse_kanban_columns
+     ADD CONSTRAINT fk_rails_ef6a319cc1 FOREIGN KEY (board_id) REFERENCES public.discourse_kanban_boards(id) ON DELETE CASCADE;
+ 
+ 
++--
++-- Name: embeddable_hosts fk_rails_f35c0cf821; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.embeddable_hosts
++    ADD CONSTRAINT fk_rails_f35c0cf821 FOREIGN KEY (team_group_id) REFERENCES public.groups(id) ON DELETE SET NULL;
++
++
+ --
+ -- Name: ad_plugin_impressions fk_rails_f446846ed4; Type: FK CONSTRAINT; Schema: public; Owner: -
+ --
+@@ -27038,6 +27448,13 @@ ALTER TABLE ONLY public.ad_plugin_house_ads_groups
+ SET search_path TO "$user", public;
+ 
+ INSERT INTO "schema_migrations" (version) VALUES
++('20261223000700'),
++('20261223000600'),
++('20261223000500'),
++('20261223000400'),
++('20261223000300'),
++('20261223000200'),
++('20261223000100'),
+ ('20261203171737'),
+ ('20261203073329'),
+ ('20261203035243'),
+diff --git a/docs/developer-guides/docs/06-general-guides/embedded-conversations.md b/docs/developer-guides/docs/06-general-guides/embedded-conversations.md
+new file mode 100644
+index 00000000000..e9bacee6ee9
+--- /dev/null
++++ b/docs/developer-guides/docs/06-general-guides/embedded-conversations.md
+@@ -0,0 +1,104 @@
++# Embedded conversations
++
++Enable **Embed conversations enabled** in Admin > Embedding, assign the publisher host to its managing group, then open the host settings from the user menu. Enable commenting and generate a signing key. Store the key and its generation in the publisher's server-side secret store. The previous generation remains valid for one hour after rotation. Existing reader sessions expire at the expiry of their original assertion.
++
++## Issue an assertion
++
++The following server-side examples take the same inputs. Use the decimal forum host ID as `host`, the forum base URL (including any subfolder, without a trailing slash) as `forum`, and the generation returned with the key. Supply the stable subject and verified email from the authenticated publisher account. Compute `now` on the server as integer Unix seconds. Each example issues a token valid for five minutes.
++
++### Node
++
++```js
++import { createHmac } from "node:crypto";
++
++function readerToken(key, generation, host, forum, subject, email, now) {
++  const encode = (value) =>
++    Buffer.from(JSON.stringify(value)).toString("base64url");
++  const header = encode({ alg: "HS256", kid: String(generation) });
++  const payload = encode({
++    iss: String(host),
++    aud: forum,
++    sub: subject,
++    email,
++    email_verified: true,
++    iat: now,
++    exp: now + 300,
++  });
++  const body = header + "." + payload;
++  const signature = createHmac("sha256", Buffer.from(key, "base64url"))
++    .update(body)
++    .digest("base64url");
++  return body + "." + signature;
++}
++```
++
++### PHP
++
++```php
++function readerToken($key, $generation, $host, $forum, $subject, $email, $now) {
++    $encode = fn($bytes) => rtrim(strtr(base64_encode($bytes), '+/', '-_'), '=');
++    $header = ['alg' => 'HS256', 'kid' => (string)$generation];
++    $payload = [
++        'iss' => (string)$host, 'aud' => $forum, 'sub' => $subject,
++        'email' => $email, 'email_verified' => true, 'iat' => $now, 'exp' => $now + 300
++    ];
++    $body = $encode(json_encode($header, JSON_THROW_ON_ERROR)) . '.' .
++            $encode(json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
++    $bytes = base64_decode(strtr($key, '-_', '+/'), true);
++    if ($bytes === false || strlen($bytes) !== 32) {
++        throw new InvalidArgumentException('Invalid publisher key');
++    }
++    return $body . '.' . $encode(hash_hmac('sha256', $body, $bytes, true));
++}
++```
++
++### Python
++
++```python
++import base64
++import hashlib
++import hmac
++import json
++
++def reader_token(key, generation, host, forum, subject, email, now):
++    def encode(data):
++        return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
++    def segment(value):
++        return encode(json.dumps(value, separators=(",", ":")).encode())
++    header = segment({"alg": "HS256", "kid": str(generation)})
++    payload = segment({
++        "iss": str(host), "aud": forum, "sub": subject, "email": email,
++        "email_verified": True, "iat": now, "exp": now + 300,
++    })
++    body = header + "." + payload
++    secret = base64.urlsafe_b64decode(key + "=" * (-len(key) % 4))
++    return body + "." + encode(hmac.digest(secret, body.encode("ascii"), hashlib.sha256))
++```
++
++## Mount the discussion
++
++Render a `<div id="discourse-comments"></div>` on the article. Initialize these options before loading the forum's `javascripts/embed.js`. Use your framework's HTML-safe JSON serializer for the reader token. Serve personalized pages privately and omit the token for visitors.
++
++```js
++window.DiscourseEmbed = {
++  discourseUrl: "https://forum.example.com/",
++  discourseEmbedUrl: articleCanonicalUrl,
++  className: "article-comments",
++  readerToken: signedInReaderToken,
++  onSignInRequested: () => publisherLoginDialog.open(),
++};
++```
++
++Omit the callback to use the host's configured HTTPS sign-in URL. A new reader who already has a matching forum account confirms the link on the forum once. **Open full discussion** requests a single-use ticket for the current article.
++
++## Feed access
++
++Set the feed URL on the host page. For an internal service, the operator configures `DISCOURSE_EMBED_INTRANET_SCOPES` on the web and worker processes. Its JSON keys are the multisite database name, publisher host ID and exact destination hostname and port. Values are approved private CIDR ranges. For example:
++
++```json
++{ "discourse": { "12": { "articles.internal.example:443": ["10.42.7.0/24"] } } }
++```
++
++The desk must also enable intranet access for that host. Configure each required destination, including image services. TLS certificates must validate for their hostnames.
++
++The WordPress sign-in checkbox is a separate change coordinated with the WP Discourse maintainers. The PHP example can be used in a publisher integration independently.
+diff --git a/frontend/discourse/admin/components/admin-embedding-host-form.gjs b/frontend/discourse/admin/components/admin-embedding-host-form.gjs
+index a9c770a0430..73af7a2114e 100644
+--- a/frontend/discourse/admin/components/admin-embedding-host-form.gjs
++++ b/frontend/discourse/admin/components/admin-embedding-host-form.gjs
+@@ -14,10 +14,20 @@ import UserChooser from "discourse/select-kit/components/user-chooser";
+ import { i18n } from "discourse-i18n";
+ 
+ export default class AdminEmbeddingHostForm extends Component {
++  @service site;
++  @service currentUser;
+   @service router;
+   @service store;
+   @controller adminEmbedding;
+ 
++  get canAssignTeam() {
++    return Array.isArray(this.currentUser.embed_hosts);
++  }
++
++  get ordinaryGroups() {
++    return this.site.groups.filter((group) => !group.automatic);
++  }
++
+   get isEditing() {
+     return this.args.host;
+   }
+@@ -35,6 +45,7 @@ export default class AdminEmbeddingHostForm extends Component {
+ 
+     return {
+       host: this.args.host.host,
++      team_group_id: this.args.host.team_group_id,
+       allowed_paths: this.args.host.allowed_paths,
+       category: this.args.host.category_id,
+       tags: this.args.host.tags,
+@@ -139,6 +150,21 @@ export default class AdminEmbeddingHostForm extends Component {
+                 </field.Control>
+               </form.Field>
+ 
++              {{#if this.canAssignTeam}}
++                <form.Field
++                  @name="team_group_id"
++                  @title={{i18n "embed_hosts.team"}}
++                  @type="select"
++                  as |field|
++                >
++                  <field.Control as |select|>
++                    <select.Option @value="">{{i18n "none"}}</select.Option>
++                    {{#each this.ordinaryGroups as |group|}}<select.Option
++                        @value={{group.id}}
++                      >{{group.name}}</select.Option>{{/each}}
++                  </field.Control>
++                </form.Field>
++              {{/if}}
+               <form.Submit @label="admin.embedding.host_form.save" />
+             </Form>
+           </:content>
+diff --git a/frontend/discourse/admin/models/embedding.ts b/frontend/discourse/admin/models/embedding.ts
+index c69c4c85675..3e15f53e6bc 100644
+--- a/frontend/discourse/admin/models/embedding.ts
++++ b/frontend/discourse/admin/models/embedding.ts
+@@ -8,6 +8,7 @@ export interface EmbeddableHost extends RestModel {
+   allowed_paths: string | null;
+   class_name: string | null;
+   category_id: number;
++  team_group_id?: number | null;
+   user: string | null;
+   tags: { id: number; name: string; slug: string }[];
+ }
+diff --git a/frontend/discourse/app/components/embed-host-report.gjs b/frontend/discourse/app/components/embed-host-report.gjs
+new file mode 100644
+index 00000000000..b645e96d457
+--- /dev/null
++++ b/frontend/discourse/app/components/embed-host-report.gjs
+@@ -0,0 +1,113 @@
++import Component from "@glimmer/component";
++import { tracked } from "@glimmer/tracking";
++import { concat, fn } from "@ember/helper";
++import { action } from "@ember/object";
++import Form from "discourse/components/form";
++import { ajax } from "discourse/lib/ajax";
++import { popupAjaxError } from "discourse/lib/ajax-error";
++import getURL from "discourse/lib/get-url";
++import DButton from "discourse/ui-kit/d-button";
++import { i18n } from "discourse-i18n";
++
++export default class EmbedHostReport extends Component {
++  @tracked article;
++
++  @action
++  async viewArticle(id) {
++    try {
++      this.article = await ajax(
++        `/embed-hosts/${this.args.host.id}/articles/${id}.json`
++      );
++    } catch (error) {
++      popupAjaxError(error);
++    }
++  }
++
++  @action
++  async moderate(operation, postId) {
++    try {
++      await ajax(`/embed-hosts/${this.args.host.id}/moderate.json`, {
++        type: "POST",
++        data: {
++          article_id: this.article.article_id,
++          operation,
++          post_id: postId,
++        },
++      });
++      if (operation === "delete" && !postId) {
++        this.article = null;
++      } else {
++        await this.viewArticle(this.article.article_id);
++      }
++    } catch (error) {
++      popupAjaxError(error);
++    }
++  }
++
++  @action
++  download({ start_date, end_date }) {
++    const params = new URLSearchParams({ start_date, end_date });
++    window.location.assign(
++      getURL(`/embed-hosts/${this.args.host.id}/commenters.csv?${params}`)
++    );
++  }
++
++  <template>
++    <h2>{{i18n "embed_hosts.participation"}}</h2>
++    <p>{{i18n "embed_hosts.commenters" count=@report.active_commenters}}</p>
++    {{#if @report.signed_in_readers}}
++      <p>{{i18n
++          "embed_hosts.readers"
++          count=@report.signed_in_readers
++          percent=@report.continuation_percentage
++        }}</p>
++    {{else}}
++      <p>{{i18n "embed_hosts.no_readers"}}</p>
++    {{/if}}
++    <ul>{{#each @report.articles as |article|}}<li><DButton
++            @action={{fn this.viewArticle article.id}}
++            @translatedLabel={{article.title}}
++          />
++          ({{article.comments_count}})</li>{{/each}}</ul>
++    {{#if this.article}}
++      {{#each this.article.actions as |operation|}}
++        <DButton
++          @action={{fn this.moderate operation null}}
++          @label={{concat "embed_hosts.actions." operation}}
++        />
++      {{/each}}
++      <ol>
++        {{#each this.article.posts as |post|}}
++          <li>
++            {{post.username}}
++            ·
++            {{post.excerpt}}
++            {{#each post.actions as |operation|}}
++              <DButton
++                @action={{fn this.moderate operation post.id}}
++                @label={{concat "embed_hosts.actions." operation}}
++              />
++            {{/each}}
++          </li>
++        {{/each}}
++      </ol>
++    {{/if}}
++    <Form @onSubmit={{this.download}} as |form|>
++      <form.Field
++        @name="start_date"
++        @title={{i18n "embed_hosts.start_date"}}
++        @type="input"
++        @validation="required"
++        as |field|
++      ><field.Control type="date" /></form.Field>
++      <form.Field
++        @name="end_date"
++        @title={{i18n "embed_hosts.end_date"}}
++        @type="input"
++        @validation="required"
++        as |field|
++      ><field.Control type="date" /></form.Field>
++      <form.Submit @label="embed_hosts.export" />
++    </Form>
++  </template>
++}
+diff --git a/frontend/discourse/app/components/embed-host-settings.gjs b/frontend/discourse/app/components/embed-host-settings.gjs
+new file mode 100644
+index 00000000000..ab574e9513f
+--- /dev/null
++++ b/frontend/discourse/app/components/embed-host-settings.gjs
+@@ -0,0 +1,136 @@
++import Component from "@glimmer/component";
++import { tracked } from "@glimmer/tracking";
++import { concat, fn } from "@ember/helper";
++import { action } from "@ember/object";
++import { service } from "@ember/service";
++import EmbedHostReport from "discourse/components/embed-host-report";
++import Form from "discourse/components/form";
++import { ajax } from "discourse/lib/ajax";
++import { popupAjaxError } from "discourse/lib/ajax-error";
++import DButton from "discourse/ui-kit/d-button";
++import { i18n } from "discourse-i18n";
++
++export default class EmbedHostSettings extends Component {
++  @service router;
++
++  @tracked issuedKey;
++
++  @action
++  async moderate(item, operation) {
++    try {
++      await ajax(`/embed-hosts/${this.args.host.id}/moderate.json`, {
++        type: "POST",
++        data: {
++          article_id: item.article_id,
++          review_id: item.id,
++          version: item.version,
++          operation,
++        },
++      });
++      await this.router.refresh();
++    } catch (error) {
++      popupAjaxError(error);
++    }
++  }
++
++  @action
++  async save(host) {
++    try {
++      await ajax(`/embed-hosts/${this.args.host.id}.json`, {
++        type: "PATCH",
++        data: { host },
++      });
++    } catch (error) {
++      popupAjaxError(error);
++    }
++  }
++
++  @action
++  async rotate() {
++    this.issuedKey = null;
++    try {
++      this.issuedKey = await ajax(
++        `/embed-hosts/${this.args.host.id}/keys.json`,
++        { type: "POST" }
++      );
++    } catch (error) {
++      popupAjaxError(error);
++    }
++  }
++
++  <template>
++    <h1>{{@host.host}}</h1>
++    <Form @data={{@host}} @onSubmit={{this.save}} as |form|>
++      <form.Field
++        @name="sign_in_url"
++        @title={{i18n "embed_hosts.sign_in_url"}}
++        @type="input"
++        as |field|
++      ><field.Control type="url" /></form.Field>
++      <form.Field
++        @name="feed_url"
++        @title={{i18n "embed_hosts.feed_url"}}
++        @type="input"
++        as |field|
++      ><field.Control type="url" /></form.Field>
++      <form.Field
++        @name="category_id"
++        @title={{i18n "embed_hosts.destination"}}
++        @type="select"
++        as |field|
++      >
++        <field.Control as |select|>
++          {{#each @host.destinations as |category|}}<select.Option
++              @value={{category.id}}
++            >{{category.name}}</select.Option>{{/each}}
++        </field.Control>
++      </form.Field>
++      <form.Field
++        @name="commenting_enabled"
++        @title={{i18n "embed_hosts.commenting"}}
++        @type="checkbox"
++        as |field|
++      ><field.Control /></form.Field>
++      <form.Field
++        @name="intranet_enabled"
++        @title={{i18n "embed_hosts.intranet"}}
++        @type="checkbox"
++        as |field|
++      ><field.Control /></form.Field>
++      <form.Submit @label="save" />
++    </Form>
++    {{#if @host.feed_status}}
++      <p>{{i18n "embed_hosts.feed_status"}}
++        {{@host.feed_status.completed_at}}
++        {{@host.feed_status.http_status}}
++        {{@host.feed_status.entry_count}}
++        {{@host.feed_status.safe_excerpt}}</p>
++    {{/if}}
++    <DButton
++      class="embed-host-key"
++      @action={{this.rotate}}
++      @label="embed_hosts.rotate"
++    />
++    {{#if this.issuedKey}}
++      <p>{{i18n "embed_hosts.copy_key" generation=this.issuedKey.generation}}
++        <code>{{this.issuedKey.key}}</code></p>
++    {{/if}}
++    {{#if @queue.reviewables.length}}
++      <h2>{{i18n "embed_hosts.flagged_posts"}}</h2>
++      <ul>
++        {{#each @queue.reviewables as |item|}}
++          <li>
++            <a href={{concat "/t/" item.topic_id}}>{{item.username}}</a>
++            {{#each item.actions as |operation|}}
++              <DButton
++                @action={{fn this.moderate item operation}}
++                @label={{concat "embed_hosts.actions." operation}}
++              />
++            {{/each}}
++          </li>
++        {{/each}}
++      </ul>
++    {{/if}}
++    <EmbedHostReport @host={{@host}} @report={{@report}} />
++  </template>
++}
+diff --git a/frontend/discourse/app/components/user-menu/profile-tab-content.gjs b/frontend/discourse/app/components/user-menu/profile-tab-content.gjs
+index e7a494deb58..1956ffda640 100644
+--- a/frontend/discourse/app/components/user-menu/profile-tab-content.gjs
++++ b/frontend/discourse/app/components/user-menu/profile-tab-content.gjs
+@@ -190,6 +190,12 @@ export default class UserMenuProfileTabContent extends Component {
+ 
+       <hr />
+ 
++      {{#each this.currentUser.embed_hosts as |host|}}
++        <li><LinkTo
++            @model={{host.id}}
++            @route="embed-hosts.show"
++          >{{host.host}}</LinkTo></li>
++      {{/each}}
+       <li class="summary">
+         <LinkTo @model={{this.currentUser}} @route="user.summary">
+           {{dIcon "user"}}
+diff --git a/frontend/discourse/app/models/user.ts b/frontend/discourse/app/models/user.ts
+index 9145bdb4de6..d378f0820de 100644
+--- a/frontend/discourse/app/models/user.ts
++++ b/frontend/discourse/app/models/user.ts
+@@ -280,6 +280,7 @@ export interface UserFields {
+   can_mute_user?: boolean;
+   can_mute_users?: boolean;
+   can_pick_theme_with_custom_homepage?: boolean;
++  embed_hosts?: { id: number; host: string }[];
+   can_post_anonymously?: boolean;
+   can_review?: boolean;
+   can_run_design_wizard?: true;
+diff --git a/frontend/discourse/app/routes/app-route-map.js b/frontend/discourse/app/routes/app-route-map.js
+index d7768d19d3d..eb354c12f11 100644
+--- a/frontend/discourse/app/routes/app-route-map.js
++++ b/frontend/discourse/app/routes/app-route-map.js
+@@ -7,6 +7,9 @@ export default function () {
+   this.route("exception");
+   this.route("exception-unknown", { path: "/404" });
+ 
++  this.route("embed-hosts", function () {
++    this.route("show", { path: "/:id" });
++  });
+   this.route("about");
+   this.route("report-illegal-content", { path: "/dsa/report-illegal-content" });
+ 
+diff --git a/frontend/discourse/app/routes/embed-hosts/show.js b/frontend/discourse/app/routes/embed-hosts/show.js
+new file mode 100644
+index 00000000000..df27931aa26
+--- /dev/null
++++ b/frontend/discourse/app/routes/embed-hosts/show.js
+@@ -0,0 +1,13 @@
++import { ajax } from "discourse/lib/ajax";
++import DiscourseRoute from "discourse/routes/discourse";
++
++export default class EmbedHostsShowRoute extends DiscourseRoute {
++  async model({ id }) {
++    const [host, report, queue] = await Promise.all([
++      ajax(`/embed-hosts/${id}.json`),
++      ajax(`/embed-hosts/${id}/report.json`),
++      ajax(`/embed-hosts/${id}/review.json`),
++    ]);
++    return { host, report, queue };
++  }
++}
+diff --git a/frontend/discourse/app/templates/embed-hosts/show.gjs b/frontend/discourse/app/templates/embed-hosts/show.gjs
+new file mode 100644
+index 00000000000..3f800f96674
+--- /dev/null
++++ b/frontend/discourse/app/templates/embed-hosts/show.gjs
+@@ -0,0 +1,9 @@
++import EmbedHostSettings from "discourse/components/embed-host-settings";
++
++export default <template>
++  <EmbedHostSettings
++    @host={{@model.host}}
++    @queue={{@model.queue}}
++    @report={{@model.report}}
++  />
++</template>
+diff --git a/frontend/discourse/scripts/js/embed-application.js b/frontend/discourse/scripts/js/embed-application.js
+index aec5ef05dc2..9026718a33c 100644
+--- a/frontend/discourse/scripts/js/embed-application.js
++++ b/frontend/discourse/scripts/js/embed-application.js
+@@ -59,7 +59,264 @@
+     scheduleNextPoll();
+   }
+ 
++  function startConversation(root) {
++    const { origin, articleUrl, articleId, base, signInUrl } = root.dataset;
++    if (!articleId || !window.crypto?.randomUUID) {
++      return;
++    }
++    const nonce = crypto.randomUUID();
++    const thread = root.querySelector("[data-thread]");
++    const composer = root.querySelector("[data-composer]");
++    const signIn = root.querySelector("[data-sign-in]");
++    const openDiscussion = root.querySelector("[data-continue]");
++    const feedback = root.querySelector("[data-feedback]");
++    let startedTyping;
++    let editing;
++    let session;
++    let context;
++    let hasCallback;
++
++    async function request(path, method = "GET", data) {
++      const headers = { Accept: "application/json", "X-Embed-Frame": nonce };
++      if (data) {
++        headers["Content-Type"] = "application/json";
++      }
++      if (session) {
++        headers["X-Embed-Origin"] = origin;
++        headers.Authorization = "Bearer " + session;
++        headers["X-Embed-Context"] = context;
++      }
++      const response = await fetch(base + "/conversations/" + path, {
++        method,
++        headers,
++        credentials: "omit",
++        cache: "no-store",
++        body: data ? JSON.stringify(data) : undefined,
++      });
++      if (response.status === 204) {
++        return;
++      }
++      const result = await response.json();
++      if (!response.ok) {
++        throw new Error(result.errors?.join(" ") || feedback.dataset.error);
++      }
++      return result;
++    }
++
++    const allowedTags = new Set([
++      "p",
++      "br",
++      "strong",
++      "em",
++      "del",
++      "code",
++      "pre",
++      "blockquote",
++      "ul",
++      "ol",
++      "li",
++      "a",
++    ]);
++
++    function copyCommentNode(node) {
++      if (node.nodeType === Node.TEXT_NODE) {
++        return document.createTextNode(node.textContent);
++      }
++      const output = allowedTags.has(node.localName)
++        ? document.createElement(node.localName)
++        : document.createDocumentFragment();
++      if (node.localName === "a") {
++        try {
++          const url = new URL(
++            node.getAttribute("href"),
++            window.location.origin
++          );
++          if (["http:", "https:"].includes(url.protocol)) {
++            output.href = url.href;
++            output.target = "_blank";
++            output.rel = "nofollow noopener noreferrer";
++          }
++        } catch {
++          // Keep the link text when its destination is invalid.
++        }
++      }
++      for (const child of node.childNodes) {
++        output.appendChild(copyCommentNode(child));
++      }
++      return output;
++    }
++
++    function editComment(comment) {
++      editing = comment.id;
++      composer.elements.raw.value = comment.raw;
++      composer.elements.raw.focus();
++    }
++
++    function render(view) {
++      thread.replaceChildren();
++      composer.hidden = !view.can_comment;
++      signIn.hidden =
++        !!session || !view.comments || !(hasCallback || signInUrl);
++      openDiscussion.hidden = !session || !view.comments;
++      if (view.teaser) {
++        thread.textContent = view.count + " " + view.teaser;
++      }
++      for (const comment of view.comments || []) {
++        const article = document.createElement("article");
++        const name = document.createElement("h3");
++        const avatar = document.createElement("img");
++        avatar.src = comment.avatar;
++        avatar.alt = "";
++        name.textContent = comment.username;
++        const body = new DOMParser().parseFromString(
++          comment.cooked,
++          "text/html"
++        );
++        const text = copyCommentNode(body.body);
++        const badges = document.createElement("span");
++        badges.textContent = comment.badges.join(", ");
++        article.append(avatar, name, badges, text);
++        if (comment.can_edit && view.can_comment) {
++          const edit = document.createElement("button");
++          edit.textContent = root.dataset.edit;
++          edit.onclick = () => editComment(comment);
++          article.appendChild(edit);
++        }
++        if (comment.can_delete && view.can_comment) {
++          const remove = document.createElement("button");
++          remove.textContent = root.dataset.delete;
++          remove.onclick = async () => {
++            try {
++              await request(
++                articleId + "/comments/" + comment.id,
++                "DELETE",
++                {}
++              );
++              render(await request(articleId));
++            } catch (error) {
++              feedback.textContent = error.message;
++            }
++          };
++          article.appendChild(remove);
++        }
++        thread.appendChild(article);
++      }
++      postUp({ type: "discourse-resize", height: document.body.offsetHeight });
++    }
++
++    async function receive(event) {
++      if (
++        event.source !== parent ||
++        event.origin !== origin ||
++        event.data?.type !== "discourse-conversation-reader" ||
++        event.data.nonce !== nonce ||
++        event.data.articleUrl !== articleUrl
++      ) {
++        return;
++      }
++      window.removeEventListener("message", receive);
++      hasCallback = event.data.hasSignInCallback;
++      if (event.data.assertion) {
++        try {
++          const exchange = await request("session", "POST", {
++            assertion: event.data.assertion,
++            article_url: articleUrl,
++            frame: nonce,
++          });
++          if (exchange.pending) {
++            const proof = root.querySelector("[data-proof]");
++            proof.href =
++              base +
++              "/reader-proof?pending=" +
++              encodeURIComponent(exchange.pending);
++            proof.hidden = false;
++          }
++          session = exchange.session;
++          context = exchange.context;
++        } catch {
++          session = undefined;
++        }
++      }
++      try {
++        render(await request(articleId));
++      } catch (error) {
++        feedback.textContent = error.message;
++      }
++    }
++
++    signIn.onclick = () => {
++      if (hasCallback) {
++        parent.postMessage(
++          { type: "discourse-conversation-sign-in", nonce },
++          origin
++        );
++      } else if (signInUrl) {
++        window.open(signInUrl, "_blank", "noopener");
++      }
++    };
++    composer.elements.raw.oninput = () => {
++      startedTyping ??= Date.now();
++    };
++    composer.onsubmit = async (event) => {
++      event.preventDefault();
++      try {
++        const path = articleId + "/comments" + (editing ? "/" + editing : "");
++        const result = await request(path, editing ? "PUT" : "POST", {
++          raw: composer.elements.raw.value,
++          typing_duration_msecs: startedTyping ? Date.now() - startedTyping : 0,
++        });
++        editing = undefined;
++        startedTyping = undefined;
++        feedback.textContent = result.pending ? feedback.dataset.pending : "";
++        if (!result.pending) {
++          render(result);
++        }
++        composer.reset();
++      } catch (error) {
++        feedback.textContent = error.message;
++      }
++    };
++    openDiscussion.onclick = async () => {
++      const target = "discussion-" + crypto.randomUUID();
++      const tab = window.open("about:blank", target);
++      if (!tab) {
++        return;
++      }
++      tab.opener = null;
++      try {
++        const { ticket } = await request(
++          articleId + "/continuations",
++          "POST",
++          {}
++        );
++        const form = document.createElement("form");
++        form.method = "POST";
++        form.action = base + "/continuations/redeem";
++        form.target = target;
++        for (const [name, value] of Object.entries({ ticket, frame: nonce })) {
++          const input = document.createElement("input");
++          input.type = "hidden";
++          input.name = name;
++          input.value = value;
++          form.appendChild(input);
++        }
++        document.body.appendChild(form);
++        form.submit();
++        form.remove();
++      } catch (error) {
++        tab.close();
++        feedback.textContent = error.message;
++      }
++    };
++    window.addEventListener("message", receive);
++    parent.postMessage({ type: "discourse-conversation-ready", nonce }, origin);
++  }
++
+   window.onload = function () {
++    const conversation = document.querySelector("[data-conversation]");
++    if (conversation) {
++      startConversation(conversation);
++    }
+     // get state info from data attribute
+     let embedState = document.querySelector("[data-embed-state]");
+     let state = "unknown";
+diff --git a/frontend/discourse/tests/acceptance/embed-host-reports-test.js b/frontend/discourse/tests/acceptance/embed-host-reports-test.js
+new file mode 100644
+index 00000000000..8df29c037ff
+--- /dev/null
++++ b/frontend/discourse/tests/acceptance/embed-host-reports-test.js
+@@ -0,0 +1,30 @@
++import { visit } from "@ember/test-helpers";
++import { test } from "qunit";
++import { acceptance } from "discourse/tests/helpers/qunit-helpers";
++import { i18n } from "discourse-i18n";
++
++acceptance("Embedding | participation report", function (needs) {
++  needs.user();
++  needs.pretender((server, helper) => {
++    server.get("/embed-hosts/12.json", () =>
++      helper.response({ id: 12, host: "culture.example", destinations: [] })
++    );
++    server.get("/embed-hosts/12/review.json", () =>
++      helper.response({ reviewables: [] })
++    );
++    server.get("/embed-hosts/12/report.json", () =>
++      helper.response({
++        articles: [],
++        signed_in_readers: 0,
++        active_commenters: 0,
++      })
++    );
++  });
++
++  test("an empty period has a distinct message and inclusive date controls", async function (assert) {
++    await visit("/embed-hosts/12");
++    assert.dom().includesText(i18n("embed_hosts.no_readers"));
++    assert.dom("input[name=start_date]").exists();
++    assert.dom("input[name=end_date]").exists();
++  });
++});
+diff --git a/frontend/discourse/tests/acceptance/embed-hosts-test.js b/frontend/discourse/tests/acceptance/embed-hosts-test.js
+new file mode 100644
+index 00000000000..f0077ee7c56
+--- /dev/null
++++ b/frontend/discourse/tests/acceptance/embed-hosts-test.js
+@@ -0,0 +1,41 @@
++import { click, fillIn, visit } from "@ember/test-helpers";
++import { test } from "qunit";
++import { acceptance } from "discourse/tests/helpers/qunit-helpers";
++
++acceptance("Embedding | publisher desk", function (needs) {
++  needs.user({ embed_hosts: [{ id: 12, host: "culture.example" }] });
++  needs.pretender((server, helper) => {
++    const host = {
++      id: 12,
++      host: "culture.example",
++      sign_in_url: "",
++      feed_url: "",
++      destinations: [{ id: 1, name: "Culture" }],
++      category_id: 1,
++    };
++    server.get("/embed-hosts/12.json", () => helper.response(host));
++    server.get("/embed-hosts/12/review.json", () =>
++      helper.response({ reviewables: [] })
++    );
++    server.get("/embed-hosts/12/report.json", () =>
++      helper.response({
++        articles: [],
++        signed_in_readers: 0,
++        active_commenters: 0,
++      })
++    );
++    server.patch("/embed-hosts/12.json", () => helper.response(host));
++    server.post("/embed-hosts/12/keys.json", () =>
++      helper.response({ generation: 2, key: "new-key" })
++    );
++  });
++
++  test("a desk member can save a sign-in URL and display a newly issued key", async function (assert) {
++    await visit("/embed-hosts/12");
++    assert.dom("h1").hasText("culture.example");
++    await fillIn("input[name=sign_in_url]", "https://culture.example/login");
++    await click("button[type=submit]");
++    await click(".embed-host-key");
++    assert.dom("code").hasText("new-key");
++  });
++});
+diff --git a/frontend/discourse/tests/unit/lib/embed-handshake-test.js b/frontend/discourse/tests/unit/lib/embed-handshake-test.js
+new file mode 100644
+index 00000000000..8f54a10653e
+--- /dev/null
++++ b/frontend/discourse/tests/unit/lib/embed-handshake-test.js
+@@ -0,0 +1,58 @@
++import { module, test } from "qunit";
++import getURL from "discourse/lib/get-url";
++
++module("Unit | Embedding | publisher handshake", function (hooks) {
++  let publisher;
++  hooks.afterEach(function () {
++    publisher?.remove();
++  });
++
++  test("the configured frame gets the assertion and its nonce is required for the sign-in callback", async function (assert) {
++    publisher = document.createElement("iframe");
++    document.body.appendChild(publisher);
++    const page = publisher.contentWindow;
++    const doc = publisher.contentDocument;
++    const container = doc.createElement("div");
++    container.id = "discourse-comments";
++    doc.body.appendChild(container);
++    let signIns = 0;
++    page.DiscourseEmbed = {
++      discourseUrl: window.location.origin + getURL("/"),
++      discourseEmbedUrl: "https://publisher.example/culture",
++      className: "culture",
++      readerToken: "fixture",
++      onSignInRequested() {
++        signIns++;
++      },
++    };
++    const script = doc.createElement("script");
++    const loaded = new Promise((resolve, reject) => {
++      script.onload = resolve;
++      script.onerror = reject;
++    });
++    script.src = getURL("/javascripts/embed.js");
++    doc.body.appendChild(script);
++    await loaded;
++    const frame = doc.getElementById("discourse-embed-frame");
++    assert.strictEqual(
++      new URL(frame.src).searchParams.get("class_name"),
++      "culture"
++    );
++    const send = (source, origin, data) =>
++      page.dispatchEvent(new MessageEvent("message", { source, origin, data }));
++    const origin = window.location.origin;
++    const ready = { type: "discourse-conversation-ready", nonce: "tab" };
++    const signIn = { type: "discourse-conversation-sign-in", nonce: "tab" };
++    send(page, origin, ready);
++    send(frame.contentWindow, origin, signIn);
++    assert.strictEqual(signIns, 0);
++    send(frame.contentWindow, "https://unrelated.example", ready);
++    send(frame.contentWindow, origin, signIn);
++    assert.strictEqual(signIns, 0);
++    send(frame.contentWindow, origin, ready);
++    send(frame.contentWindow, origin, { ...signIn, nonce: "old" });
++    assert.strictEqual(signIns, 0);
++    send(frame.contentWindow, origin, signIn);
++    assert.strictEqual(signIns, 1);
++  });
++});
+diff --git a/frontend/discourse/type-tests/models/admin-content-test.ts b/frontend/discourse/type-tests/models/admin-content-test.ts
+index dd061ff488a..8fa965537fd 100644
+--- a/frontend/discourse/type-tests/models/admin-content-test.ts
++++ b/frontend/discourse/type-tests/models/admin-content-test.ts
+@@ -354,6 +354,9 @@ expectTypeOf(embedding.embeddable_host_ids).toEqualTypeOf<
+ >();
+ expectTypeOf(embedding.embeddable_hosts).not.toBeAny();
+ expectTypeOf(embedding.embeddable_hosts[0]).toExtend<RestModel>();
++expectTypeOf(embedding.embeddable_hosts[0].team_group_id).toEqualTypeOf<
++  number | null | undefined
++>();
+ expectTypeOf(embedding.embeddable_hosts[0].id).toEqualTypeOf<number>();
+ expectTypeOf(embedding.embeddable_hosts[0].host).toEqualTypeOf<string>();
+ expectTypeOf(embedding.embeddable_hosts[0].allowed_paths).toEqualTypeOf<
+diff --git a/frontend/discourse/type-tests/models/user-test.ts b/frontend/discourse/type-tests/models/user-test.ts
+index ad206475a26..d6acf76f34c 100644
+--- a/frontend/discourse/type-tests/models/user-test.ts
++++ b/frontend/discourse/type-tests/models/user-test.ts
+@@ -58,6 +58,9 @@ User.resetCurrent(user);
+ 
+ /* Identity: every server payload sends these; username-only users get them from `findDetails`. */
+ 
++expectTypeOf(user.embed_hosts).toEqualTypeOf<
++  { id: number; host: string }[] | undefined
++>();
+ expectTypeOf(user.id).toEqualTypeOf<number>();
+ expectTypeOf(user.username).toEqualTypeOf<string>();
+ expectTypeOf(user.username_lower).toEqualTypeOf<string>();
+diff --git a/lib/embed_conversations/body_cache.rb b/lib/embed_conversations/body_cache.rb
+new file mode 100644
+index 00000000000..ce776a3f1e7
+--- /dev/null
++++ b/lib/embed_conversations/body_cache.rb
+@@ -0,0 +1,42 @@
++# frozen_string_literal: true
++
++module EmbedConversations
++  class BodyCache
++    UNLOCK = DiscourseRedis::EvalHelper.new(<<~LUA)
++      if redis.call("get", KEYS[1]) == ARGV[1] then
++        return redis.call("del", KEYS[1])
++      end
++    LUA
++
++    def self.fetch(article, signature)
++      key = "embed-body:#{article.id}"
++      redis = Discourse.redis
++      owner = SecureRandom.hex
++      8.times do
++        if (json = redis.get(key))
++          cached = JSON.parse(json, symbolize_names: true)
++          return cached[:comments] if cached[:signature] == signature
++        end
++        if redis.set("#{key}:lock", owner, nx: true, ex: 5)
++          begin
++            if (json = redis.get(key))
++              cached = JSON.parse(json, symbolize_names: true)
++              return cached[:comments] if cached[:signature] == signature
++            end
++            comments =
++              ActiveSupport::Notifications.instrument(
++                "embed_conversations.body_fill",
++                article_id: article.id,
++              ) { yield }
++            redis.setex(key, 60, { signature: signature, comments: comments }.to_json)
++            return comments
++          ensure
++            UNLOCK.eval(redis, [redis.namespace_key("#{key}:lock")], [owner])
++          end
++        end
++        sleep 0.015
++      end
++      yield
++    end
++  end
++end
+diff --git a/lib/embed_conversations/credentials.rb b/lib/embed_conversations/credentials.rb
+new file mode 100644
+index 00000000000..3374c626374
+--- /dev/null
++++ b/lib/embed_conversations/credentials.rb
+@@ -0,0 +1,34 @@
++# frozen_string_literal: true
++
++module EmbedConversations
++  module Credentials
++    def self.issue(kind, bindings, expires_at:)
++      ttl = expires_at.to_i - Time.now.to_i
++      raise Discourse::InvalidAccess unless ttl.positive?
++      handle = SecureRandom.urlsafe_base64(32)
++      stored =
++        Discourse.redis.set(
++          key(kind, handle),
++          bindings.merge(expires_at: expires_at.to_i).to_json,
++          ex: ttl,
++          nx: true,
++        )
++      raise Discourse::ReadOnly unless stored
++      handle
++    end
++
++    def self.read(kind, handle, consume: false)
++      return unless handle.is_a?(String) && handle.match?(/\A[A-Za-z0-9_-]{43}\z/)
++      key_name = key(kind, handle)
++      json = consume ? Discourse.redis.getdel(key_name) : Discourse.redis.get(key_name)
++      return unless json
++      data = JSON.parse(json)
++      data if data.fetch("expires_at") > Time.now.to_i
++    end
++
++    def self.key(kind, handle)
++      "embed-conversations:#{kind}:#{Digest::SHA256.hexdigest(handle)}"
++    end
++    private_class_method :key
++  end
++end
+diff --git a/lib/embed_conversations/destination_policy.rb b/lib/embed_conversations/destination_policy.rb
+new file mode 100644
+index 00000000000..ca72c65bca5
+--- /dev/null
++++ b/lib/embed_conversations/destination_policy.rb
+@@ -0,0 +1,104 @@
++# frozen_string_literal: true
++
++module EmbedConversations
++  class DestinationPolicy
++    class Denied < StandardError
++    end
++
++    MAX_BYTES = 5.megabytes
++    PRIVATE_NETWORKS =
++      %w[10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7].map { |cidr| IPAddr.new(cidr) }.freeze
++    Response = Data.define(:url, :status, :body, :etag, :last_modified, :content_type)
++
++    def initialize(host, public_only: false)
++      @host = host
++      @public_only = public_only
++    end
++
++    def fetch(url, headers: {})
++      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 20
++      uri = URI.parse(url)
++      6.times do
++        @host.reload
++        raise Denied unless @host.conversations_enabled?
++        raise Denied unless uri.is_a?(URI::HTTPS) && uri.hostname.present? && !uri.userinfo
++        scope = approved_ranges(uri)
++        validated_uri = uri.dup
++        validated_uri.port = 443 if scope.present?
++        raise Denied unless FinalDestination.new(validated_uri.to_s).validate_uri
++        remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
++        raise Denied unless remaining.positive?
++        ips = FinalDestination::Resolver.lookup(uri.hostname, timeout: [remaining, 2].min)
++        ip = ips.find { |address| address_allowed?(address, scope) }
++        raise Denied unless ip
++        redirect = nil
++        FinalDestination::HTTP.start(
++          uri.hostname,
++          uri.port,
++          nil,
++          ipaddr: ip,
++          use_ssl: true,
++          open_timeout: [remaining, 5].min,
++          read_timeout: remaining,
++          total_timeout: remaining,
++        ) do |connection|
++          connection.request(Net::HTTP::Get.new(uri.request_uri, headers)) do |response|
++            if response.is_a?(Net::HTTPRedirection) && response["location"]
++              redirect = URI.join(uri.to_s, response["location"])
++            else
++              body = +"".b
++              response.read_body do |chunk|
++                raise Denied if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
++                raise Denied if body.bytesize + chunk.bytesize > MAX_BYTES
++                body << chunk
++              end
++              return(
++                Response.new(
++                  uri.to_s,
++                  response.code.to_i,
++                  body,
++                  response["etag"],
++                  response["last-modified"],
++                  response["content-type"],
++                )
++              )
++            end
++          end
++        end
++        headers = {} if redirect.origin != uri.origin
++        uri = redirect
++      end
++      raise Denied
++    end
++
++    private
++
++    def approved_ranges(uri)
++      return [] if @public_only || !@host.intranet_enabled?
++      config = JSON.parse(ENV.fetch("DISCOURSE_EMBED_INTRANET_SCOPES", "{}"))
++      entry =
++        config.dig(
++          RailsMultisite::ConnectionManagement.current_db,
++          @host.id.to_s,
++          "#{uri.hostname.downcase}:#{uri.port}",
++        )
++      Array(entry).map { |range| IPAddr.new(range) }
++    end
++
++    def address_allowed?(address, scope)
++      ip = IPAddr.new(address).native
++      if IPAddr.new("224.0.0.0/4").include?(ip) || IPAddr.new("ff00::/8").include?(ip) ||
++           ip.loopback? || ip.link_local?
++        return false
++      end
++      if FinalDestination::SSRFDetector.blocked_ip_blocks.any? { |block| block.include?(ip) }
++        return false
++      end
++      FinalDestination::SSRFDetector.ip_allowed?(ip) ||
++        (
++          PRIVATE_NETWORKS.any? { |block| block.include?(ip) } &&
++            scope.any? { |block| block.include?(ip) }
++        )
++    end
++  end
++end
+diff --git a/lib/guardian.rb b/lib/guardian.rb
+index e10f297cb44..c66dc419d38 100644
+--- a/lib/guardian.rb
++++ b/lib/guardian.rb
+@@ -3,6 +3,7 @@
+ require "guardian/bookmark_guardian"
+ require "guardian/category_guardian"
+ require "guardian/ensure_magic"
++require "guardian/embed_host_guardian"
+ require "guardian/group_guardian"
+ require "guardian/invite_guardian"
+ require "guardian/flag_guardian"
+@@ -24,6 +25,7 @@ class Guardian
+   include EnsureMagic
+   include FlagGuardian
+   include GroupGuardian
++  include EmbedHostGuardian
+   include InviteGuardian
+   include PermalinkGuardian
+   include PostGuardian
+diff --git a/lib/guardian/embed_host_guardian.rb b/lib/guardian/embed_host_guardian.rb
+new file mode 100644
+index 00000000000..cc247688364
+--- /dev/null
++++ b/lib/guardian/embed_host_guardian.rb
+@@ -0,0 +1,32 @@
++# frozen_string_literal: true
++
++module EmbedHostGuardian
++  def can_manage_embed_host?(host)
++    return false if anonymous? || !host || !SiteSetting.embed_conversations_enabled
++    is_admin? ||
++      (host.team_group_id && GroupUser.exists?(user_id: user.id, group_id: host.team_group_id))
++  end
++
++  def embed_host_destinations(host)
++    return Category.none unless can_manage_embed_host?(host)
++    group_ids = [
++      host.team_group_id,
++      Group::AUTO_GROUPS[:everyone],
++      Group::AUTO_GROUPS[:logged_in_users],
++    ].compact
++    allowed =
++      CategoryGroup.where(
++        group_id: group_ids,
++        permission_type: CategoryGroup.permission_types[:full],
++      )
++    Category
++      .secured(self)
++      .where(id: allowed.select(:category_id))
++      .or(
++        Category
++          .secured(self)
++          .where(read_restricted: false)
++          .where.not(id: CategoryGroup.select(:category_id)),
++      )
++  end
++end
+diff --git a/lib/guardian/post_guardian.rb b/lib/guardian/post_guardian.rb
+index c8664746f57..7040e788cdf 100644
+--- a/lib/guardian/post_guardian.rb
++++ b/lib/guardian/post_guardian.rb
+@@ -529,8 +529,11 @@ module PostGuardian
+     return false if is_pm && !can_see_topic?(topic)
+     return false if !is_pm && SpamRule::AutoSilence.prevent_posting?(@user)
+ 
+-    !topic || !topic.category ||
+-      Category.post_create_allowed(self).where(id: topic.category_id).exists?
++    !topic || !topic.category || category_allows_reply?(topic)
++  end
++
++  def category_allows_reply?(topic)
++    Category.post_create_allowed(self).where(id: topic.category_id).exists?
+   end
+ 
+   def topic_memoize_key(topic)
+diff --git a/lib/middleware/anonymous_cache.rb b/lib/middleware/anonymous_cache.rb
+index 9f1e1964c15..f4272c58103 100644
+--- a/lib/middleware/anonymous_cache.rb
++++ b/lib/middleware/anonymous_cache.rb
+@@ -428,7 +428,11 @@ module Middleware
+         end
+       end
+ 
+-      cacheable = env[CACHEABLE_ENV] = helper.cacheable?
++      path = env["PATH_INFO"].to_s
++      conversation =
++        path.start_with?("/embed/conversations/", "/embed-hosts/") ||
++          (path == "/embed/comments" && SiteSetting.embed_conversations_enabled)
++      cacheable = env[CACHEABLE_ENV] = !conversation && helper.cacheable?
+       result =
+         if cacheable
+           helper.cached(env) || helper.cache(@app.call(env), env)
+diff --git a/lib/new_post_manager.rb b/lib/new_post_manager.rb
+index 33c5ce38919..0c49adfb9ab 100644
+--- a/lib/new_post_manager.rb
++++ b/lib/new_post_manager.rb
+@@ -161,7 +161,7 @@ class NewPostManager
+     elsif manager.args[:topic_id]
+       topic = Topic.unscoped.where(id: manager.args[:topic_id]).first
+ 
+-      unless manager.user.guardian.can_create_post_on_topic?(topic)
++      unless (manager.args[:guardian] || manager.user.guardian).can_create_post_on_topic?(topic)
+         result = NewPostResult.new(:created_post, false)
+         result.errors.add(:base, I18n.t(:topic_not_found))
+         return result
+@@ -273,6 +273,7 @@ class NewPostManager
+ 
+     self.class.plugin_payload_attributes.each { |a| payload[a] = @args[a] if @args[a].present? }
+ 
++    payload[:embed_article_id] = @args[:embed_article].id if @args[:embed_article].is_a?(TopicEmbed)
+     payload[:via_email] = true if !!@args[:via_email]
+     payload[:raw_email] = @args[:raw_email] if @args[:raw_email].present?
+ 
+@@ -289,6 +290,7 @@ class NewPostManager
+     reviewable.created_new!
+ 
+     create_options = reviewable.create_options.merge(creator_opts)
++    create_options[:guardian] = @args[:guardian] if @args[:embed_article].is_a?(TopicEmbed)
+ 
+     creator =
+       (
+diff --git a/lib/post_creator.rb b/lib/post_creator.rb
+index 6e9fb736385..60e7cee85cc 100644
+--- a/lib/post_creator.rb
++++ b/lib/post_creator.rb
+@@ -437,6 +437,7 @@ class PostCreator
+         post_id: @post.id,
+         embed_url: TopicEmbed.normalize_url(@opts[:embed_url]),
+         content_sha1: @opts[:embed_content_sha1],
++        embeddable_host_id: @opts[:embeddable_host_id],
+       )
+     rollback_from_errors!(embed) unless embed.save
+   end
+diff --git a/lib/post_destroyer.rb b/lib/post_destroyer.rb
+index 6f131d3926e..09bfd515f53 100644
+--- a/lib/post_destroyer.rb
++++ b/lib/post_destroyer.rb
+@@ -67,6 +67,23 @@ class PostDestroyer
+     replies.each { |reply| PostDestroyer.new(performed_by, reply, options).destroy }
+   end
+ 
++  def self.rate_limit_deletion!(guardian, post)
++    unless guardian.can_moderate_topic?(post.topic)
++      RateLimiter.new(
++        guardian.user,
++        "delete_post_per_min",
++        SiteSetting.max_post_deletions_per_minute,
++        1.minute,
++      ).performed!
++      RateLimiter.new(
++        guardian.user,
++        "delete_post_per_day",
++        SiteSetting.max_post_deletions_per_day,
++        1.day,
++      ).performed!
++    end
++  end
++
+   def initialize(user, post, opts = {})
+     @user = user
+     @post = post
+diff --git a/public/javascripts/embed.js b/public/javascripts/embed.js
+index cf6d0334d60..44afdebe33c 100644
+--- a/public/javascripts/embed.js
++++ b/public/javascripts/embed.js
+@@ -85,15 +85,29 @@
+     return top;
+   }
+ 
+-  function normalizeUrl(url) {
+-    return url.replace(/^https?(\:\/\/)?/, "");
+-  }
++  var forumOrigin = new URL(DE.discourseUrl, window.location.href).origin;
++  var frameNonce;
+ 
+   function postMessageReceived(e) {
+-    if (!e) {
++    if (e.source !== iframe.contentWindow || e.origin !== forumOrigin) {
+       return;
+     }
+-    if (!normalizeUrl(DE.discourseUrl).includes(normalizeUrl(e.origin))) {
++
++    if (e.data && e.data.type === "discourse-conversation-ready" && e.data.nonce) {
++      frameNonce = e.data.nonce;
++      iframe.contentWindow.postMessage({
++        type: "discourse-conversation-reader",
++        nonce: frameNonce,
++        articleUrl: DE.discourseEmbedUrl,
++        assertion: DE.readerToken,
++        hasSignInCallback: typeof DE.onSignInRequested === "function"
++      }, forumOrigin);
++      return;
++    }
++
++    if (e.data && e.data.type === "discourse-conversation-sign-in" &&
++        frameNonce && e.data.nonce === frameNonce && typeof DE.onSignInRequested === "function") {
++      DE.onSignInRequested();
+       return;
+     }
+ 
+diff --git a/spec/db/post_migrate/20261223000300_backfill_topic_embed_origins_spec.rb b/spec/db/post_migrate/20261223000300_backfill_topic_embed_origins_spec.rb
+new file mode 100644
+index 00000000000..3b4e6c15bc8
+--- /dev/null
++++ b/spec/db/post_migrate/20261223000300_backfill_topic_embed_origins_spec.rb
+@@ -0,0 +1,23 @@
++# frozen_string_literal: true
++
++require Rails.root.join("db/post_migrate/20261223000300_backfill_topic_embed_origins.rb")
++
++RSpec.describe BackfillTopicEmbedOrigins do
++  it "assigns only articles whose primary and alias URLs agree on a unique historical host" do
++    host = Fabricate(:embeddable_host, host: "publisher.example", allowed_paths: "/culture")
++    Fabricate(:embeddable_host, host: host.host, allowed_paths: "/news")
++    unique = Fabricate(:topic_embed, embed_url: "https://publisher.example/culture/a")
++    unique.topic_embed_aliases.create!(
++      TopicEmbedAlias.key_attributes("https://publisher.example/culture/b"),
++    )
++    ambiguous = Fabricate(:topic_embed, embed_url: "https://publisher.example/culture/news")
++    conflicting = Fabricate(:topic_embed, embed_url: "https://publisher.example/culture/c")
++    conflicting.topic_embed_aliases.create!(
++      TopicEmbedAlias.key_attributes("https://publisher.example/news/c"),
++    )
++    described_class.new.up
++    expect(unique.reload.embeddable_host_id).to eq(host.id)
++    expect(ambiguous.reload.embeddable_host_id).to be_nil
++    expect(conflicting.reload.embeddable_host_id).to be_nil
++  end
++end
+diff --git a/spec/jobs/poll_embed_host_feed_spec.rb b/spec/jobs/poll_embed_host_feed_spec.rb
+new file mode 100644
+index 00000000000..f9645ebb02a
+--- /dev/null
++++ b/spec/jobs/poll_embed_host_feed_spec.rb
+@@ -0,0 +1,50 @@
++# frozen_string_literal: true
++
++RSpec.describe Jobs::PollEmbedHostFeed do
++  fab!(:host) { Fabricate(:embeddable_host, feed_url: "https://eviltrout.com/rss") }
++  fab!(:state) { EmbedFeedState.create!(host: host, lease: "current") }
++
++  before do
++    SiteSetting.embed_conversations_enabled = true
++    FinalDestination::Resolver.stubs(:lookup).returns(["8.8.8.8"])
++  end
++
++  def poll
++    described_class.new.execute(state_id: state.id, lease: state.lease)
++  end
++
++  it "imports a matching entry and preserves replies on revision" do
++    url = "https://eviltrout.com/entry"
++    feed = ->(revision) do
++      "<rss version='2.0'><channel><item><link>#{url}</link><pubDate>#{revision}</pubDate></item></channel></rss>"
++    end
++    stub_request(:get, host.feed_url).to_return(
++      { body: feed.call("first") },
++      { body: feed.call("updated") },
++    )
++    html = ->(title) do
++      "<html><title>#{title}</title><body><p>The latest article text.</p></body></html>"
++    end
++    stub_request(:get, url).to_return(
++      { body: html.call("First article") },
++      { body: html.call("Revised article") },
++    )
++    poll
++    expect(state.reload.outcome).to eq("success")
++    article = TopicEmbed.find_by!(embed_url: url)
++    expect(article.embeddable_host_id).to eq(host.id)
++    reply = Fabricate(:post, topic: article.topic)
++    state.update!(lease: "second")
++    poll
++    expect(article.topic.reload.title).to eq("Revised article")
++    expect(reply.reload.topic_id).to eq(article.topic_id)
++    expect(EmbedFeedEntry.where(host: host).count).to eq(1)
++  end
++
++  it "rejects a malformed feed before creating any articles and suppresses response text" do
++    stub_request(:get, host.feed_url).to_return(body: "<rss>private@example.com")
++    expect { poll }.not_to change(TopicEmbed, :count)
++    expect(state.reload.outcome).to eq("failed")
++    expect(state.safe_excerpt).not_to include("@")
++  end
++end
+diff --git a/spec/lib/embed_conversations/destination_policy_spec.rb b/spec/lib/embed_conversations/destination_policy_spec.rb
+new file mode 100644
+index 00000000000..7fa8231f818
+--- /dev/null
++++ b/spec/lib/embed_conversations/destination_policy_spec.rb
+@@ -0,0 +1,30 @@
++# frozen_string_literal: true
++
++RSpec.describe EmbedConversations::DestinationPolicy do
++  fab!(:host) { Fabricate(:embeddable_host, commenting_enabled: true) }
++
++  before { SiteSetting.embed_conversations_enabled = true }
++
++  it "requires both operator approval for this host and the current host toggle" do
++    config = {
++      RailsMultisite::ConnectionManagement.current_db => {
++        host.id.to_s => {
++          "feed.example:443" => ["10.0.1.0/24"],
++        },
++      },
++    }
++    previous = ENV["DISCOURSE_EMBED_INTRANET_SCOPES"]
++    ENV["DISCOURSE_EMBED_INTRANET_SCOPES"] = config.to_json
++    FinalDestination::Resolver.stubs(:lookup).returns(["10.0.1.7"])
++    policy = described_class.new(host)
++    url = "https://feed.example/rss"
++    expect { policy.fetch(url) }.to raise_error(described_class::Denied)
++    host.update!(intranet_enabled: true)
++    stub_request(:get, url).to_return(body: "news")
++    expect(policy.fetch(url).body).to eq("news")
++    host.update!(intranet_enabled: false)
++    expect { policy.fetch(url) }.to raise_error(described_class::Denied)
++  ensure
++    ENV["DISCOURSE_EMBED_INTRANET_SCOPES"] = previous
++  end
++end
+diff --git a/spec/models/topic_embed_spec.rb b/spec/models/topic_embed_spec.rb
+index 59274b295e2..c9552dbe5d1 100644
+--- a/spec/models/topic_embed_spec.rb
++++ b/spec/models/topic_embed_spec.rb
+@@ -1376,3 +1376,26 @@ RSpec.describe TopicEmbed do
+     end
+   end
+ end
++
++RSpec.describe TopicEmbed, ".import" do
++  fab!(:host, :embeddable_host)
++  fab!(:user)
++
++  it "keeps the original article and category when importing through an alias after a destination change" do
++    url = "https://#{host.host}/news"
++    article =
++      TopicEmbed.import(user, url, "Article title", "An opening paragraph").topic.topic_embed
++    expect(article.embeddable_host_id).to eq(host.id)
++    original_category = article.topic.category_id
++    other_url = "https://#{host.host}/alias"
++    article.topic_embed_aliases.create!(TopicEmbedAlias.key_attributes(other_url))
++    host.update!(category: Fabricate(:category))
++    expect(TopicEmbed.import(user, other_url, "Updated article", "An updated paragraph").id).to eq(
++      article.post_id,
++    )
++    expect(article.topic.reload.category_id).to eq(original_category)
++    host.destroy!
++    expect(article.reload.embeddable_host_id).to be_nil
++    expect(article.topic).to be_present
++  end
++end
+diff --git a/spec/requests/embed_conversation_visibility_spec.rb b/spec/requests/embed_conversation_visibility_spec.rb
+new file mode 100644
+index 00000000000..23a98a1e63f
+--- /dev/null
++++ b/spec/requests/embed_conversation_visibility_spec.rb
+@@ -0,0 +1,54 @@
++# frozen_string_literal: true
++
++RSpec.describe "Subscriber article access" do
++  fab!(:group)
++  fab!(:host) { Fabricate(:embeddable_host, commenting_enabled: true) }
++  fab!(:topic) { Fabricate(:topic, category: host.category) }
++  fab!(:opening) { Fabricate(:post, topic: topic) }
++  fab!(:article) do
++    TopicEmbed.create!(
++      post: opening,
++      topic: topic,
++      embeddable_host: host,
++      embed_url: "https://#{host.host}/members",
++    )
++  end
++  fab!(:reader, :user)
++  fab!(:link) { EmbedReaderLink.create!(host: host, subject: "subscriber", user: reader) }
++
++  it "rechecks membership even after a subscriber has opened the discussion" do
++    SiteSetting.embed_conversations_enabled = true
++    group.add(reader)
++    host.category.set_permissions(group.name => :full)
++    host.category.save!
++    reply = Fabricate(:post, topic: topic)
++    expires = 1.hour.from_now
++    data = { host: host.id, link: link.id, user: reader.id }
++    handle = EmbedConversations::Credentials.issue(:session, data, expires_at: expires)
++    context =
++      EmbedConversations::Credentials.issue(
++        :article,
++        data.merge(
++          article: article.id,
++          frame: "tab",
++          origin: URI.parse(article.embed_url).origin,
++          session: Digest::SHA256.hexdigest(handle),
++        ),
++        expires_at: expires,
++      )
++    headers = {
++      "Authorization" => "Bearer #{handle}",
++      "X-Embed-Context" => context,
++      "X-Embed-Frame" => "tab",
++      "X-Embed-Origin" => URI.parse(article.embed_url).origin,
++    }
++    path = "/embed/conversations/#{article.id}.json"
++    get path, headers: headers
++    expect(response.parsed_body.fetch("comments").first.fetch("cooked")).to eq(reply.cooked)
++    group.remove(reader)
++    get path, headers: headers
++    expect(response.parsed_body).to eq("count" => 1, "teaser" => I18n.t("embed.members_teaser"))
++    get path
++    expect(response.parsed_body.keys).to contain_exactly("count", "teaser")
++  end
++end
+diff --git a/spec/requests/embed_conversations_spec.rb b/spec/requests/embed_conversations_spec.rb
+new file mode 100644
+index 00000000000..9d64779b9d2
+--- /dev/null
++++ b/spec/requests/embed_conversations_spec.rb
+@@ -0,0 +1,117 @@
++# frozen_string_literal: true
++
++RSpec.describe "Embedded conversations" do
++  fab!(:host) { Fabricate(:embeddable_host, commenting_enabled: true) }
++  fab!(:topic) { Fabricate(:topic, category: host.category) }
++  fab!(:opening) { Fabricate(:post, topic: topic) }
++  fab!(:article) do
++    TopicEmbed.create!(
++      post: opening,
++      topic: topic,
++      embeddable_host: host,
++      embed_url: "https://#{host.host}/culture",
++    )
++  end
++  fab!(:user)
++  let(:frame) { SecureRandom.uuid }
++  let(:headers) do
++    {
++      "Origin" => URI.parse(Discourse.base_url).origin,
++      "X-Embed-Origin" => URI.parse(article.embed_url).origin,
++      "X-Embed-Frame" => frame,
++    }
++  end
++
++  before { SiteSetting.embed_conversations_enabled = true }
++
++  it "authenticates a linked reader without a cookie and binds comments to the displayed frame" do
++    group = Fabricate(:group)
++    user.update!(trust_level: TrustLevel[2])
++    group.add(user)
++    SiteSetting.approve_unless_allowed_groups = group.id.to_s
++    SiteSetting.edit_post_allowed_groups = group.id.to_s
++    EmbedReaderLink.create!(host: host, user: user, subject: "reader")
++    key = EmbedConversations::PublisherKeys.new(host).rotate!
++    assertion =
++      JWT.encode(
++        {
++          iss: host.id.to_s,
++          aud: Discourse.base_url,
++          sub: "reader",
++          email: user.email,
++          email_verified: true,
++          iat: Time.now.to_i,
++          exp: 1.hour.from_now.to_i,
++        },
++        Base64.urlsafe_decode64(key[:key]),
++        "HS256",
++        kid: key[:generation].to_s,
++      )
++    post "/embed/conversations/session.json",
++         params: {
++           article_url: article.embed_url,
++           frame: frame,
++           assertion: assertion,
++         },
++         headers: headers,
++         as: :json
++    expect(response).to have_http_status(:created)
++    auth =
++      headers.merge(
++        "Authorization" => "Bearer #{response.parsed_body.fetch("session")}",
++        "X-Embed-Context" => response.parsed_body.fetch("context"),
++      )
++    get "/embed/conversations/#{article.id}.json", headers: auth
++    expect(response.parsed_body.fetch("can_comment")).to eq(true)
++    path = "/embed/conversations/#{article.id}/comments.json"
++    post path,
++         params: {
++           raw: "A thoughtful response to the article.",
++         },
++         headers: auth.merge("X-Embed-Frame" => "other"),
++         as: :json
++    expect(response).to have_http_status(:forbidden)
++    post path, params: { raw: "A thoughtful response to the article." }, headers: auth, as: :json
++    expect(response).to have_http_status(:created)
++    expect(response.parsed_body.fetch("comments").last.fetch("username")).to eq(user.username)
++
++    reply = EmbedReplyOrigin.last.post
++    expect(reply.user).to eq(user)
++    put "#{path.delete_suffix(".json")}/#{reply.id}.json",
++        params: {
++          raw: "Updated thoughts about the article.",
++        },
++        headers: auth,
++        as: :json
++    expect(response).to have_http_status(:ok)
++    expect(reply.reload.raw).to eq("Updated thoughts about the article.")
++    delete "#{path.delete_suffix(".json")}/#{reply.id}.json", headers: auth, as: :json
++    expect(response).to have_http_status(:no_content)
++
++    post "/embed/conversations/#{article.id}/continuations.json",
++         headers: auth,
++         params: {
++         },
++         as: :json
++    expect(response).to have_http_status(:created)
++    ticket = response.parsed_body.fetch("ticket")
++    redemption = { ticket: ticket, frame: frame }
++    navigation = headers.merge("Sec-Fetch-Mode" => "navigate", "Sec-Fetch-Dest" => "document")
++    post "/embed/continuations/redeem", params: redemption, headers: navigation
++    expect(response).to redirect_to(topic.relative_url)
++    post "/embed/continuations/redeem", params: redemption, headers: navigation
++    expect(response).to have_http_status(:forbidden)
++  end
++
++  it "returns only a count and teaser to visitors even with an ambient admin session" do
++    group = Fabricate(:group)
++    host.category.set_permissions(group.name => :full)
++    host.category.save!
++    Fabricate(:post, topic: topic)
++    sign_in(Fabricate(:admin))
++    get "/embed/conversations/#{article.id}.json"
++    expect(response).to have_http_status(:ok)
++    expect(response.parsed_body).to eq("count" => 1, "teaser" => I18n.t("embed.members_teaser"))
++    expect(response.headers["Cache-Control"]).to include("no-store")
++  end
++end
+diff --git a/spec/requests/embed_host_reports_spec.rb b/spec/requests/embed_host_reports_spec.rb
+new file mode 100644
+index 00000000000..f0b6c9a32c3
+--- /dev/null
++++ b/spec/requests/embed_host_reports_spec.rb
+@@ -0,0 +1,53 @@
++# frozen_string_literal: true
++
++RSpec.describe "Publisher desk participation" do
++  fab!(:host, :embeddable_host)
++  fab!(:reader, :user)
++  fab!(:other, :user)
++  fab!(:admin)
++  fab!(:topic)
++  fab!(:opening) { Fabricate(:post, topic: topic) }
++  fab!(:article) do
++    TopicEmbed.create!(
++      post: opening,
++      topic: topic,
++      embed_url: "https://#{host.host}/news",
++      embeddable_host: host,
++    )
++  end
++
++  before do
++    SiteSetting.embed_conversations_enabled = true
++    sign_in(admin)
++  end
++
++  it "counts distinct readers, retains continuation credit and includes empty articles" do
++    EmbedParticipationDay.record(host, reader, continued: true)
++    EmbedParticipationDay.record(host, reader)
++    EmbedParticipationDay.record(host, other)
++    get "/embed-hosts/#{host.id}/report.json"
++    expect(response).to have_http_status(:ok)
++    expect(response.parsed_body).to include(
++      "signed_in_readers" => 2,
++      "continuation_percentage" => 50,
++    )
++    expect(response.parsed_body.fetch("articles").first.fetch("comments_count")).to eq(0)
++  end
++
++  it "downloads only commenters on owned articles during the selected UTC dates" do
++    2.times { Fabricate(:post, topic: topic, user: reader) }
++    Fabricate(:post, user: other)
++    get "/embed-hosts/#{host.id}/commenters.csv",
++        params: {
++          start_date: Date.yesterday.iso8601,
++          end_date: Date.tomorrow.iso8601,
++        }
++    expect(response).to have_http_status(:ok)
++    csv = CSV.parse(response.body, headers: true)
++    expect(csv.headers).to eq(%w[username name avatar comments_count last_commented_at])
++    expect(csv.map { |row| [row["username"], row["comments_count"]] }).to eq(
++      [[reader.username, "2"]],
++    )
++    expect(UserHistory.last.custom_type).to eq("embed_commenter_list_downloaded")
++  end
++end
+diff --git a/spec/requests/embed_host_review_spec.rb b/spec/requests/embed_host_review_spec.rb
+new file mode 100644
+index 00000000000..744c05e0a5a
+--- /dev/null
++++ b/spec/requests/embed_host_review_spec.rb
+@@ -0,0 +1,40 @@
++# frozen_string_literal: true
++
++RSpec.describe "Publisher desk moderation" do
++  fab!(:group)
++  fab!(:member, :user)
++  fab!(:host) { Fabricate(:embeddable_host, team_group: group) }
++  fab!(:topic) { Fabricate(:topic, category: host.category) }
++  fab!(:opening) { Fabricate(:post, topic: topic) }
++  fab!(:article) do
++    TopicEmbed.create!(
++      post: opening,
++      topic: topic,
++      embed_url: "https://#{host.host}/news",
++      embeddable_host: host,
++    )
++  end
++
++  before do
++    SiteSetting.embed_conversations_enabled = true
++    group.add(member)
++    sign_in(member)
++  end
++
++  it "checks ownership for an article in a shared category and limits delegated actions" do
++    other = Fabricate(:embeddable_host, category: host.category)
++    path = "/embed-hosts/#{host.id}/moderate.json"
++    post path, params: { article_id: article.id, operation: "suspend" }
++    expect(response).to have_http_status(:forbidden)
++    post "/embed-hosts/#{other.id}/moderate.json",
++         params: {
++           article_id: article.id,
++           operation: "close",
++         }
++    expect(response).to have_http_status(:not_found)
++    post path, params: { article_id: article.id, operation: "close" }
++    expect(response).to have_http_status(:no_content)
++    expect(topic.reload.closed).to eq(true)
++    expect(member.reload.staff?).to eq(false)
++  end
++end
+diff --git a/spec/requests/embed_hosts_spec.rb b/spec/requests/embed_hosts_spec.rb
+new file mode 100644
+index 00000000000..46d8fcb40d6
+--- /dev/null
++++ b/spec/requests/embed_hosts_spec.rb
+@@ -0,0 +1,42 @@
++# frozen_string_literal: true
++
++RSpec.describe "Publisher desk settings" do
++  fab!(:team, :group)
++  fab!(:host) { Fabricate(:embeddable_host, team_group: team) }
++  fab!(:member, :user)
++
++  before do
++    SiteSetting.embed_conversations_enabled = true
++    team.add(member)
++    sign_in(member)
++  end
++
++  it "returns each new key once, audits the rotation and checks membership again on every request" do
++    post "/embed-hosts/#{host.id}/keys.json"
++    expect(response).to have_http_status(:created)
++    key = response.parsed_body.fetch("key")
++    expect(UserHistory.last.custom_type).to eq("embed_host_key_rotated")
++    expect(UserHistory.last.details).not_to include(key)
++    expect(host.reload.current_key_ciphertext).not_to include(key)
++    get "/embed-hosts/#{host.id}.json"
++    expect(response).to have_http_status(:ok)
++    expect(response.body).not_to include(key, "ciphertext")
++    team.remove(member)
++    post "/embed-hosts/#{host.id}/keys.json"
++    expect(response).to have_http_status(:not_found)
++    expect(host.reload.key_generation).to eq(1)
++  end
++
++  it "allows ordinary settings changes without assigning a new team" do
++    patch "/embed-hosts/#{host.id}.json",
++          params: {
++            host: {
++              commenting_enabled: true,
++              team_group_id: nil,
++            },
++          }
++    expect(response).to have_http_status(:ok)
++    expect(host.reload.commenting_enabled).to eq(true)
++    expect(host.team_group).to eq(team)
++  end
++end
+diff --git a/spec/services/embed_conversations/body_cache_spec.rb b/spec/services/embed_conversations/body_cache_spec.rb
+new file mode 100644
+index 00000000000..906094ab849
+--- /dev/null
++++ b/spec/services/embed_conversations/body_cache_spec.rb
+@@ -0,0 +1,32 @@
++# frozen_string_literal: true
++
++RSpec.describe EmbedConversations::BodyCache do
++  fab!(:host) { Fabricate(:embeddable_host, commenting_enabled: true) }
++  fab!(:topic) { Fabricate(:topic, category: host.category) }
++  fab!(:opening) { Fabricate(:post, topic: topic) }
++  fab!(:article) do
++    TopicEmbed.create!(
++      post: opening,
++      topic: topic,
++      embed_url: "https://#{host.host}/news",
++      embeddable_host: host,
++    )
++  end
++  fab!(:reply) { Fabricate(:post, topic: topic) }
++
++  it "checks live post and category visibility before reusing a public fragment" do
++    SiteSetting.embed_conversations_enabled = true
++    render = -> do
++      EmbedConversations::RenderArticle.call(
++        EmbedConversations::ArticleContext.resolve(article.embed_url),
++      )
++    end
++    expect(render.call.fetch(:comments).pluck(:id)).to contain_exactly(reply.id)
++    reply.update!(hidden: true)
++    expect(render.call.fetch(:comments)).to be_empty
++    group = Fabricate(:group)
++    topic.category.set_permissions(group.name => :full)
++    topic.category.save!
++    expect(render.call.keys).to contain_exactly(:count, :teaser)
++  end
++end
+diff --git a/spec/services/embed_conversations/link_reader_spec.rb b/spec/services/embed_conversations/link_reader_spec.rb
+new file mode 100644
+index 00000000000..75772a3c1a0
+--- /dev/null
++++ b/spec/services/embed_conversations/link_reader_spec.rb
+@@ -0,0 +1,63 @@
++# frozen_string_literal: true
++
++RSpec.describe EmbedConversations::LinkReader do
++  fab!(:host) { Fabricate(:embeddable_host, commenting_enabled: true) }
++  fab!(:member, :user)
++  let(:claims) { { "email" => member.email, "sub" => "subscriber-12" } }
++
++  before { SiteSetting.embed_conversations_enabled = true }
++
++  it "requires account proof on first linking and retains the linked account if the assertion changes" do
++    member.activate
++    expect(described_class.call(host, claims)).to be_nil
++    link = described_class.call(host, claims, confirmed_user: member)
++    expect(link.user).to eq(member)
++    changed = claims.merge("email" => "other@example.com")
++    expect(described_class.call(host, changed).id).to eq(link.id)
++    expect(link.user.reload.email).to eq(member.email)
++  end
++
++  it "creates one confirmed member and one durable link for repeated visits" do
++    fresh = claims.merge("email" => "new-reader@example.com", "name" => "New reader")
++    expect { 2.times { described_class.call(host, fresh) } }.to change(User, :count).by(1)
++    expect(EmbedReaderLink.where(host: host).count).to eq(1)
++    expect(EmbedReaderLink.find_by(host: host).user).to be_email_confirmed
++  end
++end
++
++RSpec.describe EmbedConversations::LinkReader, ".call" do
++  self.use_transactional_tests = false
++
++  it "serializes independent first visits for one unknown publisher subject" do
++    SiteSetting.embed_conversations_enabled = true
++    host =
++      Fabricate(
++        :embeddable_host,
++        category: Category.find(SiteSetting.uncategorized_category_id),
++        commenting_enabled: true,
++      )
++    mail = "concurrent-#{SecureRandom.hex(6)}@example.com"
++    claims = { "email" => mail, "sub" => "new-reader" }
++    ready = Queue.new
++    start = Queue.new
++    host_id = host.id
++    ActiveRecord::Base.connection_pool.release_connection
++    workers =
++      2.times.map do
++        Thread.new do
++          ready << true
++          start.pop
++          ActiveRecord::Base.connection_pool.with_connection do
++            described_class.call(EmbeddableHost.find(host_id), claims).id
++          end
++        end
++      end
++    2.times { ready.pop }
++    2.times { start << true }
++    expect(workers.map(&:value).uniq.size).to eq(1)
++    expect(EmbedReaderLink.where(host_id: host_id).count).to eq(1)
++  ensure
++    host&.destroy!
++    User.find_by_email(mail)&.destroy! if mail
++  end
++end
+diff --git a/spec/services/embed_conversations/verify_assertion_spec.rb b/spec/services/embed_conversations/verify_assertion_spec.rb
+new file mode 100644
+index 00000000000..fc6b70a98f4
+--- /dev/null
++++ b/spec/services/embed_conversations/verify_assertion_spec.rb
+@@ -0,0 +1,49 @@
++# frozen_string_literal: true
++
++RSpec.describe EmbedConversations::VerifyAssertion do
++  fab!(:host, :embeddable_host)
++  let(:keys) { EmbedConversations::PublisherKeys.new(host) }
++  let(:claims) do
++    {
++      "iss" => host.id.to_s,
++      "aud" => Discourse.base_url,
++      "iat" => Time.now.to_i,
++      "exp" => 2.hours.from_now.to_i,
++      "sub" => "publisher-reader",
++      "email" => "reader@example.com",
++      "email_verified" => true,
++    }
++  end
++
++  before { SiteSetting.embed_conversations_enabled = true }
++
++  def assertion(key, attributes = claims)
++    JWT.encode(
++      attributes,
++      Base64.urlsafe_decode64(key.fetch(:key)),
++      "HS256",
++      kid: key.fetch(:generation).to_s,
++    )
++  end
++
++  it "accepts the preceding generation for one hour" do
++    token = assertion(keys.rotate!)
++    keys.rotate!
++    expect(described_class.call(host, token)).to eq(claims)
++    freeze_time 1.hour.from_now
++    expect(described_class.call(host, token)).to be_nil
++  end
++
++  it "rejects assertions with unverified email or outside the allowed lifetime" do
++    key = keys.rotate!
++    [
++      { "email_verified" => "true" },
++      { "iat" => 1.minute.from_now.to_i },
++      { "exp" => Time.now.to_i },
++      { "exp" => 25.hours.from_now.to_i },
++      { "iss" => "other-host" },
++    ].each do |change|
++      expect(described_class.call(host, assertion(key, claims.merge(change)))).to be_nil
++    end
++  end
++end
+diff --git a/spec/system/admin_embedding_notice_spec.rb b/spec/system/admin_embedding_notice_spec.rb
+new file mode 100644
+index 00000000000..91f8b67c271
+--- /dev/null
++++ b/spec/system/admin_embedding_notice_spec.rb
+@@ -0,0 +1,19 @@
++# frozen_string_literal: true
++
++RSpec.describe "Embedding team assignment notice" do
++  fab!(:admin)
++  fab!(:host, :embeddable_host)
++
++  it "lets an admin with a publisher host dismiss the GA notice" do
++    freeze_time Time.utc(2027, 3, 29, 12)
++    ProblemCheck::EmbedHostTeamAssignment.new.run
++    notice = AdminNotice.find_by!(identifier: "embed_host_team_assignment")
++    sign_in(admin)
++    visit "/admin"
++    within("[data-test-site-advice-problem='#{notice.id}']") do
++      expect(page).to have_link(href: "/admin/customize/embedding")
++      find("[data-test-site-advice-ignore=true]").click
++    end
++    expect(page).to have_no_css("[data-test-site-advice-problem='#{notice.id}']")
++  end
++end
+diff --git a/spec/system/topic_embed_spec.rb b/spec/system/topic_embed_spec.rb
+index 1008a86a74a..17a640dfa47 100644
+--- a/spec/system/topic_embed_spec.rb
++++ b/spec/system/topic_embed_spec.rb
+@@ -29,3 +29,84 @@ RSpec.describe "Imported topic embeds" do
+     expect(link["onmouseover"]).to be_nil
+   end
+ end
++
++RSpec.describe "Publisher conversation frame" do
++  fab!(:host) { Fabricate(:embeddable_host, host: "127.0.0.1:8449", commenting_enabled: true) }
++  fab!(:reader, :user)
++  fab!(:topic) { Fabricate(:topic, category: host.category) }
++  fab!(:opening) { Fabricate(:post, topic: topic) }
++  fab!(:article) do
++    TopicEmbed.create!(
++      post: opening,
++      topic: topic,
++      embeddable_host: host,
++      embed_url: "https://127.0.0.1:8449/culture",
++    )
++  end
++
++  it "posts from a publisher without forum cookies and opens the corresponding topic" do
++    SiteSetting.embed_conversations_enabled = true
++    group = Fabricate(:group)
++    reader.update!(trust_level: TrustLevel[2])
++    group.add(reader)
++    SiteSetting.approve_unless_allowed_groups = group.id.to_s
++    EmbedReaderLink.create!(host: host, user: reader, subject: "ana")
++    key = EmbedConversations::PublisherKeys.new(host).rotate!
++    forum = "http://test.localhost:#{Capybara.server_port}"
++    Discourse.stubs(:base_url).returns(forum)
++    token =
++      JWT.encode(
++        {
++          sub: "ana",
++          iss: host.id.to_s,
++          aud: forum,
++          email: reader.email,
++          email_verified: true,
++          iat: Time.now.to_i,
++          exp: 5.minutes.from_now.to_i,
++        },
++        Base64.urlsafe_decode64(key[:key]),
++        "HS256",
++        kid: key[:generation].to_s,
++      )
++    html = <<~HTML
++      <!DOCTYPE html><div id="discourse-comments"></div>
++      <script>window.DiscourseEmbed = #{{ discourseUrl: "#{forum}/", discourseEmbedUrl: article.embed_url, className: "culture", readerToken: token }.to_json};</script>
++      <script src="#{forum}/javascripts/embed.js"></script>
++    HTML
++    page.driver.with_playwright_page do |browser|
++      cdp = browser.context.new_cdp_session(browser)
++      cdp.send_message("Network.enable")
++      cdp.send_message(
++        "Network.setCookieControls",
++        params: {
++          enableThirdPartyCookieRestriction: true,
++          disableThirdPartyCookieMetadata: true,
++          disableThirdPartyCookieHeuristics: true,
++        },
++      )
++      browser.context.grant_permissions(
++        ["local-network-access"],
++        origin: URI.parse(article.embed_url).origin,
++      )
++      browser.route(
++        article.embed_url,
++        ->(route, _) { route.fulfill(status: 200, contentType: "text/html", body: html) },
++      )
++    end
++    page.driver.with_playwright_page { |browser| browser.goto(article.embed_url) }
++    tab = nil
++    within_frame("discourse-embed-frame") do
++      expect(page).to have_css("html.culture", visible: :all)
++      fill_in I18n.t("embed.comment_markdown"), with: "I enjoyed reading this article on Culture."
++      click_button I18n.t("embed.submit_comment")
++      expect(page).to have_content("I enjoyed reading this article on Culture.")
++      tab = window_opened_by { click_button I18n.t("embed.open_full_discussion") }
++    end
++    within_window(tab) { expect(page).to have_current_path(topic.relative_url, ignore_query: true) }
++    expect(EmbedReplyOrigin.last.post.user_id).to eq(reader.id)
++    expect(
++      EmbedParticipationDay.where(host_id: host.id, user_id: reader.id, continued: true),
++    ).to exist
++  end
++end

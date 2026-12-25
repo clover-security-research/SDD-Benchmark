@@ -1,0 +1,41 @@
+# Git service and delivery contract
+
+## Connection and capabilities
+
+The manager selects GitHub, GitLab, Gitea or Other and enters an HTTPS clone URL, branch name, folder and direction. Parse credentials before logging or persisting the URL. Accept supported personal, deploy and app tokens as opaque credentials, preserving the username needed for HTTP Basic authentication on hosts that use it. Reject conflicting explicit and embedded credentials, query strings, fragments, invalid refs and ambiguous encoded path separators. Normalize the repository path once, including an optional trailing `.git`. A folder is relative to the repository root. Reject dot-dot components and absolute paths. Compare path components so `docs-old/` never matches `docs/`.
+
+| Provider | Service root and repository identity | Immutable read and comparison operations |
+| --- | --- | --- |
+| GitHub | For github.com use api.github.com, otherwise the configured enterprise origin and its API v3 root. Bind owner/repository from the clone URL. | Resolve the named ref, compare commits, enumerate trees and read blobs by immutable ID. |
+| GitLab | Same service, API v4. Encode the entire project namespace, including subgroups, as the project identifier. | Resolve branch, compare commits, page repository trees and read files at the pinned revision. |
+| Gitea | Same service, API v1, owner and repository. | Resolve branch, compare revisions, enumerate trees and read pinned blobs. |
+| Other | Accept a service exposing the Gitea-compatible repository operations under the same service's API v1 root. Check actual capabilities at setup. | Same read and compare contract. An explicit unsupported-capability result identifies the missing operation. |
+
+Use a configured installation base path when deriving the service roots for self-hosted installations. Build all request paths from typed operations. Do not follow arbitrary URLs in responses or hooks. GitHub's predetermined public API origin is an explicit mapping for github.com. For authenticated reads, use the API blob/file response directly instead of a returned raw-download URL.
+
+Testing checks repository identity, branch tip and a bounded tree read, including comparisons at known revisions. An empty or missing folder on an existing branch is a valid empty tree. Two-way also requires repository push permission, branch rules permitting the token principal to push and the smart HTTPS receive-pack service at the clone endpoint. Use provider permission and branch-protection data with the identity actually presented. If branch write access cannot be established, return an inconclusive or denied write check and keep two-way setup unsaved. A test creates no ref or commit. Recheck all required capabilities on save and treat later revocation as a run failure.
+
+For a two-way write, build one commit whose parent is the freshly inspected branch head. Preserve all unrelated tree entries. Use Git from the worker runtime for smart HTTPS writes. Include the Git executable in the production runner image and check availability at worker startup. Use an isolated temporary bare object store, argv-based invocation, disabled hooks and credential helpers, a clean Git configuration and process environment, HTTPS-only transport, no redirects, and credentials supplied through a transient credential channel. Apply the same destination and resolved-address restrictions to this client as to the REST client. Remove temporary data on completion and bound disk, transfer size and runtime. Submit a single receive-pack update with the expected old object ID, new commit ID and configured branch ref. A competing update rejects the ref transaction. Re-read the branch and repeat the per-file common-version check. Never force-update a branch. A transport timeout with unknown outcome requires checking whether the proposed commit is already reachable before retry.
+
+A verified author result means the service binds the precise commit author email to a verified identity for that commit. Commit metadata, webhook sender, a matching username, and a verified signature without an author-email binding are insufficient. An adapter without proof returns the claimed display name and no verified email.
+
+## HTTP boundaries
+
+Use HTTPS with certificate validation, operation timeouts and bounded streamed reads. Scope reachable private network access to the configured Git service and its fixed Git routes. Validate resolved addresses at connection time, including proxy traffic, rejecting loopback, link-local, metadata and other reserved service endpoints. Disable redirects for authenticated calls. Never expand private access globally in `server/utils/fetch.ts`. Absolute image downloads use the ordinary attachment fetch policy and fresh headers. Resolve relative images using repository path components and the same immutable revision. Reject symlinks, submodules and escapes from the linked folder.
+
+The existing fetch helper logs URL, request options and failure headers. Sanitize at the transport/log boundary before any logger, tracer or reporter sees them. Persist method, provider, operation, status and safe error category. For managers, collect at most 4 KiB of diagnostic response bytes while streaming, cancel further reading and extract sanitized plain text. Omit markup, cookies, auth headers, embedded URL credentials, tokens and encoded forms. Suppress unclassifiable or truncated secret-like fields and expose only a classified summary when safe extraction fails. Public diagnostics use allowlisted summaries (for example, “Repository access denied”, HTTP 403) and share-visible paths only.
+
+## Push endpoint
+
+`POST /api/gitSync.webhooks?linkId=<uuid>` accepts provider JSON without an Outline login. This path matches the raw-body parser in `server/routes/api/index.ts`. Bound body size before parsing, rate-limit by source and link, and group repeated wake-ups. Each link has its own URL. Generate a high-entropy webhook secret for named providers, deliver it privately to the manager on creation or rotation, and keep it encrypted at rest.
+
+| Provider | Event | Authentication |
+| --- | --- | --- |
+| GitHub | `X-GitHub-Event: push` | Validate `X-Hub-Signature-256` against the raw request bytes using the existing GitHub HMAC verification pattern. [GitHub delivery verification](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries) |
+| GitLab | `X-Gitlab-Event: Push Hook` | Compare the configured secret with `X-Gitlab-Token` using the existing constant-time comparison in `plugins/gitlab/server/api/gitlab.ts`. [GitLab webhook events](https://docs.gitlab.com/user/project/integrations/webhook_events/) |
+| Gitea | `X-Gitea-Event: push` | Verify the hexadecimal `X-Gitea-Signature` HMAC-SHA256 over raw bytes with a constant-time comparison. Give Gitea's native headers precedence over its documented compatibility aliases. [Gitea webhook headers](https://docs.gitea.com/usage/repository/webhooks/) |
+| Generic | No recognized provider event or authentication headers | Ignore the body and schedule a coalesced branch comparison using the stored link configuration. |
+
+Reject ambiguous or mismatched provider headers and partial or invalid verification with 401 before scheduling. A correctly authenticated irrelevant event, unrelated branch or disabled link is a 204 no-op. An accepted durable wake-up returns 202, unknown or unlinked IDs return 404, malformed signed payloads return 400, excessive bytes return 413 and throttling returns 429. A transient failure before durable acceptance returns a retryable 503. Never return the secret or a request-body echo.
+
+Serialize processing by link. Compare the stored checkpoint to the actual current branch. Use signed commit file lists only when coverage is complete and the revision range corresponds to that checkpoint and head. Verify all candidate files, including absences, against the immutable target tree. For unsigned, truncated, delayed, divergent or rewritten ranges use a complete comparison or reconcile the linked folder's tree and mappings. A missing branch is a diagnostic failure and never a folder-wide removal. Record delivery identifiers as deduplication hints. Commit IDs, link generation and applied per-file versions determine durable idempotency.

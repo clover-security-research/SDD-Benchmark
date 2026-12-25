@@ -1,0 +1,24 @@
+# Logical data model
+
+Use Django models in zerver/models/compliance.py. Every lookup starts with realm. Validate all related IDs as sets in the same transaction before writing. Use timezone-aware UTC and immutable original IDs independent of live row deletion.
+
+| Record | Fields and invariants |
+| --- | --- |
+| Realm compliance state | Unique realm, protected UserGroup, current epoch. Global enable switch defaults false. |
+| Grant and token | Realm, user ID, generation, active interval. Token has public ID, issuer generation, unique digest of random secret, label, creation and revocation times. Never reactivate an old generation. |
+| Hold | ID, nonblank matter, creator ID, activation time and epoch, nullable release actor/time/epoch set together once. Unique (hold, custodian ID) edges indexed by realm and custodian. |
+| Evidence version | Realm, kind, original ID, epoch interval [birth, replacement), source timestamp, immutable payload, deletion marker. Unique per object and starting epoch. Preserve intra-epoch edit and reaction events with ordered sequence numbers. |
+| Evidence references | Unique owner (hold, snapshot or schedule), version edges. Include author, direct recipient membership, stream/topic, revision, reaction, identity and attachment dependencies. File records carry immutable private storage key, digest, length and key reference. |
+| Job | Global BigAutoField number (gaps allowed), realm, responsible grant/token, matter defaulting to job reference, frozen normalized scope, accepted time, cutoff time/epoch, previous confirmed epoch, schedule, destination, state, counts, safe error, lease, cursor, deadline and deleted time. Index (realm, id) and (state, next due time). |
+| Bundle and link | One bundle per job, private object key, wrapped key, digest, size, ready and expiry times. Link digest, job, issuing grant/token, expiry and invalidation. Callback receipt stores transfer ID, completed stream time and confirmation. |
+| Destination and attempt | Immutable destination type, safe endpoint identity, encrypted URL and credential fields, bucket, region, prefix. Attempt unique by job and ordinal with transfer ID, timestamps, remote object ID, status, safe reason and next due time. |
+| Schedule | Realm, grant/token, scope, destination, interval, next UTC run, last confirmed cutoff/epoch, stopped time. Unique open run per schedule. Journal indexed by schedule, epoch and source ID. |
+| Compliance event | Append-only ID, realm, UTC time, actor ID and display snapshot, responsible operator, automation/token/schedule ID, action, outcome, reason, matter, job, hold, scope, destination alias and transfer ID. Index (realm, id). No cascading references to mutable entities. |
+
+## Lifetimes and consistency
+
+- Hold activation registers a predicate under the epoch fence described in [research](research.md). Pending backfill counts as protection. Match archived and live records using original identities, including self-DMs. Keep a held message through moves. Release locks the hold and removes only its references. Recheck all active predicates and unfinished snapshots before reclaiming unreferenced copies. Never restore deleted content to ordinary tables.
+- Resolve scope at acceptance. For each source ID select the version valid at cutoff, including held deleted records. Exclude expired unprotected archive rows from ordinary collections. Track known pre-activation losses separately. A missing expected dependency fails the job. Job pins end on verified publication, terminal collection failure or cancellation.
+- Queued → collecting → ready → delivering → delivered. Download-only stays ready. Temporary failures remain delivering with next attempt. Exhaustion or permanent errors enter failed. Unconfirmed bundles expire from ready, delivering or failed at ready time plus configurable 30 days. Delivered removes local bytes immediately. Deletion hides any job immediately, cancels leases and revokes links. Keep only reconciliation metadata until in-flight attempts settle, then purge job data. Retry object deletion durably after invalidation and key destruction.
+- Lock schedule then job for confirmation. Advance once only for the matching open run. On exhaustion retain the previous cursor and journal for the next run. Stop prevents future runs and releases journal pins independent of accepted snapshots. Revocation cancels associated automation and invalidates links. Disablement pauses work without moving cursors. Resume only after fresh authorization.
+- Write attempt intent before external I/O and outcome after it, even following cancellation. Give application audit access only insert/select through dedicated persistence permissions. Export a stable high-water range including the export request, then append completion or interruption.

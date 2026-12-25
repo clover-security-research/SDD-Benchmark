@@ -1,0 +1,14 @@
+# Local management and reader interface
+
+Local browser writes require a session, CSRF protection, strong parameters and server-side Guardian checks on every action. Use localized FormKit controls, accessible labels, text directions and errors, and explicit confirmation for removal. Serialize private details only to the authorized management view.
+
+| Surface | Actor and behavior |
+| --- | --- |
+| Plugin settings | Admin sets enablement (default off), maximum links (10), upload MB (25, upper bound 100) and backfill topics (30, minimum 0). Require category group moderation before enablement. If that prerequisite is later lost, suspend transfers. Validate numeric bounds on the server. |
+| Admin → Community links | List title, canonical base URL, pending/active/removed status, bridge count, and last successful incoming and outgoing delivery. Invite with intended base URL and name. Show code once. Pasting a code opens a preview with inviter's title, logo and URL. Explicit confirmation activates. Admin can rotate or remove a link and approve exact private destinations. |
+| Category Settings → Community links | Admin or a member of this category's moderation groups sees applicable offers, can offer a restricted category to one link, propose/accept the exact pair, pause/resume or remove. Display Two-way by default; show Send only or Receive only from the viewer's side. Pending proposals cannot send history. Show removal and pause effects before confirmation. |
+| Topic, post and profile | Ordinary local Guardian controls visibility, lists, search, digests and notifications. Each mirrored contribution shows a fixed source badge and original conversation link. Shadow profile displays “Member of” with linked partner title. Ended copies retain name/date and disallow partner edits, including remote-author edits through matched accounts, while permitted new local contributions stay local. |
+| Review queue | Expose one linked local item per flag. An authorized reviewer on either side can request resolution. Show pending until the authority commits. Display its result in both queues, including when another reviewer wins. |
+| Admin → Community links → Activity | Per link show daily incoming/outgoing counts, failures, most recent sanitized error and median queue-to-apply latency over the last 30 days. Distinguish expired, deferred and applied changes. Record invitation, acceptance, rotation, removal, bridge proposal, acceptance, pause, resume and removal with actor and target in the staff action log. |
+
+Use POST for creation/actions, PUT for settings and DELETE for removal. Return 201 with resource data on creation, 200 with state when useful and 204 on successful bodyless changes. Present validation errors inline, deny unauthorized writes and refresh stale lifecycle state on conflict. Public post/profile payloads expose only display attribution and authorized conversation links.

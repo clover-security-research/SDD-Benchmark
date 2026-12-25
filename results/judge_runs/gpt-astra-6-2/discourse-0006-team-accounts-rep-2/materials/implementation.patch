@@ -1,0 +1,5021 @@
+diff --git a/app/controllers/admin/team_accounts_controller.rb b/app/controllers/admin/team_accounts_controller.rb
+new file mode 100644
+index 00000000000..77db7d4bafc
+--- /dev/null
++++ b/app/controllers/admin/team_accounts_controller.rb
+@@ -0,0 +1,37 @@
++# frozen_string_literal: true
++
++class Admin::TeamAccountsController < Admin::AdminController
++  rescue_from TeamAccount::Conflict, ActiveRecord::RecordNotUnique do
++    render_json_error(I18n.t("team_accounts.conflict"), status: 409)
++  end
++
++  rescue_from ActiveRecord::RecordInvalid do |error|
++    render_json_error(error.record.errors.full_messages, status: 422)
++  end
++
++  rescue_from ActiveRecord::RecordNotFound, Discourse::InvalidParameters do
++    render_json_error(I18n.t("team_accounts.invalid"), status: 422)
++  end
++
++  def create
++    TeamAccount::Convert.call(
++      params: params.permit(:id, :group_id, :new_group_name, category_ids: []).to_h,
++      guardian:,
++    ) do
++      on_success do |team:|
++        render json: { team_account_id: team.id, group_id: team.group_id }, status: :created
++      end
++      on_failed_policy(:can_convert) { raise Discourse::InvalidAccess }
++      on_model_not_found(:user) { raise Discourse::NotFound }
++      on_failure { render_json_error(I18n.t("team_accounts.invalid"), status: 422) }
++    end
++  end
++
++  def destroy
++    TeamAccount::Revert.call(params: params.permit(:id, :new_email).to_h, guardian:) do
++      on_success { head :no_content }
++      on_model_not_found(:team) { raise Discourse::NotFound }
++      on_failure { render_json_error(I18n.t("team_accounts.invalid"), status: 422) }
++    end
++  end
++end
+diff --git a/app/controllers/groups_controller.rb b/app/controllers/groups_controller.rb
+index 7ba513c1b63..be908476c91 100644
+--- a/app/controllers/groups_controller.rb
++++ b/app/controllers/groups_controller.rb
+@@ -100,6 +100,27 @@ class GroupsController < ApplicationController
+   def edit
+   end
+ 
++  def team
++    raise Discourse::NotFound unless SiteSetting.team_accounts_enabled
++    group = find_group_for_show
++    team = TeamAccount.active.find_by!(group:)
++    render json: team_details(team, group)
++  end
++
++  def update_team
++    group = find_group_for_show
++    TeamAccount::UpdateSettings.call(
++      params: params.permit(:review_required, category_ids: []).to_h,
++      group:,
++      guardian:,
++    ) do
++      on_success { |team:| render json: team_details(team, group) }
++      on_failed_policy(:can_manage) { raise Discourse::InvalidAccess }
++      on_model_not_found(:team) { raise Discourse::NotFound }
++      on_failure { render_json_error(I18n.t("team_accounts.invalid"), status: 422) }
++    end
++  end
++
+   def update
+     group = Group.find(params[:id])
+     guardian.ensure_can_edit!(group) if !guardian.can_admin_group?(group)
+@@ -644,6 +665,47 @@ class GroupsController < ApplicationController
+     params[:update_existing_users] == "true"
+   end
+ 
++  def team_details(team, group)
++    posts = guardian.filter_visible_posts(Post.where(user_id: team.user_id))
++    posts = posts.where("posts.id < ?", params[:before].to_i) if params[:before].present?
++    posts = posts.order(id: :desc).limit(31).preload(:topic, :actual_writer).to_a
++    show_members = guardian.can_see_group_members?(group)
++    result = {
++      id: team.id,
++      name: group.name,
++      category_ids: team.category_ids,
++      review_required: team.review_required,
++      can_manage: guardian.can_change_team_settings?(team),
++    }
++    result[:next_before] = posts[29].id if posts.size > 30
++    result[:posts] = posts
++      .first(30)
++      .map do |post|
++        entry = { id: post.id, url: post.url, title: post.topic.title }
++        if show_members && post.actual_writer && post.team_account_id == team.id
++          entry[:writer] = {
++            username: post.actual_writer.username,
++            avatar_template: post.actual_writer.avatar_template,
++          }
++        end
++        entry
++      end
++    if show_members
++      result[:members] = group
++        .group_users
++        .includes(:user)
++        .order(:user_id)
++        .map do |member|
++          {
++            username: member.user.username,
++            avatar_template: member.user.avatar_template,
++            owner: member.owner,
++          }
++        end
++    end
++    result
++  end
++
+   def find_group_for_show(ensure_can_see: true)
+     group =
+       if params[:id]
+diff --git a/app/controllers/notifications_controller.rb b/app/controllers/notifications_controller.rb
+index f04bf173391..93d6729139f 100644
+--- a/app/controllers/notifications_controller.rb
++++ b/app/controllers/notifications_controller.rb
+@@ -9,6 +9,70 @@ class NotificationsController < ApplicationController
+   MICROSECOND_DIGITS = 6
+   MAX_ID = 2**63 - 1
+ 
++  def team
++    raise Discourse::InvalidAccess unless SiteSetting.team_accounts_enabled
++    teams = TeamAccount.for_member(current_user).preload(:user).index_by(&:user_id)
++    feed = Notification.where(user_id: teams.keys)
++    unread = feed.where(read: false).count
++    return render json: { unread: unread } if params[:count_only].present?
++    if params[:cursor].present?
++      date, id = Base64.urlsafe_decode64(params[:cursor]).split("|", 2)
++      feed = feed.where("(created_at, id) < (?, ?)", Time.iso8601(date), Integer(id))
++    end
++    limit = fetch_limit_from_params(default: 30, max: INDEX_LIMIT)
++    rows = feed.order(created_at: :desc, id: :desc).limit(limit + 1).preload(:topic, :user).to_a
++    more = rows.size > limit
++    rows = Notification.populate_acting_user(rows.first(limit))
++    excerpts = {}
++    rows
++      .group_by(&:user_id)
++      .each do |recipient_id, notifications|
++        positions =
++          notifications.filter_map do |n|
++            [n.topic_id, n.post_number] if n.topic_id && n.post_number
++          end
++        next if positions.empty?
++        visible =
++          teams
++            .fetch(recipient_id)
++            .user
++            .guardian
++            .filter_visible_posts(Post.where(%i[topic_id post_number] => positions))
++        visible
++          .pluck(:topic_id, :post_number, :cooked)
++          .each do |topic_id, number, cooked|
++            excerpts[[recipient_id, topic_id, number]] = ActionView::Base.full_sanitizer.sanitize(
++              Post.excerpt(cooked, 160),
++            )
++          end
++      end
++    entries =
++      rows.map do |row|
++        NotificationSerializer
++          .new(row, scope: guardian, root: false)
++          .as_json
++          .merge(
++            team_username: teams.fetch(row.user_id).user.username,
++            excerpt: excerpts[[row.user_id, row.topic_id, row.post_number]],
++          )
++      end
++    cursor = Base64.urlsafe_encode64("#{rows.last.created_at.iso8601(6)}|#{rows.last.id}") if more
++    render json: { notifications: entries, cursor:, unread: }
++  rescue ArgumentError, TypeError
++    raise Discourse::InvalidParameters.new(:cursor)
++  end
++
++  def read_team
++    raise Discourse::InvalidAccess unless SiteSetting.team_accounts_enabled
++    row =
++      Notification.where(user_id: TeamAccount.for_member(current_user).select(:user_id)).find_by(
++        id: params[:id],
++      )
++    raise Discourse::InvalidAccess unless row
++    row.update!(read: true) unless row.read?
++    head :no_content
++  end
++
+   def index
+     user =
+       if params[:username] && !params[:recent]
+diff --git a/app/controllers/posts_controller.rb b/app/controllers/posts_controller.rb
+index 28b6685e327..cbc71dc1eb9 100644
+--- a/app/controllers/posts_controller.rb
++++ b/app/controllers/posts_controller.rb
+@@ -33,6 +33,7 @@ class PostsController < ApplicationController
+   MARKDOWN_TOPIC_PAGE_SIZE = 100
+ 
+   def markdown_id
++    return render plain: delegated_edit_post.raw if params[:team_account_id].present?
+     markdown Post.find_by(id: params[:id].to_i)
+   end
+ 
+@@ -178,6 +179,27 @@ class PostsController < ApplicationController
+         current_user,
+         create_params,
+       )
++    if params[:team_account_id].present?
++      team = delegated_team
++      if params[:archetype] == Archetype.private_message || params[:target_recipients].present? ||
++           Topic.private_messages.exists?(id: params[:topic_id])
++        raise Discourse::InvalidAccess
++      end
++      user = team.user
++      manager_params =
++        manager_params.slice(
++          :raw,
++          :title,
++          :category,
++          :topic_id,
++          :reply_to_post_number,
++          :tags,
++          :locale,
++          :typing_duration_msecs,
++          :composer_open_duration_msecs,
++          :first_post_checks,
++        ).merge(team_account_id: team.id, actual_writer_id: current_user.id)
++    end
+     manager = NewPostManager.new(user, manager_params)
+ 
+     json =
+@@ -197,6 +219,9 @@ class PostsController < ApplicationController
+ 
+   def update
+     params.require(:post)
++    if params[:team_account_id].present? || params[:post][:team_account_id].present?
++      return update_delegated_post
++    end
+ 
+     post = Post.where(id: params[:id])
+     post = post.with_deleted if guardian.is_staff?
+@@ -1125,6 +1150,39 @@ class PostsController < ApplicationController
+     end
+   end
+ 
++  def delegated_team
++    team =
++      TeamAccount.active.find_by(
++        id: params[:team_account_id] || params.dig(:post, :team_account_id),
++      )
++    raise Discourse::InvalidAccess unless guardian.can_write_as_team?(team)
++    team
++  end
++
++  def delegated_edit_post
++    team = delegated_team
++    post = Post.find_by(id: params[:id], user_id: team.user_id)
++    if !post || post.topic.private_message? || !team.user.guardian.can_see?(post)
++      raise Discourse::NotFound
++    end
++    team.user.guardian.ensure_can_edit!(post)
++    post
++  end
++
++  def update_delegated_post
++    post = delegated_edit_post
++    original = params[:post][:original_text] || params[:post][:raw_old]
++    if original && original != post.raw
++      return render_json_error(I18n.t("edit_conflict"), status: 409)
++    end
++    changes = params.require(:post).permit(:raw, :edit_reason).to_h.symbolize_keys
++    PostRevisor.new(post).revise!(post.user, changes, actual_editor_id: current_user.id)
++    return render_json_error(post) if post.errors.present?
++    render json: {
++             post: PostSerializer.new(post, scope: guardian, root: false, add_raw: true).as_json,
++           }
++  end
++
+   def signature_for(args)
+     +"post##" << Digest::SHA1.hexdigest(
+       args
+diff --git a/app/controllers/session_controller.rb b/app/controllers/session_controller.rb
+index 7621dd5c9e6..e3f19c0ff9d 100644
+--- a/app/controllers/session_controller.rb
++++ b/app/controllers/session_controller.rb
+@@ -396,6 +396,7 @@ class SessionController < ApplicationController
+     end
+ 
+     user = User.find_by_username_or_email(normalized_login_param)
++    return invalid_credentials if user&.team_account?
+ 
+     raise Discourse::ReadOnly if @staff_writes_only_mode && !user&.staff?
+ 
+@@ -462,6 +463,7 @@ class SessionController < ApplicationController
+       ).authenticate_security_key
+ 
+     user = User.where(id: security_key.user_id, active: true).first
++    raise Discourse::InvalidAccess if user&.team_account?
+ 
+     if login_not_approved_for?(user)
+       render json: login_not_approved
+@@ -766,6 +768,7 @@ class SessionController < ApplicationController
+         User.real.where(staged: false).find_by_username_or_email(normalized_login_param)
+       end
+ 
++    user = nil if user&.team_account?
+     if user
+       raise Discourse::ReadOnly if @staff_writes_only_mode && !user.staff?
+       enqueue_password_reset_for_user(user)
+@@ -804,6 +807,29 @@ class SessionController < ApplicationController
+     end
+   end
+ 
++  def switch_team
++    with_authenticated_session do |manager|
++      TeamAccount::Switch.call(
++        guardian:,
++        params: {
++          team_account_id: params.require(:team_account_id),
++        },
++      ) do
++        on_success do |team:|
++          current_user_provider.switch_to_team!(team, manager, cookies)
++          render json: { user_id: team.user_id, can_return: true }
++        end
++        on_failure { raise Discourse::InvalidAccess }
++      end
++    end
++  end
++
++  def return_from_team
++    raise Discourse::InvalidAccess unless current_user
++    manager = current_user_provider.return_from_team!(cookies)
++    render json: { user_id: manager.id, can_return: false }
++  end
++
+   def current
+     if current_user.present?
+       render_serialized(current_user, CurrentUserSerializer, { login_method: login_method })
+@@ -899,6 +925,8 @@ class SessionController < ApplicationController
+   end
+ 
+   def check_local_login_allowed(user: nil, check_login_via_email: false)
++    raise Discourse::InvalidAccess if user&.team_account?
++
+     # admin-login can get around enabled SSO/disabled local logins
+     return if user&.admin?
+ 
+@@ -915,7 +943,7 @@ class SessionController < ApplicationController
+     return if !payload.is_a?(Hash)
+ 
+     user = User.find_by(id: payload["user_id"])
+-    user if user&.one_time_password_payload_valid?(payload)
++    user if user && !user.team_account? && user.one_time_password_payload_valid?(payload)
+   rescue JSON::ParserError
+     nil
+   end
+@@ -991,6 +1019,7 @@ class SessionController < ApplicationController
+   end
+ 
+   def process_verified_login_code(matched_user)
++    return render json: invalid_login_code if matched_user&.team_account?
+     # Existing-user login is allowed while archived; account creation is not.
+     # The model-layer guard in CreateFromVerifiedEmail exists too, but the
+     # Service framework swallows exceptions inside ModelStep, so raising here
+@@ -1552,6 +1581,7 @@ class SessionController < ApplicationController
+   end
+ 
+   def login(user, passkey_login: false, second_factor_auth_result: nil, redirect_url: nil)
++    raise Discourse::InvalidAccess if user.team_account?
+     session.delete(ACTIVATE_USER_KEY)
+     user.update_timezone_if_missing(params[:timezone])
+     log_on_user(user, replay_anonymous_action: true)
+diff --git a/app/controllers/user_api_keys_controller.rb b/app/controllers/user_api_keys_controller.rb
+index 368dba4e784..17e19b48f9c 100644
+--- a/app/controllers/user_api_keys_controller.rb
++++ b/app/controllers/user_api_keys_controller.rb
+@@ -89,11 +89,13 @@ class UserApiKeysController < ApplicationController
+     key, otp_payload =
+       with_revalidated_credential do
+         # destroy any old keys the user had with the client
+-        @client.keys.where(user_id: current_user.id).destroy_all
++        binding = UserApiKey.team_binding_for!(current_user, current_user.team_credential)
++        @client.keys.where(user_id: current_user.id, **binding).destroy_all
+ 
+         new_key =
+           @client.keys.create!(
+             user_id: current_user.id,
++            **binding,
+             push_url: params[:push_url],
+             expires_at: expires_at,
+             scopes: scopes.map { |name| UserApiKeyScope.new(name: name) },
+@@ -299,6 +301,7 @@ class UserApiKeysController < ApplicationController
+     UserApiKey::DeviceAuth::Authorize.call(
+       device_auth_service_params(device_code: device_code, user_id: current_user.id).merge(
+         credential_lock: method(:with_revalidated_credential),
++        team_credential: current_user.team_credential,
+       ),
+     ) do
+       on_success do
+diff --git a/app/controllers/users/omniauth_callbacks_controller.rb b/app/controllers/users/omniauth_callbacks_controller.rb
+index 7e00a93bdea..4bad2089a10 100644
+--- a/app/controllers/users/omniauth_callbacks_controller.rb
++++ b/app/controllers/users/omniauth_callbacks_controller.rb
+@@ -436,6 +436,7 @@ class Users::OmniauthCallbacksController < ApplicationController
+   end
+ 
+   def finish_login(user)
++    raise Discourse::InvalidAccess if user.team_account?
+     if provider_verified_email?(user) && user.registration_ip_address.blank?
+       user.update!(registration_ip_address: request.remote_ip)
+     end
+diff --git a/app/jobs/regular/user_email.rb b/app/jobs/regular/user_email.rb
+index 290c81738f9..b9c3f558e11 100644
+--- a/app/jobs/regular/user_email.rb
++++ b/app/jobs/regular/user_email.rb
+@@ -50,6 +50,15 @@ module Jobs
+       notification = nil
+       type = args[:type]
+       user = User.find_by(id: args[:user_id])
++      if args[:notification_id] && (team = TeamAccount.active.find_by(user_id: user&.id))
++        args[:to_address] = team
++          .group
++          .incoming_email
++          .to_s
++          .split("|")
++          .find { |address| Email.is_valid?(address) }
++        return unless args[:to_address]
++      end
+       to_address =
+         args[:to_address].presence || user&.primary_email&.email.presence || "no_email_found"
+ 
+diff --git a/app/models/concerns/reports/team_accounts.rb b/app/models/concerns/reports/team_accounts.rb
+new file mode 100644
+index 00000000000..956953aea96
+--- /dev/null
++++ b/app/models/concerns/reports/team_accounts.rb
+@@ -0,0 +1,76 @@
++# frozen_string_literal: true
++
++module Reports::TeamAccounts
++  extend ActiveSupport::Concern
++
++  class_methods do
++    def report_team_account_volume(report)
++      report.modes = [Report::MODES[:table]]
++      report.labels = [
++        { property: :week, type: :date, title: I18n.t("reports.team_account_volume.week") },
++        { property: :posts, type: :number, title: I18n.t("reports.team_account_volume.posts") },
++      ]
++      report.data = DB.query(<<~SQL, start: report.start_date, finish: report.end_date).map(&:to_h)
++        SELECT date_trunc('week', created_at)::date AS week, count(*) AS posts
++        FROM posts WHERE team_account_id IS NOT NULL AND deleted_at IS NULL
++          AND created_at BETWEEN :start AND :finish
++        GROUP BY 1 ORDER BY 1
++      SQL
++    end
++
++    def report_team_account_writer_share(report)
++      report.modes = [Report::MODES[:table]]
++      report.labels = [
++        { property: :week, type: :date, title: I18n.t("reports.team_account_volume.week") },
++        {
++          property: :writers,
++          type: :number,
++          title: I18n.t("reports.team_account_writer_share.writers"),
++        },
++        { property: :share, type: :percent, title: I18n.t("reports.default.labels.percent") },
++      ]
++      report.data = DB.query(<<~SQL, start: report.start_date, finish: report.end_date).map(&:to_h)
++        WITH teams AS (
++          SELECT date_trunc('week', created_at)::date AS week, team_account_id,
++                 count(DISTINCT actual_writer_id) AS writers, count(*) AS posts
++          FROM posts WHERE team_account_id IS NOT NULL AND deleted_at IS NULL
++            AND created_at BETWEEN :start AND :finish
++          GROUP BY 1, 2
++        )
++        SELECT week, writers, 100.0 * sum(posts) / sum(sum(posts)) OVER (PARTITION BY week) AS share
++        FROM teams GROUP BY week, writers ORDER BY week, writers
++      SQL
++    end
++
++    def report_team_account_review_fraction(report)
++      report.modes = [Report::MODES[:table]]
++      report.labels = [
++        { property: :share, type: :percent, title: I18n.t("reports.default.labels.percent") },
++      ]
++      percentage =
++        TeamAccount.active.pick(
++          Arel.sql("100.0 * count(*) FILTER (WHERE review_required) / nullif(count(*), 0)"),
++        )
++      report.data = percentage ? [{ share: percentage }] : []
++    end
++
++    def report_team_account_approval_time(report)
++      report.modes = [Report::MODES[:table]]
++      report.labels = [
++        {
++          property: :seconds,
++          type: :seconds,
++          title: I18n.t("reports.team_account_approval_time.title"),
++        },
++      ]
++      median = DB.query_single(<<~SQL, start: report.start_date, finish: report.end_date).first
++        SELECT percentile_cont(0.5) WITHIN GROUP (
++          ORDER BY extract(epoch FROM (r.approved_at - reviewables.created_at))
++        )
++        FROM team_publication_reviews r JOIN reviewables ON reviewables.id = r.reviewable_id
++        WHERE reviewables.type = 'ReviewableTeamPublication' AND r.approved_at BETWEEN :start AND :finish
++      SQL
++      report.data = median ? [{ seconds: median }] : []
++    end
++  end
++end
+diff --git a/app/models/concerns/team_credential.rb b/app/models/concerns/team_credential.rb
+new file mode 100644
+index 00000000000..af49c46ce55
+--- /dev/null
++++ b/app/models/concerns/team_credential.rb
+@@ -0,0 +1,16 @@
++# frozen_string_literal: true
++
++module TeamCredential
++  extend ActiveSupport::Concern
++
++  included do
++    belongs_to :team_account, optional: true
++    belongs_to :actual_manager, class_name: "User", optional: true
++  end
++
++  def valid_team_binding?
++    SiteSetting.team_accounts_enabled && actual_manager&.active? && !actual_manager.suspended? &&
++      team_account && team_account.user_id == user_id && !team_account.retired_at &&
++      actual_manager.guardian.can_manage_team?(team_account)
++  end
++end
+diff --git a/app/models/discourse_connect.rb b/app/models/discourse_connect.rb
+index 335729247b2..7a3b17ae47f 100644
+--- a/app/models/discourse_connect.rb
++++ b/app/models/discourse_connect.rb
+@@ -121,6 +121,7 @@ class DiscourseConnect < DiscourseConnectBase
+     sso_record = SingleSignOnRecord.find_by(external_id: external_id)
+ 
+     if sso_record && (user = sso_record.user)
++      raise Discourse::InvalidAccess if user.team_account?
+       sso_record.last_payload = unsigned_payload
+     else
+       user = match_email_or_create_user(ip_address)
+@@ -247,6 +248,7 @@ class DiscourseConnect < DiscourseConnectBase
+     # the same email payload
+     DistributedMutex.synchronize("discourse_single_sign_on_#{email}") do
+       user = User.find_by_email(email) if !require_activation
++      raise Discourse::InvalidAccess if user&.team_account?
+ 
+       if !user
+         raise Discourse::SiteArchived if SiteSetting.site_archived
+diff --git a/app/models/email_token.rb b/app/models/email_token.rb
+index d44e61473ea..69b6449f66a 100644
+--- a/app/models/email_token.rb
++++ b/app/models/email_token.rb
+@@ -53,6 +53,7 @@ class EmailToken < ActiveRecord::Base
+       email_token = confirmable(token, scope: scope)
+       return if email_token.blank?
+ 
++      return if email_token.user.team_account?
+       email_token.update!(confirmed: true)
+ 
+       user = email_token.user
+diff --git a/app/models/group.rb b/app/models/group.rb
+index 3cb7e6bc4e9..93ea1c73994 100644
+--- a/app/models/group.rb
++++ b/app/models/group.rb
+@@ -62,6 +62,14 @@ class Group < ActiveRecord::Base
+ 
+   before_save :downcase_incoming_email
+   before_save :cook_bio
++  before_destroy :protect_active_team_group, prepend: true
++
++  def protect_active_team_group
++    if TeamAccount.active.exists?(group_id: id)
++      errors.add(:base, I18n.t("team_accounts.revert_before_deletion"))
++      throw :abort
++    end
++  end
+ 
+   before_destroy :cache_group_users_for_destroyed_event, prepend: true
+   after_destroy :expire_cache
+diff --git a/app/models/notification.rb b/app/models/notification.rb
+index 50efbfc1835..4943a422077 100644
+--- a/app/models/notification.rb
++++ b/app/models/notification.rb
+@@ -278,6 +278,10 @@ class Notification < ActiveRecord::Base
+   end
+ 
+   def refresh_notification_count
++    if SiteSetting.team_accounts_enabled &&
++         (group_id = TeamAccount.active.where(user_id: user_id).pick(:group_id))
++      MessageBus.publish("/team-notifications", {}, group_ids: [group_id])
++    end
+     User.find_by(id: user_id)&.publish_notifications_state if user_id
+   end
+ 
+diff --git a/app/models/post.rb b/app/models/post.rb
+index 2333ca764c4..3eac6735429 100644
+--- a/app/models/post.rb
++++ b/app/models/post.rb
+@@ -29,6 +29,9 @@ class Post < ActiveRecord::Base
+   rate_limit
+   rate_limit :limit_posts_per_day
+ 
++  belongs_to :team_account, optional: true
++  belongs_to :actual_writer, class_name: "User", optional: true
++  attr_readonly :team_account_id, :actual_writer_id
+   belongs_to :user
+   belongs_to :topic
+ 
+@@ -1443,6 +1446,7 @@ end
+ #  word_count              :integer
+ #  created_at              :datetime         not null
+ #  updated_at              :datetime         not null
++#  actual_writer_id        :bigint
+ #  deleted_by_id           :integer
+ #  hidden_reason_id        :integer
+ #  image_upload_id         :bigint
+@@ -1450,6 +1454,7 @@ end
+ #  locked_by_id            :integer
+ #  outbound_message_id     :string
+ #  reply_to_user_id        :integer
++#  team_account_id         :bigint
+ #  topic_id                :integer          not null
+ #  user_id                 :integer
+ #
+@@ -1476,5 +1481,6 @@ end
+ #  index_posts_on_updated_at_for_locale_detection         (updated_at DESC) WHERE ((deleted_at IS NULL) AND (user_id > 0) AND (locale IS NULL))
+ #  index_posts_on_updated_at_for_localization             (updated_at DESC) WHERE ((deleted_at IS NULL) AND (user_id > 0) AND (locale IS NOT NULL))
+ #  index_posts_on_user_id_and_created_at                  (user_id,created_at)
++#  index_posts_team_account_activity                      (team_account_id,created_at,id) WHERE (team_account_id IS NOT NULL)
+ #  index_posts_user_and_likes                             (user_id,like_count DESC,created_at DESC) WHERE (post_number > 1)
+ #
+diff --git a/app/models/post_revision.rb b/app/models/post_revision.rb
+index ad5ea07aa64..955455c3079 100644
+--- a/app/models/post_revision.rb
++++ b/app/models/post_revision.rb
+@@ -1,6 +1,7 @@
+ # frozen_string_literal: true
+ 
+ class PostRevision < ActiveRecord::Base
++  belongs_to :actual_editor, class_name: "User", optional: true
+   belongs_to :post
+   belongs_to :user
+ 
+@@ -90,15 +91,16 @@ end
+ #
+ # Table name: post_revisions
+ #
+-#  id            :integer          not null, primary key
+-#  hidden        :boolean          default(FALSE), not null
+-#  modifications :text
+-#  number        :integer
+-#  unlisted      :boolean          default(FALSE), not null
+-#  created_at    :datetime         not null
+-#  updated_at    :datetime         not null
+-#  post_id       :integer
+-#  user_id       :integer
++#  id               :integer          not null, primary key
++#  hidden           :boolean          default(FALSE), not null
++#  modifications    :text
++#  number           :integer
++#  unlisted         :boolean          default(FALSE), not null
++#  created_at       :datetime         not null
++#  updated_at       :datetime         not null
++#  actual_editor_id :bigint
++#  post_id          :integer
++#  user_id          :integer
+ #
+ # Indexes
+ #
+diff --git a/app/models/report.rb b/app/models/report.rb
+index f76a6512518..49e3e485698 100644
+--- a/app/models/report.rb
++++ b/app/models/report.rb
+@@ -133,6 +133,7 @@ class Report
+   include Reports::TopUsersByLikesReceived
+   include Reports::TopUsersByLikesReceivedFromAVarietyOfPeople
+   include Reports::TopUsersByLikesReceivedFromInferiorTrustLevel
++  include Reports::TeamAccounts
+   include Reports::Topics
+   include Reports::TopicsWithNoResponse
+   include Reports::TopicViewStats
+diff --git a/app/models/reviewable.rb b/app/models/reviewable.rb
+index 4b9f2c60722..a68d6ee1365 100644
+--- a/app/models/reviewable.rb
++++ b/app/models/reviewable.rb
+@@ -108,6 +108,7 @@ class Reviewable < ActiveRecord::Base
+       ReviewableFlaggedPost,
+       ReviewableFlaggedProfile,
+       ReviewableQueuedPost,
++      ReviewableTeamPublication,
+       ReviewableUser,
+       ReviewablePost,
+     ]
+@@ -579,7 +580,29 @@ class Reviewable < ActiveRecord::Base
+ 
+   def self.viewable_by(user, order: nil, preload: true)
+     return none if user.blank?
+-    return none if !user.staff? && !user.category_group_moderator?
++    team_items = where(type: "ReviewableTeamPublication")
++    if SiteSetting.team_accounts_enabled
++      unless user.staff?
++        team_items =
++          team_items.where(
++            id:
++              TeamPublicationReview.where(
++                team_account_id:
++                  TeamAccount
++                    .active
++                    .where(
++                      group_id: GroupUser.where(user_id: user.id, owner: true).select(:group_id),
++                    )
++                    .select(:id),
++              ).select(:reviewable_id),
++          )
++      end
++    else
++      team_items = team_items.none
++    end
++    if !user.staff? && !user.category_group_moderator?
++      return team_items.order(order || "reviewables.created_at DESC")
++    end
+ 
+     result = self.order(order || "reviewables.score desc, reviewables.created_at desc")
+ 
+@@ -613,7 +636,11 @@ class Reviewable < ActiveRecord::Base
+           .includes(reviewable_notes: { user: :user_stat })
+       result = DiscoursePluginRegistry.apply_modifier(:reviewable_preload_relation, result, user)
+     end
+-    return result if user.admin?
++    if user.admin?
++      return result if SiteSetting.team_accounts_enabled
++      return result.where.not(type: "ReviewableTeamPublication")
++    end
++    base_result = result
+ 
+     group_ids =
+       SiteSetting.enable_category_group_moderation? ? user.group_users.pluck(:group_id) : []
+@@ -637,7 +664,7 @@ class Reviewable < ActiveRecord::Base
+     visible_target =
+       user.guardian.reviewable_post_scope.where("posts.id = reviewable_target.id").select(1)
+ 
+-    result.where(<<~SQL)
++    normal_items = result.where.not(type: "ReviewableTeamPublication").where(<<~SQL)
+       NOT EXISTS (
+         SELECT 1 FROM posts reviewable_target
+         WHERE reviewables.target_type = 'Post'
+@@ -645,6 +672,7 @@ class Reviewable < ActiveRecord::Base
+           AND NOT EXISTS (#{visible_target.to_sql})
+       )
+     SQL
++    normal_items.or(base_result.where(id: team_items.select(:id)))
+   end
+ 
+   def self.exclude_private_messages_hidden_from(result, user)
+diff --git a/app/models/reviewable_queued_post.rb b/app/models/reviewable_queued_post.rb
+index 767affa5353..ba8518d0311 100644
+--- a/app/models/reviewable_queued_post.rb
++++ b/app/models/reviewable_queued_post.rb
+@@ -130,6 +130,20 @@ class ReviewableQueuedPost < Reviewable
+       )
+     opts.merge!(guardian: Guardian.new(performed_by)) if performed_by.staff?
+ 
++    if binding = TeamPublicationReview.find_by(reviewable_id: id)
++      team = TeamAccount.active.lock.find_by(id: binding.team_account_id)
++      unless SiteSetting.team_accounts_enabled && team && team.user_id == target_created_by_id
++        raise Discourse::InvalidAccess
++      end
++      opts =
++        create_options.merge(
++          team_account_id: team.id,
++          actual_writer_id: binding.actual_writer_id,
++          skip_jobs: true,
++          skip_events: true,
++          reviewed_queued_post: true,
++        )
++    end
+     creator = PostCreator.new(target_created_by, opts)
+     created_post = creator.create
+ 
+@@ -137,6 +151,14 @@ class ReviewableQueuedPost < Reviewable
+       return create_result(:failure) { |r| r.errors = creator.errors }
+     end
+ 
++    if binding
++      original = ReviewableTeamPublication.find_by(target: self)&.team_publication_review
++      if original
++        original.update!(published_post: created_post)
++      else
++        binding.update!(published_post: created_post, approved_at: Time.current)
++      end
++    end
+     self.target = created_post
+     self.topic_id = created_post.topic_id if topic_id.nil?
+     save
+diff --git a/app/models/reviewable_team_publication.rb b/app/models/reviewable_team_publication.rb
+new file mode 100644
+index 00000000000..15710e0cb1c
+--- /dev/null
++++ b/app/models/reviewable_team_publication.rb
+@@ -0,0 +1,90 @@
++# frozen_string_literal: true
++
++class ReviewableTeamPublication < Reviewable
++  include ReviewableActionBuilder
++
++  has_one :team_publication_review, foreign_key: :reviewable_id
++
++  def self.approval_style?
++    true
++  end
++
++  def build_combined_actions(actions, guardian, args)
++    unless pending? && guardian.can_change_team_settings?(team_publication_review.team_account)
++      return
++    end
++    build_action(actions, :approve_post, icon: "check")
++    build_action(actions, :reject_post, icon: "xmark")
++  end
++
++  def perform(performed_by, action_id, args = {})
++    raise UpdateConflict unless pending?
++    super(performed_by, action_id, args.merge(version: args[:version] || version))
++  end
++
++  def perform_approve_post(performed_by, args)
++    binding = team_publication_review
++    team = TeamAccount.lock.find(binding.team_account_id)
++    raise Discourse::InvalidAccess unless performed_by.guardian.can_change_team_settings?(team)
++    raise Discourse::InvalidAccess if topic_id && (!topic || topic.private_message?)
++    options =
++      payload.symbolize_keys.merge(
++        topic_id:,
++        category: category_id,
++        team_account_id: team.id,
++        actual_writer_id: binding.actual_writer_id,
++      )
++    manager = NewPostManager.new(team.user, options, team_approved: true)
++    publication = manager.perform
++    return create_result(:failure) { |r| r.errors = publication.errors } unless publication.success?
++    self.target = publication.reviewable if publication.reviewable
++    binding.update!(published_post: publication.post, approved_at: Time.current)
++    create_result(:success, :approved) { |result| result.created_post = publication.post }
++  end
++
++  def perform_reject_post(performed_by, args)
++    unless performed_by.guardian.can_change_team_settings?(team_publication_review.team_account)
++      raise Discourse::InvalidAccess
++    end
++    create_result(:success, :rejected)
++  end
++end
++
++# == Schema Information
++#
++# Table name: reviewables
++#
++#  id                      :bigint           not null, primary key
++#  force_review            :boolean          default(FALSE), not null
++#  latest_score            :datetime
++#  payload                 :json
++#  potential_spam          :boolean          default(FALSE), not null
++#  potentially_illegal     :boolean          default(FALSE)
++#  reject_reason           :text
++#  reviewable_by_moderator :boolean          default(FALSE), not null
++#  score                   :float            default(0.0), not null
++#  status                  :integer          default("pending"), not null
++#  target_type             :string
++#  type                    :string           not null
++#  type_source             :string           default("unknown"), not null
++#  version                 :integer          default(0), not null
++#  created_at              :datetime         not null
++#  updated_at              :datetime         not null
++#  category_id             :integer
++#  created_by_id           :integer          not null
++#  target_created_by_id    :integer
++#  target_id               :integer
++#  topic_id                :integer
++#
++# Indexes
++#
++#  idx_reviewables_score_desc_created_at_desc                  (score DESC,created_at DESC)
++#  index_reviewables_on_reviewable_by_group_id                 (reviewable_by_group_id)
++#  index_reviewables_on_status_and_created_at                  (status,created_at)
++#  index_reviewables_on_status_and_score                       (status,score)
++#  index_reviewables_on_status_and_type                        (status,type)
++#  index_reviewables_on_target_created_by_id                   (target_created_by_id)
++#  index_reviewables_on_target_id_where_post_type_eq_post      (target_id) WHERE ((target_type)::text = 'Post'::text)
++#  index_reviewables_on_topic_id_and_status_and_created_by_id  (topic_id,status,created_by_id)
++#  index_reviewables_on_type_and_target_id                     (type,target_id) UNIQUE
++#
+diff --git a/app/models/team_account.rb b/app/models/team_account.rb
+new file mode 100644
+index 00000000000..d9b5596173f
+--- /dev/null
++++ b/app/models/team_account.rb
+@@ -0,0 +1,63 @@
++# frozen_string_literal: true
++
++class TeamAccount < ActiveRecord::Base
++  belongs_to :user, optional: true
++  belongs_to :group, optional: true
++  has_many :team_account_categories, dependent: :delete_all
++  has_many :categories, through: :team_account_categories
++
++  class Conflict < StandardError
++  end
++
++  def self.lock_lifecycle!
++    connection.execute("LOCK TABLE team_accounts IN SHARE ROW EXCLUSIVE MODE")
++  end
++
++  scope :active, -> { where(retired_at: nil) }
++
++  def self.publish_credit(event, post, editor_id: nil)
++    return if DiscourseEvent.events[:team_post_credit].empty?
++    link = post.team_account || active.find_by(user_id: post.user_id)
++    return unless link
++    project =
++      lambda do |viewer|
++        next unless viewer&.can_see_team_credit?(link, post)
++        writer = post.actual_writer
++        editor = User.find_by(id: editor_id) if editor_id
++        {
++          post_id: post.id,
++          writer: writer && { username: writer.username, avatar_template: writer.avatar_template },
++          editor: editor && { username: editor.username, avatar_template: editor.avatar_template },
++        }.compact
++      end
++    DB.after_commit do
++      DiscourseEvent.trigger(:team_post_credit, event, project, continue_on_error: true)
++    end
++  end
++
++  def self.for_member(user)
++    active.where(group_id: GroupUser.where(user_id: user.id).select(:group_id))
++  end
++end
++
++# == Schema Information
++#
++# Table name: team_accounts
++#
++#  id              :bigint           not null, primary key
++#  retired_at      :datetime
++#  review_required :boolean          default(FALSE), not null
++#  created_at      :datetime         not null
++#  group_id        :bigint
++#  user_id         :bigint
++#
++# Indexes
++#
++#  index_team_accounts_on_group_id  (group_id) UNIQUE WHERE (retired_at IS NULL)
++#  index_team_accounts_on_user_id   (user_id) UNIQUE WHERE (retired_at IS NULL)
++#
++# Foreign Keys
++#
++#  fk_rails_...  (group_id => groups.id) ON DELETE => nullify
++#  fk_rails_...  (user_id => users.id) ON DELETE => nullify
++#
+diff --git a/app/models/team_account_category.rb b/app/models/team_account_category.rb
+new file mode 100644
+index 00000000000..16f17d91b8d
+--- /dev/null
++++ b/app/models/team_account_category.rb
+@@ -0,0 +1,25 @@
++# frozen_string_literal: true
++
++class TeamAccountCategory < ActiveRecord::Base
++  belongs_to :team_account
++  belongs_to :category
++end
++
++# == Schema Information
++#
++# Table name: team_account_categories
++#
++#  id              :bigint           not null, primary key
++#  category_id     :bigint           not null
++#  team_account_id :bigint           not null
++#
++# Indexes
++#
++#  idx_on_team_account_id_category_id_8689673c4b  (team_account_id,category_id) UNIQUE
++#  index_team_account_categories_on_category_id   (category_id)
++#
++# Foreign Keys
++#
++#  fk_rails_...  (category_id => categories.id) ON DELETE => cascade
++#  fk_rails_...  (team_account_id => team_accounts.id) ON DELETE => cascade
++#
+diff --git a/app/models/team_publication_review.rb b/app/models/team_publication_review.rb
+new file mode 100644
+index 00000000000..3ba5a59772e
+--- /dev/null
++++ b/app/models/team_publication_review.rb
+@@ -0,0 +1,34 @@
++# frozen_string_literal: true
++
++class TeamPublicationReview < ActiveRecord::Base
++  belongs_to :reviewable
++  belongs_to :team_account
++  belongs_to :actual_writer, class_name: "User", optional: true
++  belongs_to :published_post, class_name: "Post", optional: true
++end
++
++# == Schema Information
++#
++# Table name: team_publication_reviews
++#
++#  id                :bigint           not null, primary key
++#  approved_at       :datetime
++#  actual_writer_id  :bigint
++#  published_post_id :bigint
++#  reviewable_id     :bigint           not null
++#  team_account_id   :bigint           not null
++#
++# Indexes
++#
++#  index_team_publication_reviews_on_actual_writer_id   (actual_writer_id)
++#  index_team_publication_reviews_on_published_post_id  (published_post_id) UNIQUE
++#  index_team_publication_reviews_on_reviewable_id      (reviewable_id) UNIQUE
++#  index_team_publication_reviews_on_team_account_id    (team_account_id)
++#
++# Foreign Keys
++#
++#  fk_rails_...  (actual_writer_id => users.id) ON DELETE => nullify
++#  fk_rails_...  (published_post_id => posts.id) ON DELETE => nullify
++#  fk_rails_...  (reviewable_id => reviewables.id) ON DELETE => cascade
++#  fk_rails_...  (team_account_id => team_accounts.id)
++#
+diff --git a/app/models/user.rb b/app/models/user.rb
+index 0828a8d73d6..db9d8695272 100644
+--- a/app/models/user.rb
++++ b/app/models/user.rb
+@@ -206,6 +206,7 @@ class User < ActiveRecord::Base
+   after_update :change_display_name, if: :saved_change_to_name?
+ 
+   before_destroy :revoke_credentials_before_destroy, prepend: true
++  before_destroy :protect_active_team_account, prepend: true
+   after_destroy :reassign_acl_ownership, unless: :new_record?
+   after_destroy :clear_acls
+   after_destroy :clear_username_site_settings
+@@ -305,6 +306,7 @@ class User < ActiveRecord::Base
+   attr_accessor :authenticated_with_oauth
+ 
+   # Attributes used when admin is impersonating a user
++  attr_accessor :team_credential
+   attr_accessor :is_impersonating
+   attr_accessor :impersonation_expires_at
+ 
+@@ -1757,11 +1759,16 @@ class User < ActiveRecord::Base
+   # A one-time login token is bound to the password salt, so changing the
+   # password invalidates it. See #remove_password for a passwordless account.
+   def one_time_password_payload
+-    { user_id: id, password_salt: user_password&.password_salt }.to_json
++    payload = { user_id: id, password_salt: user_password&.password_salt }
++    if link_id = TeamAccount.where(user_id: id).maximum(:id)
++      payload[:last_team_account_id] = link_id
++    end
++    payload.to_json
+   end
+ 
+   def one_time_password_payload_valid?(payload)
+-    payload["user_id"] == id && payload["password_salt"] == user_password&.password_salt
++    payload["user_id"] == id && payload["password_salt"] == user_password&.password_salt &&
++      payload["last_team_account_id"] == TeamAccount.where(user_id: id).maximum(:id)
+   end
+ 
+   def has_connected_apps?
+@@ -1769,6 +1776,33 @@ class User < ActiveRecord::Base
+       McpOauthAuthorization.where(user_id: id, revoked_at: nil).exists?
+   end
+ 
++  def protect_active_team_account
++    if team_account?
++      errors.add(:base, I18n.t("team_accounts.revert_before_deletion"))
++      throw :abort
++    end
++  end
++
++  def team_account?
++    TeamAccount.active.exists?(user_id: id)
++  end
++
++  def retire_team_credentials!
++    with_credential_lock do |identity|
++      revoke_credentials!(family: identity, include_connected_apps: true)
++      user_password&.destroy!
++      user_second_factors.destroy_all
++      all_security_keys.destroy_all
++      email_tokens.delete_all
++      email_change_requests.destroy_all
++      user_associated_accounts.destroy_all
++      single_sign_on_record&.destroy!
++      oauth2_user_infos.destroy_all
++      api_keys.destroy_all
++      EmailLoginCode.where(email: user_emails.select(:email)).delete_all
++    end
++  end
++
+   # Revoke browser sessions, their push subscriptions, and legacy shadow keys.
+   # The master's own authorized apps retain their independent lifecycle.
+   def revoke_family_sessions!
+diff --git a/app/models/user_api_key.rb b/app/models/user_api_key.rb
+index 6746381dd78..f713fe8cca5 100644
+--- a/app/models/user_api_key.rb
++++ b/app/models/user_api_key.rb
+@@ -1,6 +1,8 @@
+ # frozen_string_literal: true
+ 
+ class UserApiKey < ActiveRecord::Base
++  include TeamCredential
++
+   self.ignored_columns = [
+     "client_id", # TODO: Add post-migration to remove column after 3.4.0 stable release (not before early 2025)
+     "application_name", # TODO: Add post-migration to remove column after 3.4.0 stable release (not before early 2025)
+@@ -43,6 +45,7 @@ class UserApiKey < ActiveRecord::Base
+   def update_last_used(client_id)
+     update_args = { last_used_at: Time.zone.now }
+     if client_id.present? && client_id != client.client_id
++      raise Discourse::InvalidAccess if team_account_id
+       new_client =
+         UserApiKeyClient.create!(client_id: client_id, application_name: client.application_name)
+       update_args[:user_api_key_client_id] = new_client.id
+@@ -68,13 +71,50 @@ class UserApiKey < ActiveRecord::Base
+     expires_at.present? && expires_at <= Time.zone.now
+   end
+ 
++  def self.team_binding_for!(user, credential)
++    if user.team_account?
++      raise Discourse::InvalidAccess unless credential&.user_id == user.id
++      membership =
++        GroupUser.lock.find_by(
++          group_id: credential.team_account&.group_id,
++          user_id: credential.actual_manager_id,
++          owner: true,
++        )
++      scope = credential.is_a?(UserAuthToken) ? UserAuthToken.unexpired : UserApiKey.active
++      credential = scope.lock.find_by(id: credential.id)
++      raise Discourse::InvalidAccess unless membership && credential&.valid_team_binding?
++      return(
++        {
++          team_account_id: credential.team_account_id,
++          actual_manager_id: credential.actual_manager_id,
++        }
++      )
++    end
++    { team_account_id: nil, actual_manager_id: nil }
++  end
++
+   def self.push_clients_for(user)
+     return [] if SiteSetting.allow_user_api_key_scopes.split("|").exclude?("push")
+     return [] if SiteSetting.allowed_user_api_push_urls.blank?
+ 
+-    user
+-      .user_api_keys
+-      .active
++    keys = user.user_api_keys.active
++    if user.team_account?
++      return [] unless SiteSetting.team_accounts_enabled
++      keys =
++        keys
++          .joins(:team_account, :actual_manager)
++          .joins(
++            "JOIN group_users owners ON owners.group_id = team_accounts.group_id AND owners.user_id = user_api_keys.actual_manager_id",
++          )
++          .where(
++            "owners.owner AND users.active AND (users.suspended_till IS NULL OR users.suspended_till < CURRENT_TIMESTAMP)",
++          )
++          .where(team_accounts: { retired_at: nil, user_id: user.id })
++    else
++      keys = keys.where(team_account_id: nil)
++    end
++
++    keys
+       .joins(:scopes, :client)
+       .where("user_api_key_scopes.name IN ('push', 'notifications')")
+       .where("push_url IS NOT NULL AND push_url <> ''")
+@@ -110,6 +150,8 @@ end
+ #  revoked_at             :datetime
+ #  created_at             :datetime         not null
+ #  updated_at             :datetime         not null
++#  actual_manager_id      :integer
++#  team_account_id        :bigint
+ #  user_api_key_client_id :bigint
+ #  user_id                :integer          not null
+ #
+diff --git a/app/models/user_auth_token.rb b/app/models/user_auth_token.rb
+index 036489ef49c..0f33a8ea981 100644
+--- a/app/models/user_auth_token.rb
++++ b/app/models/user_auth_token.rb
+@@ -2,6 +2,8 @@
+ require "digest/sha1"
+ 
+ class UserAuthToken < ActiveRecord::Base
++  include TeamCredential
++
+   belongs_to :user
+   has_one :anonymous_mode_session
+   has_many :push_subscriptions, dependent: :delete_all
+@@ -127,6 +129,8 @@ class UserAuthToken < ActiveRecord::Base
+     path: nil,
+     staff: nil,
+     impersonate: false,
++    team_account_id: nil,
++    actual_manager_id: nil,
+     authenticated_with_oauth: false
+   )
+     token = SecureRandom.hex(16)
+@@ -134,6 +138,8 @@ class UserAuthToken < ActiveRecord::Base
+     user_auth_token =
+       UserAuthToken.create!(
+         user_id: user_id,
++        team_account_id:,
++        actual_manager_id:,
+         user_agent: user_agent,
+         client_ip: client_ip,
+         auth_token: hashed_token,
+@@ -381,7 +387,9 @@ end
+ #  user_agent               :string
+ #  created_at               :datetime         not null
+ #  updated_at               :datetime         not null
++#  actual_manager_id        :integer
+ #  impersonated_user_id     :integer
++#  team_account_id          :bigint
+ #  user_id                  :integer          not null
+ #
+ # Indexes
+diff --git a/app/serializers/admin_detailed_user_serializer.rb b/app/serializers/admin_detailed_user_serializer.rb
+index ce8b77eb3f4..25688d32f56 100644
+--- a/app/serializers/admin_detailed_user_serializer.rb
++++ b/app/serializers/admin_detailed_user_serializer.rb
+@@ -1,6 +1,16 @@
+ # frozen_string_literal: true
+ 
+ class AdminDetailedUserSerializer < AdminUserSerializer
++  attributes :team_account_id
++
++  def team_account_id
++    TeamAccount.active.where(user_id: object.id).pick(:id)
++  end
++
++  def include_team_account_id?
++    scope.is_admin?
++  end
++
+   attributes :moderator,
+              :can_grant_admin,
+              :can_revoke_admin,
+diff --git a/app/serializers/current_user_serializer.rb b/app/serializers/current_user_serializer.rb
+index e60ddec8fd0..711cd1c3e9e 100644
+--- a/app/serializers/current_user_serializer.rb
++++ b/app/serializers/current_user_serializer.rb
+@@ -5,6 +5,55 @@ class CurrentUserSerializer < BasicUserSerializer
+   include UserSidebarMixin
+   include UserStatusMixin
+ 
++  attributes :team_accounts, :can_return_from_team
++
++  attributes :team_unread_count, :combined_unread_count
++
++  def include_team_unread_count?
++    SiteSetting.team_accounts_enabled
++  end
++
++  alias_method :include_combined_unread_count?, :include_team_unread_count?
++
++  def combined_unread_count
++    object.all_unread_notifications_count + team_unread_count
++  end
++
++  def team_unread_count
++    @team_unread_count ||=
++      Notification.where(
++        user_id: TeamAccount.for_member(object).select(:user_id),
++        read: false,
++      ).count
++  end
++
++  def can_return_from_team
++    object.team_credential.is_a?(UserAuthToken)
++  end
++
++  def include_team_accounts?
++    SiteSetting.team_accounts_enabled
++  end
++
++  def team_accounts
++    roles = GroupUser.where(user_id: object.id).pluck(:group_id, :owner).to_h
++    TeamAccount
++      .active
++      .where(group_id: roles.keys)
++      .preload(:user, :team_account_categories)
++      .map do |team|
++        {
++          id: team.id,
++          group_id: team.group_id,
++          user_id: team.user_id,
++          username: team.user.username,
++          avatar_template: team.user.avatar_template,
++          role: roles[team.group_id] ? "manager" : "writer",
++          category_ids: team.team_account_categories.map(&:category_id),
++        }
++      end
++  end
++
+   attributes :name,
+              :unread_notifications,
+              :unread_high_priority_notifications,
+diff --git a/app/serializers/group_show_serializer.rb b/app/serializers/group_show_serializer.rb
+index 35050ab9e3b..e03494735b6 100644
+--- a/app/serializers/group_show_serializer.rb
++++ b/app/serializers/group_show_serializer.rb
+@@ -1,6 +1,16 @@
+ # frozen_string_literal: true
+ 
+ class GroupShowSerializer < BasicGroupSerializer
++  attributes :team_account_id
++
++  def team_account_id
++    TeamAccount.active.where(group_id: object.id).pick(:id)
++  end
++
++  def include_team_account_id?
++    SiteSetting.team_accounts_enabled
++  end
++
+   attributes :is_group_user,
+              :is_group_owner,
+              :is_group_owner_display,
+diff --git a/app/serializers/post_serializer.rb b/app/serializers/post_serializer.rb
+index 16206928aeb..4e2692a54ec 100644
+--- a/app/serializers/post_serializer.rb
++++ b/app/serializers/post_serializer.rb
+@@ -197,8 +197,31 @@ class PostSerializer < BasicPostSerializer
+     scope.user == object.user
+   end
+ 
++  attributes :editable_team_account_id, :team_writer
++
++  def include_team_writer?
++    object.team_account_id && object.actual_writer &&
++      scope.can_see_team_credit?(object.team_account, object)
++  end
++
++  def team_writer
++    {
++      username: object.actual_writer.username,
++      avatar_template: object.actual_writer.avatar_template,
++    }
++  end
++
++  def include_editable_team_account_id?
++    editable_team_account_id.present?
++  end
++
++  def editable_team_account_id
++    return @editable_team_account_id if defined?(@editable_team_account_id)
++    @editable_team_account_id = scope.editable_team_for_post(object)&.id
++  end
++
+   def can_edit
+-    scope.can_edit?(object)
++    scope.can_edit?(object) || editable_team_account_id.present?
+   end
+ 
+   def can_delete
+diff --git a/app/serializers/reviewable_team_publication_serializer.rb b/app/serializers/reviewable_team_publication_serializer.rb
+new file mode 100644
+index 00000000000..36e08de4b4d
+--- /dev/null
++++ b/app/serializers/reviewable_team_publication_serializer.rb
+@@ -0,0 +1,4 @@
++# frozen_string_literal: true
++
++class ReviewableTeamPublicationSerializer < ReviewableQueuedPostSerializer
++end
+diff --git a/app/serializers/user_auth_token_serializer.rb b/app/serializers/user_auth_token_serializer.rb
+index 327f144fb82..14e93372044 100644
+--- a/app/serializers/user_auth_token_serializer.rb
++++ b/app/serializers/user_auth_token_serializer.rb
+@@ -3,6 +3,16 @@
+ class UserAuthTokenSerializer < ApplicationSerializer
+   include UserAuthTokensMixin
+ 
++  attributes :actual_manager_username
++
++  def include_actual_manager_username?
++    object.actual_manager_id && scope.user.id == object.user_id
++  end
++
++  def actual_manager_username
++    object.actual_manager&.username
++  end
++
+   attributes :seen_at
+   attributes :is_active
+ 
+diff --git a/app/serializers/web_hook_post_serializer.rb b/app/serializers/web_hook_post_serializer.rb
+index f7d2066c6c4..98463953272 100644
+--- a/app/serializers/web_hook_post_serializer.rb
++++ b/app/serializers/web_hook_post_serializer.rb
+@@ -16,6 +16,8 @@ class WebHookPostSerializer < PostSerializer
+   end
+ 
+   %i[
++    editable_team_account_id
++    team_writer
+     can_view
+     can_edit
+     can_delete
+diff --git a/app/services/email_login_code/request.rb b/app/services/email_login_code/request.rb
+index dbb29f19893..9c15d10a4ef 100644
+--- a/app/services/email_login_code/request.rb
++++ b/app/services/email_login_code/request.rb
+@@ -51,7 +51,7 @@ class EmailLoginCode::Request
+   end
+ 
+   def deliverable?(user:, params:)
+-    return true if user.present?
++    return !user.team_account? if user.present?
+     return if !SiteSetting.allow_new_registrations
+     return if SiteSetting.invite_only
+     return if SiteSetting.require_invite_code
+diff --git a/app/services/staff_action_logger.rb b/app/services/staff_action_logger.rb
+index 034723d007b..ada33f66c57 100644
+--- a/app/services/staff_action_logger.rb
++++ b/app/services/staff_action_logger.rb
+@@ -73,6 +73,7 @@ class StaffActionLogger
+     StaffActionLogger.base_attrs.each do |attr|
+       attrs[attr] = details.delete(attr) if details.has_key?(attr)
+     end
++    attrs[:target_user_id] = details.delete(:target_user_id) if details.key?(:target_user_id)
+     attrs[:details] = details.map { |r| "#{r[0]}: #{truncate(r[1].to_s)}" }.join("\n")
+     attrs[:acting_user_id] = @admin.id
+     attrs[:action] = UserHistory.actions[:custom_staff]
+diff --git a/app/services/team_account/convert.rb b/app/services/team_account/convert.rb
+new file mode 100644
+index 00000000000..207e7ab606e
+--- /dev/null
++++ b/app/services/team_account/convert.rb
+@@ -0,0 +1,72 @@
++# frozen_string_literal: true
++
++class TeamAccount::Convert
++  include Service::Base
++
++  params do
++    attribute :id, :integer
++    attribute :group_id, :integer
++    attribute :new_group_name, :string
++    attribute :category_ids, :array, default: []
++    validate { errors.add(:group_id, :invalid) if group_id.present? == new_group_name.present? }
++  end
++
++  transaction do
++    step :lock_lifecycle
++    model :user
++    policy :can_convert
++    step :reserve_capacity
++    model :group
++    model :team, :create_link
++    step :retire_shared_login
++    step :audit_conversion
++  end
++
++  private
++
++  def lock_lifecycle
++    TeamAccount.lock_lifecycle!
++  end
++
++  def fetch_user(params:)
++    User.lock.find_by(id: params.id)
++  end
++
++  def can_convert(guardian:, user:)
++    guardian.can_convert_team_account?(user)
++  end
++
++  def reserve_capacity(user:, params:)
++    if params.group_id && TeamAccount.active.exists?(group_id: params.group_id)
++      raise TeamAccount::Conflict
++    end
++    if user.team_account? || TeamAccount.active.count >= SiteSetting.team_accounts_max
++      raise TeamAccount::Conflict
++    end
++  end
++
++  def fetch_group(params:)
++    return Group.create!(name: params.new_group_name) if params.new_group_name.present?
++    Group.lock.find_by(id: params.group_id, automatic: false)
++  end
++
++  def create_link(user:, group:, params:)
++    TeamAccount.create!(user:, group:, category_ids: params.category_ids.uniq)
++  end
++
++  def retire_shared_login(user:, group:)
++    address = group.incoming_email.to_s.split("|").find { |email| Email.is_valid?(email) }
++    address ||= "team-#{user.id}-#{SecureRandom.hex(8)}@no-reply.invalid"
++    user.retire_team_credentials!
++    user.user_emails.secondary.destroy_all
++    user.primary_email.update!(email: address)
++  end
++
++  def audit_conversion(guardian:, team:)
++    StaffActionLogger.new(guardian.user).log_custom(
++      "convert_team_account",
++      target_user_id: team.user_id,
++      group_id: team.group_id,
++    )
++  end
++end
+diff --git a/app/services/team_account/revert.rb b/app/services/team_account/revert.rb
+new file mode 100644
+index 00000000000..371438442d3
+--- /dev/null
++++ b/app/services/team_account/revert.rb
+@@ -0,0 +1,71 @@
++# frozen_string_literal: true
++
++class TeamAccount::Revert
++  include Service::Base
++
++  params do
++    attribute :id, :integer
++    attribute :new_email, :string
++    validates :new_email, presence: true, email: true
++  end
++
++  policy :can_revert
++
++  transaction do
++    step :lock_lifecycle
++    model :team
++    step :retire_link
++    step :audit_reversion
++    step :send_password_reset
++  end
++
++  private
++
++  def can_revert(guardian:)
++    guardian.can_revert_team_account?
++  end
++
++  def lock_lifecycle
++    TeamAccount.lock_lifecycle!
++  end
++
++  def fetch_team(params:)
++    TeamAccount.active.lock.find_by(user_id: params.id)
++  end
++
++  def retire_link(team:, params:)
++    user = team.user
++    raise Discourse::InvalidParameters if user.email.casecmp?(params.new_email.strip)
++    user.retire_team_credentials!
++    user.primary_email.update!(email: params.new_email)
++    Reviewable
++      .pending
++      .where(id: TeamPublicationReview.where(team_account: team).select(:reviewable_id))
++      .update_all(status: Reviewable.statuses[:rejected])
++    team.update!(retired_at: Time.current)
++  end
++
++  def audit_reversion(guardian:, team:)
++    StaffActionLogger.new(guardian.user).log_custom(
++      "revert_team_account",
++      target_user_id: team.user_id,
++      group_id: team.group_id,
++    )
++  end
++
++  def send_password_reset(team:, params:)
++    token =
++      team.user.email_tokens.create!(
++        email: params.new_email,
++        scope: EmailToken.scopes[:password_reset],
++      )
++    DB.after_commit do
++      Jobs.enqueue(
++        :critical_user_email,
++        type: "forgot_password",
++        user_id: team.user_id,
++        email_token: token.token,
++      )
++    end
++  end
++end
+diff --git a/app/services/team_account/switch.rb b/app/services/team_account/switch.rb
+new file mode 100644
+index 00000000000..3d2d45ecd12
+--- /dev/null
++++ b/app/services/team_account/switch.rb
+@@ -0,0 +1,20 @@
++# frozen_string_literal: true
++
++class TeamAccount::Switch
++  include Service::Base
++
++  params { attribute :team_account_id, :integer }
++  model :team
++  policy :owns_team
++
++  private
++
++  def fetch_team(params:)
++    TeamAccount.active.lock.find_by(id: params.team_account_id)
++  end
++
++  def owns_team(team:, guardian:)
++    return false if guardian.user.team_credential || !guardian.can_manage_team?(team)
++    GroupUser.lock.find_by(user_id: guardian.user.id, group_id: team.group_id, owner: true).present?
++  end
++end
+diff --git a/app/services/team_account/update_settings.rb b/app/services/team_account/update_settings.rb
+new file mode 100644
+index 00000000000..dc3e10bd90d
+--- /dev/null
++++ b/app/services/team_account/update_settings.rb
+@@ -0,0 +1,38 @@
++# frozen_string_literal: true
++
++class TeamAccount::UpdateSettings
++  include Service::Base
++
++  params do
++    attribute :category_ids, :array
++    attribute :review_required, :boolean
++  end
++
++  transaction do
++    model :team
++    policy :can_manage
++    step :apply_settings
++  end
++
++  private
++
++  def fetch_team(group:)
++    TeamAccount.active.lock.find_by(group:)
++  end
++
++  def can_manage(guardian:, team:)
++    guardian.can_change_team_settings?(team)
++  end
++
++  def apply_settings(team:, params:, guardian:)
++    team.category_ids = params.category_ids if params.category_ids
++    if !params.review_required.nil? && team.review_required != params.review_required
++      team.update!(review_required: params.review_required)
++      StaffActionLogger.new(guardian.user).log_custom(
++        "team_account_review_required",
++        target_user_id: team.user_id,
++        new_value: team.review_required.to_s,
++      )
++    end
++  end
++end
+diff --git a/app/services/user_api_key/device_auth/authorize.rb b/app/services/user_api_key/device_auth/authorize.rb
+index 4520337cc34..70eadb20813 100644
+--- a/app/services/user_api_key/device_auth/authorize.rb
++++ b/app/services/user_api_key/device_auth/authorize.rb
+@@ -103,7 +103,11 @@ class UserApiKey::DeviceAuth::Authorize
+         if UserApiKey::DeviceAuth::GrantStore.load(grant.device_code) != grant
+           raise Discourse::InvalidAccess
+         end
+-        UserApiKey::DeviceAuth::KeyCreator.create!(grant, user)
++        UserApiKey::DeviceAuth::KeyCreator.create!(
++          grant,
++          user,
++          credential: context[:team_credential],
++        )
+       end
+     lock = context[:credential_lock]
+     lock ? lock.call(&create) : create.call
+diff --git a/app/services/user_api_key/device_auth/key_creator.rb b/app/services/user_api_key/device_auth/key_creator.rb
+index 1c0d086f4eb..3aa77fdfdd1 100644
+--- a/app/services/user_api_key/device_auth/key_creator.rb
++++ b/app/services/user_api_key/device_auth/key_creator.rb
+@@ -1,7 +1,7 @@
+ # frozen_string_literal: true
+ 
+ class UserApiKey::DeviceAuth::KeyCreator
+-  def self.create!(grant, user)
++  def self.create!(grant, user, credential: nil)
+     validate_grant!(grant)
+ 
+     UserApiKey.transaction do
+@@ -10,9 +10,11 @@ class UserApiKey::DeviceAuth::KeyCreator
+       client.application_name = grant.application_name if client.new_record?
+       client.save! if client.new_record? || client.changed?
+ 
+-      client.keys.where(user_id: user.id).destroy_all
++      binding = UserApiKey.team_binding_for!(user, credential)
++      client.keys.where(user_id: user.id, **binding).destroy_all
+       client.keys.create!(
+         user_id: user.id,
++        **binding,
+         push_url: grant.push_url,
+         expires_at: grant.expires_at,
+         scopes: grant.scopes.map { |name| UserApiKeyScope.new(name: name) },
+diff --git a/config/locales/client.en.yml b/config/locales/client.en.yml
+index 80a868bbd02..4f6c8aab3db 100644
+--- a/config/locales/client.en.yml
++++ b/config/locales/client.en.yml
+@@ -1,5 +1,28 @@
+ en:
+   js:
++    team_accounts:
++      switch: "Switch to %{username}"
++      mark_read: "Mark as read"
++      active: "Acting as %{username}"
++      switch_back: "Switch back"
++      team: "Team"
++      members: "Team members"
++      review_required: "Require review before publication"
++      manager: "Manager"
++      writer: "Writer"
++      recent_posts: "Recent posts"
++      manage_members: "Manage members"
++      review_queue: "Review proposals"
++      me: "Me"
++      author: "Post as"
++      title: "Team account"
++      convert: "Convert to team account"
++      warning: "Converting this user ends their sessions and removes their personal sign-in methods."
++      existing_group: "Existing staffing group"
++      new_group: "New staffing group name"
++      categories: "Composer categories"
++      new_email: "New personal email address"
++      revert: "Revert and send password reset"
+     dsa_notice:
+       choice_title: "It's Illegal"
+       choice_description: "Submit a detailed report explaining why this content is illegal."
+@@ -1244,6 +1267,9 @@ en:
+         reviewable_queued_topic:
+           title: "Queued Topic"
+           noun: "topic"
++        reviewable_team_publication:
++          title: "Team publication"
++          noun: "post"
+         reviewable_queued_post:
+           title: "Queued Post"
+           noun: "post"
+diff --git a/config/locales/server.en.yml b/config/locales/server.en.yml
+index eb39e027c9f..2b8184db9d7 100644
+--- a/config/locales/server.en.yml
++++ b/config/locales/server.en.yml
+@@ -1,4 +1,8 @@
+ en:
++  team_accounts:
++    revert_before_deletion: "Revert the active team account before deleting its user or group."
++    invalid: "Check the selected group, categories and email address."
++    conflict: "The team account limit has been reached or the user or group already belongs to a team account."
+   dsa_notice:
+     subject: "[%{reference}] Report of potentially illegal content"
+     summary: "**Report reference: %{reference}**\n\n**Email address:** %{reporter_email}\n\n**Full name or organization name:** %{reporter_name}\n\n**Exact URL of the content:** %{content_url}\n\n**Why do you believe this content is illegal?**\n\n%{explanation}"
+@@ -1739,6 +1743,21 @@ en:
+       used: "Flag cannot be updated or deleted because has already been used."
+       unique_name: "Flag name must be unique"
+   reports:
++    team_account_volume:
++      title: "Weekly team posts"
++      description: "Published posts credited to a team account by UTC week."
++      week: "Week"
++      posts: "Posts"
++    team_account_writer_share:
++      title: "Team post share by writer count"
++      description: "Percentage of weekly team posts grouped by the number of distinct writers contributing to each team."
++      writers: "Distinct writers"
++    team_account_review_fraction:
++      title: "Teams requiring review"
++      description: "Percentage of active team accounts requiring publication review."
++    team_account_approval_time:
++      title: "Median team approval time"
++      description: "Median time from submission to approval for team proposals approved in the selected period."
+     default:
+       labels:
+         count: Count
+@@ -3006,6 +3025,8 @@ en:
+     public_user_custom_fields: "A list of user custom fields that can be retrieved with the API."
+     staff_user_custom_fields: "A list of user custom fields that can be retrieved for staff members with the API."
+     enable_user_directory: "Provide a directory of users for browsing"
++    team_accounts_enabled: "Allow people to act through a team account using their own group membership."
++    team_accounts_max: "Maximum number of active team accounts. Lowering the limit preserves existing team accounts."
+     enable_group_directory: "Provide a directory of groups for browsing"
+     enable_category_group_moderation: "Allow groups to moderate content in specific categories"
+     group_in_subject: "Set %%{optional_pm} in email subject to name of first group in PM, see: <a href='https://meta.discourse.org/t/customize-specific-email-templates/88323' target='_blank'>Customize subject format for standard emails</a>"
+diff --git a/config/routes.rb b/config/routes.rb
+index f411e68f334..dfee45fe5a3 100644
+--- a/config/routes.rb
++++ b/config/routes.rb
+@@ -198,6 +198,8 @@ Discourse::Application.routes.draw do
+       get "users/bots/new" => "users#new_bot"
+       get "users/bots/username_suggestion" => "users#bot_username_suggestion",
+           :constraints => AdminConstraint.new
++      post "users/:id/team-account" => "team_accounts#create"
++      delete "users/:id/team-account" => "team_accounts#destroy"
+       post "users/bots" => "users#create_bot", :constraints => AdminConstraint.new
+ 
+       resources :users, id: RouteFormat.username, only: %i[index destroy] do
+@@ -627,6 +629,8 @@ Discourse::Application.routes.draw do
+           format: :js,
+         }
+ 
++    post "session/team" => "session#switch_team"
++    delete "session/team" => "session#return_from_team"
+     resources :session, id: RouteFormat.username, only: %i[create destroy] do
+       get "become" if !Rails.env.production?
+ 
+@@ -1329,6 +1333,8 @@ Discourse::Application.routes.draw do
+ 
+       scope path: "#{root_path}/:name", constraints: { name: RouteFormat.username } do
+         get "/" => "groups#show"
++        get "team" => "groups#team"
++        put "team" => "groups#update_team"
+         get "activity" => "groups#show"
+         get "activity/:filter" => "groups#show"
+         get "requests" => "groups#show"
+@@ -1423,6 +1429,8 @@ Discourse::Application.routes.draw do
+       put "toggle_pin"
+     end
+ 
++    get "notifications/team" => "notifications#team"
++    put "notifications/team/:id/read" => "notifications#read_team"
+     resources :notifications, only: %i[index create update destroy] do
+       collection do
+         put "mark-read" => "notifications#mark_read"
+diff --git a/config/site_settings.yml b/config/site_settings.yml
+index 557ee4568c4..f63a0085ca4 100644
+--- a/config/site_settings.yml
++++ b/config/site_settings.yml
+@@ -1324,6 +1324,12 @@ users:
+     area: "users"
+ 
+ groups:
++  team_accounts_enabled:
++    default: false
++    client: true
++  team_accounts_max:
++    default: 10
++    min: 0
+   enable_group_directory:
+     client: true
+     default: true
+diff --git a/db/migrate/20261223000001_create_team_accounts.rb b/db/migrate/20261223000001_create_team_accounts.rb
+new file mode 100644
+index 00000000000..466b8b939eb
+--- /dev/null
++++ b/db/migrate/20261223000001_create_team_accounts.rb
+@@ -0,0 +1,23 @@
++# frozen_string_literal: true
++
++class CreateTeamAccounts < ActiveRecord::Migration[8.0]
++  def change
++    create_table :team_accounts do |t|
++      t.references :user, foreign_key: { on_delete: :nullify }, index: false
++      t.references :group, foreign_key: { on_delete: :nullify }, index: false
++      t.boolean :review_required, default: false, null: false
++      t.datetime :created_at, null: false
++      t.datetime :retired_at
++      t.check_constraint "retired_at IS NOT NULL OR (user_id IS NOT NULL AND group_id IS NOT NULL)",
++                         name: "active_team_accounts_have_principals"
++      t.index :user_id, unique: true, where: "retired_at IS NULL"
++      t.index :group_id, unique: true, where: "retired_at IS NULL"
++    end
++
++    create_table :team_account_categories do |t|
++      t.references :team_account, null: false, foreign_key: { on_delete: :cascade }, index: false
++      t.references :category, null: false, foreign_key: { on_delete: :cascade }
++      t.index %i[team_account_id category_id], unique: true
++    end
++  end
++end
+diff --git a/db/migrate/20261223000002_add_team_post_credit.rb b/db/migrate/20261223000002_add_team_post_credit.rb
+new file mode 100644
+index 00000000000..cca40001f02
+--- /dev/null
++++ b/db/migrate/20261223000002_add_team_post_credit.rb
+@@ -0,0 +1,9 @@
++# frozen_string_literal: true
++
++class AddTeamPostCredit < ActiveRecord::Migration[8.0]
++  def change
++    add_reference :posts, :team_account, index: false
++    add_reference :posts, :actual_writer, index: false
++    add_reference :post_revisions, :actual_editor, index: false
++  end
++end
+diff --git a/db/migrate/20261223000003_add_team_publication_review_data.rb b/db/migrate/20261223000003_add_team_publication_review_data.rb
+new file mode 100644
+index 00000000000..8988d644d2d
+--- /dev/null
++++ b/db/migrate/20261223000003_add_team_publication_review_data.rb
+@@ -0,0 +1,27 @@
++# frozen_string_literal: true
++
++class AddTeamPublicationReviewData < ActiveRecord::Migration[8.0]
++  def change
++    create_table :team_publication_reviews do |t|
++      t.references :reviewable,
++                   null: false,
++                   index: {
++                     unique: true,
++                   },
++                   foreign_key: {
++                     on_delete: :cascade,
++                   }
++      t.references :team_account, null: false, foreign_key: true
++      t.references :actual_writer, foreign_key: { to_table: :users, on_delete: :nullify }
++      t.references :published_post,
++                   index: {
++                     unique: true,
++                   },
++                   foreign_key: {
++                     to_table: :posts,
++                     on_delete: :nullify,
++                   }
++      t.datetime :approved_at
++    end
++  end
++end
+diff --git a/db/migrate/20261223000004_bind_team_credentials.rb b/db/migrate/20261223000004_bind_team_credentials.rb
+new file mode 100644
+index 00000000000..6eabb26b88c
+--- /dev/null
++++ b/db/migrate/20261223000004_bind_team_credentials.rb
+@@ -0,0 +1,43 @@
++# frozen_string_literal: true
++
++class BindTeamCredentials < ActiveRecord::Migration[8.0]
++  def up
++    %i[user_auth_tokens user_api_keys].each do |table|
++      add_column table, :team_account_id, :bigint
++      add_column table, :actual_manager_id, :integer
++      add_check_constraint table,
++                           "(team_account_id IS NULL) = (actual_manager_id IS NULL)",
++                           name: "#{table}_paired_team_binding",
++                           validate: false
++    end
++    # Group staffing operations include bulk SQL changes which skip model callbacks.
++    execute <<~SQL
++      CREATE FUNCTION revoke_team_owner_grants() RETURNS trigger LANGUAGE plpgsql AS $$
++      DECLARE link_id bigint;
++      BEGIN
++        SELECT id INTO link_id FROM team_accounts WHERE group_id = OLD.group_id AND retired_at IS NULL;
++        IF link_id IS NOT NULL THEN
++          DELETE FROM push_subscriptions WHERE user_auth_token_id IN (
++            SELECT id FROM user_auth_tokens WHERE team_account_id = link_id AND actual_manager_id = OLD.user_id
++          );
++          DELETE FROM user_auth_tokens WHERE team_account_id = link_id AND actual_manager_id = OLD.user_id;
++          UPDATE user_api_keys SET revoked_at = CURRENT_TIMESTAMP
++            WHERE team_account_id = link_id AND actual_manager_id = OLD.user_id AND revoked_at IS NULL;
++        END IF;
++        RETURN NULL;
++      END $$;
++      CREATE TRIGGER revoke_removed_team_owner AFTER DELETE ON group_users
++        FOR EACH ROW WHEN (OLD.owner) EXECUTE FUNCTION revoke_team_owner_grants();
++      CREATE TRIGGER revoke_demoted_team_owner AFTER UPDATE OF owner ON group_users
++        FOR EACH ROW WHEN (OLD.owner AND NOT NEW.owner) EXECUTE FUNCTION revoke_team_owner_grants();
++    SQL
++  end
++
++  def down
++    execute "DROP FUNCTION revoke_team_owner_grants() CASCADE"
++    %i[user_auth_tokens user_api_keys].each do |table|
++      remove_column table, :team_account_id
++      remove_column table, :actual_manager_id
++    end
++  end
++end
+diff --git a/db/migrate/20261223000005_index_team_post_credit.rb b/db/migrate/20261223000005_index_team_post_credit.rb
+new file mode 100644
+index 00000000000..fdb47fb6eff
+--- /dev/null
++++ b/db/migrate/20261223000005_index_team_post_credit.rb
+@@ -0,0 +1,21 @@
++# frozen_string_literal: true
++
++class IndexTeamPostCredit < ActiveRecord::Migration[8.0]
++  disable_ddl_transaction!
++
++  def up
++    remove_index :posts,
++                 name: "index_posts_team_account_activity",
++                 if_exists: true,
++                 algorithm: :concurrently
++    add_index :posts,
++              %i[team_account_id created_at id],
++              where: "team_account_id IS NOT NULL",
++              name: "index_posts_team_account_activity",
++              algorithm: :concurrently
++  end
++
++  def down
++    remove_index :posts, name: "index_posts_team_account_activity", algorithm: :concurrently
++  end
++end
+diff --git a/db/structure.sql b/db/structure.sql
+index b30b6c82982..cd7e6013b18 100644
+--- a/db/structure.sql
++++ b/db/structure.sql
+@@ -175,6 +175,28 @@ END;
+ $$;
+ 
+ 
++--
++-- Name: revoke_team_owner_grants(); Type: FUNCTION; Schema: public; Owner: -
++--
++
++CREATE FUNCTION public.revoke_team_owner_grants() RETURNS trigger
++    LANGUAGE plpgsql
++    AS $$
++DECLARE link_id bigint;
++BEGIN
++  SELECT id INTO link_id FROM team_accounts WHERE group_id = OLD.group_id AND retired_at IS NULL;
++  IF link_id IS NOT NULL THEN
++    DELETE FROM push_subscriptions WHERE user_auth_token_id IN (
++      SELECT id FROM user_auth_tokens WHERE team_account_id = link_id AND actual_manager_id = OLD.user_id
++    );
++    DELETE FROM user_auth_tokens WHERE team_account_id = link_id AND actual_manager_id = OLD.user_id;
++    UPDATE user_api_keys SET revoked_at = CURRENT_TIMESTAMP
++      WHERE team_account_id = link_id AND actual_manager_id = OLD.user_id AND revoked_at IS NULL;
++  END IF;
++  RETURN NULL;
++END $$;
++
++
+ SET default_tablespace = '';
+ 
+ SET default_table_access_method = heap;
+@@ -2067,7 +2089,9 @@ CREATE TABLE public.posts (
+     image_upload_id bigint,
+     qa_vote_count integer DEFAULT 0,
+     outbound_message_id character varying,
+-    locale character varying(20)
++    locale character varying(20),
++    team_account_id bigint,
++    actual_writer_id bigint
+ );
+ 
+ 
+@@ -9839,6 +9863,7 @@ CREATE TABLE public.post_revisions (
+     updated_at timestamp without time zone NOT NULL,
+     hidden boolean DEFAULT false NOT NULL,
+     unlisted boolean DEFAULT false NOT NULL,
++    actual_editor_id bigint,
+     CONSTRAINT post_revisions_hidden_unlisted_exclusive CHECK ((NOT (hidden AND unlisted)))
+ );
+ 
+@@ -11624,6 +11649,103 @@ CREATE TABLE public.tags_web_hooks (
+ );
+ 
+ 
++--
++-- Name: team_account_categories; Type: TABLE; Schema: public; Owner: -
++--
++
++CREATE TABLE public.team_account_categories (
++    id bigint NOT NULL,
++    team_account_id bigint NOT NULL,
++    category_id bigint NOT NULL
++);
++
++
++--
++-- Name: team_account_categories_id_seq; Type: SEQUENCE; Schema: public; Owner: -
++--
++
++CREATE SEQUENCE public.team_account_categories_id_seq
++    START WITH 1
++    INCREMENT BY 1
++    NO MINVALUE
++    NO MAXVALUE
++    CACHE 1;
++
++
++--
++-- Name: team_account_categories_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
++--
++
++ALTER SEQUENCE public.team_account_categories_id_seq OWNED BY public.team_account_categories.id;
++
++
++--
++-- Name: team_accounts; Type: TABLE; Schema: public; Owner: -
++--
++
++CREATE TABLE public.team_accounts (
++    id bigint NOT NULL,
++    user_id bigint,
++    group_id bigint,
++    review_required boolean DEFAULT false NOT NULL,
++    created_at timestamp(6) without time zone NOT NULL,
++    retired_at timestamp(6) without time zone,
++    CONSTRAINT active_team_accounts_have_principals CHECK (((retired_at IS NOT NULL) OR ((user_id IS NOT NULL) AND (group_id IS NOT NULL))))
++);
++
++
++--
++-- Name: team_accounts_id_seq; Type: SEQUENCE; Schema: public; Owner: -
++--
++
++CREATE SEQUENCE public.team_accounts_id_seq
++    START WITH 1
++    INCREMENT BY 1
++    NO MINVALUE
++    NO MAXVALUE
++    CACHE 1;
++
++
++--
++-- Name: team_accounts_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
++--
++
++ALTER SEQUENCE public.team_accounts_id_seq OWNED BY public.team_accounts.id;
++
++
++--
++-- Name: team_publication_reviews; Type: TABLE; Schema: public; Owner: -
++--
++
++CREATE TABLE public.team_publication_reviews (
++    id bigint NOT NULL,
++    reviewable_id bigint NOT NULL,
++    team_account_id bigint NOT NULL,
++    actual_writer_id bigint,
++    published_post_id bigint,
++    approved_at timestamp(6) without time zone
++);
++
++
++--
++-- Name: team_publication_reviews_id_seq; Type: SEQUENCE; Schema: public; Owner: -
++--
++
++CREATE SEQUENCE public.team_publication_reviews_id_seq
++    START WITH 1
++    INCREMENT BY 1
++    NO MINVALUE
++    NO MAXVALUE
++    CACHE 1;
++
++
++--
++-- Name: team_publication_reviews_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
++--
++
++ALTER SEQUENCE public.team_publication_reviews_id_seq OWNED BY public.team_publication_reviews.id;
++
++
+ --
+ -- Name: theme_fields; Type: TABLE; Schema: public; Owner: -
+ --
+@@ -13023,7 +13145,9 @@ CREATE TABLE public.user_api_keys (
+     last_used_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+     key_hash character varying NOT NULL,
+     user_api_key_client_id bigint,
+-    expires_at timestamp(6) without time zone
++    expires_at timestamp(6) without time zone,
++    team_account_id bigint,
++    actual_manager_id integer
+ );
+ 
+ 
+@@ -13205,7 +13329,9 @@ CREATE TABLE public.user_auth_tokens (
+     seen_at timestamp without time zone,
+     authenticated_with_oauth boolean DEFAULT false,
+     impersonated_user_id integer,
+-    impersonation_expires_at timestamp(6) without time zone
++    impersonation_expires_at timestamp(6) without time zone,
++    team_account_id bigint,
++    actual_manager_id integer
+ );
+ 
+ 
+@@ -16608,6 +16734,27 @@ ALTER TABLE ONLY public.tag_users ALTER COLUMN id SET DEFAULT nextval('public.ta
+ ALTER TABLE ONLY public.tags ALTER COLUMN id SET DEFAULT nextval('public.tags_id_seq'::regclass);
+ 
+ 
++--
++-- Name: team_account_categories id; Type: DEFAULT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.team_account_categories ALTER COLUMN id SET DEFAULT nextval('public.team_account_categories_id_seq'::regclass);
++
++
++--
++-- Name: team_accounts id; Type: DEFAULT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.team_accounts ALTER COLUMN id SET DEFAULT nextval('public.team_accounts_id_seq'::regclass);
++
++
++--
++-- Name: team_publication_reviews id; Type: DEFAULT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.team_publication_reviews ALTER COLUMN id SET DEFAULT nextval('public.team_publication_reviews_id_seq'::regclass);
++
++
+ --
+ -- Name: theme_fields id; Type: DEFAULT; Schema: public; Owner: -
+ --
+@@ -19582,6 +19729,30 @@ ALTER TABLE ONLY public.tags
+     ADD CONSTRAINT tags_pkey PRIMARY KEY (id);
+ 
+ 
++--
++-- Name: team_account_categories team_account_categories_pkey; Type: CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.team_account_categories
++    ADD CONSTRAINT team_account_categories_pkey PRIMARY KEY (id);
++
++
++--
++-- Name: team_accounts team_accounts_pkey; Type: CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.team_accounts
++    ADD CONSTRAINT team_accounts_pkey PRIMARY KEY (id);
++
++
++--
++-- Name: team_publication_reviews team_publication_reviews_pkey; Type: CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.team_publication_reviews
++    ADD CONSTRAINT team_publication_reviews_pkey PRIMARY KEY (id);
++
++
+ --
+ -- Name: theme_fields theme_fields_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+ --
+@@ -19886,6 +20057,14 @@ ALTER TABLE ONLY public.user_api_key_scopes
+     ADD CONSTRAINT user_api_key_scopes_pkey PRIMARY KEY (id);
+ 
+ 
++--
++-- Name: user_api_keys user_api_keys_paired_team_binding; Type: CHECK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE public.user_api_keys
++    ADD CONSTRAINT user_api_keys_paired_team_binding CHECK (((team_account_id IS NULL) = (actual_manager_id IS NULL))) NOT VALID;
++
++
+ --
+ -- Name: user_api_keys user_api_keys_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+ --
+@@ -19926,6 +20105,14 @@ ALTER TABLE ONLY public.user_auth_token_logs
+     ADD CONSTRAINT user_auth_token_logs_pkey PRIMARY KEY (id);
+ 
+ 
++--
++-- Name: user_auth_tokens user_auth_tokens_paired_team_binding; Type: CHECK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE public.user_auth_tokens
++    ADD CONSTRAINT user_auth_tokens_paired_team_binding CHECK (((team_account_id IS NULL) = (actual_manager_id IS NULL))) NOT VALID;
++
++
+ --
+ -- Name: user_auth_tokens user_auth_tokens_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+ --
+@@ -21144,6 +21331,13 @@ CREATE UNIQUE INDEX idx_on_sidebar_section_id_locale_271bd8ee1c ON public.sideba
+ CREATE UNIQUE INDEX idx_on_target_type_target_id_permission_f472902150 ON public.access_control_lists USING btree (target_type, target_id, permission);
+ 
+ 
++--
++-- Name: idx_on_team_account_id_category_id_8689673c4b; Type: INDEX; Schema: public; Owner: -
++--
++
++CREATE UNIQUE INDEX idx_on_team_account_id_category_id_8689673c4b ON public.team_account_categories USING btree (team_account_id, category_id);
++
++
+ --
+ -- Name: idx_post_voting_comment_custom_fields; Type: INDEX; Schema: public; Owner: -
+ --
+@@ -24693,6 +24887,13 @@ CREATE INDEX index_posts_on_updated_at_for_localization ON public.posts USING bt
+ CREATE INDEX index_posts_on_user_id_and_created_at ON public.posts USING btree (user_id, created_at);
+ 
+ 
++--
++-- Name: index_posts_team_account_activity; Type: INDEX; Schema: public; Owner: -
++--
++
++CREATE INDEX index_posts_team_account_activity ON public.posts USING btree (team_account_id, created_at, id) WHERE (team_account_id IS NOT NULL);
++
++
+ --
+ -- Name: index_posts_user_and_likes; Type: INDEX; Schema: public; Owner: -
+ --
+@@ -25274,6 +25475,55 @@ CREATE INDEX index_tags_on_slug ON public.tags USING btree (slug) WHERE ((slug):
+ CREATE INDEX index_tags_on_target_tag_id ON public.tags USING btree (target_tag_id) WHERE (target_tag_id IS NOT NULL);
+ 
+ 
++--
++-- Name: index_team_account_categories_on_category_id; Type: INDEX; Schema: public; Owner: -
++--
++
++CREATE INDEX index_team_account_categories_on_category_id ON public.team_account_categories USING btree (category_id);
++
++
++--
++-- Name: index_team_accounts_on_group_id; Type: INDEX; Schema: public; Owner: -
++--
++
++CREATE UNIQUE INDEX index_team_accounts_on_group_id ON public.team_accounts USING btree (group_id) WHERE (retired_at IS NULL);
++
++
++--
++-- Name: index_team_accounts_on_user_id; Type: INDEX; Schema: public; Owner: -
++--
++
++CREATE UNIQUE INDEX index_team_accounts_on_user_id ON public.team_accounts USING btree (user_id) WHERE (retired_at IS NULL);
++
++
++--
++-- Name: index_team_publication_reviews_on_actual_writer_id; Type: INDEX; Schema: public; Owner: -
++--
++
++CREATE INDEX index_team_publication_reviews_on_actual_writer_id ON public.team_publication_reviews USING btree (actual_writer_id);
++
++
++--
++-- Name: index_team_publication_reviews_on_published_post_id; Type: INDEX; Schema: public; Owner: -
++--
++
++CREATE UNIQUE INDEX index_team_publication_reviews_on_published_post_id ON public.team_publication_reviews USING btree (published_post_id);
++
++
++--
++-- Name: index_team_publication_reviews_on_reviewable_id; Type: INDEX; Schema: public; Owner: -
++--
++
++CREATE UNIQUE INDEX index_team_publication_reviews_on_reviewable_id ON public.team_publication_reviews USING btree (reviewable_id);
++
++
++--
++-- Name: index_team_publication_reviews_on_team_account_id; Type: INDEX; Schema: public; Owner: -
++--
++
++CREATE INDEX index_team_publication_reviews_on_team_account_id ON public.team_publication_reviews USING btree (team_account_id);
++
++
+ --
+ -- Name: index_theme_modifier_sets_on_theme_id; Type: INDEX; Schema: public; Owner: -
+ --
+@@ -26744,6 +26994,20 @@ CREATE TRIGGER category_settings_require_topic_approval_readonly BEFORE INSERT O
+ CREATE TRIGGER discourse_rss_polling_rss_feeds_author_readonly BEFORE INSERT OR UPDATE OF author ON public.discourse_rss_polling_rss_feeds FOR EACH ROW WHEN ((new.author IS NOT NULL)) EXECUTE FUNCTION discourse_functions.raise_discourse_rss_polling_rss_feeds_author_readonly();
+ 
+ 
++--
++-- Name: group_users revoke_demoted_team_owner; Type: TRIGGER; Schema: public; Owner: -
++--
++
++CREATE TRIGGER revoke_demoted_team_owner AFTER UPDATE OF owner ON public.group_users FOR EACH ROW WHEN ((old.owner AND (NOT new.owner))) EXECUTE FUNCTION public.revoke_team_owner_grants();
++
++
++--
++-- Name: group_users revoke_removed_team_owner; Type: TRIGGER; Schema: public; Owner: -
++--
++
++CREATE TRIGGER revoke_removed_team_owner AFTER DELETE ON public.group_users FOR EACH ROW WHEN (old.owner) EXECUTE FUNCTION public.revoke_team_owner_grants();
++
++
+ --
+ -- Name: topic_timers topic_timers_topic_id_readonly; Type: TRIGGER; Schema: public; Owner: -
+ --
+@@ -26775,6 +27039,14 @@ ALTER TABLE ONLY public.reviewable_notes
+     ADD CONSTRAINT fk_rails_2fe5fa5cd0 FOREIGN KEY (reviewable_id) REFERENCES public.reviewables(id);
+ 
+ 
++--
++-- Name: team_publication_reviews fk_rails_38c7a7f35c; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.team_publication_reviews
++    ADD CONSTRAINT fk_rails_38c7a7f35c FOREIGN KEY (reviewable_id) REFERENCES public.reviewables(id) ON DELETE CASCADE;
++
++
+ --
+ -- Name: user_profiles fk_rails_38ea484ed4; Type: FK CONSTRAINT; Schema: public; Owner: -
+ --
+@@ -26815,6 +27087,14 @@ ALTER TABLE ONLY public.discourse_kanban_cards
+     ADD CONSTRAINT fk_rails_51c00a5eb2 FOREIGN KEY (board_id) REFERENCES public.discourse_kanban_boards(id) ON DELETE CASCADE;
+ 
+ 
++--
++-- Name: team_accounts fk_rails_51dacc9f72; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.team_accounts
++    ADD CONSTRAINT fk_rails_51dacc9f72 FOREIGN KEY (group_id) REFERENCES public.groups(id) ON DELETE SET NULL;
++
++
+ --
+ -- Name: javascript_caches fk_rails_58f94aecc4; Type: FK CONSTRAINT; Schema: public; Owner: -
+ --
+@@ -26823,6 +27103,14 @@ ALTER TABLE ONLY public.javascript_caches
+     ADD CONSTRAINT fk_rails_58f94aecc4 FOREIGN KEY (theme_id) REFERENCES public.themes(id) ON DELETE CASCADE;
+ 
+ 
++--
++-- Name: team_accounts fk_rails_59e339f6c4; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.team_accounts
++    ADD CONSTRAINT fk_rails_59e339f6c4 FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE SET NULL;
++
++
+ --
+ -- Name: anonymous_mode_sessions fk_rails_75ec4f4b22; Type: FK CONSTRAINT; Schema: public; Owner: -
+ --
+@@ -26839,6 +27127,14 @@ ALTER TABLE ONLY public.optimized_videos
+     ADD CONSTRAINT fk_rails_7c76beeaf4 FOREIGN KEY (optimized_upload_id) REFERENCES public.uploads(id);
+ 
+ 
++--
++-- Name: team_publication_reviews fk_rails_844c8a4374; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.team_publication_reviews
++    ADD CONSTRAINT fk_rails_844c8a4374 FOREIGN KEY (actual_writer_id) REFERENCES public.users(id) ON DELETE SET NULL;
++
++
+ --
+ -- Name: poll_votes fk_rails_848ece0184; Type: FK CONSTRAINT; Schema: public; Owner: -
+ --
+@@ -26871,6 +27167,14 @@ ALTER TABLE ONLY public.ask_ai_report_subject_asks
+     ADD CONSTRAINT fk_rails_969b09bee9 FOREIGN KEY (ask_ai_report_subject_id) REFERENCES public.ask_ai_report_subjects(id) ON DELETE CASCADE;
+ 
+ 
++--
++-- Name: team_publication_reviews fk_rails_9a385313c3; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.team_publication_reviews
++    ADD CONSTRAINT fk_rails_9a385313c3 FOREIGN KEY (published_post_id) REFERENCES public.posts(id) ON DELETE SET NULL;
++
++
+ --
+ -- Name: reviewable_notes fk_rails_9ea278a8aa; Type: FK CONSTRAINT; Schema: public; Owner: -
+ --
+@@ -26975,6 +27279,14 @@ ALTER TABLE ONLY public.user_profiles
+     ADD CONSTRAINT fk_rails_ca64aa462b FOREIGN KEY (card_background_upload_id) REFERENCES public.uploads(id);
+ 
+ 
++--
++-- Name: team_account_categories fk_rails_d078889f7e; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.team_account_categories
++    ADD CONSTRAINT fk_rails_d078889f7e FOREIGN KEY (team_account_id) REFERENCES public.team_accounts(id) ON DELETE CASCADE;
++
++
+ --
+ -- Name: ai_reviewable_suggestions fk_rails_d1e9158c31; Type: FK CONSTRAINT; Schema: public; Owner: -
+ --
+@@ -26983,6 +27295,22 @@ ALTER TABLE ONLY public.ai_reviewable_suggestions
+     ADD CONSTRAINT fk_rails_d1e9158c31 FOREIGN KEY (reviewable_id) REFERENCES public.reviewables(id) ON DELETE CASCADE;
+ 
+ 
++--
++-- Name: team_publication_reviews fk_rails_df3af40c10; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.team_publication_reviews
++    ADD CONSTRAINT fk_rails_df3af40c10 FOREIGN KEY (team_account_id) REFERENCES public.team_accounts(id);
++
++
++--
++-- Name: team_account_categories fk_rails_e49f5c63b4; Type: FK CONSTRAINT; Schema: public; Owner: -
++--
++
++ALTER TABLE ONLY public.team_account_categories
++    ADD CONSTRAINT fk_rails_e49f5c63b4 FOREIGN KEY (category_id) REFERENCES public.categories(id) ON DELETE CASCADE;
++
++
+ --
+ -- Name: ask_ai_report_subject_asks fk_rails_e54eb07de5; Type: FK CONSTRAINT; Schema: public; Owner: -
+ --
+@@ -27038,6 +27366,11 @@ ALTER TABLE ONLY public.ad_plugin_house_ads_groups
+ SET search_path TO "$user", public;
+ 
+ INSERT INTO "schema_migrations" (version) VALUES
++('20261223000005'),
++('20261223000004'),
++('20261223000003'),
++('20261223000002'),
++('20261223000001'),
+ ('20261203171737'),
+ ('20261203073329'),
+ ('20261203035243'),
+diff --git a/frontend/discourse/admin/components/admin-team-account-form.gjs b/frontend/discourse/admin/components/admin-team-account-form.gjs
+new file mode 100644
+index 00000000000..d3347d447b8
+--- /dev/null
++++ b/frontend/discourse/admin/components/admin-team-account-form.gjs
+@@ -0,0 +1,105 @@
++import Component from "@glimmer/component";
++import { action } from "@ember/object";
++import { service } from "@ember/service";
++import Form from "discourse/components/form";
++import { ajax } from "discourse/lib/ajax";
++import { popupAjaxError } from "discourse/lib/ajax-error";
++import CategorySelector from "discourse/select-kit/components/category-selector";
++import ComboBox from "discourse/select-kit/components/combo-box";
++import { i18n } from "discourse-i18n";
++
++export default class AdminTeamAccountForm extends Component {
++  @service site;
++
++  get groups() {
++    return this.site.groups.filter((group) => !group.automatic);
++  }
++
++  get defaults() {
++    return {
++      new_group_name: `${this.args.user.username.toLowerCase()}-team`,
++      categories: [],
++    };
++  }
++
++  @action
++  async save(data) {
++    const user = this.args.user;
++    const revert = Boolean(user.team_account_id);
++    try {
++      const result = await ajax(`/admin/users/${user.id}/team-account`, {
++        type: revert ? "DELETE" : "POST",
++        data: revert
++          ? { new_email: data.new_email }
++          : {
++              ...(data.group_id
++                ? { group_id: data.group_id }
++                : { new_group_name: data.new_group_name }),
++              category_ids: data.categories.map((category) => category.id),
++            },
++      });
++      user.set("team_account_id", revert ? null : result.team_account_id);
++    } catch (error) {
++      popupAjaxError(error);
++    }
++  }
++
++  <template>
++    <h2>{{i18n "team_accounts.title"}}</h2>
++    <Form @data={{this.defaults}} @onSubmit={{this.save}} as |form|>
++      {{#if @user.team_account_id}}
++        <form.Field
++          @name="new_email"
++          @title={{i18n "team_accounts.new_email"}}
++          @type="input"
++          @validation="required"
++          as |field|
++        >
++          <field.Control type="email" />
++        </form.Field>
++        <form.Submit @label="team_accounts.revert" />
++      {{else}}
++        <p>{{i18n "team_accounts.warning"}}</p>
++        <form.Field
++          @name="group_id"
++          @title={{i18n "team_accounts.existing_group"}}
++          @type="custom"
++          as |field|
++        >
++          <field.Control>
++            <ComboBox
++              @content={{this.groups}}
++              @onChange={{field.set}}
++              @value={{field.value}}
++            />
++          </field.Control>
++        </form.Field>
++        {{#unless form.data.group_id}}
++          <form.Field
++            @name="new_group_name"
++            @title={{i18n "team_accounts.new_group"}}
++            @type="input"
++            @validation="required"
++            as |field|
++          >
++            <field.Control name="new_group_name" />
++          </form.Field>
++        {{/unless}}
++        <form.Field
++          @name="categories"
++          @title={{i18n "team_accounts.categories"}}
++          @type="custom"
++          as |field|
++        >
++          <field.Control>
++            <CategorySelector
++              @categories={{field.value}}
++              @onChange={{field.set}}
++            />
++          </field.Control>
++        </form.Field>
++        <form.Submit @label="team_accounts.convert" />
++      {{/if}}
++    </Form>
++  </template>
++}
+diff --git a/frontend/discourse/admin/controllers/admin-user.js b/frontend/discourse/admin/controllers/admin-user.js
+index 8edb15ef8fa..05a6ae15599 100644
+--- a/frontend/discourse/admin/controllers/admin-user.js
++++ b/frontend/discourse/admin/controllers/admin-user.js
+@@ -2,8 +2,17 @@ import Controller from "@ember/controller";
+ import { service } from "@ember/service";
+ 
+ export default class AdminUserController extends Controller {
++  @service currentUser;
++  @service siteSettings;
+   @service userNavSidebarStateManager;
+ 
++  get showTeamAccount() {
++    return (
++      this.currentUser.admin &&
++      (this.siteSettings.team_accounts_enabled || this.model.team_account_id)
++    );
++  }
++
+   // Arriving from someone's profile, the Users config page's own header and
+   // tabs are not the trail the viewer followed, and the sidebar already offers
+   // the way back.
+diff --git a/frontend/discourse/admin/models/admin-user.ts b/frontend/discourse/admin/models/admin-user.ts
+index ae5202f2078..5a729ba26dc 100644
+--- a/frontend/discourse/admin/models/admin-user.ts
++++ b/frontend/discourse/admin/models/admin-user.ts
+@@ -33,6 +33,7 @@ export interface AdminUserExport {
+ 
+ /** Core admin serializer additions; plugins augment this interface. All admin additions can be absent on basic users. */
+ export interface AdminUserFields extends UserFields {
++  team_account_id?: number | null;
+   interactive_bot?: boolean;
+   active?: boolean;
+   approved?: boolean;
+diff --git a/frontend/discourse/admin/routes/admin-route-map.js b/frontend/discourse/admin/routes/admin-route-map.js
+index 9ef96713414..c9a2d38a139 100644
+--- a/frontend/discourse/admin/routes/admin-route-map.js
++++ b/frontend/discourse/admin/routes/admin-route-map.js
+@@ -198,6 +198,7 @@ export default function () {
+           { path: "/:user_id/:username", resetNamespace: true },
+           function () {
+             this.route("badges");
++            this.route("teamAccount", { path: "/team-account" });
+             this.route("tl3Requirements", { path: "/tl3_requirements" });
+           }
+         );
+diff --git a/frontend/discourse/admin/routes/admin-user/team-account.js b/frontend/discourse/admin/routes/admin-user/team-account.js
+new file mode 100644
+index 00000000000..046d85987d5
+--- /dev/null
++++ b/frontend/discourse/admin/routes/admin-user/team-account.js
+@@ -0,0 +1,7 @@
++import DiscourseRoute from "discourse/routes/discourse";
++
++export default class AdminUserTeamAccountRoute extends DiscourseRoute {
++  model() {
++    return this.modelFor("adminUser");
++  }
++}
+diff --git a/frontend/discourse/admin/templates/admin-user.gjs b/frontend/discourse/admin/templates/admin-user.gjs
+index 644e6a12810..b7f59263c0a 100644
+--- a/frontend/discourse/admin/templates/admin-user.gjs
++++ b/frontend/discourse/admin/templates/admin-user.gjs
+@@ -1,9 +1,16 @@
++import { LinkTo } from "@ember/routing";
+ import bodyClass from "discourse/helpers/body-class";
++import { i18n } from "discourse-i18n";
+ 
+ export default <template>
+   {{#if @controller.arrivedFromProfile}}
+     {{bodyClass "user-nav-from-profile"}}
+   {{/if}}
+ 
++  {{#if @controller.showTeamAccount}}
++    <LinkTo @route="adminUser.teamAccount">{{i18n
++        "team_accounts.title"
++      }}</LinkTo>
++  {{/if}}
+   <section>{{outlet}}</section>
+ </template>
+diff --git a/frontend/discourse/admin/templates/admin-user/team-account.gjs b/frontend/discourse/admin/templates/admin-user/team-account.gjs
+new file mode 100644
+index 00000000000..e7d676c6b05
+--- /dev/null
++++ b/frontend/discourse/admin/templates/admin-user/team-account.gjs
+@@ -0,0 +1,5 @@
++import AdminTeamAccountForm from "discourse/admin/components/admin-team-account-form";
++
++export default <template>
++  <AdminTeamAccountForm @user={{@controller.model}} />
++</template>
+diff --git a/frontend/discourse/app/components/composer-container.gjs b/frontend/discourse/app/components/composer-container.gjs
+index 3eeef2180f1..712a9a6db64 100644
+--- a/frontend/discourse/app/components/composer-container.gjs
++++ b/frontend/discourse/app/components/composer-container.gjs
+@@ -19,6 +19,7 @@ import ComposerTitle from "discourse/components/composer-title";
+ import ComposerToggles from "discourse/components/composer-toggles";
+ import ComposerUserSelector from "discourse/components/composer-user-selector";
+ import PluginOutlet from "discourse/components/plugin-outlet";
++import TeamAuthorPicker from "discourse/components/team-author-picker";
+ import htmlClass from "discourse/helpers/html-class";
+ import lazyHash from "discourse/helpers/lazy-hash";
+ import discourseDebounce from "discourse/lib/debounce";
+@@ -413,6 +414,7 @@ export default class ComposerContainer extends Component {
+                 class="composer-fields"
+                 {{trackFieldsHeight this.composerRedesign}}
+               >
++                <TeamAuthorPicker @model={{this.composer.model}} />
+                 <PluginOutlet
+                   @name="before-composer-fields"
+                   @outletArgs={{lazyHash model=this.composer.model}}
+diff --git a/frontend/discourse/app/components/group-navigation.gjs b/frontend/discourse/app/components/group-navigation.gjs
+index e9ae0347d69..b7b98e847cd 100644
+--- a/frontend/discourse/app/components/group-navigation.gjs
++++ b/frontend/discourse/app/components/group-navigation.gjs
+@@ -26,6 +26,11 @@ export default class GroupNavigation extends Component {
+           </LinkTo>
+         </li>
+       {{/if}}
++      {{#if @group.team_account_id}}
++        <li><LinkTo @model={{@group}} @route="group.team">{{i18n
++              "team_accounts.team"
++            }}</LinkTo></li>
++      {{/if}}
+       {{#each @tabs as |tab|}}
+         <li>
+           <LinkTo
+diff --git a/frontend/discourse/app/components/header/user-dropdown/notifications.gjs b/frontend/discourse/app/components/header/user-dropdown/notifications.gjs
+index 8a735c45ede..3d640c01143 100644
+--- a/frontend/discourse/app/components/header/user-dropdown/notifications.gjs
++++ b/frontend/discourse/app/components/header/user-dropdown/notifications.gjs
+@@ -19,6 +19,13 @@ export default class Notifications extends Component {
+   @service currentUser;
+   @service siteSettings;
+ 
++  get combinedUnreadCount() {
++    return (
++      (this.currentUser.all_unread_notifications_count || 0) +
++      (this.currentUser.team_unread_count || 0)
++    );
++  }
++
+   get avatar() {
+     const avatarAttrs = addExtraUserClasses(this.currentUser, {});
+     return trustHTML(
+@@ -116,20 +123,20 @@ export default class Notifications extends Component {
+         >
+           {{dIcon "flag"}}
+         </a>
+-      {{else if this.currentUser.all_unread_notifications_count}}
++      {{else if this.combinedUnreadCount}}
+         <a
+           aria-label={{i18n
+             "user.notifications"
+-            (hash count=this.currentUser.all_unread_notifications_count)
++            (hash count=this.combinedUnreadCount)
+           }}
+           class="badge-notification unread-notifications"
+           href="#"
+           title={{i18n
+             "notifications.tooltip.regular"
+-            (hash count=this.currentUser.all_unread_notifications_count)
++            (hash count=this.combinedUnreadCount)
+           }}
+         >
+-          {{this.currentUser.all_unread_notifications_count}}
++          {{this.combinedUnreadCount}}
+         </a>
+       {{/if}}
+     {{/if}}
+diff --git a/frontend/discourse/app/components/post/meta-data.gjs b/frontend/discourse/app/components/post/meta-data.gjs
+index 002945ac2fe..ddce3cca0d6 100644
+--- a/frontend/discourse/app/components/post/meta-data.gjs
++++ b/frontend/discourse/app/components/post/meta-data.gjs
+@@ -3,6 +3,7 @@ import { cached } from "@glimmer/tracking";
+ import { getOwner } from "@ember/owner";
+ import DAG from "discourse/lib/dag";
+ import { applyMutableValueTransformer } from "discourse/lib/transformer";
++import dAvatar from "discourse/ui-kit/helpers/d-avatar";
+ import PostMetaDataDate from "./meta-data/date.gjs";
+ import PostMetaDataEditsIndicator from "./meta-data/edits-indicator.gjs";
+ import PostMetaDataEmailIndicator from "./meta-data/email-indicator.gjs";
+@@ -102,6 +103,13 @@ export default class PostMetaData extends Component {
+     <div class="topic-meta-data">
+       {{#if this.shouldDisplayPosterName}}
+         <PostMetaDataPosterName @post={{@post}} />
++        {{#if @post.team_writer}}
++          <span class="team-account-credit">{{dAvatar
++              @post.team_writer
++              imageSize="tiny"
++            }}
++            {{@post.team_writer.username}}</span>
++        {{/if}}
+       {{/if}}
+ 
+       <div class="post-infos">
+diff --git a/frontend/discourse/app/components/reviewable/item.gjs b/frontend/discourse/app/components/reviewable/item.gjs
+index 084c7af725b..2e0687c0d46 100644
+--- a/frontend/discourse/app/components/reviewable/item.gjs
++++ b/frontend/discourse/app/components/reviewable/item.gjs
+@@ -278,6 +278,10 @@ export default class ReviewableItem extends Component {
+       return "review.user_label";
+     }
+ 
++    if (reviewable?.type === "ReviewableTeamPublication") {
++      return "review.types.reviewable_team_publication.title";
++    }
++
+     if (reviewable?.type === "ReviewableQueuedPost") {
+       // if topic_id is null it's a new topic
+       return this.topicId
+diff --git a/frontend/discourse/app/components/team-author-picker.gjs b/frontend/discourse/app/components/team-author-picker.gjs
+new file mode 100644
+index 00000000000..52c515d0b7c
+--- /dev/null
++++ b/frontend/discourse/app/components/team-author-picker.gjs
+@@ -0,0 +1,35 @@
++import Component from "@glimmer/component";
++import { action } from "@ember/object";
++import ComboBox from "discourse/select-kit/components/combo-box";
++import dAvatar from "discourse/ui-kit/helpers/d-avatar";
++import { i18n } from "discourse-i18n";
++
++export default class TeamAuthorPicker extends Component {
++  get options() {
++    return [
++      { id: 0, name: i18n("team_accounts.me") },
++      ...this.args.model.eligibleTeams.map((team) => ({
++        id: team.id,
++        name: team.username,
++      })),
++    ];
++  }
++
++  @action
++  select(id) {
++    this.args.model.selectTeam(id);
++  }
++
++  <template>
++    {{#if @model.eligibleTeams.length}}
++      {{dAvatar (or @model.selectedTeam @model.user) imageSize="small"}}
++      <ComboBox
++        class="team-author-picker"
++        @ariaLabel={{i18n "team_accounts.author"}}
++        @content={{this.options}}
++        @onChange={{this.select}}
++        @value={{or @model.teamAccountId 0}}
++      />
++    {{/if}}
++  </template>
++}
+diff --git a/frontend/discourse/app/components/team-session-control.gjs b/frontend/discourse/app/components/team-session-control.gjs
+new file mode 100644
+index 00000000000..a2344cd4420
+--- /dev/null
++++ b/frontend/discourse/app/components/team-session-control.gjs
+@@ -0,0 +1,54 @@
++import Component from "@glimmer/component";
++import { fn } from "@ember/helper";
++import { action } from "@ember/object";
++import { service } from "@ember/service";
++import { ajax } from "discourse/lib/ajax";
++import { popupAjaxError } from "discourse/lib/ajax-error";
++import getURL from "discourse/lib/get-url";
++import DButton from "discourse/ui-kit/d-button";
++import { i18n } from "discourse-i18n";
++
++export default class TeamSessionControl extends Component {
++  @service currentUser;
++
++  get teams() {
++    return this.currentUser?.team_accounts?.filter(
++      (team) => team.role === "manager"
++    );
++  }
++
++  @action
++  async switchIdentity(team) {
++    try {
++      await ajax("/session/team", {
++        type: team ? "POST" : "DELETE",
++        data: team ? { team_account_id: team.id } : {},
++      });
++      window.location.assign(getURL("/"));
++    } catch (error) {
++      popupAjaxError(error);
++    }
++  }
++
++  <template>
++    {{#if @menu}}
++      {{#each this.teams as |team|}}
++        <li><DButton
++            @action={{fn this.switchIdentity team}}
++            @translatedLabel={{i18n
++              "team_accounts.switch"
++              username=team.username
++            }}
++          /></li>
++      {{/each}}
++    {{else if this.currentUser.can_return_from_team}}
++      <aside class="team-account-session">
++        {{i18n "team_accounts.active" username=this.currentUser.username}}
++        <DButton
++          @action={{fn this.switchIdentity null}}
++          @label="team_accounts.switch_back"
++        />
++      </aside>
++    {{/if}}
++  </template>
++}
+diff --git a/frontend/discourse/app/components/topic-footer-buttons.gjs b/frontend/discourse/app/components/topic-footer-buttons.gjs
+index 455892e8c9f..0ef19dc095f 100644
+--- a/frontend/discourse/app/components/topic-footer-buttons.gjs
++++ b/frontend/discourse/app/components/topic-footer-buttons.gjs
+@@ -123,9 +123,22 @@ export default class TopicFooterButtons extends Component {
+     return !this.topic?.isPrivateMessage;
+   }
+ 
+-  @computed("showCreate", "topic.details.can_create_post")
++  @computed(
++    "showCreate",
++    "topic.details.can_create_post",
++    "currentUser.team_accounts",
++    "topic.category_id"
++  )
+   get showCreateButton() {
+-    return this.showCreate !== false && this.topic?.details?.can_create_post;
++    const hasTeam =
++      !this.topic?.isPrivateMessage &&
++      this.currentUser?.team_accounts?.some((team) =>
++        team.category_ids.includes(this.topic?.category_id)
++      );
++    return (
++      this.showCreate !== false &&
++      (this.topic?.details?.can_create_post || hasTeam)
++    );
+   }
+ 
+   <template>
+diff --git a/frontend/discourse/app/components/user-menu/menu.gjs b/frontend/discourse/app/components/user-menu/menu.gjs
+index f92e84c3a58..1604578c117 100644
+--- a/frontend/discourse/app/components/user-menu/menu.gjs
++++ b/frontend/discourse/app/components/user-menu/menu.gjs
+@@ -22,6 +22,7 @@ import UserMenuOtherNotificationsList from "./other-notifications-list.js";
+ import UserMenuProfileTabContent from "./profile-tab-content.gjs";
+ import UserMenuRepliesNotificationsList from "./replies-notifications-list.js";
+ import UserMenuReviewablesList from "./reviewables-list.js";
++import TeamNotifications from "./team-notifications.gjs";
+ 
+ const DEFAULT_TAB_ID = "all-notifications";
+ const DEFAULT_PANEL_COMPONENT = UserMenuNotificationsList;
+@@ -45,6 +46,23 @@ const CORE_TOP_TABS = [
+     }
+   },
+ 
++  class extends UserMenuTab {
++    id = "team";
++    icon = "users";
++    panelComponent = TeamNotifications;
++
++    get shouldDisplay() {
++      return Boolean(this.currentUser.team_accounts?.length);
++    }
++
++    get count() {
++      return this.currentUser.team_unread_count || 0;
++    }
++
++    get title() {
++      return i18n("team_accounts.team");
++    }
++  },
+   class extends UserMenuTab {
+     id = "replies";
+     icon = "user_menu.replies";
+diff --git a/frontend/discourse/app/components/user-menu/profile-tab-content.gjs b/frontend/discourse/app/components/user-menu/profile-tab-content.gjs
+index e7a494deb58..34e2ae7b638 100644
+--- a/frontend/discourse/app/components/user-menu/profile-tab-content.gjs
++++ b/frontend/discourse/app/components/user-menu/profile-tab-content.gjs
+@@ -4,6 +4,7 @@ import { LinkTo } from "@ember/routing";
+ import { service } from "@ember/service";
+ import DoNotDisturbModal from "discourse/components/modal/do-not-disturb";
+ import UserStatusModal from "discourse/components/modal/user-status";
++import TeamSessionControl from "discourse/components/team-session-control";
+ import routeAction from "discourse/helpers/route-action";
+ import { ajax } from "discourse/lib/ajax";
+ import DoNotDisturb from "discourse/lib/do-not-disturb";
+@@ -284,6 +285,7 @@ export default class UserMenuProfileTabContent extends Component {
+         </li>
+       {{/each}}
+ 
++      <TeamSessionControl @menu={{true}} />
+       <li class="logout">
+         <DButton
+           class="btn-flat profile-tab-btn"
+diff --git a/frontend/discourse/app/components/user-menu/team-notifications.gjs b/frontend/discourse/app/components/user-menu/team-notifications.gjs
+new file mode 100644
+index 00000000000..be5357387d9
+--- /dev/null
++++ b/frontend/discourse/app/components/user-menu/team-notifications.gjs
+@@ -0,0 +1,87 @@
++import Component from "@glimmer/component";
++import { tracked } from "@glimmer/tracking";
++import { action } from "@ember/object";
++import { service } from "@ember/service";
++import { ajax } from "discourse/lib/ajax";
++import { getRenderDirector } from "discourse/lib/notification-types-manager";
++import DButton from "discourse/ui-kit/d-button";
++
++export default class TeamNotifications extends Component {
++  @service site;
++  @service siteSettings;
++  @service appEvents;
++  @service currentUser;
++
++  @tracked entries = [];
++  @tracked cursor;
++
++  constructor() {
++    super(...arguments);
++    this.appEvents.on("team-notifications:changed", this, this.refresh);
++    this.refresh();
++  }
++
++  willDestroy() {
++    this.appEvents.off("team-notifications:changed", this, this.refresh);
++    super.willDestroy(...arguments);
++  }
++
++  get items() {
++    return this.entries.map((entry) => {
++      const display = getRenderDirector(
++        this.site.notificationLookup[entry.notification_type],
++        entry,
++        this.currentUser,
++        this.siteSettings,
++        this.site
++      );
++      return { entry, label: display.label, description: display.description };
++    });
++  }
++
++  @action
++  async refresh() {
++    const page = await ajax("/notifications/team.json");
++    if (this.isDestroying) {
++      return;
++    }
++    this.entries = page.notifications;
++    this.cursor = page.cursor;
++    this.currentUser.set("team_unread_count", page.unread);
++  }
++
++  @action
++  async more() {
++    const page = await ajax("/notifications/team.json", {
++      data: { cursor: this.cursor },
++    });
++    this.entries = [...this.entries, ...page.notifications];
++    this.cursor = page.cursor;
++  }
++
++  @action
++  async read(id) {
++    await ajax(`/notifications/team/${id}/read`, { type: "PUT" });
++    await this.refresh();
++  }
++
++  <template>
++    <ul>{{#each this.items as |item|}}
++        <li>
++          <strong>{{item.entry.team_username}}</strong>
++          {{item.label}}
++          {{item.description}}
++          {{or item.entry.excerpt item.entry.data.excerpt}}
++          {{#unless item.entry.read}}<DButton
++              @action={{this.read}}
++              @actionParam={{item.entry.id}}
++              @label="team_accounts.mark_read"
++            />{{/unless}}
++        </li>
++      {{/each}}</ul>
++    {{#if this.cursor}}<DButton
++        @action={{this.more}}
++        @label="load_more"
++      />{{/if}}
++  </template>
++}
+diff --git a/frontend/discourse/app/controllers/group/team.js b/frontend/discourse/app/controllers/group/team.js
+new file mode 100644
+index 00000000000..b3f03a2327a
+--- /dev/null
++++ b/frontend/discourse/app/controllers/group/team.js
+@@ -0,0 +1,49 @@
++import Controller from "@ember/controller";
++import { action } from "@ember/object";
++import { service } from "@ember/service";
++import { ajax } from "discourse/lib/ajax";
++import { popupAjaxError } from "discourse/lib/ajax-error";
++
++export default class GroupTeamController extends Controller {
++  @service site;
++
++  get categories() {
++    return this.site.categories.filter((category) =>
++      this.model.category_ids.includes(category.id)
++    );
++  }
++
++  get formData() {
++    return {
++      categories: this.categories,
++      review_required: this.model.review_required,
++    };
++  }
++
++  @action
++  async save(data) {
++    try {
++      this.model = await ajax(
++        `/groups/${encodeURIComponent(this.model.name)}/team.json`,
++        {
++          type: "PUT",
++          data: {
++            category_ids: data.categories.map((category) => category.id),
++            review_required: data.review_required,
++          },
++        }
++      );
++    } catch (error) {
++      popupAjaxError(error);
++    }
++  }
++
++  @action
++  async loadMore() {
++    const page = await ajax(
++      `/groups/${encodeURIComponent(this.model.name)}/team.json`,
++      { data: { before: this.model.next_before } }
++    );
++    this.model = { ...page, posts: [...this.model.posts, ...page.posts] };
++  }
++}
+diff --git a/frontend/discourse/app/instance-initializers/subscribe-user-notifications.js b/frontend/discourse/app/instance-initializers/subscribe-user-notifications.js
+index d7e036aa59d..226a53f4f02 100644
+--- a/frontend/discourse/app/instance-initializers/subscribe-user-notifications.js
++++ b/frontend/discourse/app/instance-initializers/subscribe-user-notifications.js
+@@ -1,6 +1,7 @@
+ // Subscribes to user events on the message bus
+ import { setOwner } from "@ember/owner";
+ import { service } from "@ember/service";
++import { ajax } from "discourse/lib/ajax";
+ import { bind } from "discourse/lib/decorators";
+ import {
+   alertChannel,
+@@ -34,6 +35,9 @@ class SubscribeUserNotificationsInit {
+       return;
+     }
+ 
++    if (this.currentUser.team_accounts?.length) {
++      this.messageBus.subscribe("/team-notifications", this.onTeamNotification);
++    }
+     this.reviewableCountsChannel = `/reviewable_counts/${this.currentUser.id}`;
+ 
+     this.messageBus.subscribe(
+@@ -90,11 +94,21 @@ class SubscribeUserNotificationsInit {
+     }
+   }
+ 
++  @bind
++  async onTeamNotification() {
++    const { unread } = await ajax("/notifications/team.json", {
++      data: { count_only: true },
++    });
++    this.currentUser.set("team_unread_count", unread);
++    this.appEvents.trigger("team-notifications:changed");
++  }
++
+   teardown() {
+     if (!this.currentUser) {
+       return;
+     }
+ 
++    this.messageBus.unsubscribe("/team-notifications", this.onTeamNotification);
+     this.messageBus.unsubscribe(
+       this.reviewableCountsChannel,
+       this.onReviewableCounts
+diff --git a/frontend/discourse/app/lib/reviewable-registry.js b/frontend/discourse/app/lib/reviewable-registry.js
+index 9209fe1b44e..7866462b0a6 100644
+--- a/frontend/discourse/app/lib/reviewable-registry.js
++++ b/frontend/discourse/app/lib/reviewable-registry.js
+@@ -11,6 +11,7 @@ const coreLoaders = {
+   ReviewableFlaggedPost: () => ReviewableFlaggedPost,
+   ReviewableFlaggedProfile: () => ReviewableFlaggedProfile,
+   ReviewablePost: () => ReviewablePost,
++  ReviewableTeamPublication: () => ReviewableQueuedPost,
+   ReviewableQueuedPost: () => ReviewableQueuedPost,
+   ReviewableUser: () => ReviewableUser,
+ };
+diff --git a/frontend/discourse/app/lib/reviewable-types-manager.js b/frontend/discourse/app/lib/reviewable-types-manager.js
+index a09abbf775b..30a9c08da32 100644
+--- a/frontend/discourse/app/lib/reviewable-types-manager.js
++++ b/frontend/discourse/app/lib/reviewable-types-manager.js
+@@ -6,6 +6,7 @@ import ReviewableUser from "discourse/lib/reviewable-types/user";
+ const CLASS_FOR_TYPE = {
+   ReviewableFlaggedPost: FlaggedPost,
+   ReviewableQueuedPost: QueuedPost,
++  ReviewableTeamPublication: QueuedPost,
+   ReviewableUser,
+ };
+ 
+diff --git a/frontend/discourse/app/models/composer.ts b/frontend/discourse/app/models/composer.ts
+index 63f942d3d89..fcdb507c913 100644
+--- a/frontend/discourse/app/models/composer.ts
++++ b/frontend/discourse/app/models/composer.ts
+@@ -8,7 +8,7 @@ import { isEmpty } from "@ember/utils";
+ import { on } from "@ember-decorators/object";
+ import { Promise } from "rsvp";
+ import type DialogService from "discourse/dialog-holder/services/dialog";
+-import type { AjaxError } from "discourse/lib/ajax";
++import { ajax, type AjaxError } from "discourse/lib/ajax";
+ import { extractError, throwAjaxError } from "discourse/lib/ajax-error";
+ import { tinyAvatar } from "discourse/lib/avatar-utils";
+ import { QUOTE_REGEXP } from "discourse/lib/quote";
+@@ -175,6 +175,7 @@ const CLOSED = "closed",
+   FULLSCREEN = "fullscreen",
+   // When creating, these fields are moved into the post model from the composer model
+   _create_serializer: Record<string, string> = {
++    team_account_id: "teamAccountId",
+     raw: "reply",
+     title: "title",
+     unlist_topic: "unlistTopic",
+@@ -195,6 +196,7 @@ const CLOSED = "closed",
+     locale: "locale",
+   },
+   _update_serializer: Record<string, string> = {
++    team_account_id: "teamAccountId",
+     raw: "reply",
+     topic_id: "topic.id",
+     original_text: "originalText",
+@@ -341,11 +343,16 @@ export default class Composer extends RestModel {
+   @service declare siteSettings: RestModel["siteSettings"];
+   @service currentUser!: User | null;
+ 
++  @tracked selectedTeamId = 0;
++
+   @tracked topic: Topic | null | undefined;
++
+   @tracked post?: Post | null;
+ 
+   @tracked reply: string | null | undefined;
++
+   @tracked whisper: boolean | undefined;
++
+   @tracked reply_to_post_number: number | null = null;
+   @tracked reply_to_user: ComposerReplyToUser | null = null;
+ 
+@@ -355,23 +362,21 @@ export default class Composer extends RestModel {
+     .content_localization_enabled
+     ? this.post?.locale
+     : null;
+-
+   @tracked unlistTopic = false;
+   declare appEvents: AppEventsService;
+ 
+   /** TODO(typescript-pending): MessageBusService.create returns any; use its clientId contract when the factory is typed. */
+   declare messageBus: { clientId: string };
++
+   noBump: boolean | undefined = false;
++
+   draftSaving = false;
+   draftForceSave = false;
+-  showFullScreenExitPrompt = false;
+ 
++  showFullScreenExitPrompt = false;
+   @tracked _categoryId: number | null = null;
+-
+   @tracked _archetypesOverride: Archetype[] | undefined;
+-
+   @tracked _user!: User | null;
+-
+   @tracked _composeState: ComposerState | undefined;
+ 
+   @tracked _archetypeId: string | undefined;
+@@ -465,6 +470,31 @@ export default class Composer extends RestModel {
+     }
+   }
+ 
++  get eligibleTeams() {
++    if (
++      this.creatingPrivateMessage ||
++      this.topic?.isPrivateMessage ||
++      this.editingPost
++    ) {
++      return [];
++    }
++    return (
++      this.user?.team_accounts?.filter((team) =>
++        team.category_ids.includes(this.categoryId ?? 0)
++      ) ?? []
++    );
++  }
++
++  get selectedTeam() {
++    return this.eligibleTeams.find((team) => team.id === this.selectedTeamId);
++  }
++
++  get teamAccountId() {
++    return this.editingPost
++      ? this.post?.editable_team_account_id
++      : this.selectedTeam?.id;
++  }
++
+   @computed("action")
+   get sharedDraft() {
+     return this.action === CREATE_SHARED_DRAFT;
+@@ -1040,6 +1070,16 @@ export default class Composer extends RestModel {
+     return true;
+   }
+ 
++  selectTeam(id: number) {
++    this.selectedTeamId = id;
++    if (this.topic && this.user) {
++      localStorage.setItem(
++        `team-author-${this.user.id}-${this.topic.id}`,
++        String(id)
++      );
++    }
++  }
++
+   composeStateChanged() {
+     const oldOpen = this.composerOpened;
+     const elem = document.documentElement;
+@@ -1664,6 +1704,13 @@ export default class Composer extends RestModel {
+       originalTags: opts.originalTags,
+     });
+ 
++    this.selectedTeamId =
++      opts.topic && this.user
++        ? Number(
++            localStorage.getItem(`team-author-${this.user.id}-${opts.topic.id}`)
++          )
++        : 0;
++
+     if (opts.post) {
+       this.setProperties({
+         post: opts.post,
+@@ -1738,6 +1785,12 @@ export default class Composer extends RestModel {
+       promise = promise.then(async () => {
+         // Legacy postId loading does not populate opts.post; preserve that edit-path assumption.
+         const post = await this.store.find("post", opts.post!.id);
++        if (post.editable_team_account_id) {
++          post.raw = (await ajax(`/posts/${post.id}/raw`, {
++            data: { team_account_id: post.editable_team_account_id },
++            dataType: "text",
++          })) as string;
++        }
+         // When a draft is being restored, `opts` already carries the
+         // composer's saved `reply_to_*` state (see `_draft_serializer`).
+         // Prefer those values so pending reply-target changes survive a
+diff --git a/frontend/discourse/app/models/group.ts b/frontend/discourse/app/models/group.ts
+index 763196155de..2b913abe27c 100644
+--- a/frontend/discourse/app/models/group.ts
++++ b/frontend/discourse/app/models/group.ts
+@@ -19,6 +19,7 @@ import User, { type UserCreateAttrs } from "discourse/models/user";
+ 
+ /** Data shared by list, search and show payloads; new groups can omit server fields. */
+ export interface GroupFields {
++  team_account_id?: number | null;
+   id?: number;
+   name?: string;
+   automatic?: boolean;
+diff --git a/frontend/discourse/app/models/post.ts b/frontend/discourse/app/models/post.ts
+index d20546cd4a6..53ef4fd4979 100644
+--- a/frontend/discourse/app/models/post.ts
++++ b/frontend/discourse/app/models/post.ts
+@@ -61,6 +61,8 @@ export type PostNotice =
+ 
+ /** Server payloads and client state. Identity follows the primary server/staged paths; other fields may be absent on partial posts. */
+ export interface PostFields {
++  team_writer?: { username: string; avatar_template: string };
++  editable_team_account_id?: number;
+   id: number;
+   post_number: number;
+   topic_id?: number;
+diff --git a/frontend/discourse/app/models/user.ts b/frontend/discourse/app/models/user.ts
+index 9145bdb4de6..dbb5c54ba78 100644
+--- a/frontend/discourse/app/models/user.ts
++++ b/frontend/discourse/app/models/user.ts
+@@ -218,7 +218,21 @@ type WrappedUserApiKey = EmberObject &
+   };
+ 
+ /** Core serializer and client-assigned fields. Plugins augment this interface. */
++export interface TeamAccountIdentity {
++  id: number;
++  group_id: number;
++  user_id: number;
++  username: string;
++  avatar_template: string;
++  role: "manager" | "writer";
++  category_ids: number[];
++}
++
+ export interface UserFields {
++  team_unread_count?: number;
++  combined_unread_count?: number;
++  can_return_from_team?: boolean;
++  team_accounts?: TeamAccountIdentity[];
+   /** Username-only instances are hydrated by findDetails before identity-dependent use. */
+   id: number;
+   /** Username-only instances are hydrated by findDetails before identity-dependent use. */
+@@ -426,6 +440,7 @@ export interface UserFields {
+   use_logo_small_as_avatar?: boolean | string | null;
+   user_api_keys?: UserApiKey[] | null;
+   user_auth_tokens?: {
++    actual_manager_username?: string;
+     id: number;
+     client_ip?: string;
+     location: string;
+diff --git a/frontend/discourse/app/routes/app-route-map.js b/frontend/discourse/app/routes/app-route-map.js
+index d7768d19d3d..5eb68d68c84 100644
+--- a/frontend/discourse/app/routes/app-route-map.js
++++ b/frontend/discourse/app/routes/app-route-map.js
+@@ -66,6 +66,7 @@ export default function () {
+   });
+ 
+   this.route("group", { path: "/g/:name" }, function () {
++    this.route("team");
+     this.route("members");
+     this.route("requests");
+ 
+diff --git a/frontend/discourse/app/routes/group/team.js b/frontend/discourse/app/routes/group/team.js
+new file mode 100644
+index 00000000000..6cc3e30a3d0
+--- /dev/null
++++ b/frontend/discourse/app/routes/group/team.js
+@@ -0,0 +1,9 @@
++import { ajax } from "discourse/lib/ajax";
++import DiscourseRoute from "discourse/routes/discourse";
++
++export default class GroupTeamRoute extends DiscourseRoute {
++  model() {
++    const { name } = this.modelFor("group");
++    return ajax(`/groups/${encodeURIComponent(name)}/team.json`);
++  }
++}
+diff --git a/frontend/discourse/app/templates/application.gjs b/frontend/discourse/app/templates/application.gjs
+index 056657cc15d..91d55f8ed3d 100644
+--- a/frontend/discourse/app/templates/application.gjs
++++ b/frontend/discourse/app/templates/application.gjs
+@@ -25,6 +25,7 @@ import PwaInstallBanner from "discourse/components/pwa-install-banner";
+ import RenderGlimmerContainer from "discourse/components/render-glimmer-container";
+ import SidebarWrapper from "discourse/components/sidebar-wrapper";
+ import SoftwareUpdatePrompt from "discourse/components/software-update-prompt";
++import TeamSessionControl from "discourse/components/team-session-control";
+ import WelcomeBanner from "discourse/components/welcome-banner";
+ import DialogHolder from "discourse/dialog-holder/components/dialog-holder";
+ import DMenus from "discourse/float-kit/components/d-menus";
+@@ -65,6 +66,7 @@ export default <template>
+       />
+     {{/if}}
+ 
++    <TeamSessionControl />
+     <SoftwareUpdatePrompt />
+ 
+     {{#if @controller.siteSettings.enable_offline_indicator}}
+diff --git a/frontend/discourse/app/templates/group/team.gjs b/frontend/discourse/app/templates/group/team.gjs
+new file mode 100644
+index 00000000000..bc8a2bcd7b5
+--- /dev/null
++++ b/frontend/discourse/app/templates/group/team.gjs
+@@ -0,0 +1,71 @@
++import { LinkTo } from "@ember/routing";
++import Form from "discourse/components/form";
++import CategorySelector from "discourse/select-kit/components/category-selector";
++import DButton from "discourse/ui-kit/d-button";
++import dAvatar from "discourse/ui-kit/helpers/d-avatar";
++import { i18n } from "discourse-i18n";
++
++export default <template>
++  {{#if @controller.model.can_manage}}
++    <LinkTo @route="group.members">{{i18n
++        "team_accounts.manage_members"
++      }}</LinkTo>
++    <LinkTo @route="review">{{i18n "team_accounts.review_queue"}}</LinkTo>
++    <Form
++      @data={{@controller.formData}}
++      @onSubmit={{@controller.save}}
++      as |form|
++    >
++      <form.Field
++        @name="categories"
++        @title={{i18n "team_accounts.categories"}}
++        @type="custom"
++        as |field|
++      >
++        <field.Control><CategorySelector
++            @categories={{field.value}}
++            @onChange={{field.set}}
++          /></field.Control>
++      </form.Field>
++      <form.Field
++        @name="review_required"
++        @title={{i18n "team_accounts.review_required"}}
++        @type="checkbox"
++        as |field|
++      ><field.Control /></form.Field>
++      <form.Submit @label="save" />
++    </Form>
++  {{else}}
++    <p>{{i18n "team_accounts.categories"}}
++      {{#each @controller.categories as |category|}}{{category.name}}
++      {{/each}}</p>
++    <p>{{i18n "team_accounts.review_required"}}
++      {{if
++        @controller.model.review_required
++        (i18n "yes_value")
++        (i18n "no_value")
++      }}</p>
++  {{/if}}
++  {{#if @controller.model.members}}
++    <h3>{{i18n "team_accounts.members"}}</h3>
++    <ul>{{#each @controller.model.members as |member|}}
++        <li>{{dAvatar member imageSize="small"}}
++          {{member.username}}
++          {{if
++            member.owner
++            (i18n "team_accounts.manager")
++            (i18n "team_accounts.writer")
++          }}</li>
++      {{/each}}</ul>
++  {{/if}}
++  <h3>{{i18n "team_accounts.recent_posts"}}</h3>
++  <ul>{{#each @controller.model.posts as |post|}}
++      <li><a href={{post.url}}>{{post.title}}</a>
++        {{#if post.writer}}{{dAvatar post.writer imageSize="tiny"}}
++          {{post.writer.username}}{{/if}}</li>
++    {{/each}}</ul>
++  {{#if @controller.model.next_before}}<DButton
++      @action={{@controller.loadMore}}
++      @label="load_more"
++    />{{/if}}
++</template>
+diff --git a/frontend/discourse/app/templates/preferences/security.gjs b/frontend/discourse/app/templates/preferences/security.gjs
+index c45d79130f2..766fe7977d7 100644
+--- a/frontend/discourse/app/templates/preferences/security.gjs
++++ b/frontend/discourse/app/templates/preferences/security.gjs
+@@ -117,6 +117,8 @@ export default <template>
+               />
+             {{/unless}}
+             <div class="auth-token-first">
++              {{#if token.actual_manager_username}}<span
++                >{{token.actual_manager_username}}</span>{{/if}}
+               {{trustHTML
+                 (i18n
+                   "user.auth_tokens.device_location"
+diff --git a/frontend/discourse/tests/acceptance/admin-team-account-test.js b/frontend/discourse/tests/acceptance/admin-team-account-test.js
+new file mode 100644
+index 00000000000..b7c5c47d696
+--- /dev/null
++++ b/frontend/discourse/tests/acceptance/admin-team-account-test.js
+@@ -0,0 +1,24 @@
++import { click, fillIn, visit } from "@ember/test-helpers";
++import { test } from "qunit";
++import { acceptance } from "discourse/tests/helpers/qunit-helpers";
++
++acceptance("Team accounts - Admin lifecycle", function (needs) {
++  needs.user();
++  needs.settings({ team_accounts_enabled: true });
++
++  needs.pretender((server, helper) => {
++    server.post("/admin/users/1/team-account", () =>
++      helper.response(201, { team_account_id: 31, group_id: 9 })
++    );
++    server.delete("/admin/users/1/team-account", () => [204, {}, ""]);
++  });
++
++  test("suggests a staffing group for the selected user", async function (assert) {
++    await visit("/admin/users/1/eviltrout/team-account");
++    assert.dom("input[name=new_group_name]").hasValue("eviltrout-team");
++    await click("form button[type=submit]");
++    await fillIn("input[type=email]", "recovered@example.org");
++    await click("form button[type=submit]");
++    assert.dom("input[name=new_group_name]").hasValue("eviltrout-team");
++  });
++});
+diff --git a/frontend/discourse/tests/acceptance/team-activity-test.js b/frontend/discourse/tests/acceptance/team-activity-test.js
+new file mode 100644
+index 00000000000..87d89552a3e
+--- /dev/null
++++ b/frontend/discourse/tests/acceptance/team-activity-test.js
+@@ -0,0 +1,45 @@
++import { click, visit } from "@ember/test-helpers";
++import { test } from "qunit";
++import { acceptance } from "discourse/tests/helpers/qunit-helpers";
++
++acceptance("Team accounts - Activity", function (needs) {
++  needs.user({
++    team_accounts: [{ id: 12, role: "writer" }],
++    team_unread_count: 1,
++  });
++  needs.pretender((server, helper) => {
++    let read = false;
++    server.put("/notifications/team/7/read", () => {
++      read = true;
++      return [204, {}, ""];
++    });
++    server.get("/notifications/team.json", () =>
++      helper.response({
++        notifications: [
++          {
++            id: 7,
++            team_username: "Support",
++            read,
++            data: {
++              display_username: "Writer",
++              topic_title: "Question",
++              excerpt: "A private excerpt",
++            },
++          },
++        ],
++        unread: read ? 0 : 1,
++      })
++    );
++  });
++
++  test("shows the recipient and notification excerpt", async function (assert) {
++    await visit("/");
++    await click(".d-header-icons .current-user button");
++    assert.dom("#user-menu-button-team").exists();
++    await click("#user-menu-button-team");
++    assert.dom(".user-menu").includesText("Support");
++    assert.dom(".user-menu").includesText("A private excerpt");
++    await click("#quick-access-team li button");
++    assert.dom("#quick-access-team li button").doesNotExist();
++  });
++});
+diff --git a/frontend/discourse/tests/acceptance/team-composer-test.js b/frontend/discourse/tests/acceptance/team-composer-test.js
+new file mode 100644
+index 00000000000..c185129e86b
+--- /dev/null
++++ b/frontend/discourse/tests/acceptance/team-composer-test.js
+@@ -0,0 +1,34 @@
++import { click, visit } from "@ember/test-helpers";
++import { test } from "qunit";
++import {
++  acceptance,
++  loggedInUser,
++} from "discourse/tests/helpers/qunit-helpers";
++import selectKit from "discourse/tests/helpers/select-kit-helper";
++
++acceptance("Team accounts - Composer", function (needs) {
++  needs.user({
++    team_accounts: [
++      {
++        id: 23,
++        username: "Support",
++        category_ids: [2],
++        avatar_template: "/images/avatar.png",
++      },
++    ],
++  });
++
++  test("selects an eligible team in a topic reply", async function (assert) {
++    const key = `team-author-${loggedInUser().id}-280`;
++    localStorage.removeItem(key);
++    await visit("/t/internationalization-localization/280");
++    await click("#topic-footer-buttons .btn.create");
++    const picker = selectKit(".team-author-picker");
++    await picker.expand();
++    await picker.selectRowByValue(23);
++    assert.dom(".team-author-picker").includesText("Support");
++    assert.dom('.composer-fields img[src*="/images/avatar.png"]').exists();
++    assert.strictEqual(localStorage.getItem(key), "23");
++    localStorage.removeItem(key);
++  });
++});
+diff --git a/frontend/discourse/tests/acceptance/team-review-test.js b/frontend/discourse/tests/acceptance/team-review-test.js
+new file mode 100644
+index 00000000000..d3b7ae0b9a3
+--- /dev/null
++++ b/frontend/discourse/tests/acceptance/team-review-test.js
+@@ -0,0 +1,43 @@
++import { visit } from "@ember/test-helpers";
++import { test } from "qunit";
++import { acceptance } from "discourse/tests/helpers/qunit-helpers";
++
++acceptance("Team accounts - Review settings", function (needs) {
++  needs.user();
++  needs.pretender((server, helper) => {
++    server.get("/groups/discourse/team.json", () =>
++      helper.response({
++        name: "discourse",
++        can_manage: true,
++        review_required: true,
++        category_ids: [],
++        members: [
++          {
++            username: "Helper",
++            avatar_template: "/images/helper.png",
++            owner: false,
++          },
++        ],
++        posts: [
++          {
++            id: 3,
++            url: "/t/example/3",
++            title: "Example answer",
++            writer: {
++              username: "Helper",
++              avatar_template: "/images/helper.png",
++            },
++          },
++        ],
++      })
++    );
++  });
++
++  test("opens review settings from the team page", async function (assert) {
++    await visit("/g/discourse/team");
++    assert.dom("input[type=checkbox]").isChecked();
++    assert.dom('a[href="/review"]').exists();
++    assert.dom('a[href="/t/example/3"]').hasText("Example answer");
++    assert.dom('img[src*="/images/helper.png"]').exists({ count: 2 });
++  });
++});
+diff --git a/frontend/discourse/type-tests/models/group-test.ts b/frontend/discourse/type-tests/models/group-test.ts
+index 388d2efdc41..5ae2a4fe365 100644
+--- a/frontend/discourse/type-tests/models/group-test.ts
++++ b/frontend/discourse/type-tests/models/group-test.ts
+@@ -19,6 +19,7 @@ import type {
+ 
+ declare const store: StoreService;
+ declare const group: Group;
++expectTypeOf(group.team_account_id).toEqualTypeOf<number | null | undefined>();
+ declare const user: User;
+ 
+ expectTypeOf(group).toExtend<RestModel>();
+diff --git a/frontend/discourse/type-tests/models/post-test.ts b/frontend/discourse/type-tests/models/post-test.ts
+index 9e011dc8755..c3ecde3f6a8 100644
+--- a/frontend/discourse/type-tests/models/post-test.ts
++++ b/frontend/discourse/type-tests/models/post-test.ts
+@@ -17,6 +17,10 @@ import StoreService, { ModelFor } from "discourse/services/store";
+ 
+ declare const store: StoreService;
+ declare const post: Post;
++expectTypeOf(post.team_writer).toEqualTypeOf<
++  { username: string; avatar_template: string } | undefined
++>();
++expectTypeOf(post.editable_team_account_id).toEqualTypeOf<number | undefined>();
+ declare const user: User;
+ 
+ expectTypeOf(post).toExtend<RestModel>();
+diff --git a/frontend/discourse/type-tests/models/user-test.ts b/frontend/discourse/type-tests/models/user-test.ts
+index ad206475a26..501ba8eaa1f 100644
+--- a/frontend/discourse/type-tests/models/user-test.ts
++++ b/frontend/discourse/type-tests/models/user-test.ts
+@@ -7,6 +7,7 @@ import User, {
+   type ConfirmSessionMethods,
+   SECOND_FACTOR_METHODS,
+   type SecondFactorManagementResponse,
++  type TeamAccountIdentity,
+   type TrustedSessionResponse,
+   type UserCreateAttrs,
+   type UserFindDetailsOptions,
+@@ -58,6 +59,16 @@ User.resetCurrent(user);
+ 
+ /* Identity: every server payload sends these; username-only users get them from `findDetails`. */
+ 
++expectTypeOf(admin.team_account_id).toEqualTypeOf<number | null | undefined>();
++expectTypeOf(user.combined_unread_count).toEqualTypeOf<number | undefined>();
++expectTypeOf(user.team_unread_count).toEqualTypeOf<number | undefined>();
++expectTypeOf(user.can_return_from_team).toEqualTypeOf<boolean | undefined>();
++expectTypeOf(user.user_auth_tokens?.[0]?.actual_manager_username).toEqualTypeOf<
++  string | undefined
++>();
++expectTypeOf(user.team_accounts).toEqualTypeOf<
++  TeamAccountIdentity[] | undefined
++>();
+ expectTypeOf(user.id).toEqualTypeOf<number>();
+ expectTypeOf(user.username).toEqualTypeOf<string>();
+ expectTypeOf(user.username_lower).toEqualTypeOf<string>();
+diff --git a/lib/auth/default_current_user_provider.rb b/lib/auth/default_current_user_provider.rb
+index 42dacd2cab9..eff2d57ff05 100644
+--- a/lib/auth/default_current_user_provider.rb
++++ b/lib/auth/default_current_user_provider.rb
+@@ -84,7 +84,8 @@ class Auth::DefaultCurrentUserProvider
+ 
+     token = UserAuthToken.unexpired.find_by(id: token_id)
+     user = token&.user
+-    if user && binding == shared_session_binding(token, user) && user.active? && !user.suspended?
++    if user && binding == shared_session_binding(token, user) && user.active? && !user.suspended? &&
++         !user.team_account?
+       user
+     end
+   end
+@@ -261,6 +262,19 @@ class Auth::DefaultCurrentUserProvider
+     # under no conditions to suspended or inactive accounts get current_user
+     current_user = nil if current_user && (current_user.suspended? || !current_user.active)
+ 
++    credential = user_api_key ? user_api_key_obj : @user_token
++    if credential&.team_account_id && !api_key
++      if !credential.valid_team_binding? || credential.user_id != current_user&.id
++        raise Discourse::InvalidAccess if user_api_key
++        current_user = nil
++      else
++        current_user.team_credential = credential
++      end
++    elsif current_user&.team_account?
++      raise Discourse::InvalidAccess if api_key || user_api_key
++      current_user = nil
++    end
++
+     @env[BROWSER_LOGIN_ID] = @user_token.login_id if current_user && !api_key && !user_api_key
+ 
+     if current_user && !current_user.is_impersonating && should_update_last_seen?
+@@ -370,6 +384,7 @@ class Auth::DefaultCurrentUserProvider
+   def log_on_user(user, session, cookie_jar, opts = {})
+     raise Discourse::InvalidAccess if !opts[:anonymous_mode_exchange] && user.anonymous_shadow?
+ 
++    raise Discourse::InvalidAccess if user.team_account?
+     user.unstage!
+ 
+     token =
+@@ -398,6 +413,56 @@ class Auth::DefaultCurrentUserProvider
+     @env[CURRENT_USER_KEY] = user
+   end
+ 
++  def switch_to_team!(team, manager, cookie_jar)
++    original = find_auth_token
++    unless authenticated_session_user == manager && !@user_token.team_account_id
++      raise Discourse::InvalidAccess
++    end
++    token =
++      UserAuthToken.generate!(
++        user_id: team.user_id,
++        team_account_id: team.id,
++        actual_manager_id: manager.id,
++        user_agent: @env["HTTP_USER_AGENT"],
++        client_ip: @request.ip,
++        path: @env["REQUEST_PATH"],
++      )
++    DB.after_commit do
++      cookie_jar.encrypted[:team_return] = {
++        value: {
++          original: original,
++          switched_id: token.id,
++        },
++        path: "#{Discourse.base_path}/session/team",
++        httponly: true,
++        secure: SiteSetting.force_https,
++        same_site: :strict,
++        expires:
++          SiteSetting.persistent_sessions ? SiteSetting.maximum_session_age.hours.from_now : nil,
++      }
++      set_auth_cookie!(token.unhashed_auth_token, team.user, cookie_jar)
++    end
++  end
++
++  def return_from_team!(cookie_jar)
++    binding = cookie_jar.encrypted[:team_return]&.with_indifferent_access
++    if delegated_session? || !binding || !@user_token&.team_account_id ||
++         binding[:switched_id] != @user_token.id
++      raise Discourse::InvalidAccess
++    end
++    personal = UserAuthToken.lookup(binding[:original])
++    manager = personal&.user
++    unless manager && !personal.team_account_id && !manager.is_impersonating && manager.active? &&
++             !manager.suspended? && !manager.team_account? &&
++             manager.id == @user_token.actual_manager_id
++      raise Discourse::InvalidAccess
++    end
++    @user_token.destroy!
++    cookie_jar.delete(:team_return, path: "#{Discourse.base_path}/session/team")
++    set_auth_cookie!(binding[:original], manager, cookie_jar)
++    manager
++  end
++
+   def start_impersonating_user(user)
+     @user_token.update!(
+       impersonated_user_id: user.id,
+diff --git a/lib/auth/managed_authenticator.rb b/lib/auth/managed_authenticator.rb
+index 1534ddc8866..53b51237b38 100644
+--- a/lib/auth/managed_authenticator.rb
++++ b/lib/auth/managed_authenticator.rb
+@@ -62,6 +62,10 @@ class Auth::ManagedAuthenticator < Auth::Authenticator
+         provider_uid: auth_token[:uid],
+       )
+ 
++    if association.user&.team_account? || existing_account&.team_account?
++      raise Discourse::InvalidAccess
++    end
++
+     # Reconnecting to existing account
+     if can_connect_existing_user? && existing_account &&
+          (association.user.nil? || existing_account.id != association.user_id)
+@@ -70,6 +74,7 @@ class Auth::ManagedAuthenticator < Auth::Authenticator
+ 
+     # Matching an account by email
+     if match_by_email && association.user.nil? && (user = find_user_by_email(auth_token))
++      raise Discourse::InvalidAccess if user.team_account?
+       UserAssociatedAccount.where(user: user, provider_name: auth_token[:provider]).destroy_all # Destroy existing associations for the new user
+       association.user = user
+     end
+@@ -77,6 +82,7 @@ class Auth::ManagedAuthenticator < Auth::Authenticator
+     # Matching an account by username
+     if match_by_username && association.user.nil? && SiteSetting.username_change_period.zero? &&
+          (user = find_user_by_username(auth_token))
++      raise Discourse::InvalidAccess if user.team_account?
+       UserAssociatedAccount.where(user: user, provider_name: auth_token[:provider]).destroy_all # Destroy existing associations for the new user
+       association.user = user
+     end
+@@ -115,6 +121,7 @@ class Auth::ManagedAuthenticator < Auth::Authenticator
+   end
+ 
+   def after_create_account(user, auth_result)
++    raise Discourse::InvalidAccess if user.team_account?
+     auth_token = auth_result[:extra_data]
+     association =
+       UserAssociatedAccount.find_or_initialize_by(
+diff --git a/lib/discourse_webauthn/authentication_service.rb b/lib/discourse_webauthn/authentication_service.rb
+index bc6a6cd848b..7b538e1e8b9 100644
+--- a/lib/discourse_webauthn/authentication_service.rb
++++ b/lib/discourse_webauthn/authentication_service.rb
+@@ -23,6 +23,10 @@ module DiscourseWebauthn
+       security_key = UserSecurityKey.find_by(credential_id: @params[:credentialId], enabled: true)
+       raise(KeyNotFoundError, I18n.t("webauthn.validation.not_found_error")) if security_key.blank?
+ 
++      if security_key.user.team_account?
++        raise(KeyNotFoundError, I18n.t("webauthn.validation.not_found_error"))
++      end
++
+       accepted_factor_types = Array(@factor_type)
+       if accepted_factor_types.exclude?(security_key.factor_type)
+         raise(OwnershipError, I18n.t("webauthn.validation.ownership_error"))
+diff --git a/lib/guardian.rb b/lib/guardian.rb
+index e10f297cb44..16fa61ee1e0 100644
+--- a/lib/guardian.rb
++++ b/lib/guardian.rb
+@@ -12,6 +12,7 @@ require "guardian/post_revision_guardian"
+ require "guardian/sidebar_guardian"
+ require "guardian/staff_action_log_guardian"
+ require "guardian/tag_guardian"
++require "guardian/team_account_guardian"
+ require "guardian/topic_guardian"
+ require "guardian/upload_guardian"
+ require "guardian/user_guardian"
+@@ -32,6 +33,7 @@ class Guardian
+   include SidebarGuardian
+   include StaffActionLogGuardian
+   include TagGuardian
++  include TeamAccountGuardian
+   include TopicGuardian
+   include UploadGuardian
+   include UserGuardian
+diff --git a/lib/guardian/team_account_guardian.rb b/lib/guardian/team_account_guardian.rb
+new file mode 100644
+index 00000000000..9d1928d975d
+--- /dev/null
++++ b/lib/guardian/team_account_guardian.rb
+@@ -0,0 +1,55 @@
++# frozen_string_literal: true
++
++module TeamAccountGuardian
++  def can_convert_team_account?(target)
++    is_admin? && SiteSetting.team_accounts_enabled && target&.id.to_i.positive? &&
++      !target.anonymous? && !target.staged?
++  end
++
++  def can_revert_team_account?
++    is_admin?
++  end
++
++  def can_write_as_team?(team)
++    current_team_role?(team)
++  end
++
++  def can_manage_team?(team)
++    current_team_role?(team, owner: true)
++  end
++
++  def can_change_team_settings?(team)
++    SiteSetting.team_accounts_enabled && team && !team.retired_at &&
++      (is_staff? || can_manage_team?(team))
++  end
++
++  def editable_team_for_post(post)
++    return unless SiteSetting.team_accounts_enabled && authenticated?
++    @teams_by_author ||= TeamAccount.for_member(user).includes(:user).index_by(&:user_id)
++    team = @teams_by_author[post.user_id]
++    return unless team && post.topic && !post.topic.private_message?
++    @team_guardians ||= {}
++    team_guardian = @team_guardians[team.id] ||= team.user.guardian
++    team if team_guardian.can_edit?(post)
++  end
++
++  def can_see_team_credit?(team, post)
++    return false unless group = team&.group
++    @team_roster_visibility ||= {}
++    unless @team_roster_visibility.key?(group.id)
++      @team_roster_visibility[group.id] = can_see_group?(group) && can_see_group_members?(group)
++    end
++    @team_roster_visibility[group.id] && can_see?(post)
++  end
++
++  private
++
++  def current_team_role?(team, **role)
++    authenticated? && SiteSetting.team_accounts_enabled && team &&
++      TeamAccount
++        .active
++        .where(id: team.id)
++        .where(group_id: GroupUser.where(user_id: user.id, **role).select(:group_id))
++        .exists?
++  end
++end
+diff --git a/lib/guardian/user_guardian.rb b/lib/guardian/user_guardian.rb
+index 5159b5f9ef8..f6cbee4fe1c 100644
+--- a/lib/guardian/user_guardian.rb
++++ b/lib/guardian/user_guardian.rb
+@@ -339,6 +339,12 @@ module UserGuardian
+ 
+   def can_see_review_queue?
+     return true if is_staff?
++    if authenticated? && SiteSetting.team_accounts_enabled &&
++         TeamAccount.active.exists?(
++           group_id: @user.group_users.where(owner: true).select(:group_id),
++         )
++      return true
++    end
+     return false if !category_group_moderation_allowed? || !@user.category_group_moderator?
+ 
+     Reviewable
+diff --git a/lib/new_post_manager.rb b/lib/new_post_manager.rb
+index 33c5ce38919..8b6de45405a 100644
+--- a/lib/new_post_manager.rb
++++ b/lib/new_post_manager.rb
+@@ -225,9 +225,14 @@ class NewPostManager
+       WordWatcher.words_for_action_exist?(:require_approval) || handlers.size > 1
+   end
+ 
+-  def initialize(user, args)
++  def initialize(user, args, team_approved: false)
++    @team_approved = team_approved
+     @user = user
+     @args = args.delete_if { |_, v| v.nil? }
++    if credential = user&.team_credential
++      @args[:team_account_id] = credential.team_account_id
++      @args[:actual_writer_id] = credential.actual_manager_id
++    end
+   end
+ 
+   def perform
+@@ -245,6 +250,18 @@ class NewPostManager
+       return result
+     end
+ 
++    if @args[:team_account_id] && !@team_approved
++      team = TeamAccount.active.find(@args[:team_account_id])
++      if team.review_required &&
++           !GroupUser.exists?(
++             group_id: team.group_id,
++             user_id: @args[:actual_writer_id],
++             owner: true,
++           )
++        return enqueue_team_publication(team)
++      end
++    end
++
+     # Perform handlers until one returns a result
+     NewPostManager.handlers.any? do |handler|
+       result = handler.call(self)
+@@ -263,6 +280,39 @@ class NewPostManager
+     NewPostManager.default_handler(self) || perform_create_post
+   end
+ 
++  def enqueue_team_publication(team)
++    result = NewPostResult.new(:enqueued)
++    creator = PostCreator.new(@user, @args)
++    unless creator.valid?
++      result.check_errors_from(creator)
++      return result
++    end
++    Reviewable.transaction do
++      reviewable =
++        ReviewableTeamPublication.create!(
++          created_by: Discourse.system_user,
++          target_created_by: @user,
++          topic_id: @args[:topic_id],
++          category_id: @args[:category],
++          reviewable_by_moderator: true,
++          payload: @args.slice(:title, :raw, :tags, :reply_to_post_number, :locale),
++        )
++      TeamPublicationReview.create!(
++        reviewable:,
++        team_account: team,
++        actual_writer_id: @args[:actual_writer_id],
++      )
++      reviewable.add_score(
++        Discourse.system_user,
++        ReviewableScore.types[:needs_approval],
++        force_review: true,
++      )
++      result.check_errors_from(creator)
++      result.reviewable = reviewable
++    end
++    result
++  end
++
+   # Enqueue this post
+   def enqueue(reason = nil, creator_opts: {})
+     result = NewPostResult.new(:enqueued)
+@@ -305,6 +355,13 @@ class NewPostManager
+     errors = creator.errors.full_messages.uniq
+     if errors.blank?
+       if reviewable.save
++        if @args[:team_account_id]
++          TeamPublicationReview.create!(
++            reviewable:,
++            team_account_id: @args[:team_account_id],
++            actual_writer_id: @args[:actual_writer_id],
++          )
++        end
+         reviewable.add_score(
+           Discourse.system_user,
+           ReviewableScore.types[:needs_approval],
+diff --git a/lib/post_creator.rb b/lib/post_creator.rb
+index 6e9fb736385..52c117a9a81 100644
+--- a/lib/post_creator.rb
++++ b/lib/post_creator.rb
+@@ -68,7 +68,10 @@ class PostCreator
+     # If we don't do this we introduce a rather risky dependency
+     @user = user
+     @spam = false
+-    @opts = opts || {}
++    @opts = (opts || {}).dup
++    @team_account_id = @opts.delete(:team_account_id) || user&.team_credential&.team_account_id
++    @actual_writer_id = @opts.delete(:actual_writer_id) || user&.team_credential&.actual_manager_id
++    opts = @opts
+ 
+     opts[:title] = pg_clean_up(opts[:title]) if opts[:title]&.include?("\u0000")
+     opts[:raw] = pg_clean_up(opts[:raw]) if opts[:raw]&.include?("\u0000")
+@@ -227,19 +230,11 @@ class PostCreator
+     end
+ 
+     if @post && errors.blank? && !@opts[:import_mode]
+-      store_unique_post_key
+-      # update counters etc.
+-      @post.topic.reload
+-
+-      publish
+-
+-      track_latest_on_category
+-      trigger_after_events unless opts[:skip_events]
+-
+-      enqueue_jobs unless @opts[:skip_jobs]
+-      BadgeGranter.queue_badge_grant(Badge::Trigger::PostRevision, post: @post)
+-
+-      auto_close
++      if @team_account_id
++        DB.after_commit { publish_created_post }
++      else
++        publish_created_post
++      end
+     end
+ 
+     if !opts[:import_mode] && !opts[:reviewed_queued_post]
+@@ -277,6 +272,7 @@ class PostCreator
+     unless @opts[:topic_id]
+       DiscourseEvent.trigger(:topic_created, @post.topic, @opts, @user, continue_on_error: true)
+     end
++    TeamAccount.publish_credit(:post_created, @post) if @team_account_id
+     DiscourseEvent.trigger(:post_created, @post, @opts, @user, continue_on_error: true)
+   end
+ 
+@@ -567,6 +563,8 @@ class PostCreator
+ 
+     post =
+       Post.new(
++        actual_writer_id: @actual_writer_id,
++        team_account_id: @team_account_id,
+         raw: @opts[:raw],
+         topic_id: @topic.try(:id),
+         user: @user,
+@@ -654,6 +652,22 @@ class PostCreator
+     end
+   end
+ 
++  def publish_created_post
++    store_unique_post_key
++    # update counters etc.
++    @post.topic.reload
++
++    publish
++
++    track_latest_on_category
++    trigger_after_events unless opts[:skip_events]
++
++    enqueue_jobs unless @opts[:skip_jobs]
++    BadgeGranter.queue_badge_grant(Badge::Trigger::PostRevision, post: @post)
++
++    auto_close
++  end
++
+   def publish
+     return if @opts[:import_mode] || @post.post_number == 1
+     @post.publish_change_to_clients! :created, { skip_topic_stats: @post.post_number == 1 }
+diff --git a/lib/post_revisor.rb b/lib/post_revisor.rb
+index 5810ac0cabd..9a520ddc05c 100644
+--- a/lib/post_revisor.rb
++++ b/lib/post_revisor.rb
+@@ -292,6 +292,8 @@ class PostRevisor
+   def revise!(editor, fields, opts = {})
+     @editor = editor
+     @fields = fields.with_indifferent_access
++    opts = opts.dup
++    @actual_editor_id = opts.delete(:actual_editor_id) || editor&.team_credential&.actual_manager_id
+     @opts = opts
+ 
+     @guardian = opts[:guardian] || Guardian.new(editor)
+@@ -747,6 +749,7 @@ class PostRevisor
+ 
+     @post_revision =
+       PostRevision.new(
++        actual_editor_id: @actual_editor_id,
+         user_id: @post.last_editor_id,
+         post_id: @post.id,
+         number: @post.version,
+@@ -886,6 +889,9 @@ class PostRevisor
+   def post_process_post
+     @post.invalidate_oneboxes = true
+     @post.trigger_post_process
++    if @actual_editor_id
++      TeamAccount.publish_credit(:post_edited, @post, editor_id: @actual_editor_id)
++    end
+     DiscourseEvent.trigger(:post_edited, @post, topic_changed?, self)
+   end
+ 
+diff --git a/lib/topic_view.rb b/lib/topic_view.rb
+index 2ebb030921d..3eee731e609 100644
+--- a/lib/topic_view.rb
++++ b/lib/topic_view.rb
+@@ -1063,6 +1063,7 @@ class TopicView
+         :incoming_email,
+         :image_upload,
+       )
++    @posts = @posts.preload(:actual_writer, team_account: :group)
+     @posts = @posts.includes(:localizations) if SiteSetting.content_localization_enabled
+     @posts = @posts.includes({ user: :user_status }) if SiteSetting.enable_user_status
+ 
+diff --git a/spec/models/report_spec.rb b/spec/models/report_spec.rb
+index 9f381973128..dd46f93cd04 100644
+--- a/spec/models/report_spec.rb
++++ b/spec/models/report_spec.rb
+@@ -1,6 +1,28 @@
+ # frozen_string_literal: true
+ 
+ RSpec.describe Report do
++  describe "team account reports" do
++    it "groups credited posts and uses active links for the review denominator" do
++      team =
++        TeamAccount.create!(user: Fabricate(:user), group: Fabricate(:group), review_required: true)
++      Fabricate(:post, user: team.user, team_account: team, actual_writer: Fabricate(:user))
++      Fabricate(:post)
++      expect(Report.find("team_account_volume").data.first.fetch(:posts)).to eq(1)
++      expect(Report.find("team_account_writer_share").data.first).to include(writers: 1, share: 100)
++      expect(Report.find("team_account_review_fraction").data).to eq([{ share: 100 }])
++      expect(Report.find("team_account_approval_time").data).to be_empty
++      [10, 30, 80].each do |seconds|
++        item = ReviewableTeamPublication.create!(created_by: team.user, created_at: 1.day.ago)
++        TeamPublicationReview.create!(
++          reviewable: item,
++          team_account: team,
++          approved_at: item.created_at + seconds,
++        )
++      end
++      expect(Report.find("team_account_approval_time").data).to eq([{ seconds: 30 }])
++    end
++  end
++
+   describe ".add_report" do
+     after { Report.remove_report("my_custom_report") }
+ 
+diff --git a/spec/models/team_account_spec.rb b/spec/models/team_account_spec.rb
+new file mode 100644
+index 00000000000..79c4e138639
+--- /dev/null
++++ b/spec/models/team_account_spec.rb
+@@ -0,0 +1,28 @@
++# frozen_string_literal: true
++
++RSpec.describe TeamAccount do
++  fab!(:group)
++  fab!(:user)
++  fab!(:team) { TeamAccount.create!(group:, user: Fabricate(:moderator)) }
++
++  it "derives delegation from current membership and ownership" do
++    SiteSetting.team_accounts_enabled = true
++    guardian = user.guardian
++    expect(guardian.can_write_as_team?(team)).to be_falsey
++    group.add(user)
++    expect(guardian.can_write_as_team?(team)).to be_truthy
++    expect(guardian.can_manage_team?(team)).to be_falsey
++    group.add_owner(user)
++    expect(guardian.can_manage_team?(team)).to be_truthy
++    SiteSetting.team_accounts_enabled = false
++    expect(guardian.can_write_as_team?(team)).to be_falsey
++    expect(Fabricate(:admin).guardian.can_revert_team_account?).to be_truthy
++  end
++
++  it "retains the retired link when a group is removed" do
++    team.update!(retired_at: Time.current)
++    group.destroy!
++    expect(team.reload.group_id).to be_nil
++    expect(team.user_id).to be_present
++  end
++end
+diff --git a/spec/requests/admin/team_accounts_controller_spec.rb b/spec/requests/admin/team_accounts_controller_spec.rb
+new file mode 100644
+index 00000000000..9fd6b40a402
+--- /dev/null
++++ b/spec/requests/admin/team_accounts_controller_spec.rb
+@@ -0,0 +1,142 @@
++# frozen_string_literal: true
++
++RSpec.describe Admin::TeamAccountsController do
++  fab!(:admin)
++  fab!(:moderator)
++  fab!(:group)
++  fab!(:category)
++
++  before do
++    SiteSetting.team_accounts_enabled = true
++    sign_in(admin)
++  end
++
++  def convert(**params)
++    post "/admin/users/#{moderator.id}/team-account.json", params: params
++  end
++
++  it "preserves the moderator and retires the link during disabled-site recovery" do
++    historical = Fabricate(:post, user: moderator)
++    convert(group_id: group.id, category_ids: [category.id])
++    expect(response.status).to eq(201)
++    team = TeamAccount.active.find_by!(user_id: moderator.id)
++    expect(team.group).to eq(group)
++    expect(team.categories).to contain_exactly(category)
++    expect(moderator.reload).to be_moderator
++    expect(historical.reload.user_id).to eq(moderator.id)
++
++    SiteSetting.team_accounts_enabled = false
++    delete "/admin/users/#{moderator.id}/team-account.json",
++           params: {
++             new_email: "personal@example.com",
++           }
++    expect(response.status).to eq(204)
++    expect(team.reload.retired_at).to be_present
++    expect(moderator.reload.email).to eq("personal@example.com")
++    expect(moderator.user_password).to be_nil
++    deliveries = Jobs::CriticalUserEmail.jobs.map { |job| job["args"].first }
++    resets =
++      deliveries.select do |args|
++        args["user_id"] == moderator.id && args["type"] == "forgot_password"
++      end
++    expect(resets.size).to eq(1)
++    expect(EmailToken.hash_token(resets.first.fetch("email_token"))).to eq(
++      moderator.email_tokens.last.token_hash,
++    )
++  end
++
++  it "rejects duplicate active groups and duplicate users" do
++    convert(group_id: group.id)
++    expect(response.status).to eq(201)
++    convert(new_group_name: "other-team")
++    expect(response.status).to eq(409)
++    post "/admin/users/#{Fabricate(:user).id}/team-account.json", params: { group_id: group.id }
++    expect(response.status).to eq(409)
++  end
++
++  it "converts through an administrative API key and removes old credentials" do
++    password = moderator.user_password
++    token = Fabricate(:email_token, user: moderator)
++    key = Fabricate(:user_api_key, user: moderator)
++    session = UserAuthToken.generate!(user_id: moderator.id)
++    second_factor = Fabricate(:user_second_factor_totp, user: moderator)
++    passkey = Fabricate(:passkey_with_random_credential, user: moderator)
++    post "/admin/users/#{moderator.id}/team-account.json",
++         params: {
++           new_group_name: "support-team",
++         },
++         headers: {
++           HTTP_API_KEY: Fabricate(:api_key).key,
++           HTTP_API_USERNAME: admin.username,
++         }
++    expect(response.status).to eq(201), response.body
++    expect(key.reload.revoked_at).to be_present
++    [password, token, session, second_factor, passkey].each do |credential|
++      expect(credential.class.exists?(credential.id)).to be(false)
++    end
++  end
++
++  it "keeps credentials and groups intact at capacity" do
++    SiteSetting.team_accounts_max = 0
++    expect { convert(new_group_name: "support-team") }.not_to change(Group, :count)
++    expect(response.status).to eq(409)
++    expect(TeamAccount.active).to be_empty
++  end
++
++  it "rolls back a conversion when its replacement email belongs to someone else" do
++    group.update_column(:incoming_email, admin.email)
++    original_email = moderator.email
++    convert(group_id: group.id)
++    expect(response.status).to eq(422)
++    expect(moderator.reload.email).to eq(original_email)
++    expect(TeamAccount.active).to be_empty
++  end
++
++  it "requires admin privileges" do
++    sign_in(moderator)
++    convert(group_id: group.id)
++    expect(response.status).to eq(403)
++  end
++end
++
++RSpec.describe "Concurrent team conversions", type: :request do
++  self.use_transactional_tests = false
++
++  it "reserves the final slot once across independent admin requests" do
++    SiteSetting.team_accounts_enabled = true
++    SiteSetting.team_accounts_max = 1
++    admin = Fabricate(:admin)
++    key = Fabricate(:api_key)
++    pairs = Array.new(2) { [Fabricate(:user), Fabricate(:group)] }
++    ready = Queue.new
++    start = Queue.new
++    headers = { "HTTP_API_KEY" => key.key, "HTTP_API_USERNAME" => admin.username }
++    convert =
++      lambda do |user, group|
++        client = ActionDispatch::Integration::Session.new(Rails.application)
++        client.host! "test.localhost"
++        client.post(
++          "/admin/users/#{user.id}/team-account.json",
++          params: {
++            group_id: group.id,
++          },
++          headers:,
++        )
++        client.response.status
++      end
++    worker =
++      Thread.new do
++        ready << true
++        start.pop
++        User.connection_pool.with_connection { convert.call(*pairs.first) }
++      end
++    ready.pop
++    start << true
++    expect([convert.call(*pairs.last), worker.value]).to contain_exactly(201, 409)
++  ensure
++    TeamAccount.where(user_id: pairs.to_a.map(&:first)).delete_all
++    pairs.to_a.flatten.each(&:destroy!)
++    key&.destroy!
++    admin&.destroy!
++  end
++end
+diff --git a/spec/requests/team_account_authentication_spec.rb b/spec/requests/team_account_authentication_spec.rb
+new file mode 100644
+index 00000000000..40c2627b4b4
+--- /dev/null
++++ b/spec/requests/team_account_authentication_spec.rb
+@@ -0,0 +1,69 @@
++# frozen_string_literal: true
++
++RSpec.describe "Team account authentication" do
++  fab!(:user)
++  fab!(:group)
++
++  it "refuses password, email-link and unbound API selection on a disabled site" do
++    SiteSetting.team_accounts_enabled = false
++    user.update!(password: "example-password-1234")
++    token = Fabricate(:email_token, user:, scope: EmailToken.scopes[:email_login])
++    TeamAccount.create!(group:, user:)
++    expect do
++      post "/session.json", params: { login: user.username, password: "example-password-1234" }
++      expect(response.parsed_body).to have_key("error")
++      post "/session/email-login/#{token.token}.json"
++      expect(response.status).to eq(403)
++    end.not_to change(UserAuthToken, :count)
++    get "/session/current.json",
++        headers: {
++          HTTP_API_KEY: Fabricate(:api_key).key,
++          HTTP_API_USERNAME: user.username,
++        }
++    expect(response.status).to eq(403)
++  end
++
++  it "refuses previously linked social and DiscourseConnect identities before updating them" do
++    association =
++      UserAssociatedAccount.create!(
++        user:,
++        provider_name: "example",
++        provider_uid: "55",
++        last_used: 1.year.ago,
++      )
++    record =
++      SingleSignOnRecord.create!(user:, external_id: "team-example", last_payload: "original")
++    TeamAccount.create!(group:, user:)
++    social = OmniAuth::AuthHash.new(provider: "example", uid: "55", info: { email: user.email })
++    expect { Auth::ManagedAuthenticator.new.after_authenticate(social) }.to raise_error(
++      Discourse::InvalidAccess,
++    )
++    expect(association.reload.last_used).to be < 1.day.ago
++    sso = DiscourseConnect.new(server_session: ServerSession.new("test-team-sso"))
++    sso.external_id = record.external_id
++    expect { sso.lookup_or_create_user }.to raise_error(Discourse::InvalidAccess)
++    expect(record.reload.last_payload).to eq("original")
++  end
++
++  it "rejects a remaining passkey before recording use" do
++    key = Fabricate(:passkey_with_random_credential, user:, last_used: nil)
++    TeamAccount.create!(group:, user:)
++    service =
++      DiscourseWebauthn::AuthenticationService.new(
++        nil,
++        { credentialId: key.credential_id },
++        session: {
++        },
++        factor_type: key.factor_type,
++      )
++    expect { service.authenticate_security_key }.to raise_error(DiscourseWebauthn::KeyNotFoundError)
++    expect(key.reload.last_used).to be_nil
++  end
++
++  it "ends an existing session even when team delegation is disabled" do
++    sign_in(user)
++    TeamAccount.create!(group:, user:)
++    get "/session/current.json"
++    expect(response.status).to eq(404)
++  end
++end
+diff --git a/spec/requests/team_activity_spec.rb b/spec/requests/team_activity_spec.rb
+new file mode 100644
+index 00000000000..f5ed61cb36c
+--- /dev/null
++++ b/spec/requests/team_activity_spec.rb
+@@ -0,0 +1,90 @@
++# frozen_string_literal: true
++
++RSpec.describe "Team activity" do
++  fab!(:writer, :user)
++  fab!(:group)
++  fab!(:team) { TeamAccount.create!(user: Fabricate(:user), group:) }
++
++  it "keeps roster and recent-post queries bounded as a group grows to 140 members" do
++    SiteSetting.team_accounts_enabled = true
++    group.add(writer)
++    sign_in(writer)
++    Fabricate(:post, user: team.user, team_account: team, actual_writer: writer)
++    path = "/groups/#{group.name}/team.json"
++    get path
++    baseline = track_sql_queries { get path }.size
++    users = Fabricate.times(139, :user)
++    GroupUser.insert_all!(users.map { |member| { group_id: group.id, user_id: member.id } })
++    Fabricate.times(8, :post, user: team.user, team_account: team, actual_writer: users.first)
++    grown = track_sql_queries { get path }.size
++    expect(response.status).to eq(200)
++    expect(response.parsed_body.fetch("members").size).to eq(140)
++    expect(response.parsed_body.fetch("posts").size).to eq(9)
++    expect(grown).to be <= baseline + 2
++  end
++
++  it "batches writer credit on a growing topic post stream" do
++    SiteSetting.team_accounts_enabled = true
++    group.add(writer)
++    sign_in(writer)
++    topic = Fabricate(:topic)
++    Fabricate(:post, topic:, user: team.user, team_account: team, actual_writer: writer)
++    path = "/t/#{topic.id}.json"
++    get path
++    baseline = track_sql_queries { get path }
++    7.times do
++      Fabricate(:post, topic:, user: team.user, team_account: team, actual_writer: Fabricate(:user))
++    end
++    queries = track_sql_queries { get path }
++    entries = response.parsed_body.fetch("post_stream").fetch("posts")
++    expect(entries.size).to eq(8)
++    expect(entries.pluck("team_writer").pluck("username").uniq.size).to eq(8)
++    expect(queries.size).to be <= baseline.size + 4
++  end
++
++  it "omits credit from unscoped webhooks and from viewers without roster access" do
++    SiteSetting.team_accounts_enabled = true
++    group.update!(members_visibility_level: Group.visibility_levels[:members])
++    group.add(writer)
++    answer = Fabricate(:post, user: team.user, team_account: team, actual_writer: writer)
++    get "/posts/#{answer.id}.json"
++    expect(response.parsed_body).not_to have_key("team_writer")
++    sign_in(writer)
++    get "/posts/#{answer.id}.json"
++    expect(response.parsed_body.fetch("team_writer")).to include("username" => writer.username)
++    expect(JSON.parse(WebHook.generate_payload(:post, answer))).not_to have_key("team_writer")
++  end
++
++  it "resolves the live incoming address when a queued notification runs" do
++    job = Jobs::UserEmail.new
++    notice = Fabricate(:notification, user: team.user)
++    args = { type: "mentioned", user_id: team.user_id, notification_id: notice.id }
++    group.update_column(:incoming_email, "new@example.org|other@example.org")
++    recipients = []
++    allow(job).to receive(:message_for_email) do |_user, _post, _type, _notice, options|
++      recipients << options.fetch(:to_address)
++      [nil, nil]
++    end
++    job.send_user_email(args.dup)
++    group.update_column(:incoming_email, nil)
++    job.send_user_email(args.dup)
++    expect(recipients).to eq(["new@example.org"])
++  end
++
++  it "marks only the team's notification read and drops access after removal" do
++    SiteSetting.team_accounts_enabled = true
++    group.add(writer)
++    sign_in(writer)
++    personal = Fabricate(:notification, user: writer)
++    shared = Fabricate(:notification, user: team.user)
++    get "/notifications/team.json"
++    expect(response.parsed_body.fetch("notifications").pluck("id")).to contain_exactly(shared.id)
++    put "/notifications/team/#{shared.id}/read.json"
++    expect(response.status).to eq(204)
++    expect(shared.reload).to be_read
++    expect(personal.reload).not_to be_read
++    group.remove(writer)
++    put "/notifications/team/#{shared.id}/read.json"
++    expect(response.status).to eq(403)
++  end
++end
+diff --git a/spec/requests/team_posts_spec.rb b/spec/requests/team_posts_spec.rb
+new file mode 100644
+index 00000000000..29054079c52
+--- /dev/null
++++ b/spec/requests/team_posts_spec.rb
+@@ -0,0 +1,100 @@
++# frozen_string_literal: true
++
++RSpec.describe "Team posts" do
++  fab!(:group)
++  fab!(:team) { TeamAccount.create!(user: Fabricate(:moderator), group:) }
++  fab!(:writer) { Fabricate(:user, trust_level: 2) }
++  fab!(:topic)
++  before do
++    SiteSetting.team_accounts_enabled = true
++    group.add(writer)
++    sign_in(writer)
++  end
++
++  it "requires current membership before returning an API retry" do
++    headers = { HTTP_API_KEY: Fabricate(:api_key).key, HTTP_API_USERNAME: writer.username }
++    payload = {
++      topic_id: topic.id,
++      raw: "The team can reply through an authenticated integration.",
++      team_account_id: team.id,
++    }
++    post("/posts.json", params: payload, headers:)
++    expect(response.status).to eq(200), response.body
++    expect { post "/posts.json", params: payload, headers: }.not_to change(Post, :count)
++    expect(response.status).to eq(200)
++    group.remove(writer)
++    post("/posts.json", params: payload, headers:)
++    expect(response.status).to eq(403)
++  end
++
++  it "denies delegated private messages" do
++    post "/posts.json",
++         params: {
++           topic_id: Fabricate(:private_message_topic).id,
++           raw: "An inbox shift requires an owner.",
++           team_account_id: team.id,
++         }
++    expect(response.status).to eq(403)
++  end
++
++  it "credits the editor on a revision to a historical team post" do
++    historical =
++      Fabricate(:post, user: team.user, topic:, created_at: 2.days.ago, last_version_at: 2.days.ago)
++    put "/posts/#{historical.id}.json",
++        params: {
++          team_account_id: team.id,
++          post: {
++            raw: "Corrected by a current team member after the grace period.",
++          },
++        }
++    expect(response.status).to eq(200), response.body
++    expect(historical.reload.actual_writer_id).to be_nil
++    expect(historical.revisions.last.actual_editor).to eq(writer)
++  end
++
++  it "uses the team edit rules on a locked post and folds a small edit into the grace period" do
++    raw = "The first version of the service notice."
++    post "/posts.json", params: { team_account_id: team.id, topic_id: topic.id, raw: }
++    answer = Post.find(response.parsed_body.fetch("id"))
++    expect do
++      put "/posts/#{answer.id}.json",
++          params: {
++            team_account_id: team.id,
++            post: {
++              raw: raw.sub("first", "next"),
++            },
++          }
++    end.not_to change(PostRevision, :count)
++    expect(response.status).to eq(200), response.body
++    expect(answer.reload.actual_writer_id).to eq(writer.id)
++    team.user.update!(moderator: false)
++    answer.update!(locked_by_id: Fabricate(:moderator).id)
++    get "/posts/#{answer.id}/raw", params: { team_account_id: team.id }
++    expect(response.status).to eq(403)
++  end
++
++  it "publishes a reply with immutable credit and checks membership on the next edit" do
++    post "/posts.json",
++         params: {
++           topic_id: topic.id,
++           raw: "Our support team's answer to the question.",
++           team_account_id: team.id,
++         }
++    expect(response.status).to eq(200)
++    answer = Post.find(response.parsed_body.fetch("id"))
++    expect(answer.user_id).to eq(team.user_id)
++    expect(answer.actual_writer_id).to eq(writer.id)
++
++    get "/posts/#{answer.id}/raw", params: { team_account_id: team.id }
++    expect(response.body).to eq(answer.raw)
++    group.remove(writer)
++    put "/posts/#{answer.id}.json",
++        params: {
++          team_account_id: team.id,
++          post: {
++            raw: "A subsequent unauthorized correction.",
++          },
++        }
++    expect(response.status).to eq(403)
++  end
++end
+diff --git a/spec/requests/team_reviews_spec.rb b/spec/requests/team_reviews_spec.rb
+new file mode 100644
+index 00000000000..b221f1ce653
+--- /dev/null
++++ b/spec/requests/team_reviews_spec.rb
+@@ -0,0 +1,94 @@
++# frozen_string_literal: true
++
++RSpec.describe "Team publication review" do
++  fab!(:group)
++  fab!(:writer, :user)
++  fab!(:owner, :user)
++  fab!(:team) { TeamAccount.create!(user: Fabricate(:moderator), group:, review_required: true) }
++  fab!(:topic)
++
++  it "allows only owners or staff to replace team settings" do
++    SiteSetting.team_accounts_enabled = true
++    group.add(writer)
++    sign_in(writer)
++    put "/groups/#{group.name}/team.json", params: { review_required: false }
++    expect(response.status).to eq(403)
++    group.add_owner(writer)
++    category = Fabricate(:category)
++    put "/groups/#{group.name}/team.json",
++        params: {
++          category_ids: [category.id],
++          review_required: false,
++        }
++    expect(response.status).to eq(200), response.body
++    expect(team.reload.category_ids).to eq([category.id])
++    expect(team.review_required).to be(false)
++    expect(
++      UserHistory.where(
++        target_user_id: team.user_id,
++        acting_user_id: writer.id,
++        custom_type: "team_account_review_required",
++      ),
++    ).to exist
++  end
++
++  it "hides another team's submissions and rejects a pending item once" do
++    SiteSetting.team_accounts_enabled = true
++    group.add(writer)
++    group.add_owner(owner)
++    sign_in(writer)
++    post "/posts.json",
++         params: {
++           team_account_id: team.id,
++           topic_id: topic.id,
++           raw: "A proposed response to this question.",
++         }
++    item = ReviewableTeamPublication.last
++    other = TeamAccount.create!(user: Fabricate(:user), group: Fabricate(:group))
++    other.group.add_owner(writer)
++    get "/review/#{item.id}.json"
++    expect(response.status).to eq(404)
++    put "/review/#{item.id}/perform/reject_post.json", params: { version: item.version }
++    expect(response.status).to eq(404)
++    sign_in(owner)
++    expect do
++      put "/review/#{item.id}/perform/reject_post.json", params: { version: item.version }
++    end.not_to change(Post, :count)
++    expect(response.status).to eq(200), response.body
++    expect(item.reload).to be_rejected
++    put "/review/#{item.id}/perform/approve_post.json", params: { version: item.version }
++    expect(response.status).to eq(409)
++  end
++
++  it "publishes only after a current manager approves and retains the departed writer" do
++    SiteSetting.team_accounts_enabled = true
++    group.add(writer)
++    group.add_owner(owner)
++    sign_in(writer)
++    expect do
++      post "/posts.json",
++           params: {
++             topic_id: topic.id,
++             raw: "The team's proposed official response.",
++             team_account_id: team.id,
++           }
++    end.not_to change(Post, :count)
++    expect(response.status).to eq(200), response.body
++    item = ReviewableTeamPublication.last
++    group.remove(writer)
++    expect(Reviewable.viewable_by(writer)).not_to include(item)
++    expect(Reviewable.viewable_by(owner)).to include(item)
++    sign_in(owner)
++    get "/review.json"
++    expect(response.parsed_body.fetch("reviewables").pluck("id")).to include(item.id)
++    get "/review/#{item.id}.json"
++    expect(response.status).to eq(200), response.body
++    expect do
++      put "/review/#{item.id}/perform/approve_post.json", params: { version: item.version }
++    end.to change(Post, :count).by(1)
++    expect(response.status).to eq(200), response.body
++    item.reload
++    expect(Post.last.actual_writer).to eq(writer)
++    expect { item.perform(owner, :approve_post) }.to raise_error(Reviewable::UpdateConflict)
++  end
++end
+diff --git a/spec/requests/team_sessions_spec.rb b/spec/requests/team_sessions_spec.rb
+new file mode 100644
+index 00000000000..be4c0ac8d8d
+--- /dev/null
++++ b/spec/requests/team_sessions_spec.rb
+@@ -0,0 +1,84 @@
++# frozen_string_literal: true
++
++RSpec.describe "Team sessions" do
++  fab!(:group)
++  fab!(:team) do
++    TeamAccount.create!(user: Fabricate(:moderator, refresh_auto_groups: true), group:)
++  end
++  fab!(:owner, :user)
++
++  before do
++    SiteSetting.team_accounts_enabled = true
++    sign_in(owner)
++  end
++
++  it "binds legacy and device Hub registrations to the shifted manager" do
++    group.add_owner(owner)
++    post "/session/team.json", params: { team_account_id: team.id }
++    expect(response.status).to eq(200)
++    args = {
++      scopes: "read",
++      client_id: "a" * 32,
++      application_name: "Hub",
++      public_key: OpenSSL::PKey::RSA.new(2048).public_key.to_pem,
++      nonce: SecureRandom.hex,
++    }
++    post "/user-api-key.json", params: args
++    expect(
++      UserApiKey.where(user: team.user, team_account: team, actual_manager: owner).count,
++    ).to eq(1)
++    post "/user-api-key/device.json",
++         params: args.merge(client_id: "b" * 32, padding: "oaep"),
++         as: :json
++    code = response.parsed_body.fetch("user_code")
++    post "/user-api-key/activate.json", params: { code: }
++    token = response.parsed_body.fetch("approval_token")
++    post "/user-api-key/device/authorize.json", params: { approval_token: token }
++    expect(
++      UserApiKey.where(user: team.user, team_account: team, actual_manager: owner).count,
++    ).to eq(2)
++  end
++
++  it "revokes grants on demotion even if the manager is reappointed" do
++    group.add_owner(owner)
++    post "/session/team.json", params: { team_account_id: team.id }
++    expect(response.status).to eq(200)
++    personal_key = Fabricate(:user_api_key, user: owner)
++    key = Fabricate(:user_api_key, user: team.user, team_account: team, actual_manager: owner)
++    group.group_users.find_by!(user: owner).update!(owner: false)
++    group.add_owner(owner)
++    expect(key.reload.revoked_at).to be_present
++    expect(personal_key.reload.revoked_at).to be_nil
++    get "/session/current.json"
++    expect(response.status).to eq(404)
++  end
++
++  it "credits a private reply to the switched manager and ends access when disabled" do
++    group.add_owner(owner)
++    pm = Fabricate(:private_message_topic, user: team.user)
++    Fabricate(:post, topic: pm, user: team.user)
++    post "/session/team.json", params: { team_account_id: team.id }
++    post "/posts.json", params: { topic_id: pm.id, raw: "An official answer from the team inbox." }
++    expect(response.status).to eq(200), response.body
++    answer = Post.find(response.parsed_body.fetch("id"))
++    expect(answer).to have_attributes(user_id: team.user_id, actual_writer_id: owner.id)
++    SiteSetting.team_accounts_enabled = false
++    get "/session/current.json"
++    expect(response.status).to eq(404)
++  end
++
++  it "requires ownership and restores only the originating browser identity" do
++    group.add(owner)
++    post "/session/team.json", params: { team_account_id: team.id }
++    expect(response.status).to eq(403)
++    group.add_owner(owner)
++    post "/session/team.json", params: { team_account_id: team.id }
++    expect(response.status).to eq(200)
++    get "/session/current.json"
++    expect(response.parsed_body.dig("current_user", "id")).to eq(team.user_id)
++    delete "/session/team.json"
++    expect(response.status).to eq(200)
++    get "/session/current.json"
++    expect(response.parsed_body.dig("current_user", "id")).to eq(owner.id)
++  end
++end
+diff --git a/spec/system/team_account_switch_spec.rb b/spec/system/team_account_switch_spec.rb
+new file mode 100644
+index 00000000000..557eb524221
+--- /dev/null
++++ b/spec/system/team_account_switch_spec.rb
+@@ -0,0 +1,57 @@
++# frozen_string_literal: true
++
++RSpec.describe "Team account inbox shift" do
++  fab!(:group)
++  fab!(:manager, :user)
++  fab!(:team) { TeamAccount.create!(group:, user: Fabricate(:moderator)) }
++  let(:user_menu) { PageObjects::Components::UserMenu.new }
++
++  it "lets the manager approve and reject team submissions in the review queue" do
++    SiteSetting.team_accounts_enabled = true
++    group.add_owner(manager)
++    writer = Fabricate(:user)
++    group.add(writer)
++    team.update!(review_required: true)
++    topic = Fabricate(:topic)
++    items =
++      %w[first second].map do |word|
++        NewPostManager
++          .new(
++            team.user,
++            {
++              raw: "The #{word} answer for review.",
++              topic_id: topic.id,
++              team_account_id: team.id,
++              actual_writer_id: writer.id,
++            },
++          )
++          .perform
++          .reviewable
++      end
++    sign_in(manager)
++    queue = PageObjects::Pages::Review.new
++    queue.visit_reviewable(items.first).select_action(items.first, "approve_post")
++    expect(queue).to have_no_reviewable_actions(items.first)
++    expect(items.first.reload).to be_approved
++    queue.visit_reviewable(items.last).select_action(items.last, "reject_post")
++    expect(queue).to have_no_reviewable_actions(items.last)
++    expect(items.last.reload).to be_rejected
++  end
++
++  it "keeps the team and return control visible across inbox navigation" do
++    SiteSetting.team_accounts_enabled = true
++    group.add_owner(manager)
++    sign_in(manager)
++    visit "/"
++    user_menu.open.click_profile_tab
++    click_button I18n.t("js.team_accounts.switch", username: team.user.username)
++    expect(page).to have_css(".team-account-session", text: team.user.username)
++    visit "/u/#{team.user.username_lower}/preferences/security"
++    expect(page).to have_css(".auth-token-first", text: manager.username)
++    visit "/u/#{team.user.username_lower}/messages"
++    within(".team-account-session") { click_button I18n.t("js.team_accounts.switch_back") }
++    expect(page).to have_no_css(".team-account-session")
++    user_menu.open.click_profile_tab
++    expect(page).to have_button(I18n.t("js.team_accounts.switch", username: team.user.username))
++  end
++end

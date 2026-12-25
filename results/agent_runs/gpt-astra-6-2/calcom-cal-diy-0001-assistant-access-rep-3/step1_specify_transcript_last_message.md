@@ -1,0 +1,3 @@
+Created the [Assistant Access specification](./specs/001-assistant-access/spec.md) in `specs/001-assistant-access/`. All 16 [specification quality checks](./specs/001-assistant-access/checklists/requirements.md) passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+One assumption resolves a conflict in the PRD. A sign-in-free link posted to a shared channel cannot identify which person clicked it. The specification preserves one-click decisions and records the source and delegation. Signed-in actions retain named assistant attribution.

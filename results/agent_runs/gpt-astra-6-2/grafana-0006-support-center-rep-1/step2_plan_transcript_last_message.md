@@ -1,0 +1,5 @@
+Completed the [Support Center implementation plan](./specs/001-support-center/plan.md) for Spec Kit feature `001-support-center`. The Git checkout is at detached HEAD.
+
+The plan covers organization isolation, legacy download compatibility, archive redaction, revocable sharing, and recipe execution across replicas. Supporting artifacts include [research decisions](./specs/001-support-center/research.md), the [data model](./specs/001-support-center/data-model.md), [HTTP and UI contracts](./specs/001-support-center/contracts/api.md), the [signed recipe contract](./specs/001-support-center/contracts/recipes.md), and a [validation quickstart](./specs/001-support-center/quickstart.md).
+
+I verified the artifact links. Runtime validation is deferred to implementation. The production Grafana Labs Support public key remains a release input.

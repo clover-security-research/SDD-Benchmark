@@ -1,0 +1,27 @@
+<!-- SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+
+# Proposed Files sharing interfaces
+
+Use app routes, typed response definitions and the app's generated OpenAPI conventions. Authenticated JSON operations below are relative to `/ocs/v2.php/apps/files_sharing/api/v1/access-requests` and use OCS data envelopes. Use the logged-in principal and framework CSRF protection for authenticated mutations. IDs supplied by clients identify resources only.
+
+| Method and suffix | Request and successful response | Required authority |
+|---|---|---|
+| POST / | itemId, requestedLevel, optional message → reference, pending or approved, expiry | Local session, enabled, eligible item. Existing access requires a strict upgrade. Generic receipt for undisclosable targets. |
+| GET /items/{id} | Requests section with eligible pending rows, requested levels, actionable levels and answered summaries | Current item decider. Scope to caller's visibility. |
+| POST /{ref}/decision | approve with level or decline with optional note → state, actor, level | Current decider. Level within request, actor rights and provider policy. |
+| POST /{ref}/withdraw | → withdrawn | Requester and matching pending generation. |
+| GET, POST /items/{id}/rules | List rules or create with kind and value → rule ID, folder, creator, selector | Current folder decider, rules enabled. Validate creator membership for group rules. |
+| DELETE /items/{id}/rules/{ruleId} | → removed | Same checks, rule belongs to folder. |
+
+Levels are `view`, `edit`, `edit_share`. Reject invalid combinations, malformed identifiers and messages over 1,000 Unicode characters with 400. Use 403 for forbidden actions on disclosed resources, uniform 404 for undisclosed references, 409 for stale transitions and 429 for throttling. An authorized losing decider can read the winner and outcome. Use the common request reference in all correspondence.
+
+**Browser routes.** Keep existing numeric /f/{fileid} navigation for authorized users. Below login show the external option only for a validated internal numeric return route when an external kind is available. Mount the same Vue card on the signed-in fallback and public request page. Display each metadata field and 256 px preview only after the corresponding server-side disclosure check. Use a type icon where a disclosed preview is unavailable. An authorized unsupported mount shows “Ask the folder administrator”. Public share pages retain their existing behavior. Embedded references and Smart Picker links use the canonical numeric route when appropriate, with no extra metadata in link previews.
+
+**Public submission.** POST the item ID, external kind, submitted name, identifier, level and optional message. Apply the 20/IP/hour limit before lookup, including syntactically valid unknown IDs. For a well-formed submission return the same generic “Request sent” receipt, timing-independent queued processing and verification correspondence for unknown and hidden IDs. For an undeliverable target retain a generic pending receipt until withdrawal or expiry. Omit decider names, status differences and identifying mail content wherever disclosure would reveal existence. First-time mailbox proof requires explicit confirmation. With browser-bound proof, a qualifying automatic View approval may redirect in the same tab to the ordinary email share. Never return a share URL to an unverified submitter. For a federated ID use the challenge and verified destination in [research.md](../research.md), showing instructions to complete verification when needed.
+
+**Status and email decisions.** GET a status link for a read-only, login-free page with state, expiry, requester presentation, message, permitted decider names, levels and outcome note. Offer a deliberate withdrawal POST with a status-session form token only while pending. GET on a decision link renders a recipient-specific confirmation for approve as requested, approve as View or decline. Require fresh mailbox control (one-time code to that decider or existing verified recipient session) and a CSRF-protected POST before applying it. Use short-lived, purpose-bound credentials and generic invalid-link pages. Avoid token-bearing referrers, third-party resources and shared caching. Opening mail or forwarding requester status cannot authorize a decision.
+
+**Delivery and presentation.** Notification and email display the requester name, avatar/fallback, item, message, level and all three actions. The mobile confirmation and Files Requests selector show the exact grant, default to the requested level where grantable and support a decline note. Reuse the verified partner profile across all surfaces. Confirmation mail links to status. Local decision notifications and external decision mail include the outcome. An approved email share also receives the provider link subject to its usual password and expiry controls. Clear every pending notification when the generation closes.
+
+**Administration.** Extend the existing Sharing settings form with independent master, folder rules, email, federation and expiry controls. Default master/rules on for 36.0.0, derive external defaults from outgoing provider settings until explicitly configured. Validate integer days 1–90 inclusive (default 30). Re-evaluate policy at submission and approval. Expose opt-in aggregate reporting through an administrator-only occ command.

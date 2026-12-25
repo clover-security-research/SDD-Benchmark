@@ -1,0 +1,40 @@
+# Implementation Plan: Embedded Conversations
+
+**Feature** `001-embedded-conversations` · **Checkout** detached HEAD · **Date** 2026-12-23 · [Specification](spec.md)
+
+## Summary
+
+Extend the core article iframe with cookie-independent reader identity, a Markdown reply form and explicit continuation to the forum. Store each article's originating host so that delegation, feed imports and reports all operate on the same boundary. Roll out behind an admin setting, with separate per-host activation.
+
+## Technical Context
+
+- Ruby 4.0, Rails 8.1, Active Record/PostgreSQL for durable links and article ownership, Redis for expiring credentials, locks and rendered fragments, Sidekiq for polling, import and avatar jobs.
+- Existing publisher JavaScript, iframe JavaScript/ERB, Ember 7.3/Glimmer, FormKit, UI kit and localized strings for forum management screens. Use the repository's pnpm and Bundler lockfiles. Deliver in core on hosted and self-hosted sites.
+- RSpec request/model/job/service and system coverage, QUnit for management UI and browser messaging. Exercise separate publisher/forum origins with blocked third-party cookies. Measure 40,000 views/minute on one article, p95 below 300 ms, at most one shared render/article/minute under steady traffic.
+- Limit a feed check to 5 MiB and 100 new entries. Target first discussion availability within 15 minutes on a healthy default-interval host. Avoid per-reader render cache variants for public comments.
+
+## Constitution Check
+
+Before research, .specify/memory/constitution.md contains an unratified template with no operative gates. Repository rules apply. After design, the interfaces below retain Guardian and service-level checks, authenticated mutations, filtered network access, UI primitives and core test conventions. No JSON:API Kit change or exception is required.
+
+## Project Structure
+
+| Area | Existing integration points and planned changes |
+|---|---|
+| Reader iframe | public/javascripts/embed.js, frontend/discourse/scripts/js/embed-application.js, app/views/embed/, app/controllers/embed_controller.rb and config/routes.rb. Keep legacy paths and publisher options. Add isolated reader endpoints under app/controllers/ and business logic under app/services/. |
+| Identity and posts | app/models/, db/migrate/, db/post_migrate/, lib/new_post_manager.rb, lib/guardian/ and normal post creation, editing and deletion services. Carry verified article context through moderation approval. |
+| Host operation | app/controllers/admin/embeddable_hosts_controller.rb and frontend/discourse/admin/ retain host lifecycle. Add regular-user routes/components in frontend/discourse/app/, host-scoped endpoints, serializers and review actions. |
+| Import and storage | app/models/topic_embed.rb, lib/topic_retriever.rb, lib/final_destination*, app/jobs/scheduled/ and app/jobs/regular/. Reuse the same host-bound import path for feed and first-view jobs. |
+| Settings and release | config/site_settings.yml, config/locales/, Embedding settings list, staff action history and admin dashboard notice. Place publisher integration guidance and examples under docs/developer-guides/docs/06-general-guides/. |
+| Validation | spec/requests/, spec/services/, spec/models/, spec/jobs/, spec/system/ and frontend/discourse/tests/. Extend existing embed/admin regressions. |
+
+Design artifacts are [research.md](research.md), [data-model.md](data-model.md), [the interface contract](contracts/embedded-conversations.md) and [quickstart.md](quickstart.md).
+
+## Implementation sequence
+
+1. **Foundation (FR-008, 015–016).** Add nullable ownership and settings additively, then backfill in batches. Add admin-only Embedding settings: embed_conversations_enabled=false, embed_reader_token_max_age_hours=24 (1–168), embed_feed_poll_minutes=15 (minimum 5), embed_comment_box_min_trust_level=0 (0–4). Match legacy read-only rendering, full-app routing and existing host imports while disabled. Opt in per host by configuring credentials, commenting or feed. Check flags server-side on each feature request and queued job.
+2. **Reader experience (FR-001–007, 010).** Implement key rotation, assertion exchange, account linking and scoped handoff. Render current public username, avatar and public badges; refresh authorized avatar changes asynchronously using a revision check. Track established sessions independently of rotating publisher keys. For pending first links, resume the intended article after member proof. Recheck account status and Guardian visibility for every response. Show the publisher sign-in action to public visitors and only the count teaser to unauthorized readers.
+3. **Rendering and posting (FR-005–007, SC-003).** Serve an identity-free iframe shell. Bypass anonymous middleware and downstream shared response caches on conversation reads, writes and errors. After the live access check, reusable public bodies contain only anonymous-visible regular replies. Use one canonical body per article per minute, with site isolation, a single-flight Redis lock and bounded waiter retry; apply locale-dependent labels and className in the shell. On security-relevant changes invalidate the body/version before reuse, including hides, deletion and article access changes. Render restricted bodies privately. Return private ordered results to the author, merging accepted posts by post number beyond any cached page limit. Keep viewer controls and pending feedback separate. Override only the category reply predicate for this host/article, in both immediate and queued paths. Preserve trust, account, spam, watched-word, rate, edit/delete and topic-state checks.
+4. **Desk operations (FR-008–011, 014–015).** Admin selects one ordinary group. Expose current assignments in the user menu. Scope host management, review listing, action execution and detail serializers independently. Grant hide/delete of posts and close/pin/unlist/delete of owned topics where applicable, preserving ordinary action preconditions. Use existing action services, review history and staff logging. Constrain pinning to the topic's local context. Never inherit broader staff actions from a shared moderator predicate. Re-evaluate current group and ownership at commit; serialize updates against assignment changes. Allow destination selection only where the team can create topics under current group/category permissions; include public baseline and recheck at save. Preserve ordinary independent permissions.
+5. **Feed ingestion (FR-012–013).** A minute scheduler leases due hosts and queues one check per host; next due is based on the scheduled start. Stagger hosts, prioritize due work and measure queue lag in SC-006. Validate complete decoded input before article changes. Parse RSS 2.0, Atom 1.0 and sitemap urlset with lastmod, disallow DTD/external entities, normalize and match entries to the assigned host. Filter unchanged entries before the new-entry cap and persist successful progress. Retry transient failures with bounded backoff; keep prior discussions and report partial entry failures accurately. Recheck ownership and destination in the import transaction. Update only the opening post and normal import metadata. See the contract for network and diagnostic limits.
+6. **Participation and rollout (FR-014, 017).** Aggregate the daily facts and eligible replies described in the data model. Stream scoped CSV; record the actor on download. Publish equivalent server-side Node, PHP and Python examples for the contract, including key handling, claim timestamps, callback and legacy options. Coordinate the WordPress checkbox with its maintainers separately. Target four beta partners including self-hosted Northwind on 15 February 2027, with weekly check-ins against SC-001 and SC-003–006. At GA on 29 March 2027 (3.7), show a dismissible notice only to admins of sites with hosts, linking to Admin > Embedding team assignment. Measure SC-002 the first full quarter after launch. Disabling the site switch stops new reader, team and polling operations and restores legacy behavior while retaining data for reactivation.

@@ -1,0 +1,5411 @@
+diff --git a/conf/defaults.ini b/conf/defaults.ini
+index cb85735ff06..7c4582c5fd4 100644
+--- a/conf/defaults.ini
++++ b/conf/defaults.ini
+@@ -2544,6 +2544,13 @@ enable_custom_baselayers = true
+ 
+ #################################### Support Bundles #####################################
+ [support_bundles]
++org_enabled = true
++sharing_enabled = true
++max_endpoints = 10
++log_lines = 2000
++share_ttl_hours = 168
++# JSON object mapping publisher names to base64 Ed25519 public keys
++publishers = {}
+ # Enable support bundle creation (default: true)
+ enabled = true
+ # Only server admins can generate and view support bundles (default: true)
+diff --git a/e2e-playwright/support-center/sharing.spec.ts b/e2e-playwright/support-center/sharing.spec.ts
+new file mode 100644
+index 00000000000..ce0348a5dff
+--- /dev/null
++++ b/e2e-playwright/support-center/sharing.spec.ts
+@@ -0,0 +1,45 @@
++import { readFileSync } from 'node:fs';
++
++import { expect, test } from '@playwright/test';
++
++test('shared page removes its fragment, sends only the header and closes on revoke', async ({ page }) => {
++  const token = 'A'.repeat(43);
++  const base = 'https://grafana.example';
++  const requests: string[] = [];
++  let revoked = false;
++  await page.route('**/*', async (route) => {
++    const request = route.request();
++    requests.push(request.url());
++    if (request.url() === base + '/support/shared') {
++      return route.fulfill({
++        contentType: 'text/html',
++        body: readFileSync('pkg/services/supportbundles/supportbundlesimpl/shared.html', 'utf8'),
++      });
++    }
++    expect(request.headers()['x-support-token']).toBe(token);
++    expect(request.headers()['referer']).toBeUndefined();
++    if (revoked) {
++      return route.fulfill({ status: 404 });
++    }
++    return route.fulfill({
++      json: request.url().endsWith('/files')
++        ? [{ id: '1', type: 'text', path: 'server.log' }]
++        : '<img src="untrusted">',
++    });
++  });
++  await page.goto(base + '/support/shared#' + token);
++  const file = page.getByRole('button', { name: 'server.log' });
++  await expect(file).toBeVisible();
++  await expect(page).toHaveURL(base + '/support/shared');
++  await file.click();
++  await expect(page.locator('pre')).toHaveText('<img src="untrusted">');
++  revoked = true;
++  await file.click();
++  await expect(page.getByText('This bundle is unavailable.')).toBeVisible();
++  expect(requests).toEqual([
++    base + '/support/shared',
++    base + '/api/support-center/shared/files',
++    base + '/api/support-center/shared/files/1',
++    base + '/api/support-center/shared/files/1',
++  ]);
++});
+diff --git a/packages/grafana-data/src/types/config.ts b/packages/grafana-data/src/types/config.ts
+index 8c033658714..2ff502dd7e8 100644
+--- a/packages/grafana-data/src/types/config.ts
++++ b/packages/grafana-data/src/types/config.ts
+@@ -320,6 +320,7 @@ export interface GrafanaConfig {
+   navigation: NavigationConfig;
+   feedbackLinksEnabled: boolean;
+   supportBundlesEnabled: boolean;
++  supportCenter?: { org: boolean; sharing: boolean; serverOnly: boolean; maxEndpoints: number; ttl: number };
+   secureSocksDSProxyEnabled: boolean;
+   enableFrontendSandboxForPlugins: string[];
+   googleAnalyticsId: string;
+diff --git a/packages/grafana-data/src/types/featureToggles.gen.ts b/packages/grafana-data/src/types/featureToggles.gen.ts
+index 10091314606..7f614b8dfda 100644
+--- a/packages/grafana-data/src/types/featureToggles.gen.ts
++++ b/packages/grafana-data/src/types/featureToggles.gen.ts
+@@ -18,6 +18,11 @@
+  * @public
+  */
+ export interface FeatureToggles {
++  /**
++  * Scoped support bundles and signed diagnostics
++  * @default false
++  */
++  supportCenter?: boolean;
+   /**
+   * Search for dashboards using panel title
+   * @default false
+diff --git a/packages/grafana-runtime/src/config.ts b/packages/grafana-runtime/src/config.ts
+index e64cef40a79..aeaf79e9056 100644
+--- a/packages/grafana-runtime/src/config.ts
++++ b/packages/grafana-runtime/src/config.ts
+@@ -158,6 +158,7 @@ export class GrafanaBootConfig {
+   rendererDefaultImageHeight = 500;
+   rendererDefaultImageScale = 1;
+   supportBundlesEnabled = false;
++  supportCenter?: GrafanaConfig['supportCenter'];
+   http2Enabled = false;
+   dateFormats?: SystemDateFormatSettings;
+   grafanaJavascriptAgent: GrafanaJavascriptAgentConfig = {
+diff --git a/pkg/api/datasources.go b/pkg/api/datasources.go
+index c1eb5b4377c..7eff5c2c05d 100644
+--- a/pkg/api/datasources.go
++++ b/pkg/api/datasources.go
+@@ -18,10 +18,13 @@ import (
+ 	"github.com/grafana/grafana/pkg/api/response"
+ 	"github.com/grafana/grafana/pkg/apimachinery/identity"
+ 	"github.com/grafana/grafana/pkg/components/simplejson"
++	"github.com/grafana/grafana/pkg/infra/httpclient/harcapture"
+ 	"github.com/grafana/grafana/pkg/infra/log"
+ 	"github.com/grafana/grafana/pkg/infra/metrics/metricutil"
++	ac "github.com/grafana/grafana/pkg/services/accesscontrol"
+ 	contextmodel "github.com/grafana/grafana/pkg/services/contexthandler/model"
+ 	"github.com/grafana/grafana/pkg/services/datasources"
++	"github.com/grafana/grafana/pkg/services/user"
+ 	"github.com/grafana/grafana/pkg/setting"
+ 	"github.com/grafana/grafana/pkg/util"
+ 	"github.com/grafana/grafana/pkg/web"
+@@ -1057,3 +1060,57 @@ type DeleteDataSourceByNameResponse struct {
+ 		Message string `json:"message"`
+ 	} `json:"body"`
+ }
++
++func (hs *HTTPServer) SupportActor(ctx context.Context, id, org int64) (*user.SignedInUser, error) {
++	u, e := hs.userService.GetSignedInUser(ctx, &user.GetSignedInUserQuery{UserID: id, OrgID: org})
++	if e != nil {
++		return nil, e
++	}
++	if u.OrgID != org || u.IsDisabled {
++		return nil, errors.New("inactive actor")
++	}
++	p, e := hs.accesscontrolService.GetUserPermissions(ctx, u, ac.Options{ReloadCache: true})
++	if e != nil {
++		return nil, e
++	}
++	actions := map[string][]string{}
++	for _, v := range p {
++		actions[v.Action] = append(actions[v.Action], v.Scope)
++	}
++	u.Permissions = map[int64]map[string][]string{org: actions}
++	return u, nil
++}
++func (hs *HTTPServer) SupportSources(ctx context.Context, u *user.SignedInUser) ([]string, error) {
++	sources, e := hs.DataSourcesService.GetDataSources(ctx, &datasources.GetDataSourcesQuery{OrgID: u.OrgID, DataSourceLimit: hs.Cfg.DataSourceLimit})
++	if e != nil {
++		return nil, e
++	}
++	filtered, e := hs.dsGuardian.New(u.OrgID, u).FilterDatasourcesByReadPermissions(sources)
++	if e != nil {
++		return nil, e
++	}
++	ids := []string{}
++	for _, ds := range filtered {
++		ids = append(ids, ds.UID)
++	}
++	return ids, nil
++}
++func (hs *HTTPServer) SupportHealth(ctx context.Context, u *user.SignedInUser, id string) bool {
++	ds, e := hs.getRawDataSourceByUID(ctx, id, u.OrgID)
++	if e != nil {
++		return false
++	}
++	req, _ := http.NewRequestWithContext(ctx, "GET", "/api/support-center", nil)
++	if hs.DataSourceRequestValidator.Validate(ds.URL, ds.JsonDataMap(), req) != nil {
++		return false
++	}
++	pc, e := hs.pluginContextProvider.GetWithDataSource(ctx, ds.Type, u, ds)
++	if e != nil {
++		return false
++	}
++	result, e := hs.pluginClient.CheckHealth(ctx, &backend.CheckHealthRequest{PluginContext: pc, Headers: map[string]string{"X-Grafana-HAR-Capture": "true"}})
++	if result != nil {
++		harcapture.ImportHealth(ctx, result.JSONDetails)
++	}
++	return e == nil && result != nil && result.Status == backend.HealthStatusOk
++}
+diff --git a/pkg/api/dtos/frontend_settings.go b/pkg/api/dtos/frontend_settings.go
+index f434a684d11..735545d47a1 100644
+--- a/pkg/api/dtos/frontend_settings.go
++++ b/pkg/api/dtos/frontend_settings.go
+@@ -264,6 +264,7 @@ type FrontendSettingsDTO struct {
+ 	AwsAssumeRoleEnabled                bool                           `json:"awsAssumeRoleEnabled"`
+ 	AwsPerDatasourceHTTPProxyEnabled    bool                           `json:"awsPerDatasourceHTTPProxyEnabled"`
+ 	SupportBundlesEnabled               bool                           `json:"supportBundlesEnabled"`
++	SupportCenter                       any                            `json:"supportCenter"`
+ 	SnapshotEnabled                     bool                           `json:"snapshotEnabled"`
+ 	SecureSocksDSProxyEnabled           bool                           `json:"secureSocksDSProxyEnabled"`
+ 	ReportingStaticContext              map[string]string              `json:"reportingStaticContext"`
+diff --git a/pkg/api/frontendsettings/frontendsettings.go b/pkg/api/frontendsettings/frontendsettings.go
+index 74ce67cf622..67ac79a0dac 100644
+--- a/pkg/api/frontendsettings/frontendsettings.go
++++ b/pkg/api/frontendsettings/frontendsettings.go
+@@ -153,6 +153,7 @@ func GetBaseFrontendSettings(reqCtx *contextmodel.ReqContext, cfg *setting.Cfg,
+ 		AwsAssumeRoleEnabled:                cfg.AWSAssumeRoleEnabled,
+ 		AwsPerDatasourceHTTPProxyEnabled:    cfg.AWSPerDatasourceHTTPProxyEnabled,
+ 		SupportBundlesEnabled:               isSupportBundlesEnabled(cfg),
++		SupportCenter:                       cfg.SupportCenter(),
+ 
+ 		Azure: dtos.FrontendSettingsAzureDTO{
+ 			Cloud:                                  cfg.Azure.Cloud,
+diff --git a/pkg/infra/httpclient/harcapture/harcapture.go b/pkg/infra/httpclient/harcapture/harcapture.go
+index 2a26464d6b6..43120c4af8e 100644
+--- a/pkg/infra/httpclient/harcapture/harcapture.go
++++ b/pkg/infra/httpclient/harcapture/harcapture.go
+@@ -41,6 +41,7 @@ type contextKey struct{}
+ 
+ // Buffer collects HTTP request/response pairs as HAR 1.2 entries in memory.
+ type Buffer struct {
++	health  *Health
+ 	mu      sync.Mutex
+ 	entries []*har.Entry
+ }
+@@ -61,6 +62,10 @@ func FromContext(ctx context.Context) *Buffer {
+ // a transport-level failure (connection refused, DNS/TLS error, timeout) leaves resp nil and is
+ // recorded in the entry's comment. Thread-safe.
+ func (b *Buffer) AddEntry(req *http.Request, resp *http.Response, rtErr error, started time.Time, elapsed time.Duration) {
++	if b.health != nil {
++		b.health.Record(req, resp, started, elapsed)
++		return
++	}
+ 	e := buildEntry(req, resp, rtErr, started, elapsed)
+ 	b.mu.Lock()
+ 	b.entries = append(b.entries, e)
+diff --git a/pkg/infra/httpclient/harcapture/health.go b/pkg/infra/httpclient/harcapture/health.go
+new file mode 100644
+index 00000000000..129a55bd51b
+--- /dev/null
++++ b/pkg/infra/httpclient/harcapture/health.go
+@@ -0,0 +1,205 @@
++package harcapture
++
++import (
++	"bytes"
++	"context"
++	"crypto/sha256"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"net/http/httptrace"
++	"slices"
++	"strings"
++	"sync"
++	"time"
++)
++
++type Health struct {
++	mu      sync.Mutex
++	entries []map[string]any
++	address string
++}
++
++func WithHealth(ctx context.Context) (context.Context, *Health) {
++	h := &Health{entries: []map[string]any{}}
++	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(i httptrace.GotConnInfo) {
++		h.mu.Lock()
++		defer h.mu.Unlock()
++		h.address, _, _ = net.SplitHostPort(i.Conn.RemoteAddr().String())
++	}})
++	return context.WithValue(ctx, contextKey{}, &Buffer{health: h}), h
++}
++func SafeURL(req *http.Request) string {
++	u := *req.URL
++	u.User = nil
++	u.RawQuery = ""
++	u.Fragment = ""
++	u.RawPath = ""
++	if !slices.Contains([]string{"", "/", "/health", "/healthz", "/ready", "/api/health", "/api/v1/query", "/api/v1/status/buildinfo", "/ping", "/metrics"}, u.Path) {
++		u.Path = "/REPLACE_PATH"
++	}
++	return u.String()
++}
++func (h *Health) Record(req *http.Request, res *http.Response, start time.Time, d time.Duration) {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	if len(h.entries) >= 128 {
++		return
++	}
++	var status any
++	var chain []any
++	if res != nil {
++		status = res.StatusCode
++		if res.TLS != nil {
++			for _, cert := range res.TLS.PeerCertificates {
++				chain = append(chain, map[string]any{"sha256": fmt.Sprintf("%x", sha256.Sum256(cert.Raw)), "expires": cert.NotAfter})
++			}
++		}
++	}
++	method := req.Method
++	if !slices.Contains([]string{"GET", "POST", "HEAD", "PUT", "DELETE", "PATCH", "OPTIONS"}, method) {
++		method = "REPLACE"
++	}
++	ms := float64(d) / float64(time.Millisecond)
++	request := map[string]any{"method": method, "url": SafeURL(req), "headers": safeHeaders(req.Header), "queryString": []any{}, "cookies": []any{}}
++	if req.GetBody != nil {
++		if reader, e := req.GetBody(); e == nil {
++			if text := safeBody(reader); text != "" {
++				request["postData"] = map[string]string{"mimeType": "application/json", "text": text}
++			}
++			reader.Close()
++		}
++	}
++	response := map[string]any{"status": status, "headers": []any{}, "content": map[string]string{"text": "[omitted]"}}
++	if res != nil {
++		response["headers"] = safeHeaders(res.Header)
++		if res.Body != nil {
++			var prefix bytes.Buffer
++			text := safeBody(io.TeeReader(res.Body, &prefix))
++			res.Body = struct {
++				io.Reader
++				io.Closer
++			}{io.MultiReader(&prefix, res.Body), res.Body}
++			if text != "" {
++				response["content"] = map[string]string{"text": text, "mimeType": "application/json"}
++			}
++		}
++	}
++	var address any
++	if h.address != "" {
++		address = h.address
++	}
++	h.entries = append(h.entries, map[string]any{
++		"startedDateTime": start.UTC(), "time": ms, "request": request, "response": response,
++		"serverIPAddress": address, "timings": map[string]any{"wait": ms, "send": -1, "receive": -1},
++		"_certificates": chain, "_replacements": "Replace omitted path, query, authentication headers and body before replay. Missing telemetry was unavailable.",
++	})
++
++}
++func (h *Health) HAR() []byte {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	b, _ := json.Marshal(map[string]any{"log": map[string]any{"version": "1.2", "creator": map[string]string{"name": "Grafana", "version": "1"}, "entries": h.entries}})
++	return b
++}
++func (h *Health) Len() int { h.mu.Lock(); defer h.mu.Unlock(); return len(h.entries) }
++
++func safeHeaders(headers http.Header) []map[string]string {
++	out := []map[string]string{}
++	for _, k := range []string{"Accept", "Content-Type", "Content-Encoding"} {
++		v, _, _ := strings.Cut(headers.Get(k), ";")
++		if slices.Contains([]string{"application/json", "text/plain", "application/x-www-form-urlencoded", "gzip", "*/*"}, v) {
++			out = append(out, map[string]string{"name": k, "value": v})
++		}
++	}
++	return out
++}
++func safeBody(r io.Reader) string {
++	data, e := io.ReadAll(io.LimitReader(r, 65537))
++	if e != nil || len(data) > 65536 {
++		return ""
++	}
++	var obj map[string]any
++	if json.Unmarshal(data, &obj) != nil {
++		return ""
++	}
++	safe := map[string]any{}
++	for k, v := range obj {
++		switch k {
++		case "status", "health":
++			if str, ok := v.(string); ok && slices.Contains([]string{"ok", "OK", "success", "error", "healthy", "unhealthy"}, str) {
++				safe[k] = str
++			}
++		case "count", "limit", "offset", "duration", "timeout":
++			if n, ok := v.(float64); ok {
++				safe[k] = n
++			}
++		case "success", "healthy", "ready":
++			if b, ok := v.(bool); ok {
++				safe[k] = b
++			}
++		}
++	}
++	if len(safe) == 0 {
++		return ""
++	}
++	b, _ := json.Marshal(safe)
++	return string(b)
++}
++func (h *Health) Measurements() map[string]any {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	out := map[string]any{"dns": nil, "address": nil, "status": nil, "certificateExpiry": nil}
++	if len(h.entries) > 0 {
++		last := h.entries[len(h.entries)-1]
++		out["status"] = last["response"].(map[string]any)["status"]
++		out["address"] = last["serverIPAddress"]
++		if chain, ok := last["_certificates"].([]any); ok && len(chain) > 0 {
++			out["certificateExpiry"] = chain[0].(map[string]any)["expires"]
++		}
++	}
++	return out
++}
++
++// ImportHealth accepts optional plugin telemetry only when the local transport
++// did not already capture the exchanges. Never copy a plugin's raw HAR.
++func ImportHealth(ctx context.Context, details []byte) {
++	b := FromContext(ctx)
++	if b == nil || b.health == nil || b.health.Len() != 0 || len(details) > 4<<20 {
++		return
++	}
++	var meta struct {
++		HAR struct {
++			Log struct {
++				Entries []struct {
++					Started time.Time `json:"startedDateTime"`
++					Time    float64
++					Request struct {
++						Method, URL string
++						PostData    struct{ Text string }
++					}
++					Response struct {
++						Status  int
++						Content struct{ Text string }
++					}
++				}
++			}
++		}
++	}
++	if json.Unmarshal(details, &meta) != nil || len(meta.HAR.Log.Entries) > 128 {
++		return
++	}
++	for _, entry := range meta.HAR.Log.Entries {
++		if entry.Time < 0 || entry.Time > 3600000 || entry.Response.Status < 100 || entry.Response.Status > 599 || len(entry.Request.URL) > 2048 {
++			continue
++		}
++		req, e := http.NewRequestWithContext(ctx, entry.Request.Method, entry.Request.URL, strings.NewReader(entry.Request.PostData.Text))
++		if e != nil || req.URL.Hostname() == "" || req.URL.Scheme != "http" && req.URL.Scheme != "https" {
++			continue
++		}
++		res := &http.Response{StatusCode: entry.Response.Status, Body: io.NopCloser(strings.NewReader(entry.Response.Content.Text))}
++		b.health.Record(req, res, entry.Started, time.Duration(entry.Time*float64(time.Millisecond)))
++	}
++}
+diff --git a/pkg/infra/httpclient/harcapture/health_test.go b/pkg/infra/httpclient/harcapture/health_test.go
+new file mode 100644
+index 00000000000..f74fb4d8e7e
+--- /dev/null
++++ b/pkg/infra/httpclient/harcapture/health_test.go
+@@ -0,0 +1,39 @@
++package harcapture
++
++import (
++	"io"
++	"net/http"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestHealthMultipleExchanges(t *testing.T) {
++	ctx, h := WithHealth(t.Context())
++	req, _ := http.NewRequestWithContext(ctx, "POST", "https://user:synthetic@example.org/health?token=synthetic", strings.NewReader(`{"count":3,"token":"synthetic"}`))
++	req.Header.Set("Authorization", "Bearer synthetic")
++	for _, code := range []int{302, 200} {
++		body := `{"status":"ok","secret":"synthetic"}`
++		res := &http.Response{StatusCode: code, Header: http.Header{"Set-Cookie": {"synthetic"}}, Body: io.NopCloser(strings.NewReader(body))}
++		FromContext(ctx).AddEntry(req, res, nil, time.Now(), time.Millisecond)
++		restored, e := io.ReadAll(res.Body)
++		require.NoError(t, e)
++		require.Equal(t, body, string(restored))
++	}
++	require.Equal(t, 2, h.Len())
++	data := string(h.HAR())
++	require.NotContains(t, data, "synthetic")
++	require.Contains(t, data, "health")
++	require.Contains(t, data, "count")
++	require.Contains(t, data, "ok")
++}
++
++func TestRemoteHealthRedaction(t *testing.T) {
++	ctx, h := WithHealth(t.Context())
++	entry := `{"request":{"method":"GET","url":"https://user:synthetic@example.org/health?token=synthetic"},"response":{"status":200,"content":{"text":"synthetic"}}}`
++	ImportHealth(ctx, []byte(`{"har":{"log":{"entries":[`+entry+","+entry+`]}}}`))
++	require.Equal(t, 2, h.Len())
++	require.NotContains(t, string(h.HAR()), "synthetic")
++}
+diff --git a/pkg/infra/log/composite_logger.go b/pkg/infra/log/composite_logger.go
+index 40abad68962..b0d2dc337de 100644
+--- a/pkg/infra/log/composite_logger.go
++++ b/pkg/infra/log/composite_logger.go
+@@ -15,6 +15,7 @@ func newCompositeLogger(loggers ...gokitlog.Logger) *compositeLogger {
+ }
+ 
+ func (l *compositeLogger) Log(keyvals ...any) error {
++	captureSupport(l.loggers, keyvals)
+ 	for _, logger := range l.loggers {
+ 		if err := logger.Log(keyvals...); err != nil {
+ 			return err
+diff --git a/pkg/infra/log/log.go b/pkg/infra/log/log.go
+index 27588d5a2dc..dabf3864046 100644
+--- a/pkg/infra/log/log.go
++++ b/pkg/infra/log/log.go
+@@ -86,7 +86,7 @@ func (lm *logManager) initialize(loggers []logWithFilters, levelStr string) {
+ 
+ 	defaultLoggers := make([]gokitlog.Logger, len(loggers))
+ 	for index, logger := range loggers {
+-		defaultLoggers[index] = level.NewFilter(logger.val, logger.maxLevel)
++		defaultLoggers[index] = filtered("", logger.val, logger.maxLevel)
+ 	}
+ 
+ 	lm.Swap(&compositeLogger{loggers: defaultLoggers})
+@@ -104,9 +104,9 @@ func (lm *logManager) initialize(loggers []logWithFilters, levelStr string) {
+ 		for index, logger := range loggers {
+ 			ctxLogger := gokitlog.With(logger.val, lm.loggersByName[name].ctx...)
+ 			if filterLevel, exists := logger.filters[name]; !exists {
+-				ctxLoggers[index] = level.NewFilter(ctxLogger, logger.maxLevel)
++				ctxLoggers[index] = filtered(name, ctxLogger, logger.maxLevel)
+ 			} else {
+-				ctxLoggers[index] = level.NewFilter(ctxLogger, filterLevel)
++				ctxLoggers[index] = filtered(name, ctxLogger, filterLevel)
+ 			}
+ 		}
+ 
+@@ -154,9 +154,9 @@ func (lm *logManager) New(ctx ...any) *ConcreteLogger {
+ 	for _, logWithFilter := range lm.logFilters {
+ 		filterLevel, ok := logWithFilter.filters[loggerName]
+ 		if ok {
+-			logWithFilter.val = level.NewFilter(logWithFilter.val, filterLevel)
++			logWithFilter.val = filtered(loggerName, logWithFilter.val, filterLevel)
+ 		} else {
+-			logWithFilter.val = level.NewFilter(logWithFilter.val, logWithFilter.maxLevel)
++			logWithFilter.val = filtered(loggerName, logWithFilter.val, logWithFilter.maxLevel)
+ 		}
+ 
+ 		compositeLogger.loggers = append(compositeLogger.loggers, logWithFilter.val)
+diff --git a/pkg/infra/log/support.go b/pkg/infra/log/support.go
+new file mode 100644
+index 00000000000..1410f29eb9c
+--- /dev/null
++++ b/pkg/infra/log/support.go
+@@ -0,0 +1,151 @@
++package log
++
++import (
++	"fmt"
++	"sync"
++	"time"
++
++	gokitlog "github.com/go-kit/log"
++	"github.com/go-kit/log/level"
++)
++
++// SupportOrgID distinguishes the authenticated request organization from arbitrary log fields.
++type SupportOrgID int64
++
++type SupportLevel struct {
++	Level string
++	Until time.Time
++}
++
++var support struct {
++	sync.RWMutex
++	levels map[string]SupportLevel
++	lines  []supportLine
++	cursor int
++}
++
++type supportLine struct {
++	org  int64
++	text string
++}
++
++func ConfigureSupportLogs(n int) {
++	support.Lock()
++	defer support.Unlock()
++	support.lines = make([]supportLine, n)
++	support.cursor = 0
++}
++
++func SetSupportLevels(levels map[string]SupportLevel) {
++	support.Lock()
++	defer support.Unlock()
++	support.levels = levels
++}
++
++func KnownLogger(name string) bool {
++	root.mutex.RLock()
++	defer root.mutex.RUnlock()
++	return root.loggersByName[name] != nil
++}
++
++func SupportLogs(org int64) []byte {
++	support.RLock()
++	defer support.RUnlock()
++	var out []byte
++	for i := range support.lines {
++		l := support.lines[(support.cursor+i)%len(support.lines)]
++		if org == 0 || l.org == org {
++			out = append(out, l.text...)
++		}
++	}
++	if len(out) == 0 {
++		return []byte("No safely attributable log events available.\n")
++	}
++	return out
++}
++
++type supportFilter struct {
++	name          string
++	raw, baseline gokitlog.Logger
++	option        level.Option
++}
++
++func filtered(name string, raw gokitlog.Logger, opt level.Option) gokitlog.Logger {
++	return supportFilter{name, raw, level.NewFilter(raw, opt), opt}
++}
++
++func (f supportFilter) current() level.Option {
++	support.RLock()
++	v, ok := support.levels[f.name]
++	support.RUnlock()
++	if ok && time.Now().Before(v.Until) {
++		return getLogLevelFromString(v.Level)
++	}
++	return nil
++}
++
++func (f supportFilter) Log(kv ...any) error {
++	if opt := f.current(); opt != nil {
++		return level.NewFilter(f.raw, opt).Log(kv...)
++	}
++	return f.baseline.Log(kv...)
++}
++
++type accepted bool
++
++func (a *accepted) Log(...any) error { *a = true; return nil }
++func captureSupport(sinks []gokitlog.Logger, kv []any) {
++	support.RLock()
++	enabled := len(support.lines) > 0
++	support.RUnlock()
++	if !enabled {
++		return
++	}
++	var org int64
++	var severity level.Value
++	message := "[omitted]"
++	for i := 0; i+1 < len(kv); i += 2 {
++		if kv[i] == "orgId" {
++			if id, ok := kv[i+1].(SupportOrgID); ok {
++				org = int64(id)
++			}
++		}
++		if kv[i] == "msg" {
++			if msg, ok := kv[i+1].(string); ok {
++				switch msg {
++				case "Request Completed", "Request completed", "Support bundle created", "Support bundle downloaded", "Support bundle deleted", "Support recipe applied", "Support link created":
++					message = msg
++				}
++			}
++		}
++		if kv[i] == level.Key() {
++			severity, _ = kv[i+1].(level.Value)
++		}
++	}
++	if severity == nil {
++		return
++	}
++	for _, sink := range sinks {
++		f, ok := sink.(supportFilter)
++		if !ok {
++			continue
++		}
++		opt := f.current()
++		if opt == nil {
++			opt = f.option
++		}
++		var hit accepted
++		_ = level.NewFilter(&hit, opt).Log(kv...)
++		if !hit {
++			continue
++		}
++		line := fmt.Sprintf("%s level=%s orgId=%d message=%q\n", time.Now().UTC().Format(time.RFC3339), severity, org, message)
++		support.Lock()
++		if len(support.lines) > 0 {
++			support.lines[support.cursor] = supportLine{org, line}
++			support.cursor = (support.cursor + 1) % len(support.lines)
++		}
++		support.Unlock()
++		return
++	}
++}
+diff --git a/pkg/infra/log/support_test.go b/pkg/infra/log/support_test.go
+new file mode 100644
+index 00000000000..f1fba25dcf2
+--- /dev/null
++++ b/pkg/infra/log/support_test.go
+@@ -0,0 +1,33 @@
++package log
++
++import (
++	"strings"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	gokitlog "github.com/go-kit/log"
++	"github.com/go-kit/log/level"
++)
++
++func TestSupportOverlayAndRing(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		ConfigureSupportLogs(5)
++		defer ConfigureSupportLogs(0)
++		defer SetSupportLevels(nil)
++		sink := filtered("fixture", gokitlog.NewNopLogger(), level.AllowWarn())
++		logger := newCompositeLogger(sink, sink)
++		emit := func(org any) { _ = level.Debug(logger).Log("msg", "synthetic secret", "orgId", org) }
++		emit(SupportOrgID(1))
++		SetSupportLevels(map[string]SupportLevel{"fixture": {Level: "debug", Until: time.Now().Add(time.Minute)}})
++		emit(SupportOrgID(1))
++		emit(SupportOrgID(2))
++		emit(int64(1))
++		time.Sleep(time.Minute)
++		emit(SupportOrgID(1))
++		lines := string(SupportLogs(1))
++		if strings.Count(lines, "level=debug") != 1 || strings.Contains(lines, "synthetic") || strings.Contains(lines, "orgId=2") {
++			t.Fatal(lines)
++		}
++	})
++}
+diff --git a/pkg/services/contexthandler/contexthandler.go b/pkg/services/contexthandler/contexthandler.go
+index 626b7e833ae..7837a8e4ac8 100644
+--- a/pkg/services/contexthandler/contexthandler.go
++++ b/pkg/services/contexthandler/contexthandler.go
+@@ -151,7 +151,7 @@ func (h *ContextHandler) setRequestContext(ctx context.Context) context.Context
+ 
+ 	h.excludeSensitiveHeadersFromRequest(reqContext.Req)
+ 
+-	reqContext.Logger = reqContext.Logger.New("userId", userId, "orgId", reqContext.OrgID, "uname", reqContext.Login)
++	reqContext.Logger = reqContext.Logger.New("userId", userId, "orgId", log.SupportOrgID(reqContext.OrgID), "uname", reqContext.Login)
+ 	if id != nil && id.ServiceAccountTokenID != 0 {
+ 		reqContext.Logger = reqContext.Logger.New("saTokenId", id.ServiceAccountTokenID, "saTokenName", id.ServiceAccountTokenName)
+ 	}
+diff --git a/pkg/services/featuremgmt/registry.go b/pkg/services/featuremgmt/registry.go
+index b9821810aec..674bbc3518e 100644
+--- a/pkg/services/featuremgmt/registry.go
++++ b/pkg/services/featuremgmt/registry.go
+@@ -17,6 +17,14 @@ import (
+ var (
+ 	// Register each toggle here
+ 	standardFeatureFlags = []FeatureFlag{
++		{
++			Name:        "supportCenter",
++			Description: "Scoped support bundles and signed diagnostics",
++			Stage:       FeatureStageExperimental,
++			Owner:       grafanaOperatorExperienceSquad,
++			Expression:  "false",
++			Generate:    Generate{LegacyGo: true, LegacyFrontend: true},
++		},
+ 		{
+ 			Name:        "panelTitleSearch",
+ 			Description: "Search for dashboards using panel title",
+diff --git a/pkg/services/featuremgmt/toggles_gen.csv b/pkg/services/featuremgmt/toggles_gen.csv
+index 72c86bf0793..a384474fe64 100644
+--- a/pkg/services/featuremgmt/toggles_gen.csv
++++ b/pkg/services/featuremgmt/toggles_gen.csv
+@@ -1,4 +1,5 @@
+ Created,Name,Stage,Owner,requiresDevMode,RequiresRestart,FrontendOnly
++2026-12-24,supportCenter,experimental,@grafana/grafana-operator-experience-squad,false,false,false
+ 2022-02-15,panelTitleSearch,preview,@grafana/grafana-search-and-storage,false,false,false
+ 2023-01-03,publicDashboardsEmailSharing,preview,@grafana/grafana-operator-experience-squad,false,false,false
+ 2023-06-19,lokiExperimentalStreaming,experimental,@grafana/data-sources-plugins,false,false,false
+diff --git a/pkg/services/featuremgmt/toggles_gen.go b/pkg/services/featuremgmt/toggles_gen.go
+index 60228cf0937..d96fcb4f1ed 100644
+--- a/pkg/services/featuremgmt/toggles_gen.go
++++ b/pkg/services/featuremgmt/toggles_gen.go
+@@ -7,6 +7,10 @@
+ package featuremgmt
+ 
+ const (
++	// FlagSupportCenter
++	// Scoped support bundles and signed diagnostics
++	FlagSupportCenter = "supportCenter"
++
+ 	// FlagPanelTitleSearch
+ 	// Search for dashboards using panel title
+ 	FlagPanelTitleSearch = "panelTitleSearch"
+diff --git a/pkg/services/featuremgmt/toggles_gen.json b/pkg/services/featuremgmt/toggles_gen.json
+index e894b295ac7..e058661a020 100644
+--- a/pkg/services/featuremgmt/toggles_gen.json
++++ b/pkg/services/featuremgmt/toggles_gen.json
+@@ -6513,6 +6513,19 @@
+         "expression": "false"
+       }
+     },
++    {
++      "metadata": {
++        "name": "supportCenter",
++        "resourceVersion": "1798148688672",
++        "creationTimestamp": "2026-12-24T21:44:48Z"
++      },
++      "spec": {
++        "description": "Scoped support bundles and signed diagnostics",
++        "stage": "experimental",
++        "codeowner": "@grafana/grafana-operator-experience-squad",
++        "expression": "false"
++      }
++    },
+     {
+       "metadata": {
+         "name": "table.autoColumnWidths",
+diff --git a/pkg/services/sqlstore/migrations/migrations.go b/pkg/services/sqlstore/migrations/migrations.go
+index 8b7de41c8c1..71b4e1f26da 100644
+--- a/pkg/services/sqlstore/migrations/migrations.go
++++ b/pkg/services/sqlstore/migrations/migrations.go
+@@ -195,4 +195,5 @@ func (oss *OSSMigrations) AddMigration(mg *Migrator) {
+ 	ualert.ExpandAlertRuleMissingSeriesEvalsToResolve(mg)
+ 
+ 	accesscontrol.AddReceiverUIDPermissionsMigration(mg)
++	addSupportCenter(mg)
+ }
+diff --git a/pkg/services/sqlstore/migrations/support_center.go b/pkg/services/sqlstore/migrations/support_center.go
+new file mode 100644
+index 00000000000..857155fbe54
+--- /dev/null
++++ b/pkg/services/sqlstore/migrations/support_center.go
+@@ -0,0 +1,17 @@
++package migrations
++
++import . "github.com/grafana/grafana/pkg/services/sqlstore/migrator"
++
++func addSupportCenter(mg *Migrator) {
++	t := Table{Name: "support_record", Columns: []*Column{
++		{Name: "uid", Type: DB_NVarchar, Length: 128, IsPrimaryKey: true},
++		{Name: "kind", Type: DB_NVarchar, Length: 24},
++		{Name: "org_id", Type: DB_BigInt},
++		{Name: "revision", Type: DB_BigInt},
++		{Name: "due", Type: DB_BigInt},
++		{Name: "payload", Type: DB_LongBlob},
++	}}
++	mg.AddMigration("create support records", NewAddTableMigration(t))
++	mg.AddMigration("index support scope", NewAddIndexMigration(t, &Index{Type: IndexType, Cols: []string{"kind", "org_id"}}))
++	mg.AddMigration("index support work", NewAddIndexMigration(t, &Index{Type: IndexType, Cols: []string{"kind", "due"}}))
++}
+diff --git a/pkg/services/sqlstore/migrations/testdata/migration_ids.txt b/pkg/services/sqlstore/migrations/testdata/migration_ids.txt
+index b463e7206ed..55def049046 100644
+--- a/pkg/services/sqlstore/migrations/testdata/migration_ids.txt
++++ b/pkg/services/sqlstore/migrations/testdata/migration_ids.txt
+@@ -744,3 +744,6 @@
+ "alter alert_rule missing_series_evals_to_resolve column to bigint"
+ "alter alert_rule_version missing_series_evals_to_resolve column to bigint"
+ "copy receiver permissions to the uids of receivers"
++"create support records"
++"index support scope"
++"index support work"
+diff --git a/pkg/services/supportbundles/supportbundlesimpl/api.go b/pkg/services/supportbundles/supportbundlesimpl/api.go
+index 1dc5db58f07..68bd32df37a 100644
+--- a/pkg/services/supportbundles/supportbundlesimpl/api.go
++++ b/pkg/services/supportbundles/supportbundlesimpl/api.go
+@@ -18,6 +18,10 @@ import (
+ const rootUrl = "/api/support-bundles"
+ 
+ func (s *Service) registerAPIEndpoints(httpServer *grafanaApi.HTTPServer, routeRegister routing.RouteRegister) {
++	if s.center {
++		s.registerCenter(routeRegister)
++		return
++	}
+ 	authorize := ac.Middleware(s.accessControl)
+ 
+ 	supportBundlePageAccess := ac.EvalAny(
+diff --git a/pkg/services/supportbundles/supportbundlesimpl/center_api.go b/pkg/services/supportbundles/supportbundlesimpl/center_api.go
+new file mode 100644
+index 00000000000..91f5525af6e
+--- /dev/null
++++ b/pkg/services/supportbundles/supportbundlesimpl/center_api.go
+@@ -0,0 +1,522 @@
++package supportbundlesimpl
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"encoding/json/jsontext"
++	"errors"
++	"io"
++	"net/http"
++	"sort"
++	"strconv"
++	"strings"
++	"time"
++	"unicode/utf8"
++
++	"github.com/grafana/grafana/pkg/api/routing"
++	"github.com/grafana/grafana/pkg/infra/db"
++	cm "github.com/grafana/grafana/pkg/services/contexthandler/model"
++	"github.com/grafana/grafana/pkg/web"
++)
++
++type object = map[string]any
++
++var missing = errors.New("unavailable")
++
++func answer(c *cm.ReqContext, status int, v any) {
++	c.Resp.Header().Set("Content-Type", "application/json")
++	c.Resp.Header().Set("Cache-Control", "no-store")
++	c.Resp.WriteHeader(status)
++	if status != 204 {
++		_ = json.NewEncoder(c.Resp).Encode(v)
++	}
++}
++
++func fail(c *cm.ReqContext, status int) {
++	answer(c, status, object{"message": http.StatusText(status)})
++}
++
++func read(c *cm.ReqContext, v any) bool {
++	raw, e := io.ReadAll(io.LimitReader(c.Req.Body, (1<<20)+1))
++	if e != nil || len(raw) > 1<<20 || !jsontext.Value(raw).IsValid() || !bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
++		return false
++	}
++	d := json.NewDecoder(bytes.NewReader(raw))
++	d.DisallowUnknownFields()
++	return d.Decode(v) == nil && d.Decode(new(any)) == io.EOF
++}
++
++func (s *Service) registerCenter(rr routing.RouteRegister) {
++	page := func(instance bool, action string) func(*cm.ReqContext) {
++		return func(c *cm.ReqContext) {
++			if !c.IsSignedIn {
++				fail(c, 401)
++				return
++			}
++			org := c.GetOrgID()
++			if instance {
++				org = 0
++			} else if org <= 0 {
++				fail(c, 403)
++				return
++			}
++			if !s.allowed(c, org, action) {
++				fail(c, 403)
++				return
++			}
++			s.server.Index(c)
++		}
++	}
++	rr.Get("/admin/support", page(false, ActionRead))
++	rr.Get("/admin/support/publishers", page(false, ActionPublish))
++	rr.Get("/support-bundles", page(true, ActionRead))
++	rr.Get("/support-bundles/create", page(true, ActionCreate))
++	rr.Get("/support/shared", s.sharedPage)
++	for _, path := range []string{"archive", "files", "files/:id"} {
++		rr.Get("/api/support-center/shared/"+path, s.shared)
++	}
++	for _, scope := range []string{"org", "instance"} {
++		base := "/api/support-center/" + scope
++		for _, spec := range []string{
++			"GET collectors", "GET bundles", "POST bundles", "GET bundles/:uid", "DELETE bundles/:uid",
++			"GET bundles/:uid/archive", "GET bundles/:uid/files", "GET bundles/:uid/files/:id",
++			"GET bundles/:uid/links", "POST bundles/:uid/links", "DELETE bundles/:uid/links/:id",
++			"POST recipes/verify", "POST recipes/apply", "GET runs", "GET runs/:id",
++			"POST runs/:id/stop", "POST runs/:id/claim",
++			"GET publishers", "POST publishers", "DELETE publishers/:id",
++		} {
++			method, path, _ := strings.Cut(spec, " ")
++			if scope == "instance" && strings.HasPrefix(path, "publishers") {
++				continue
++			}
++			handler := func(c *cm.ReqContext) { s.centerRequest(c, scope, path, false) }
++			switch method {
++			case "GET":
++				rr.Get(base+"/"+path, handler)
++			case "POST":
++				rr.Post(base+"/"+path, handler)
++			case "DELETE":
++				rr.Delete(base+"/"+path, handler)
++			}
++		}
++	}
++	for _, spec := range []string{"GET bundles", "POST bundles", "GET collectors", "GET bundles/:uid/archive", "DELETE bundles/:uid"} {
++		method, path, _ := strings.Cut(spec, " ")
++		route := rootUrl + strings.TrimSuffix(strings.TrimPrefix(path, "bundles"), "/archive")
++
++		if path == "collectors" {
++			route = rootUrl + "/collectors"
++		}
++		handler := func(c *cm.ReqContext) { s.centerRequest(c, "instance", path, true) }
++		switch method {
++		case "GET":
++			rr.Get(route, handler)
++		case "POST":
++			rr.Post(route, handler)
++		case "DELETE":
++			rr.Delete(route, handler)
++		}
++	}
++}
++
++func (s *Service) centerRequest(c *cm.ReqContext, scope, path string, legacy bool) {
++	if !c.IsSignedIn {
++		fail(c, 401)
++		return
++	}
++	if c.Req.Method != "GET" && c.Req.Method != "HEAD" && c.Req.Header.Get("Sec-Fetch-Site") == "cross-site" {
++		fail(c, 403)
++		return
++	}
++	org := int64(0)
++	if scope == "org" {
++		org = c.GetOrgID()
++		if org <= 0 {
++			fail(c, 403)
++			return
++		}
++	}
++	method := c.Req.Method
++	action := ActionRead
++	switch {
++	case strings.HasPrefix(path, "publishers"):
++		action = ActionPublish
++	case strings.Contains(path, "/links"):
++		action = ActionShare
++	case method == "DELETE":
++		action = ActionDelete
++	case method == "POST" || path == "collectors" || strings.HasPrefix(path, "runs"):
++		action = ActionCreate
++	}
++	if !s.allowed(c, org, action) {
++		fail(c, 403)
++		return
++	}
++	ctx := c.Req.Context()
++	params := web.Params(c.Req)
++	uid, id := params[":uid"], params[":id"]
++
++	if path == "collectors" {
++		catalog := s.catalog(org)
++		if legacy {
++			answer(c, 200, catalog)
++			return
++		}
++		sources, e := s.sources(ctx, c.UserID, org)
++		if e != nil {
++			fail(c, 500)
++			return
++		}
++		answer(c, 200, object{"collectors": catalog, "sources": sources, "limits": s.cfg.SupportCenter(), "scope": scope})
++		return
++	}
++	if !strings.HasPrefix(path, "bundles") {
++		s.diagnostics(c, org, path, id)
++		return
++	}
++	if path == "bundles" && method == "POST" {
++		var in submission
++		if !read(c, &in) {
++			fail(c, 400)
++			return
++		}
++		j, e := s.prepare(c, org, in)
++		if e != nil {
++			fail(c, 400)
++			return
++		}
++		e = s.transaction(ctx, func(tx *db.Session) error { return save(tx, "bundle", j.Meta.UID, org, 0, 0, j) })
++		if e != nil {
++			fail(c, 500)
++			return
++		}
++		s.created(j)
++		answer(c, 201, j.Meta)
++		return
++	}
++	now := time.Now().Unix()
++	list := []metadata{}
++	var found job
++	e := s.sql.WithDbSession(ctx, func(tx *db.Session) error {
++		rows, e := records(tx, "bundle", org, uid)
++		if e != nil {
++			return e
++		}
++		for _, r := range rows {
++			j, e := decodeJob(r)
++			if e != nil {
++				return e
++			}
++			if j.Meta.ExpiresAt <= now {
++				continue
++			}
++			found = j
++			list = append(list, j.Meta)
++		}
++		return nil
++	})
++	if e != nil {
++		fail(c, 500)
++		return
++	}
++	if org == 0 && (uid == "" || len(list) == 0) {
++		old, e := s.list(ctx)
++		if e != nil {
++			fail(c, 500)
++			return
++		}
++		deleted := map[string]bool{}
++		if e = s.sql.WithDbSession(ctx, func(tx *db.Session) error {
++			rows, e := records(tx, "deleted", 0, "")
++			for _, r := range rows {
++				deleted[r.UID] = true
++			}
++			return e
++		}); e != nil {
++			fail(c, 500)
++			return
++		}
++		for _, b := range old {
++			if deleted["deleted:"+b.UID] {
++				continue
++			}
++			if b.ExpiresAt <= now || uid != "" && b.UID != uid {
++				continue
++			}
++			m := metadata{Bundle: b, Scope: "instance", Legacy: true}
++			list = append(list, m)
++			found.Meta = m
++		}
++	}
++	for i := range list {
++		m := &list[i]
++		if !legacy && (m.State == "timeout" || m.State == "error") {
++			m.State = "failed"
++		} else if legacy && m.State == "failed" {
++			m.State = "error"
++		}
++		if s.allowed(c, org, ActionDelete) {
++			m.Actions = append(m.Actions, "delete")
++		}
++		if m.State == "complete" {
++			m.Actions = append(m.Actions, "download")
++			if !m.Encrypted && !m.Legacy {
++				m.Actions = append(m.Actions, "preview")
++				if s.cfg.SupportCenter().Sharing && s.allowed(c, org, ActionShare) {
++					m.Actions = append(m.Actions, "share")
++				}
++			}
++		}
++	}
++	if uid == "" {
++		sort.SliceStable(list, func(i, k int) bool { return list[i].CreatedAt > list[k].CreatedAt })
++		limit, _ := strconv.Atoi(c.Req.URL.Query().Get("limit"))
++		page, _ := strconv.Atoi(c.Req.URL.Query().Get("page"))
++		if limit > 0 && limit < len(list) {
++			start := min(len(list)/limit+1, max(0, page-1)) * limit
++			list = list[min(start, len(list)):min(start+limit, len(list))]
++		}
++		answer(c, 200, list)
++		return
++	}
++	if legacy && path == "bundles/:uid/archive" && (len(list) == 0 || found.Meta.State != "complete") {
++		http.Redirect(c.Resp, c.Req, s.cfg.AppSubURL+"/support-bundles", http.StatusFound)
++		return
++	}
++	if len(list) == 0 {
++		fail(c, 404)
++		return
++	}
++	if strings.Contains(path, "/links") {
++		if found.Meta.Legacy || found.Meta.State != "complete" || found.Meta.Encrypted {
++			fail(c, 409)
++			return
++		}
++		if c.Req.Method == "GET" {
++			if !s.cfg.SupportCenter().Sharing {
++				fail(c, 403)
++				return
++			}
++			links := []linkInfo{}
++			for _, g := range found.Links {
++				links = append(links, g.linkInfo)
++			}
++			answer(c, 200, links)
++			return
++		}
++		s.manageLinks(c, org, uid, id)
++		return
++	}
++	if method == "DELETE" {
++		if legacy && found.Meta.State == "pending" {
++			fail(c, 500)
++			return
++		}
++		if found.Meta.Legacy {
++			e = s.deleteLegacy(ctx, uid)
++		} else {
++			e = s.change(ctx, org, uid, nil)
++		}
++		if e != nil {
++			fail(c, 409)
++			return
++		}
++		s.log.Info("Support bundle deleted", "actor", c.UserID, "orgId", found.Meta.Org, "uid", uid)
++		if legacy {
++			answer(c, 200, "successfully removed the support bundle")
++		} else {
++			answer(c, 204, nil)
++		}
++		return
++	}
++	if path == "bundles/:uid" {
++		answer(c, 200, list[0])
++		return
++	}
++	s.serveEvidence(c, found, id, strings.HasSuffix(path, "archive"), "")
++}
++
++func (s *Service) change(ctx context.Context, org int64, uid string, fn func(*job) error) error {
++	return s.transaction(ctx, func(tx *db.Session) error {
++		rows, e := records(tx, "bundle", org, uid)
++		if e != nil || len(rows) != 1 {
++			return missing
++		}
++		r := rows[0]
++		j, e := decodeJob(r)
++		if e != nil || j.Meta.ExpiresAt <= time.Now().Unix() {
++			return missing
++		}
++		if fn == nil {
++			return purge(tx, r)
++		}
++		before := len(j.Links)
++		if e = fn(&j); e != nil {
++			return e
++		}
++		if len(j.Links) > before {
++			if e = indexGrant(tx, j, j.Links[before]); e != nil {
++				return e
++			}
++		}
++		return save(tx, "bundle", uid, r.Org, r.Revision, j.Meta.ExpiresAt, j)
++	})
++}
++
++func (s *Service) manageLinks(c *cm.ReqContext, org int64, uid, id string) {
++	cfg := s.cfg.SupportCenter()
++	if !cfg.Sharing {
++		fail(c, 403)
++		return
++	}
++	var input struct {
++		Label string `json:"label"`
++	}
++	if c.Req.Method == "POST" && c.Req.ContentLength != 0 && (!read(c, &input) || utf8.RuneCountInString(input.Label) > 128) {
++		fail(c, 400)
++		return
++	}
++	var out any
++	status := 200
++	e := s.change(c.Req.Context(), org, uid, func(j *job) error {
++		if j.Meta.Encrypted || j.Meta.State != "complete" {
++			return conflict
++		}
++		now := time.Now().Unix()
++		switch c.Req.Method {
++		case "POST":
++			url, e := j.issue(now, int64(cfg.TTL), input.Label, c.UserID)
++			if e != nil {
++				return e
++			}
++			out = object{"url": s.cfg.AppSubURL + url, "expiresAt": j.Links[len(j.Links)-1].Expires}
++			status = 201
++		case "DELETE":
++			for i, l := range j.Links {
++				if l.ID == id {
++					j.Links[i].Revoked = now
++					j.refresh(now)
++					status = 204
++					return nil
++				}
++			}
++			return missing
++		}
++		return nil
++	})
++	if errors.Is(e, missing) {
++		fail(c, 404)
++		return
++	}
++	if e != nil {
++		fail(c, 409)
++		return
++	}
++	if status == 201 {
++		scope := "org"
++		if org == 0 {
++			scope = "instance"
++		}
++		shares.WithLabelValues(scope).Inc()
++		s.log.Info("Support link created", "uid", uid, "orgId", org, "actor", c.UserID)
++	}
++	answer(c, status, out)
++}
++
++func (s *Service) serveEvidence(c *cm.ReqContext, j job, id string, archive bool, grantID string) {
++	m := j.Meta
++	if m.State != "complete" || !archive && (m.Encrypted || m.Legacy) {
++		fail(c, 409)
++		return
++	}
++	ctx := c.Req.Context()
++	var buf bytes.Buffer
++	if m.Legacy {
++		b, e := s.get(ctx, m.UID)
++		if e != nil {
++			fail(c, 404)
++			return
++		}
++		buf.Write(b.TarBytes)
++		m.Size = buf.Len()
++		m.Encrypted = bytes.HasPrefix(b.TarBytes, []byte("age-encryption.org/"))
++	}
++	if archive {
++		name := m.UID + ".tar.gz"
++		if m.Encrypted {
++			name += ".age"
++		}
++		c.Resp.Header().Set("Content-Disposition", "attachment; filename="+name)
++		c.Resp.Header().Set("Content-Type", "application/octet-stream")
++		c.Resp.Header().Set("Content-Length", strconv.Itoa(m.Size))
++		c.Resp.Header().Set("Cache-Control", "no-store")
++	}
++	for offset := 0; offset < m.Size; {
++		var chunk []byte
++		if m.Legacy {
++			chunk = buf.Bytes()
++		} else {
++			e := s.sql.WithDbSession(ctx, func(tx *db.Session) error {
++				rows, e := records(tx, "chunk", m.Org, m.UID+":"+number(int64(offset)))
++				if e != nil || len(rows) != 1 {
++					return missing
++				}
++				chunk = rows[0].Data
++				return nil
++			})
++			if e != nil || len(chunk) == 0 || offset+len(chunk) > m.Size {
++				if offset == 0 || !archive {
++					c.Resp.Header().Del("Content-Length")
++					c.Resp.Header().Del("Content-Disposition")
++					fail(c, 404)
++				}
++				return
++			}
++		}
++		offset += len(chunk)
++		if archive {
++			n, e := c.Resp.Write(chunk)
++			if e != nil || n != len(chunk) {
++				return
++			}
++		} else {
++			if offset > 128<<20 {
++				fail(c, 409)
++				return
++			}
++			buf.Write(chunk)
++		}
++	}
++	if !archive {
++		v, e := preview(buf.Bytes(), id)
++		if e != nil {
++			fail(c, 404)
++			return
++		}
++		answer(c, 200, v)
++		return
++	}
++	if c.Req.Method != http.MethodGet || ctx.Err() != nil {
++		return
++	}
++	actor := "anonymous"
++	if grantID != "" {
++		if s.change(context.WithoutCancel(ctx), m.Org, m.UID, func(b *job) error {
++			for i, g := range b.Links {
++				if g.ID == grantID {
++					b.Links[i].Count++
++					b.Links[i].Last = time.Now().Unix()
++					return nil
++				}
++			}
++			return missing
++		}) != nil {
++			return
++		}
++		downloads.WithLabelValues(m.Scope).Inc()
++	} else {
++		actor = number(c.UserID)
++	}
++	s.log.Info("Support bundle downloaded", "actor", actor, "orgId", m.Org, "uid", m.UID)
++}
+diff --git a/pkg/services/supportbundles/supportbundlesimpl/center_models.go b/pkg/services/supportbundles/supportbundlesimpl/center_models.go
+new file mode 100644
+index 00000000000..d7b5f19c7d4
+--- /dev/null
++++ b/pkg/services/supportbundles/supportbundlesimpl/center_models.go
+@@ -0,0 +1,103 @@
++package supportbundlesimpl
++
++import (
++	"encoding/json"
++	"slices"
++	"strings"
++	"time"
++
++	"github.com/grafana/grafana/pkg/services/supportbundles"
++)
++
++type Source struct {
++	OrgID int64  `json:"orgId"`
++	UID   string `json:"uid"`
++}
++
++type Options struct {
++	Sources   []Source `json:"sources"`
++	Endpoints []string `json:"endpoints"`
++}
++
++type submission struct {
++	Collectors   []string `json:"collectors"`
++	Connectivity Options  `json:"connectivity"`
++}
++
++type metadata struct {
++	supportbundles.Bundle
++	Org        int64    `json:"orgId"`
++	Scope      string   `json:"scope"`
++	Collectors []string `json:"collectors"`
++	Reason     string   `json:"reason"`
++	Size       int      `json:"size"`
++	Encrypted  bool     `json:"encrypted"`
++	Legacy     bool     `json:"legacy"`
++	Active     int      `json:"activeShares"`
++	Actions    []string `json:"actions"`
++}
++
++type job struct {
++	Meta            metadata
++	Actor, ActorOrg int64
++	Options         []byte
++	Builder         string
++	Links           []grant
++}
++
++func (j *job) refresh(now int64) {
++	j.Meta.Active = 0
++	j.Meta.ExpiresAt = j.Meta.CreatedAt + int64(defaultBundleExpiration/time.Second)
++	for _, l := range j.Links {
++		if l.Revoked == 0 && l.Expires > now {
++			j.Meta.Active++
++			j.Meta.ExpiresAt = max(j.Meta.ExpiresAt, l.Expires)
++		}
++	}
++}
++
++func decodeJob(r record) (job, error) {
++	var j job
++	e := json.Unmarshal(r.Data, &j)
++	j.refresh(time.Now().Unix())
++	return j, e
++}
++
++func (s *Service) catalog(org int64) []supportbundles.Collector {
++	out := []supportbundles.Collector{}
++	add := func(id, name string, mandatory, def bool) {
++		out = append(out, supportbundles.Collector{UID: id, DisplayName: name, Description: name, IncludedByDefault: mandatory, Default: def})
++	}
++	add("basic", "Basic information", true, true)
++	add("logs", "Server logs", true, true)
++	add("plugins", "Plugins", false, true)
++	add("folder-stats", "Folder statistics", false, true)
++	add("connectivity", "Connectivity", false, true)
++	if org == 0 {
++		for id, c := range s.bundleRegistry.Collectors() {
++			if id == "basic" || id == "plugins" || id == "folder-stats" || c.EnabledFn != nil && !c.EnabledFn() {
++				continue
++			}
++			c.Default = id == "settings" || id == "db" || strings.Contains(id, "usage")
++			c.IncludedByDefault = false
++			out = append(out, c)
++		}
++	}
++	return out
++}
++
++func normalize(in []string, catalog []supportbundles.Collector) ([]string, error) {
++	out := []string{}
++	for _, id := range in {
++		if !slices.ContainsFunc(catalog, func(c supportbundles.Collector) bool { return c.UID == id }) {
++			return nil, conflict
++		}
++	}
++	for _, c := range catalog {
++		if c.IncludedByDefault || in == nil && c.Default || slices.Contains(in, c.UID) {
++			out = append(out, c.UID)
++		}
++	}
++	slices.Sort(out)
++	return out, nil
++}
+diff --git a/pkg/services/supportbundles/supportbundlesimpl/connectivity.go b/pkg/services/supportbundles/supportbundlesimpl/connectivity.go
+new file mode 100644
+index 00000000000..5d1eb08dc96
+--- /dev/null
++++ b/pkg/services/supportbundles/supportbundlesimpl/connectivity.go
+@@ -0,0 +1,228 @@
++package supportbundlesimpl
++
++import (
++	"context"
++	"encoding/json"
++	"io"
++	"net"
++	"net/http"
++	"net/netip"
++	"net/url"
++	"slices"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/grafana/grafana/pkg/infra/db"
++	"github.com/grafana/grafana/pkg/infra/httpclient/harcapture"
++)
++
++func publicIP(a netip.Addr) bool {
++	a = a.Unmap()
++	return a.IsGlobalUnicast() && !a.IsPrivate() && !a.IsLoopback() && !a.IsLinkLocalUnicast() && !netip.MustParsePrefix("100.64.0.0/10").Contains(a) && a != netip.MustParseAddr("168.63.129.16")
++}
++
++func validEndpoint(raw string) bool { return endpointAllowed(raw, nil) }
++func endpointAllowed(raw string, allowed map[string]bool) bool {
++	u, e := url.ParseRequestURI(raw)
++	if e != nil || len(raw) > 2048 || u.Hostname() == "" || u.User != nil || u.Scheme != "https" && u.Scheme != "http" || strings.Contains(raw, "#") {
++		return false
++	}
++	if u.Port() != "" {
++		port, e := strconv.ParseUint(u.Port(), 10, 16)
++		if e != nil || port == 0 {
++			return false
++		}
++	}
++	if len(allowed) > 0 {
++		return allowed[u.Host]
++	}
++	a, e := netip.ParseAddr(u.Hostname())
++	return e != nil || publicIP(a)
++}
++
++func (s *Service) resolve(ctx context.Context, u *url.URL) (string, error) {
++	ips, e := net.DefaultResolver.LookupNetIP(ctx, "ip", u.Hostname())
++	if e != nil || len(ips) == 0 {
++		return "", conflict
++	}
++	for _, a := range ips {
++		if !publicIP(a) && !s.cfg.DataProxyWhiteList[u.Host] {
++			return "", conflict
++		}
++	}
++	return ips[0].String(), nil
++}
++
++func sourcePath(src Source, qualify bool) string {
++	prefix := "connectivity/"
++	if qualify || src.UID == "endpoints" {
++		prefix += number(src.OrgID) + "/"
++	}
++	return prefix + src.UID + ".har"
++}
++
++func (s *Service) sources(ctx context.Context, actor, org int64) ([]Source, error) {
++	orgs := []int64{org}
++	if org == 0 {
++		orgs = nil
++		e := s.sql.WithDbSession(ctx, func(tx *db.Session) error {
++			rows, e := tx.Query("SELECT id FROM org")
++			for _, row := range rows {
++				var id int64
++				if json.Unmarshal(row["id"], &id) == nil {
++					orgs = append(orgs, id)
++				}
++			}
++			return e
++		})
++		if e != nil {
++			return nil, e
++		}
++	}
++	out := []Source{}
++	for _, o := range orgs {
++		u, e := s.resolveActor(ctx, actor, o)
++		if e != nil {
++			if org == 0 {
++				continue
++			}
++			return nil, e
++		}
++		ids, e := s.server.SupportSources(ctx, u)
++		if e != nil {
++			return nil, e
++		}
++		for _, id := range ids {
++			if id != "" && !strings.ContainsAny(id, "/\\:") && id != ".." && id != "." {
++				out = append(out, Source{o, id})
++			}
++		}
++	}
++	return out, nil
++}
++
++type result map[string]any
++
++func (s *Service) endpoint(ctx context.Context, raw string, h *harcapture.Health) result {
++	start := time.Now()
++	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
++	defer cancel()
++	r := result{"kind": "endpoint", "verdict": false, "reason": "Destination unavailable", "har": "connectivity/endpoints.har", "status": nil, "address": nil, "certificateExpiry": nil, "dns": false}
++	defer func() { r["latency"] = time.Since(start).Milliseconds() }()
++	for hop := 0; hop <= 10; hop++ {
++		if !endpointAllowed(raw, s.cfg.DataProxyWhiteList) {
++			break
++		}
++		req, e := http.NewRequestWithContext(ctx, "GET", raw, nil)
++		if e != nil || s.server.DataSourceRequestValidator.Validate(raw, nil, req) != nil {
++			break
++		}
++		r["url"] = harcapture.SafeURL(req)
++		ip, e := s.resolve(ctx, req.URL)
++		if e != nil {
++			break
++		}
++		r["address"] = ip
++		r["dns"] = true
++		transport := http.DefaultTransport.(*http.Transport).Clone()
++		transport.DisableKeepAlives = true
++		transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
++			host, port, e := net.SplitHostPort(addr)
++			if e != nil {
++				return nil, e
++			}
++			if strings.EqualFold(host, req.URL.Hostname()) {
++				addr = net.JoinHostPort(ip, port)
++			}
++			return (&net.Dialer{}).DialContext(ctx, network, addr)
++		}
++		at := time.Now()
++		res, e := transport.RoundTrip(req)
++		h.Record(req, res, at, time.Since(at))
++		if e != nil {
++			break
++		}
++		_, e = io.Copy(io.Discard, io.LimitReader(res.Body, 65536))
++		res.Body.Close()
++		if e != nil {
++			break
++		}
++		r["status"] = res.StatusCode
++		if res.TLS != nil && len(res.TLS.PeerCertificates) > 0 {
++			r["certificateExpiry"] = res.TLS.PeerCertificates[0].NotAfter
++		}
++		if slices.Contains([]int{301, 302, 303, 307, 308}, res.StatusCode) {
++			next, e := res.Location()
++			if e != nil {
++				break
++			}
++			raw = next.String()
++			continue
++		}
++		r["verdict"] = res.StatusCode/100 == 2
++		r["reason"] = "HTTP response"
++		break
++	}
++	return r
++}
++
++func (s *Service) connect(ctx context.Context, j job, opt Options, files map[string][]byte) error {
++	permitted, e := s.sources(ctx, j.Actor, j.Meta.Org)
++	if e != nil {
++		return e
++	}
++	counts := map[string]int{}
++	for _, src := range opt.Sources {
++		counts[src.UID]++
++	}
++	summary := make([]result, len(opt.Sources)+len(opt.Endpoints))
++	var wg sync.WaitGroup
++	var mu sync.Mutex
++	sem := make(chan struct{}, 4)
++	_, endpoints := harcapture.WithHealth(ctx)
++	for i := range summary {
++		sem <- struct{}{}
++		wg.Go(func() {
++			defer func() {
++				<-sem
++				if recover() != nil {
++					summary[i] = result{"verdict": false, "reason": "Health check unavailable"}
++				}
++			}()
++			if i >= len(opt.Sources) {
++				summary[i] = s.endpoint(ctx, opt.Endpoints[i-len(opt.Sources)], endpoints)
++				return
++			}
++			src := opt.Sources[i]
++			path := sourcePath(src, counts[src.UID] > 1)
++			start := time.Now()
++			ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
++			defer cancel()
++			ctx, h := harcapture.WithHealth(ctx)
++			ok := false
++			if slices.Contains(permitted, src) {
++				u, e := s.resolveActor(ctx, j.Actor, src.OrgID)
++				if e == nil {
++					ok = s.server.SupportHealth(ctx, u, src.UID)
++				}
++			}
++			reason := ""
++			if h.Len() == 0 {
++				reason = "Plugin did not provide HTTP telemetry"
++			}
++			summary[i] = result{"kind": "source", "orgId": src.OrgID, "uid": src.UID, "verdict": ok, "har": path, "reason": reason, "latency": time.Since(start).Milliseconds(), "dns": nil, "address": nil, "status": nil, "certificateExpiry": nil}
++			for key, value := range h.Measurements() {
++				summary[i][key] = value
++			}
++			mu.Lock()
++			files[path] = h.HAR()
++			mu.Unlock()
++		})
++	}
++	wg.Wait()
++	files["connectivity/endpoints.har"] = endpoints.HAR()
++	files["connectivity/summary.json"], e = json.Marshal(summary)
++	return e
++}
+diff --git a/pkg/services/supportbundles/supportbundlesimpl/disclosure.go b/pkg/services/supportbundles/supportbundlesimpl/disclosure.go
+new file mode 100644
+index 00000000000..02ab9a3ea6f
+--- /dev/null
++++ b/pkg/services/supportbundles/supportbundlesimpl/disclosure.go
+@@ -0,0 +1,37 @@
++package supportbundlesimpl
++
++import (
++	"encoding/json"
++	"regexp"
++)
++
++var sensitive = regexp.MustCompile("(?i)password|secret|token|key|cookie|credential|authorization")
++
++func disclose(raw []byte) []byte {
++	var data any
++	if json.Unmarshal(raw, &data) != nil {
++		return nil
++	}
++	var clean func(any) any
++	clean = func(v any) any {
++		switch x := v.(type) {
++		case map[string]any:
++			for k, val := range x {
++				if sensitive.MatchString(k) {
++					x[k] = "*********"
++				} else {
++					x[k] = clean(val)
++				}
++			}
++		case []any:
++			for i, val := range x {
++				x[i] = clean(val)
++			}
++		case string:
++			return "[omitted]"
++		}
++		return v
++	}
++	out, _ := json.Marshal(clean(data))
++	return out
++}
+diff --git a/pkg/services/supportbundles/supportbundlesimpl/evidence_test.go b/pkg/services/supportbundles/supportbundlesimpl/evidence_test.go
+new file mode 100644
+index 00000000000..922953b319e
+--- /dev/null
++++ b/pkg/services/supportbundles/supportbundlesimpl/evidence_test.go
+@@ -0,0 +1,69 @@
++package supportbundlesimpl
++
++import (
++	"context"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"net/url"
++	"strings"
++	"sync/atomic"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++
++	"github.com/grafana/grafana/pkg/api"
++	"github.com/grafana/grafana/pkg/infra/httpclient/harcapture"
++	"github.com/grafana/grafana/pkg/services/validations"
++	"github.com/grafana/grafana/pkg/setting"
++)
++
++func TestDisclosure(t *testing.T) {
++	b := disclose([]byte(`{"nested":{"ApiKEY":"synthetic","password":123},"message":"synthetic","count":4}`))
++	if strings.Contains(string(b), "synthetic") || !strings.Contains(string(b), "*********") || !json.Valid(b) {
++		t.Fatal(string(b))
++	}
++	for _, u := range []string{"file:///x", "http://a:b@example.com", "http://127.0.0.1", "http://[::1]"} {
++		if validEndpoint(u) {
++			t.Fatal(u)
++		}
++	}
++}
++
++func TestRestrictedRedirects(t *testing.T) {
++	var hits atomic.Int32
++	blocked := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits.Add(1) }))
++	defer blocked.Close()
++	allowed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		switch r.URL.Path {
++		case "/redirect":
++			http.Redirect(w, r, "/health", 302)
++		case "/escape":
++			http.Redirect(w, r, blocked.URL, 302)
++		case "/health":
++			w.WriteHeader(204)
++		default:
++			http.Redirect(w, r, "/loop", 302)
++		}
++	}))
++	defer allowed.Close()
++	u, _ := url.Parse(allowed.URL)
++	cfg := setting.NewCfg()
++	cfg.DataProxyWhiteList = map[string]bool{u.Host: true}
++	s := Service{cfg: cfg, server: &api.HTTPServer{DataSourceRequestValidator: validations.ProvideValidator()}}
++	for _, tc := range []struct {
++		path    string
++		success bool
++		count   int
++	}{{"/redirect", true, 2}, {"/escape", false, 1}, {"/loop", false, 11}} {
++		ctx, h := harcapture.WithHealth(t.Context())
++		res := s.endpoint(ctx, allowed.URL+tc.path, h)
++		require.Equal(t, tc.success, res["verdict"])
++		require.Equal(t, tc.count, h.Len())
++	}
++	require.Zero(t, hits.Load())
++	ctx, cancel := context.WithCancel(t.Context())
++	cancel()
++	_, h := harcapture.WithHealth(ctx)
++	require.Equal(t, false, s.endpoint(ctx, allowed.URL, h)["verdict"])
++}
+diff --git a/pkg/services/supportbundles/supportbundlesimpl/files.go b/pkg/services/supportbundles/supportbundlesimpl/files.go
+new file mode 100644
+index 00000000000..a58aa173975
+--- /dev/null
++++ b/pkg/services/supportbundles/supportbundlesimpl/files.go
+@@ -0,0 +1,69 @@
++package supportbundlesimpl
++
++import (
++	"archive/tar"
++	"bytes"
++	"compress/gzip"
++	"crypto/sha256"
++	"fmt"
++	"io"
++	"io/fs"
++	"strings"
++	"unicode/utf8"
++)
++
++type fileInfo struct {
++	ID   string `json:"id"`
++	Path string `json:"path"`
++	Size int64  `json:"size"`
++	Type string `json:"type"`
++}
++
++func preview(data []byte, id string) (any, error) {
++	z, e := gzip.NewReader(bytes.NewReader(data))
++	if e != nil {
++		return nil, e
++	}
++	defer z.Close()
++	limit := &io.LimitedReader{R: z, N: 128 << 20}
++	r := tar.NewReader(limit)
++	seen := map[string]bool{}
++	list := []fileInfo{}
++	var body *string
++	for {
++		h, e := r.Next()
++		if e == io.EOF {
++			break
++		}
++		if e != nil || h.Typeflag != tar.TypeReg || !fs.ValidPath(h.Name) || h.Name == "." || strings.ContainsAny(h.Name, "\\:\x00") || seen[h.Name] || h.Size > 16<<20 || len(list) >= 4096 {
++			return nil, conflict
++		}
++		seen[h.Name] = true
++		fid := fmt.Sprintf("%x", sha256.Sum256([]byte(h.Name)))
++		typ := "text"
++		if strings.HasSuffix(h.Name, ".json") {
++			typ = "json"
++		} else if strings.HasSuffix(h.Name, ".har") {
++			typ = "har"
++		}
++		list = append(list, fileInfo{fid, h.Name, h.Size, typ})
++		if id == fid {
++			b, e := io.ReadAll(r)
++			if e != nil || !utf8.Valid(b) {
++				return nil, conflict
++			}
++			s := string(b)
++			body = &s
++		}
++	}
++	if _, e = io.Copy(io.Discard, limit); e != nil || limit.N == 0 {
++		return nil, conflict
++	}
++	if id == "" {
++		return list, nil
++	}
++	if body == nil {
++		return nil, conflict
++	}
++	return *body, nil
++}
+diff --git a/pkg/services/supportbundles/supportbundlesimpl/fixtures_test.go b/pkg/services/supportbundles/supportbundlesimpl/fixtures_test.go
+new file mode 100644
+index 00000000000..6edea7dcbaa
+--- /dev/null
++++ b/pkg/services/supportbundles/supportbundlesimpl/fixtures_test.go
+@@ -0,0 +1,37 @@
++package supportbundlesimpl
++
++import (
++	"testing"
++
++	"github.com/grafana/grafana/pkg/apimachinery/identity"
++	"github.com/grafana/grafana/pkg/services/user"
++)
++
++func TestOrgIsolation(t *testing.T) {
++	for _, org := range []int64{1, 2} {
++		actors := orgActors(org)
++		if actors[3].TeamIDs[0] != org || actors[0].Login == orgActors(3 - org)[0].Login {
++			t.Fatal("fixture isolation")
++		}
++		source := Source{OrgID: org, UID: "same"}
++		if sourcePath(source, true) != "connectivity/"+number(org)+"/same.har" {
++			t.Fatal(source)
++		}
++		if visible(org, 3-org) || visible(org, 0) || !visible(org, org) || !visible(0, org) {
++			t.Fatal("scope")
++		}
++	}
++}
++
++func orgActors(org int64) []*user.SignedInUser {
++	var users []*user.SignedInUser
++	for i, role := range []string{"Admin", "Editor", "Viewer", "Viewer"} {
++		u := &user.SignedInUser{UserID: org*10 + int64(i), OrgID: org, Login: "evidence-" + number(org) + "-" + number(int64(i)), OrgRole: identity.RoleType(role)}
++		if i == 3 {
++			u.TeamIDs = []int64{org}
++			u.Permissions = map[int64]map[string][]string{org: {ActionRead: {}}}
++		}
++		users = append(users, u)
++	}
++	return users
++}
+diff --git a/pkg/services/supportbundles/supportbundlesimpl/legacy.go b/pkg/services/supportbundles/supportbundlesimpl/legacy.go
+new file mode 100644
+index 00000000000..2b829db0d95
+--- /dev/null
++++ b/pkg/services/supportbundles/supportbundlesimpl/legacy.go
+@@ -0,0 +1,31 @@
++package supportbundlesimpl
++
++import (
++	"context"
++
++	"github.com/grafana/grafana/pkg/infra/db"
++)
++
++func (s *Service) deleteLegacy(ctx context.Context, uid string) error {
++	if e := s.transaction(ctx, func(tx *db.Session) error { return save(tx, "deleted", "deleted:"+uid, 0, 0, 0, uid) }); e != nil {
++		return e
++	}
++	s.retryLegacy(ctx)
++	return nil
++}
++
++func (s *Service) retryLegacy(ctx context.Context) {
++	var rows []record
++	if e := s.sql.WithDbSession(ctx, func(tx *db.Session) error { var e error; rows, e = records(tx, "deleted", 0, ""); return e }); e != nil {
++		return
++	}
++	for _, r := range rows {
++		uid := r.UID[len("deleted:"):]
++		if e := s.store.Remove(ctx, uid); e == nil {
++			_ = s.transaction(ctx, func(tx *db.Session) error {
++				_, e := tx.Exec("DELETE FROM support_record WHERE kind='deleted' AND uid=?", r.UID)
++				return e
++			})
++		}
++	}
++}
+diff --git a/pkg/services/supportbundles/supportbundlesimpl/legacy_test.go b/pkg/services/supportbundles/supportbundlesimpl/legacy_test.go
+new file mode 100644
+index 00000000000..e3979b5af95
+--- /dev/null
++++ b/pkg/services/supportbundles/supportbundlesimpl/legacy_test.go
+@@ -0,0 +1,77 @@
++package supportbundlesimpl
++
++import (
++	"net/http/httptest"
++	"testing"
++	"time"
++
++	"github.com/grafana/grafana/pkg/infra/db"
++	"github.com/grafana/grafana/pkg/infra/kvstore"
++	"github.com/grafana/grafana/pkg/infra/log"
++	"github.com/grafana/grafana/pkg/services/accesscontrol/actest"
++	cm "github.com/grafana/grafana/pkg/services/contexthandler/model"
++	"github.com/grafana/grafana/pkg/services/supportbundles"
++	"github.com/grafana/grafana/pkg/setting"
++	"github.com/grafana/grafana/pkg/web"
++
++	"github.com/stretchr/testify/require"
++
++	"github.com/grafana/grafana/pkg/services/supportbundles/bundleregistry"
++)
++
++func TestLegacyInstanceSelection(t *testing.T) {
++	s := Service{bundleRegistry: bundleregistry.ProvideService()}
++	s.bundleRegistry.RegisterSupportItemCollector(dbCollector(nil))
++	ids, e := normalize([]string{"db"}, s.catalog(0))
++	require.NoError(t, e)
++	require.ElementsMatch(t, []string{"basic", "logs", "db"}, ids)
++	_, e = normalize([]string{"db"}, s.catalog(1))
++	require.Error(t, e)
++	for _, m := range []metadata{{Legacy: true}, {Encrypted: true}} {
++		j := job{Meta: m}
++		j.Meta.State = "complete"
++		_, e = j.issue(1, 168, "", 1)
++		require.Error(t, e)
++	}
++}
++
++func TestLegacyDownloadsAndRollback(t *testing.T) {
++	kv := kvstore.NewFakeKVStore()
++	store := newStore(kv)
++	sql := db.NewTestStore(t)
++	actor := orgActors(1)[0]
++	actor.IsGrafanaAdmin = true
++	s := Service{store: store, sql: sql, cfg: setting.NewCfg(), enabled: true, center: true, serverAdminOnly: true, accessControl: actest.FakeAccessControl{ExpectedEvaluate: true}, log: log.NewNopLogger()}
++	ctx := t.Context()
++	old := supportbundles.Bundle{UID: "old", Creator: "admin", CreatedAt: time.Now().Unix(), ExpiresAt: time.Now().Unix() + 600, State: "complete", TarBytes: []byte("original")}
++	require.NoError(t, store.set(ctx, &old))
++	request := func(method, path, uid string, legacy bool) *httptest.ResponseRecorder {
++		rec := httptest.NewRecorder()
++		req := web.SetURLParams(httptest.NewRequest(method, "/", nil), map[string]string{":uid": uid})
++		c := &cm.ReqContext{IsSignedIn: true, SignedInUser: actor, Context: &web.Context{Req: req, Resp: web.NewResponseWriter(method, rec)}}
++		s.centerRequest(c, "instance", path, legacy)
++		return rec
++	}
++	s.encryptionPublicKeys = []string{"changed"}
++	archive := request("GET", "bundles/:uid/archive", "old", true)
++	require.Equal(t, "original", archive.Body.String())
++	require.Equal(t, "attachment; filename=old.tar.gz", archive.Header().Get("Content-Disposition"))
++	old.TarBytes = []byte("age-encryption.org/v1\n")
++	require.NoError(t, store.set(ctx, &old))
++	s.encryptionPublicKeys = nil
++	require.Equal(t, "attachment; filename=old.tar.gz.age", request("GET", "bundles/:uid/archive", "old", true).Header().Get("Content-Disposition"))
++	require.Equal(t, 409, request("GET", "bundles/:uid/files", "old", false).Code)
++	old.State = "timeout"
++	require.NoError(t, store.set(ctx, &old))
++	require.Contains(t, request("GET", "bundles", "", true).Body.String(), `"state":"timeout"`)
++	require.Contains(t, request("GET", "bundles", "", false).Body.String(), `"state":"failed"`)
++	kv.DeletionError(true)
++	require.Equal(t, 204, request("DELETE", "bundles/:uid", "old", false).Code)
++	require.JSONEq(t, "[]", request("GET", "bundles", "", false).Body.String())
++	kv.DeletionError(false)
++	s.retryLegacy(ctx)
++	s.center = false
++	entries, e := s.list(ctx)
++	require.NoError(t, e)
++	require.Empty(t, entries)
++}
+diff --git a/pkg/services/supportbundles/supportbundlesimpl/links.go b/pkg/services/supportbundles/supportbundlesimpl/links.go
+new file mode 100644
+index 00000000000..af97faf21ac
+--- /dev/null
++++ b/pkg/services/supportbundles/supportbundlesimpl/links.go
+@@ -0,0 +1,54 @@
++package supportbundlesimpl
++
++import (
++	"crypto/rand"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/hex"
++	"unicode/utf8"
++	"uuid"
++
++	"github.com/grafana/grafana/pkg/infra/db"
++)
++
++type linkInfo struct {
++	ID      string `json:"id"`
++	Label   string `json:"label"`
++	Created int64  `json:"createdAt"`
++	Expires int64  `json:"expiresAt"`
++	Revoked int64  `json:"revokedAt"`
++	Count   int64  `json:"downloadCount"`
++	Last    int64  `json:"lastDownloadAt"`
++}
++
++type grant struct {
++	linkInfo
++	Digest  string
++	Actor   int64
++	Pending bool
++}
++
++func digest(token string) string { h := sha256.Sum256([]byte(token)); return hex.EncodeToString(h[:]) }
++func (g *grant) rotate() string {
++	var b [32]byte
++	rand.Read(b[:])
++	token := base64.RawURLEncoding.EncodeToString(b[:])
++	g.Digest = digest(token)
++	return "/support/shared#" + token
++}
++
++func (j *job) issue(now, ttl int64, label string, actor int64) (string, error) {
++	j.refresh(now)
++	if j.Meta.Active >= 3 || j.Meta.State != "complete" || j.Meta.Encrypted || j.Meta.Legacy || j.Meta.ExpiresAt <= now || utf8.RuneCountInString(label) > 128 {
++		return "", conflict
++	}
++	g := grant{linkInfo: linkInfo{ID: uuid.NewV4().String(), Label: label, Created: now, Expires: now + 3600*ttl}, Actor: actor}
++	url := g.rotate()
++	j.Links = append(j.Links, g)
++	j.refresh(now)
++	return url, nil
++}
++
++func indexGrant(tx *db.Session, j job, g grant) error {
++	return save(tx, "grant", "grant:"+g.Digest, j.Meta.Org, 0, g.Expires, j.Meta.UID)
++}
+diff --git a/pkg/services/supportbundles/supportbundlesimpl/links_test.go b/pkg/services/supportbundles/supportbundlesimpl/links_test.go
+new file mode 100644
+index 00000000000..b04b8bb9b4a
+--- /dev/null
++++ b/pkg/services/supportbundles/supportbundlesimpl/links_test.go
+@@ -0,0 +1,105 @@
++package supportbundlesimpl
++
++import (
++	"encoding/json"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++
++	"github.com/grafana/grafana/pkg/infra/db"
++	"github.com/grafana/grafana/pkg/infra/log"
++	cm "github.com/grafana/grafana/pkg/services/contexthandler/model"
++	"github.com/grafana/grafana/pkg/setting"
++	"github.com/grafana/grafana/pkg/web"
++)
++
++func TestLinkRetention(t *testing.T) {
++	j := job{}
++	j.Meta.State = "complete"
++	j.Meta.CreatedAt = 100
++	for range 3 {
++		url, e := j.issue(100, 168, "label", 1)
++		b, _ := json.Marshal(j)
++		if e != nil || strings.Contains(string(b), strings.Split(url, "#")[1]) {
++			t.Fatal("token disclosure")
++		}
++	}
++	if _, e := j.issue(101, 168, "", 1); e == nil {
++		t.Fatal("cap")
++	}
++	for i := range j.Links {
++		j.Links[i].Revoked = 102
++	}
++	j.refresh(102)
++	if j.Meta.ExpiresAt != 100+72*3600 {
++		t.Fatal(j.Meta)
++	}
++}
++
++type interruptedWriter struct{ *httptest.ResponseRecorder }
++
++func (w interruptedWriter) Write(p []byte) (int, error) { return 0, io.ErrClosedPipe }
++
++func TestSharedArchiveAccounting(t *testing.T) {
++	ctx := t.Context()
++	s := &Service{sql: db.NewTestStore(t), enabled: true, center: true, cfg: setting.NewCfg(), log: log.NewNopLogger()}
++	j := job{}
++	j.Meta.State = "complete"
++	j.Meta.Org = 1
++	j.Meta.Scope = "org"
++	j.Meta.UID = "large"
++	j.Meta.CreatedAt = time.Now().Unix()
++	j.Meta.Size = 26 << 20
++	url, e := j.issue(j.Meta.CreatedAt, 168, "handoff", 1)
++	require.NoError(t, e)
++	token := strings.Split(url, "#")[1]
++	require.NoError(t, s.transaction(ctx, func(tx *db.Session) error {
++		if e := save(tx, "bundle", "large", 1, 0, j.Meta.ExpiresAt, j); e != nil {
++			return e
++		}
++		if e := indexGrant(tx, j, j.Links[0]); e != nil {
++			return e
++		}
++		chunk := make([]byte, 1<<20)
++		for offset := 0; offset < j.Meta.Size; offset += len(chunk) {
++			if _, e := tx.Exec("INSERT INTO support_record (uid,kind,org_id,revision,due,payload) VALUES (?,'chunk',1,1,?,?)", "large:"+number(int64(offset)), offset, chunk); e != nil {
++				return e
++			}
++		}
++		return nil
++	}))
++	download := func(w http.ResponseWriter, secret string) {
++		req := httptest.NewRequest("GET", "/api/support-center/shared/archive", nil)
++		req.Header.Set("X-Support-Token", secret)
++		s.shared(&cm.ReqContext{Context: &web.Context{Req: req, Resp: web.NewResponseWriter("GET", w)}})
++		require.Empty(t, req.Header.Get("X-Support-Token"))
++	}
++	s.center = false
++	disabled := httptest.NewRecorder()
++	download(disabled, token)
++	require.Equal(t, 404, disabled.Code)
++	s.center = true
++	download(interruptedWriter{httptest.NewRecorder()}, token)
++	res := httptest.NewRecorder()
++	download(res, token)
++	require.Equal(t, 200, res.Code)
++	require.Equal(t, j.Meta.Size, res.Body.Len())
++	require.NoError(t, s.change(ctx, 1, "large", func(b *job) error {
++		require.EqualValues(t, 1, b.Links[0].Count)
++		require.Equal(t, j.Meta.ExpiresAt, b.Meta.ExpiresAt)
++		b.Links[0].Revoked = time.Now().Unix()
++		b.refresh(time.Now().Unix())
++		return nil
++	}))
++	revoked := httptest.NewRecorder()
++	download(revoked, token)
++	unknown := httptest.NewRecorder()
++	download(unknown, strings.Repeat("x", 43))
++	require.Equal(t, 404, revoked.Code)
++	require.Equal(t, unknown.Body.String(), revoked.Body.String())
++}
+diff --git a/pkg/services/supportbundles/supportbundlesimpl/metrics.go b/pkg/services/supportbundles/supportbundlesimpl/metrics.go
+new file mode 100644
+index 00000000000..1826a0f78c7
+--- /dev/null
++++ b/pkg/services/supportbundles/supportbundlesimpl/metrics.go
+@@ -0,0 +1,30 @@
++package supportbundlesimpl
++
++import (
++	"github.com/prometheus/client_golang/prometheus"
++	"github.com/prometheus/client_golang/prometheus/promauto"
++)
++
++func counter(name, label string) *prometheus.CounterVec {
++	return promauto.NewCounterVec(prometheus.CounterOpts{Namespace: "grafana", Subsystem: "support_center", Name: name + "_total", Help: "Support Center " + name}, []string{label})
++}
++
++var creations = counter("creations", "scope")
++var selections = counter("selections", "collector")
++var applications = counter("applications", "origin")
++var shares = counter("links", "scope")
++var downloads = counter("shared_downloads", "scope")
++var duration = promauto.NewHistogramVec(prometheus.HistogramOpts{Namespace: "grafana", Subsystem: "support_center", Name: "collection_duration_seconds", Help: "Time spent building support archives.", Buckets: prometheus.ExponentialBuckets(.1, 2, 15)}, []string{"scope"})
++
++func (s *Service) created(j job) {
++	creations.WithLabelValues(j.Meta.Scope).Inc()
++	for _, id := range j.Meta.Collectors {
++		switch id {
++		case "basic", "logs", "settings", "db", "plugins", "folder-stats", "connectivity", "usage-stats", "users", "ldap":
++		default:
++			id = "other"
++		}
++		selections.WithLabelValues(id).Inc()
++	}
++	s.log.Info("Support bundle created", "uid", j.Meta.UID, "orgId", j.Meta.Org, "actor", j.Actor)
++}
+diff --git a/pkg/services/supportbundles/supportbundlesimpl/models.go b/pkg/services/supportbundles/supportbundlesimpl/models.go
+index 1e1bd61c222..080d8570c8d 100644
+--- a/pkg/services/supportbundles/supportbundlesimpl/models.go
++++ b/pkg/services/supportbundles/supportbundlesimpl/models.go
+@@ -51,5 +51,21 @@ func FixedRoleRegistrations(serverAdminOnly bool) []accesscontrol.RoleRegistrati
+ }
+ 
+ func (s *Service) declareFixedRoles(ac accesscontrol.Service) error {
+-	return ac.DeclareFixedRoles(FixedRoleRegistrations(s.serverAdminOnly)...)
++	roles := FixedRoleRegistrations(s.serverAdminOnly)
++	if s.center {
++		roles = FixedRoleRegistrations(s.serverAdminOnly && !s.cfg.SupportCenter().Org)
++		roles[0].Role.Permissions = append(roles[0].Role.Permissions, accesscontrol.Permission{Action: ActionShare})
++		grants := FixedRoleRegistrations(!s.cfg.SupportCenter().Org)[0].Grants
++		roles = append(roles, accesscontrol.RoleRegistration{
++			Role: accesscontrol.RoleDTO{
++				Name:        "fixed:support.publishers:writer",
++				DisplayName: "Publisher writer",
++				Group:       "Support bundles",
++				Description: "Manage trusted support publishers",
++				Permissions: []accesscontrol.Permission{{Action: ActionPublish}},
++			},
++			Grants: grants,
++		})
++	}
++	return ac.DeclareFixedRoles(roles...)
+ }
+diff --git a/pkg/services/supportbundles/supportbundlesimpl/org_test.go b/pkg/services/supportbundles/supportbundlesimpl/org_test.go
+new file mode 100644
+index 00000000000..21d5804081b
+--- /dev/null
++++ b/pkg/services/supportbundles/supportbundlesimpl/org_test.go
+@@ -0,0 +1,126 @@
++package supportbundlesimpl
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"net/http/httptest"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++
++	"github.com/grafana/grafana/pkg/apimachinery/identity"
++	"github.com/grafana/grafana/pkg/infra/db"
++	"github.com/grafana/grafana/pkg/infra/log"
++	ac "github.com/grafana/grafana/pkg/services/accesscontrol"
++	"github.com/grafana/grafana/pkg/services/accesscontrol/actest"
++	cm "github.com/grafana/grafana/pkg/services/contexthandler/model"
++	"github.com/grafana/grafana/pkg/services/user"
++	"github.com/grafana/grafana/pkg/setting"
++	"github.com/grafana/grafana/pkg/web"
++)
++
++func TestIntegrationScopedRecords(t *testing.T) {
++	if testing.Short() {
++		t.Skip("database")
++	}
++	ctx := t.Context()
++	sql := db.NewTestStore(t)
++	s := &Service{sql: sql, enabled: true, center: true, serverAdminOnly: true, cfg: setting.NewCfg(), log: log.NewNopLogger(), accessControl: actest.FakeAccessControl{ExpectedEvaluate: true}}
++	j := job{}
++	j.Meta.Org = 1
++	j.Meta.UID = "one"
++	j.Meta.State = "complete"
++	j.Meta.CreatedAt = time.Now().Unix()
++	j.refresh(j.Meta.CreatedAt)
++	require.NoError(t, s.transaction(ctx, func(tx *db.Session) error {
++		now, e := s.dbTime(tx)
++		if e != nil {
++			return e
++		}
++		return save(tx, "bundle", "one", 1, 0, now, j)
++	}))
++	request := func(org int64, scope string) int {
++		res := httptest.NewRecorder()
++		req := web.SetURLParams(httptest.NewRequest("GET", "/", nil), map[string]string{":uid": "one"})
++		c := &cm.ReqContext{Context: &web.Context{Req: req, Resp: web.NewResponseWriter("GET", res)}, SignedInUser: &user.SignedInUser{OrgID: org, UserID: org}, IsSignedIn: true}
++		s.centerRequest(c, scope, "bundles/:uid", false)
++		return res.Code
++	}
++	require.Equal(t, 200, request(1, "org"))
++	require.Equal(t, 404, request(2, "org"))
++	require.Equal(t, 403, request(1, "instance"))
++	var successful atomic.Int32
++	var wg sync.WaitGroup
++	for range 4 {
++		wg.Go(func() {
++			e := s.change(ctx, 1, "one", func(b *job) error { _, e := b.issue(time.Now().Unix(), 168, "test", 1); return e })
++			if e == nil {
++				successful.Add(1)
++			} else if !errors.Is(e, conflict) {
++				t.Error(e)
++			}
++		})
++	}
++	wg.Wait()
++	require.EqualValues(t, 3, successful.Load())
++	require.ErrorIs(t, s.transaction(ctx, func(tx *db.Session) error { return save(tx, "bundle", "one", 1, 1, 0, j) }), conflict)
++	require.NoError(t, s.change(context.Background(), 1, "one", nil))
++	require.Equal(t, 404, request(1, "org"))
++}
++
++func TestPreviewPaths(t *testing.T) {
++	for _, name := range []string{"../bad", "/bad", "a/../bad", "a\\bad", "good.json"} {
++		var buf bytes.Buffer
++		require.NoError(t, compressAt(map[string][]byte{name: []byte("<script>")}, &buf, ""))
++		list, e := preview(buf.Bytes(), "")
++		if name != "good.json" {
++			require.Error(t, e)
++			continue
++		}
++		require.NoError(t, e)
++		content, e := preview(buf.Bytes(), list.([]fileInfo)[0].ID)
++		require.NoError(t, e)
++		require.Equal(t, "<script>", content)
++	}
++}
++
++func TestPickerDefaults(t *testing.T) {
++	catalog := (&Service{}).catalog(1)
++	defaults, e := normalize(nil, catalog)
++	require.NoError(t, e)
++	require.ElementsMatch(t, []string{"logs", "basic", "plugins", "connectivity", "folder-stats"}, defaults)
++	mandatory, e := normalize([]string{}, catalog)
++	require.NoError(t, e)
++	require.Equal(t, []string{"basic", "logs"}, mandatory)
++	_, e = normalize([]string{"settings"}, catalog)
++	require.Error(t, e)
++}
++
++type fixtureAccess struct{ actest.FakeAccessControl }
++
++func (fixtureAccess) Evaluate(_ context.Context, u identity.Requester, e ac.Evaluator) (bool, error) {
++	return e.Evaluate(u.GetPermissions()), nil
++}
++func TestTeamReader(t *testing.T) {
++	s := Service{enabled: true, center: true, cfg: setting.NewCfg(), serverAdminOnly: true, accessControl: fixtureAccess{}}
++	c := &cm.ReqContext{IsSignedIn: true, SignedInUser: orgActors(1)[3], Context: &web.Context{Req: httptest.NewRequest("GET", "/", nil)}}
++	require.True(t, s.allowed(c, 1, ActionRead))
++	require.False(t, s.allowed(c, 2, ActionRead))
++	require.False(t, s.allowed(c, 0, ActionRead))
++	for _, action := range []string{ActionCreate, ActionDelete, ActionShare, ActionPublish} {
++		require.False(t, s.allowed(c, 1, action))
++	}
++	c.SignedInUser = orgActors(1)[1]
++	require.False(t, s.allowed(c, 1, ActionRead))
++	c.SignedInUser = orgActors(1)[0]
++	c.Permissions = map[int64]map[string][]string{1: {ActionRead: {}}}
++	require.False(t, s.allowed(c, 0, ActionRead))
++	s.serverAdminOnly = false
++	require.True(t, s.allowed(c, 0, ActionRead))
++	s.center = false
++	require.False(t, s.allowed(c, 1, ActionRead))
++}
+diff --git a/pkg/services/supportbundles/supportbundlesimpl/policy.go b/pkg/services/supportbundles/supportbundlesimpl/policy.go
+new file mode 100644
+index 00000000000..ae9fc302bd6
+--- /dev/null
++++ b/pkg/services/supportbundles/supportbundlesimpl/policy.go
+@@ -0,0 +1,24 @@
++package supportbundlesimpl
++
++import (
++	ac "github.com/grafana/grafana/pkg/services/accesscontrol"
++	cm "github.com/grafana/grafana/pkg/services/contexthandler/model"
++)
++
++const ActionShare = "support.bundles:share"
++const ActionPublish = "support.publishers:write"
++
++func visible(scope, owner int64) bool { return scope == 0 || scope == owner }
++func (s *Service) allowed(c *cm.ReqContext, scope int64, action string) bool {
++	if !c.IsSignedIn || !s.enabled || !s.center || scope < 0 {
++		return false
++	}
++	if scope == 0 && !c.GetIsGrafanaAdmin() && (s.serverAdminOnly || string(c.GetOrgRole()) != "Admin") {
++		return false
++	}
++	if scope != 0 && (!s.cfg.SupportCenter().Org || scope != c.GetOrgID()) {
++		return false
++	}
++	ok, err := s.accessControl.Evaluate(c.Req.Context(), c.SignedInUser, ac.EvalPermission(action))
++	return err == nil && ok
++}
+diff --git a/pkg/services/supportbundles/supportbundlesimpl/publishers.go b/pkg/services/supportbundles/supportbundlesimpl/publishers.go
+new file mode 100644
+index 00000000000..2f9085ea75f
+--- /dev/null
++++ b/pkg/services/supportbundles/supportbundlesimpl/publishers.go
+@@ -0,0 +1,124 @@
++package supportbundlesimpl
++
++import (
++	"crypto/ed25519"
++	"encoding/base64"
++	"encoding/json"
++	"strings"
++	"time"
++	"unicode/utf8"
++
++	"github.com/grafana/grafana/pkg/infra/db"
++	cm "github.com/grafana/grafana/pkg/services/contexthandler/model"
++)
++
++type publisher struct {
++	Name        string `json:"name"`
++	Fingerprint string `json:"fingerprint"`
++	Key         []byte `json:"key"`
++	Origin      string `json:"origin"`
++	Actor       int64
++	Created     int64
++}
++
++func identityName(name string) string {
++	return strings.ToLower(strings.Join(strings.Fields(name), " "))
++}
++
++func addPublisher(current []publisher, name, key, origin string, actor int64) (publisher, error) {
++	raw, e := base64.StdEncoding.Strict().DecodeString(key)
++	name = strings.Join(strings.Fields(name), " ")
++	if e != nil || len(raw) != ed25519.PublicKeySize || name == "" || utf8.RuneCountInString(name) > 128 || identityName(name) == "grafana labs support" {
++		return publisher{}, conflict
++	}
++	p := publisher{name, digest(string(raw))[:16], raw, origin, actor, time.Now().Unix()}
++	for _, v := range current {
++		if v.Fingerprint == p.Fingerprint || identityName(v.Name) == identityName(p.Name) {
++			return publisher{}, conflict
++		}
++	}
++	return p, nil
++}
++
++func (s *Service) trust(tx *db.Session, org int64) ([]publisher, []publisher, int64, error) {
++	keys := map[string]string{}
++	raw := s.cfg.SupportCenter().Publishers
++	if raw != "" && json.Unmarshal([]byte(raw), &keys) != nil {
++		return nil, nil, 0, conflict
++	}
++	var global, local []publisher
++	for name, key := range keys {
++		p, e := addPublisher(global, name, key, "instance", 0)
++		if e != nil {
++			return nil, nil, 0, e
++		}
++		global = append(global, p)
++	}
++	if org == 0 {
++		return global, nil, 0, nil
++	}
++	rows, e := records(tx, "trust", org, "trust:"+number(org))
++	if e != nil || len(rows) == 0 {
++		return global, nil, 0, e
++	}
++	e = json.Unmarshal(rows[0].Data, &local)
++	return global, local, rows[0].Revision, e
++}
++
++func (s *Service) publishers(c *cm.ReqContext, org int64, id string) {
++	var in struct {
++		Name string `json:"name"`
++		Key  string `json:"publicKey"`
++	}
++	if c.Req.Method == "POST" && !read(c, &in) {
++		fail(c, 400)
++		return
++	}
++	status := 200
++	var out any
++	e := s.transaction(c.Req.Context(), func(tx *db.Session) error {
++		global, local, rev, e := s.trust(tx, org)
++		if e != nil {
++			return e
++		}
++		switch c.Req.Method {
++		case "GET":
++			list := []object{}
++			for _, p := range local {
++				list = append(list, object{"name": p.Name, "fingerprint": p.Fingerprint})
++			}
++			out = list
++			return nil
++		case "POST":
++			p, e := addPublisher(append(global, local...), in.Name, in.Key, "organization", c.UserID)
++			if e != nil {
++				return e
++			}
++			local = append(local, p)
++			out = object{"name": p.Name, "fingerprint": p.Fingerprint}
++			status = 201
++		case "DELETE":
++			status = 404
++			for i, p := range local {
++				if p.Fingerprint == id {
++					local = append(local[:i], local[i+1:]...)
++					status = 204
++					break
++				}
++			}
++			if status == 404 {
++				return missing
++			}
++		}
++		return save(tx, "trust", "trust:"+number(org), org, rev, 0, local)
++	})
++	if e != nil {
++		if e == missing {
++			fail(c, 404)
++		} else {
++			fail(c, 409)
++		}
++		return
++	}
++	answer(c, status, out)
++}
+diff --git a/pkg/services/supportbundles/supportbundlesimpl/publishers_test.go b/pkg/services/supportbundles/supportbundlesimpl/publishers_test.go
+new file mode 100644
+index 00000000000..de6a15b83b4
+--- /dev/null
++++ b/pkg/services/supportbundles/supportbundlesimpl/publishers_test.go
+@@ -0,0 +1,23 @@
++package supportbundlesimpl
++
++import (
++	"crypto/ed25519"
++	"encoding/base64"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestPublisherIdentities(t *testing.T) {
++	key, _, _ := ed25519.GenerateKey(nil)
++	encoded := base64.StdEncoding.EncodeToString(key)
++	p, e := addPublisher(nil, "Example Support", encoded, "instance", 1)
++	require.NoError(t, e)
++	other, _, _ := ed25519.GenerateKey(nil)
++	for _, name := range []string{"EXAMPLE   support", " Grafana Labs Support ", ""} {
++		_, e = addPublisher([]publisher{p}, name, base64.StdEncoding.EncodeToString(other), "organization", 2)
++		require.Error(t, e)
++	}
++	_, e = addPublisher([]publisher{p}, "Other", encoded, "organization", 2)
++	require.Error(t, e)
++}
+diff --git a/pkg/services/supportbundles/supportbundlesimpl/recipes.go b/pkg/services/supportbundles/supportbundlesimpl/recipes.go
+new file mode 100644
+index 00000000000..250dcd80961
+--- /dev/null
++++ b/pkg/services/supportbundles/supportbundlesimpl/recipes.go
+@@ -0,0 +1,154 @@
++package supportbundlesimpl
++
++import (
++	"bytes"
++	"crypto/ed25519"
++	"encoding/base64"
++	"encoding/json"
++	"encoding/json/jsontext"
++	"math"
++	"slices"
++	"strings"
++	"time"
++
++	"github.com/grafana/grafana/pkg/infra/log"
++	cm "github.com/grafana/grafana/pkg/services/contexthandler/model"
++)
++
++type recipe struct {
++	Version   int               `json:"version"`
++	ID        string            `json:"id"`
++	Title     string            `json:"title"`
++	Publisher string            `json:"publisher"`
++	Deadline  string            `json:"expiresAt"`
++	Steps     []json.RawMessage `json:"steps"`
++}
++
++type effect struct {
++	Type       string   `json:"type"`
++	Logger     string   `json:"logger,omitempty"`
++	Level      string   `json:"level,omitempty"`
++	Minutes    int64    `json:"minutes,omitempty"`
++	UID        string   `json:"uid,omitempty"`
++	URL        string   `json:"url,omitempty"`
++	Delay      int64    `json:"delayMinutes"`
++	Collectors []string `json:"collectors,omitempty"`
++	Share      bool     `json:"share"`
++	End        int64    `json:"endsAt,omitempty"`
++	Stopped    int64    `json:"stoppedAt,omitempty"`
++}
++
++func strict(raw []byte, v any, required ...string) bool {
++	var fields map[string]json.RawMessage
++	if json.Unmarshal(raw, &fields) != nil || len(fields) != len(required) {
++		return false
++	}
++	for _, k := range required {
++		if fields[k] == nil || bytes.Equal(fields[k], []byte("null")) {
++			return false
++		}
++	}
++	return json.Unmarshal(raw, v) == nil
++}
++
++func verifySignature(p publisher, raw []byte, sig string) bool {
++	b, e := base64.StdEncoding.Strict().DecodeString(sig)
++	return e == nil && len(p.Key) == 32 && ed25519.Verify(p.Key, raw, b)
++}
++
++func (s *Service) verify(c *cm.ReqContext, org int64, doc []byte, trust []publisher) (run, error) {
++	var r run
++	var envelope struct {
++		Recipe    jsontext.Value
++		Signature string
++	}
++	if !jsontext.Value(doc).IsValid() || !strict(doc, &envelope, "recipe", "signature") {
++		return r, conflict
++	}
++	raw := envelope.Recipe
++	var rec recipe
++	if !strict(raw, &rec, "version", "id", "title", "publisher", "expiresAt", "steps") || rec.Version != 1 || len(rec.Steps) == 0 || strings.TrimSpace(rec.ID) == "" || strings.TrimSpace(rec.Title) == "" || raw.Canonicalize() != nil {
++		return r, conflict
++	}
++	now := time.Now()
++	expiry, e := time.Parse(time.RFC3339, rec.Deadline)
++	if e != nil || !strings.HasSuffix(rec.Deadline, "Z") || !expiry.After(now) {
++		return r, conflict
++	}
++	for _, p := range trust {
++		if p.Fingerprint == rec.Publisher && verifySignature(p, raw, envelope.Signature) {
++			r.Publisher = p.Name
++			r.Origin = p.Origin
++			break
++		}
++	}
++	if r.Publisher == "" {
++		return r, conflict
++	}
++	r.Title = rec.Title
++	r.RecipeID = rec.ID
++	r.Fingerprint = rec.Publisher
++	r.Deadline = rec.Deadline
++	r.Digest = digest(string(raw))
++	r.Approved = now.Unix()
++	r.Collection = "skipped"
++	r.Sharing = "skipped"
++	r.Job = job{Actor: c.UserID, ActorOrg: c.GetOrgID(), Meta: metadata{Org: org}}
++	var in submission
++	var bundle bool
++	for _, v := range rec.Steps {
++		var step effect
++		if json.Unmarshal(v, &step) != nil {
++			return r, conflict
++		}
++		switch step.Type {
++		case "log_level":
++			if !strict(v, &step, "type", "logger", "level", "minutes") || !log.KnownLogger(step.Logger) || !slices.Contains([]string{"debug", "info", "warn", "error"}, step.Level) || step.Minutes < 1 || step.Minutes > 1440 {
++				return r, conflict
++			}
++			step.End = now.Unix() + step.Minutes*60
++		case "endpoint":
++			if !strict(v, &step, "type", "url") {
++				return r, conflict
++			}
++			in.Connectivity.Endpoints = append(in.Connectivity.Endpoints, step.URL)
++			in.Collectors = append(in.Collectors, "connectivity")
++		case "collector":
++			if !strict(v, &step, "type", "uid") {
++				return r, conflict
++			}
++			in.Collectors = append(in.Collectors, step.UID)
++		case "bundle":
++			if bundle || !strict(v, &step, "type", "delayMinutes", "collectors", "share") || step.Delay < 0 || step.Delay > (math.MaxInt64-now.Unix())/60 {
++				return r, conflict
++			}
++			bundle = true
++			r.Due = now.Unix() + step.Delay*60
++			r.Collection = "scheduled"
++			in.Collectors = append(in.Collectors, step.Collectors...)
++			if in.Collectors == nil {
++				in.Collectors = []string{}
++			}
++			if step.Share {
++				if !s.cfg.SupportCenter().Sharing || len(s.encryptionPublicKeys) > 0 || !s.allowed(c, org, ActionShare) {
++					return r, conflict
++				}
++				r.Sharing = "requested"
++			}
++		default:
++			return r, conflict
++		}
++		r.Steps = append(r.Steps, step)
++	}
++	if !bundle && len(in.Collectors) > 0 {
++		return r, conflict
++	}
++	if bundle {
++		r.Job, e = s.prepare(c, org, in)
++		if e != nil {
++			return r, e
++		}
++		r.Collectors = r.Job.Meta.Collectors
++	}
++	return r, nil
++}
+diff --git a/pkg/services/supportbundles/supportbundlesimpl/recipes_test.go b/pkg/services/supportbundles/supportbundlesimpl/recipes_test.go
+new file mode 100644
+index 00000000000..ad121b90bb0
+--- /dev/null
++++ b/pkg/services/supportbundles/supportbundlesimpl/recipes_test.go
+@@ -0,0 +1,25 @@
++package supportbundlesimpl
++
++import (
++	"crypto/ed25519"
++	"encoding/base64"
++	"encoding/json/jsontext"
++	"fmt"
++	"testing"
++)
++
++func TestRecipeSignature(t *testing.T) {
++	pub, priv, _ := ed25519.GenerateKey(nil)
++	p := publisher{Name: "Fixture", Key: pub, Fingerprint: digest(string(pub))[:16]}
++	raw := jsontext.Value(fmt.Sprintf(`{"version":1,"publisher":"%s","expiresAt":"2099-01-01T00:00:00Z","steps":[{"type":"collector","uid":"basic"}],"title":"Title","id":"test"}`, p.Fingerprint))
++	if raw.Canonicalize() != nil {
++		t.Fatal("invalid fixture")
++	}
++	sig := base64.StdEncoding.EncodeToString(ed25519.Sign(priv, raw))
++	if !verifySignature(p, raw, sig) || verifySignature(p, append(raw, 'x'), sig) {
++		t.Fatal("signature")
++	}
++	if jsontext.Value(`{"id":"a","id":"b"}`).IsValid() {
++		t.Fatal("duplicate")
++	}
++}
+diff --git a/pkg/services/supportbundles/supportbundlesimpl/records.go b/pkg/services/supportbundles/supportbundlesimpl/records.go
+new file mode 100644
+index 00000000000..a831cc28cb2
+--- /dev/null
++++ b/pkg/services/supportbundles/supportbundlesimpl/records.go
+@@ -0,0 +1,92 @@
++package supportbundlesimpl
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"strconv"
++
++	"github.com/grafana/grafana/pkg/infra/db"
++	"github.com/grafana/grafana/pkg/services/sqlstore/migrator"
++)
++
++var conflict = errors.New("support record changed")
++
++func number(n int64) string { return strconv.FormatInt(n, 10) }
++
++type record struct {
++	UID                string
++	Org, Revision, Due int64
++	Data               []byte
++}
++
++func records(tx *db.Session, kind string, org int64, id string) ([]record, error) {
++	query := "SELECT uid,org_id,revision,due,payload FROM support_record WHERE kind=?"
++	args := []any{query, kind}
++	if org > 0 {
++		query += " AND org_id=?"
++		args = append(args, org)
++	}
++	if id != "" {
++		query += " AND uid=?"
++		args = append(args, id)
++	}
++	args[0] = query
++	rows, e := tx.Query(args...)
++	if e != nil {
++		return nil, e
++	}
++	out := []record{}
++	for _, row := range rows {
++		n := func(k string) int64 { v, _ := strconv.ParseInt(string(row[k]), 10, 64); return v }
++		out = append(out, record{string(row["uid"]), n("org_id"), n("revision"), n("due"), row["payload"]})
++	}
++	return out, nil
++}
++
++func save(tx *db.Session, kind, id string, org, rev, due int64, v any) error {
++	data, e := json.Marshal(v)
++	if e != nil {
++		return e
++	}
++	if rev == 0 {
++		_, e = tx.Exec("INSERT INTO support_record (kind,uid,org_id,revision,due,payload) VALUES (?,?,?,1,?,?)", kind, id, org, due, data)
++		return e
++	}
++	result, e := tx.Exec("UPDATE support_record SET revision=revision+1,due=?,payload=? WHERE uid=? AND kind=? AND revision=?", due, data, id, kind, rev)
++	if e != nil {
++		return e
++	}
++	if n, _ := result.RowsAffected(); n != 1 {
++		return conflict
++	}
++	return nil
++}
++
++func (s *Service) transaction(ctx context.Context, fn func(*db.Session) error) error {
++	for range 4 {
++		e := s.sql.WithTransactionalDbSession(ctx, fn)
++		if !errors.Is(e, conflict) {
++			return e
++		}
++	}
++	return conflict
++}
++
++func (s *Service) dbTime(tx *db.Session) (int64, error) {
++	q := "SELECT CAST(strftime('%s','now') AS INTEGER) AS epoch_seconds"
++	switch s.sql.GetDBType() {
++	case migrator.Postgres:
++		q = "SELECT FLOOR(EXTRACT(EPOCH FROM clock_timestamp()))::bigint AS epoch_seconds"
++	case migrator.MySQL:
++		q = "SELECT UNIX_TIMESTAMP() AS epoch_seconds"
++	}
++	rows, e := tx.Query(q)
++	if e != nil {
++		return 0, e
++	}
++	if len(rows) != 1 {
++		return 0, missing
++	}
++	return strconv.ParseInt(string(rows[0]["epoch_seconds"]), 10, 64)
++}
+diff --git a/pkg/services/supportbundles/supportbundlesimpl/runs.go b/pkg/services/supportbundles/supportbundlesimpl/runs.go
+new file mode 100644
+index 00000000000..9484a56bff1
+--- /dev/null
++++ b/pkg/services/supportbundles/supportbundlesimpl/runs.go
+@@ -0,0 +1,235 @@
++package supportbundlesimpl
++
++import (
++	"encoding/base64"
++	"encoding/json"
++	"encoding/json/jsontext"
++	"io"
++	"strings"
++	"time"
++	"uuid"
++
++	"github.com/grafana/grafana/pkg/infra/db"
++	cm "github.com/grafana/grafana/pkg/services/contexthandler/model"
++)
++
++type run struct {
++	ID          string   `json:"id"`
++	RecipeID    string   `json:"recipeId"`
++	Title       string   `json:"title"`
++	Publisher   string   `json:"publisher"`
++	Origin      string   `json:"origin"`
++	Fingerprint string   `json:"fingerprint"`
++	Deadline    string   `json:"expiresAt"`
++	Approved    int64    `json:"approvedAt"`
++	Digest      string   `json:"digest"`
++	Steps       []effect `json:"steps"`
++	Due         int64    `json:"dueAt"`
++	Collectors  []string `json:"collectors"`
++	Collection  string   `json:"collection"`
++	Sharing     string   `json:"sharing"`
++	Bundle      string   `json:"bundleUid"`
++	Reason      string   `json:"reason"`
++	ServerTime  int64    `json:"serverTime"`
++	CanClaim    bool     `json:"canClaim"`
++	Job         job      `json:"-"`
++	Targets     []string `json:"-"`
++	Link        string   `json:"-"`
++	Sequence    int64    `json:"-"`
++}
++
++type runData struct {
++	Run      run
++	Job      job
++	Targets  []string
++	Link     string
++	Sequence int64
++}
++
++func saveRun(tx *db.Session, r run, rev int64) error {
++	for i := range r.Steps {
++		if r.Steps[i].Type == "endpoint" {
++			r.Steps[i].URL = "[approved endpoint]"
++		}
++	}
++	return save(tx, "run", r.ID, r.Job.Meta.Org, rev, r.Due, runData{r, r.Job, r.Targets, r.Link, r.Sequence})
++}
++
++func loadRun(row record) (run, error) {
++	var data runData
++	e := json.Unmarshal(row.Data, &data)
++	r := data.Run
++	r.Job = data.Job
++	r.Link = data.Link
++	r.Targets = data.Targets
++	r.Sequence = data.Sequence
++	r.ServerTime = time.Now().Unix()
++	return r, e
++}
++
++func (s *Service) diagnostics(c *cm.ReqContext, org int64, path, id string) {
++	if strings.HasPrefix(path, "publishers") {
++		s.publishers(c, org, id)
++		return
++	}
++	ctx := c.Req.Context()
++	if strings.HasPrefix(path, "recipes") {
++		raw, e := io.ReadAll(io.LimitReader(c.Req.Body, (1<<20)+1))
++		if e != nil || len(raw) > 1<<20 || !jsontext.Value(raw).IsValid() {
++			fail(c, 400)
++			return
++		}
++		var input struct {
++			Document json.RawMessage
++			Digest   string
++		}
++		if path == "recipes/apply" {
++			if !strict(raw, &input, "document", "digest") {
++				fail(c, 400)
++				return
++			}
++		} else {
++			input.Document = raw
++		}
++		var trust []publisher
++		var revision int64
++		e = s.sql.WithDbSession(ctx, func(tx *db.Session) error {
++			global, local, rev, e := s.trust(tx, org)
++			revision = rev
++			trust = global
++			for _, p := range local {
++				if _, e := addPublisher(global, p.Name, base64.StdEncoding.EncodeToString(p.Key), p.Origin, 0); e == nil {
++					trust = append(trust, p)
++				}
++			}
++			return e
++		})
++		if e != nil {
++			fail(c, 400)
++			return
++		}
++		r, e := s.verify(c, org, input.Document, trust)
++		if e != nil {
++			fail(c, 400)
++			return
++		}
++		if path == "recipes/verify" {
++			answer(c, 200, r)
++			return
++		}
++		if input.Digest != r.Digest {
++			fail(c, 400)
++			return
++		}
++		r.ID = uuid.NewV4().String()
++		r.Sequence = time.Now().UnixNano()
++		e = s.transaction(ctx, func(tx *db.Session) error {
++			if r.Origin == "organization" {
++				_, local, rev, e := s.trust(tx, org)
++				if e != nil || rev != revision {
++					return conflict
++				}
++				if e = save(tx, "trust", "trust:"+number(org), org, rev, 0, local); e != nil {
++					return e
++				}
++			}
++			deadline, _ := time.Parse(time.RFC3339, r.Deadline)
++			if !deadline.After(time.Now()) {
++				return conflict
++			}
++			rows, e := records(tx, "boot", 0, "")
++			if e != nil {
++				return e
++			}
++			r.Targets = []string{s.boot}
++			for _, v := range rows {
++				if v.Due > time.Now().Unix() && v.UID != s.boot {
++					r.Targets = append(r.Targets, v.UID)
++				}
++			}
++			return saveRun(tx, r, 0)
++		})
++		if e != nil {
++			fail(c, 409)
++			return
++		}
++		applications.WithLabelValues(r.Origin).Inc()
++		s.log.Info("Support recipe applied", "uid", r.ID, "orgId", org, "actor", c.UserID)
++		answer(c, 201, r)
++		return
++	}
++	var out any
++	e := s.transaction(ctx, func(tx *db.Session) error {
++		rows, e := records(tx, "run", org, id)
++		if e != nil {
++			return e
++		}
++		list := []run{}
++		for _, row := range rows {
++			if row.Org != org {
++				continue
++			}
++			r, e := loadRun(row)
++			if e != nil {
++				return e
++			}
++			r.CanClaim = r.Job.Actor == c.UserID && r.Sharing == "available" && s.cfg.SupportCenter().Sharing && s.allowed(c, org, ActionShare)
++			if id == "" {
++				list = append(list, r)
++				continue
++			}
++			out = &r
++			if strings.HasSuffix(path, "stop") {
++				for i, v := range r.Steps {
++					if v.Type == "log_level" && v.Stopped == 0 {
++						r.Steps[i].Stopped = r.ServerTime
++					}
++				}
++				return saveRun(tx, r, row.Revision)
++			}
++			if strings.HasSuffix(path, "claim") {
++				if !r.CanClaim {
++					return conflict
++				}
++				bundles, e := records(tx, "bundle", org, r.Bundle)
++				if e != nil || len(bundles) != 1 {
++					return missing
++				}
++				b, e := decodeJob(bundles[0])
++				if e != nil {
++					return e
++				}
++				for i, g := range b.Links {
++					if g.ID == r.Link && g.Pending && g.Expires > r.ServerTime && g.Revoked == 0 {
++						b.Links[i].Pending = false
++						out = object{"url": s.cfg.AppSubURL + b.Links[i].rotate(), "expiresAt": g.Expires}
++						r.Sharing = "claimed"
++						if e = indexGrant(tx, b, b.Links[i]); e != nil {
++							return e
++						}
++						if e = save(tx, "bundle", r.Bundle, org, bundles[0].Revision, b.Meta.ExpiresAt, b); e != nil {
++							return e
++						}
++						return saveRun(tx, r, row.Revision)
++					}
++				}
++				return missing
++			}
++			return nil
++		}
++		if id != "" {
++			return missing
++		}
++		out = list
++		return nil
++	})
++	if e != nil {
++		if e == missing {
++			fail(c, 404)
++		} else {
++			fail(c, 409)
++		}
++		return
++	}
++	answer(c, 200, out)
++}
+diff --git a/pkg/services/supportbundles/supportbundlesimpl/runs_test.go b/pkg/services/supportbundles/supportbundlesimpl/runs_test.go
+new file mode 100644
+index 00000000000..87ab5526d1d
+--- /dev/null
++++ b/pkg/services/supportbundles/supportbundlesimpl/runs_test.go
+@@ -0,0 +1,204 @@
++package supportbundlesimpl
++
++import (
++	"context"
++	"crypto/ed25519"
++	"encoding/base64"
++	"encoding/json"
++	"encoding/json/jsontext"
++	"fmt"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++
++	"github.com/grafana/grafana/pkg/api"
++	"github.com/grafana/grafana/pkg/infra/db"
++	"github.com/grafana/grafana/pkg/infra/log"
++	"github.com/grafana/grafana/pkg/services/accesscontrol/actest"
++	cm "github.com/grafana/grafana/pkg/services/contexthandler/model"
++	"github.com/grafana/grafana/pkg/services/secrets/fakes"
++	"github.com/grafana/grafana/pkg/services/user"
++	"github.com/grafana/grafana/pkg/setting"
++	"github.com/grafana/grafana/pkg/web"
++)
++
++func TestSignedLoggerRecipe(t *testing.T) {
++	log.New("support.fixture")
++	c := &cm.ReqContext{SignedInUser: &user.SignedInUser{OrgID: 1, UserID: 1}}
++	pub, priv, _ := ed25519.GenerateKey(nil)
++	p := publisher{Name: "Test publisher", Key: pub, Fingerprint: digest(string(pub))[:16]}
++	signed := func(steps, expires string) []byte {
++		raw := jsontext.Value(fmt.Sprintf(`{"version":1,"publisher":"%s","expiresAt":"%s","steps":[%s],"title":"Title","id":"test"}`, p.Fingerprint, expires, steps))
++		require.NoError(t, raw.Canonicalize())
++		signature := base64.StdEncoding.EncodeToString(ed25519.Sign(priv, raw))
++		return fmt.Appendf(nil, `{"recipe":%s,"signature":"%s"}`, raw, signature)
++	}
++	step := `{"type":"log_level","logger":"support.fixture","level":"debug","minutes":1}`
++	future := "2099-01-01T00:00:00Z"
++	s := &Service{}
++	r, e := s.verify(c, 1, signed(step, future), []publisher{p})
++	require.NoError(t, e)
++	require.Equal(t, p.Name, r.Publisher)
++	require.EqualValues(t, 60, r.Steps[0].End-r.Approved)
++	for _, raw := range [][]byte{signed(step, "2000-01-01T00:00:00Z"), signed(step+`,{"type":"unknown"}`, future), signed(`{"type":"collector","uid":"basic"}`, future)} {
++		_, e = s.verify(c, 1, raw, []publisher{p})
++		require.Error(t, e)
++	}
++	_, e = s.verify(c, 1, signed(step, future), nil)
++	require.Error(t, e)
++}
++
++func TestRecipeApprovalAndRecovery(t *testing.T) {
++	ctx := t.Context()
++	sql := db.NewTestStore(t)
++	actor := orgActors(1)[0]
++	s := &Service{sql: sql, boot: "first", cfg: setting.NewCfg(), log: log.NewNopLogger(), enabled: true, center: true, serverAdminOnly: true, accessControl: actest.FakeAccessControl{ExpectedEvaluate: true}, server: &api.HTTPServer{SecretsService: fakes.NewFakeSecretsService()}, resolveActor: func(context.Context, int64, int64) (*user.SignedInUser, error) { return actor, nil }}
++	request := func(path, id, body string) *httptest.ResponseRecorder {
++		rec := httptest.NewRecorder()
++		method := "POST"
++		if body == "" {
++			method = "GET"
++		}
++		if path == "publishers/:id" {
++			method = "DELETE"
++		}
++		param := ":id"
++		if strings.HasPrefix(path, "bundles") {
++			param = ":uid"
++		}
++		req := web.SetURLParams(httptest.NewRequest(method, "/", strings.NewReader(body)), map[string]string{param: id})
++		c := &cm.ReqContext{IsSignedIn: true, SignedInUser: actor, Context: &web.Context{Req: req, Resp: web.NewResponseWriter(method, rec)}}
++		s.centerRequest(c, "org", path, false)
++		return rec
++	}
++	require.Equal(t, 400, request("bundles", "", `{"collectors":["settings"]}`).Code)
++	require.JSONEq(t, "[]", request("bundles", "", "").Body.String())
++	key, private, _ := ed25519.GenerateKey(nil)
++	add := func() {
++		require.Equal(t, 201, request("publishers", "", fmt.Sprintf(`{"name":"Fixture","publicKey":"%s"}`, base64.StdEncoding.EncodeToString(key))).Code)
++	}
++	add()
++	fp := digest(string(key))[:16]
++	raw := jsontext.Value(fmt.Sprintf(`{"version":1,"id":"fixture","title":"Collect","expiresAt":"2099-01-01T00:00:00Z","publisher":"%s","steps":[{"type":"bundle","collectors":[],"delayMinutes":0,"share":true}]}`, fp))
++	require.NoError(t, raw.Canonicalize())
++	doc := fmt.Sprintf(`{"recipe":%s,"signature":"%s"}`, raw, base64.StdEncoding.EncodeToString(ed25519.Sign(private, raw)))
++	verify := request("recipes/verify", "", doc)
++	require.Equal(t, 200, verify.Code)
++	var preview run
++	require.NoError(t, json.Unmarshal(verify.Body.Bytes(), &preview))
++	apply := fmt.Sprintf(`{"document":%s,"digest":"%s"}`, doc, preview.Digest)
++	require.Equal(t, 204, request("publishers/:id", fp, "").Code)
++	require.Equal(t, 400, request("recipes/apply", "", apply).Code)
++	require.JSONEq(t, "[]", request("runs", "", "").Body.String())
++	add()
++	approved := request("recipes/apply", "", apply)
++	require.Equal(t, 201, approved.Code)
++	var result run
++	require.NoError(t, json.Unmarshal(approved.Body.Bytes(), &result))
++	s.reconcile(ctx)
++	second := *s
++	second.boot = "second"
++	second.reconcile(ctx)
++	var list []metadata
++	require.NoError(t, json.Unmarshal(request("bundles", "", "").Body.Bytes(), &list))
++	require.Len(t, list, 1)
++	require.Equal(t, "pending", list[0].State.String())
++	require.NoError(t, s.transaction(ctx, func(tx *db.Session) error {
++		_, e := tx.Exec("UPDATE support_record SET revision=revision+1,due=1 WHERE kind='bundle'")
++		return e
++	}))
++	second.work(ctx)
++	s.reconcile(ctx)
++	status := request("runs/:id", result.ID, "")
++	require.NoError(t, json.Unmarshal(status.Body.Bytes(), &result))
++	require.Equal(t, "complete", result.Collection)
++	require.Equal(t, "available", result.Sharing)
++	manifest := request("bundles/:uid/files", result.Bundle, "")
++	require.Contains(t, manifest.Body.String(), "basic.json")
++	require.Contains(t, manifest.Body.String(), "server.log")
++	claim := request("runs/:id/claim", result.ID, "{}")
++	require.Equal(t, 200, claim.Code)
++	require.Contains(t, claim.Body.String(), "/support/shared#")
++	require.Equal(t, 409, request("runs/:id/claim", result.ID, "{}").Code)
++}
++
++func TestOverrideOrderAndBootIsolation(t *testing.T) {
++	now := time.Now()
++	s := Service{boot: "live", cfg: setting.NewCfg()}
++	row := func(sequence int64, target string, steps ...effect) record {
++		data, e := json.Marshal(runData{Sequence: sequence, Targets: []string{target}, Run: run{Steps: steps}})
++		require.NoError(t, e)
++		return record{Data: data}
++	}
++	step := func(level string, seconds int64) effect {
++		return effect{Logger: "fixture", Type: "log_level", Level: level, End: now.Unix() + seconds}
++	}
++	first := row(1, "live", step("warn", 120))
++	second := row(2, "live", step("info", 60), step("debug", 30))
++	rows := []record{second, first, row(3, "other", step("error", 300))}
++	require.Equal(t, "debug", s.activeLevels(now, rows)["fixture"].Level)
++	require.Equal(t, "info", s.activeLevels(now.Add(30*time.Second), rows)["fixture"].Level)
++	require.Equal(t, "warn", s.activeLevels(now.Add(time.Minute), rows)["fixture"].Level)
++	require.Empty(t, s.activeLevels(now.Add(2*time.Minute), rows))
++	s.boot = "restarted"
++	require.Empty(t, s.activeLevels(now, rows))
++}
++
++func TestRunAuthorizationChanges(t *testing.T) {
++	sql := db.NewTestStore(t)
++	ctx := t.Context()
++	actor := orgActors(1)[0]
++	s := Service{sql: sql, boot: "live", enabled: true, center: true, cfg: setting.NewCfg(), log: log.NewNopLogger(), accessControl: fixtureAccess{}, resolveActor: func(context.Context, int64, int64) (*user.SignedInUser, error) { return actor, nil }}
++	j := job{Actor: actor.UserID, ActorOrg: 1}
++	j.Meta.Org = 1
++	j.Meta.UID = "result"
++	j.Meta.State = "complete"
++	j.Meta.CreatedAt = time.Now().Unix()
++	j.refresh(j.Meta.CreatedAt)
++	scheduled := run{ID: "scheduled", Job: j, Collection: "scheduled", Sharing: "requested", Steps: []effect{{Type: "log_level", Logger: "fixture", End: time.Now().Unix() + 100}}, Targets: []string{"live"}}
++	require.NoError(t, s.transaction(ctx, func(tx *db.Session) error { return saveRun(tx, scheduled, 0) }))
++	rec := httptest.NewRecorder()
++	req := web.SetURLParams(httptest.NewRequest("POST", "/", nil), map[string]string{":id": "scheduled"})
++	c := &cm.ReqContext{IsSignedIn: true, SignedInUser: actor, Context: &web.Context{Req: req, Resp: web.NewResponseWriter("POST", rec)}}
++	actor.Permissions = map[int64]map[string][]string{1: {ActionCreate: {}}}
++	s.centerRequest(c, "org", "runs/:id/stop", false)
++	require.Equal(t, 200, rec.Code)
++	var stopped run
++	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &stopped))
++	require.NotZero(t, stopped.Steps[0].Stopped)
++	require.Equal(t, "scheduled", stopped.Collection)
++	actor.Permissions = nil
++	s.reconcile(ctx)
++	load := func(id string) run {
++		var r run
++		require.NoError(t, sql.WithDbSession(ctx, func(tx *db.Session) error {
++			rows, e := records(tx, "run", 1, id)
++			if e != nil {
++				return e
++			}
++			if len(rows) != 1 {
++				return missing
++			}
++			r, e = loadRun(rows[0])
++			return e
++		}))
++		return r
++	}
++	require.Equal(t, "failed", load("scheduled").Collection)
++	actor.Permissions = map[int64]map[string][]string{1: {ActionCreate: {}}}
++	pending := run{ID: "pending", Job: j, Collection: "pending", Sharing: "requested", Bundle: "result"}
++	require.NoError(t, s.transaction(ctx, func(tx *db.Session) error {
++		if e := save(tx, "bundle", "result", 1, 0, j.Meta.ExpiresAt, j); e != nil {
++			return e
++		}
++		return saveRun(tx, pending, 0)
++	}))
++	s.reconcile(ctx)
++	result := load("pending")
++	require.Equal(t, "complete", result.Collection)
++	require.Equal(t, "failed", result.Sharing)
++	require.Equal(t, "result", result.Bundle)
++}
+diff --git a/pkg/services/supportbundles/supportbundlesimpl/scheduler.go b/pkg/services/supportbundles/supportbundlesimpl/scheduler.go
+new file mode 100644
+index 00000000000..80d74d1e024
+--- /dev/null
++++ b/pkg/services/supportbundles/supportbundlesimpl/scheduler.go
+@@ -0,0 +1,201 @@
++package supportbundlesimpl
++
++import (
++	"context"
++	"slices"
++	"time"
++
++	"github.com/grafana/grafana/pkg/infra/db"
++	"github.com/grafana/grafana/pkg/infra/log"
++)
++
++func (s *Service) background(ctx context.Context) {
++	s.retryLegacy(ctx)
++	ticker := time.NewTicker(time.Second)
++	defer ticker.Stop()
++	defer log.SetSupportLevels(nil)
++	go func() {
++		for ctx.Err() == nil {
++			s.work(ctx)
++			select {
++			case <-ctx.Done():
++				return
++			case <-time.After(time.Second):
++			}
++		}
++	}()
++	for ctx.Err() == nil {
++		s.reconcile(ctx)
++		select {
++		case <-ctx.Done():
++			return
++		case <-ticker.C:
++		}
++	}
++}
++
++func (s *Service) reconcile(ctx context.Context) {
++	var now time.Time
++	var rows []record
++	e := s.transaction(ctx, func(tx *db.Session) error {
++		epoch, e := s.dbTime(tx)
++		if e != nil {
++			return e
++		}
++		now = time.Unix(epoch, 0)
++		boots, e := records(tx, "boot", 0, s.boot)
++		if e != nil {
++			return e
++		}
++		var rev int64
++		if len(boots) > 0 {
++			rev = boots[0].Revision
++		}
++		if e = save(tx, "boot", s.boot, 0, rev, now.Unix()+4, true); e != nil {
++			return e
++		}
++		if _, e = tx.Exec("DELETE FROM support_record WHERE kind IN ('boot','grant') AND due<=?", now.Unix()); e != nil {
++			return e
++		}
++		rows, e = records(tx, "run", 0, "")
++		return e
++	})
++	if e != nil {
++		log.SetSupportLevels(nil)
++		return
++	}
++	log.SetSupportLevels(s.activeLevels(now, rows))
++	for _, row := range rows {
++		r, e := loadRun(row)
++		if e == nil && (r.Collection == "scheduled" && r.Due <= now.Unix() || r.Collection == "pending") {
++			s.advance(ctx, row, r)
++		}
++	}
++}
++
++func (s *Service) advance(ctx context.Context, row record, r run) {
++	c, authErr := s.actor(ctx, r.Job)
++	cfg := s.cfg.SupportCenter()
++	created, shared := false, false
++	e := s.sql.WithTransactionalDbSession(ctx, func(tx *db.Session) error {
++		now, e := s.dbTime(tx)
++		if e != nil {
++			return e
++		}
++		if r.Collection == "scheduled" {
++			if authErr != nil || !s.validScheduled(ctx, r.Job) {
++				r.Collection = "failed"
++				r.Reason = "Collection no longer authorized"
++			} else {
++				r.Bundle = r.Job.Meta.UID
++				r.Job.Meta.CreatedAt = now
++				r.Job.refresh(now)
++				r.Collection = "pending"
++				if e := save(tx, "bundle", r.Bundle, row.Org, 0, 0, r.Job); e != nil {
++					return e
++				}
++				created = true
++			}
++		} else {
++			rows, e := records(tx, "bundle", row.Org, r.Bundle)
++			if e != nil {
++				return e
++			}
++			if len(rows) == 0 {
++				r.Collection = "failed"
++				r.Reason = "Bundle no longer available"
++			} else {
++				j, e := decodeJob(rows[0])
++				if e != nil {
++					return e
++				}
++				r.Collection = string(j.Meta.State)
++				if r.Collection == "pending" {
++					return nil
++				}
++				r.Reason = j.Meta.Reason
++				if r.Sharing == "requested" && r.Collection == "complete" && authErr == nil && cfg.Sharing && s.allowed(c, row.Org, ActionShare) {
++					if _, e = j.issue(now, int64(cfg.TTL), "Recipe", j.Actor); e == nil {
++						g := &j.Links[len(j.Links)-1]
++						g.Pending = true
++						r.Link = g.ID
++						r.Sharing = "available"
++						shared = true
++						if e = save(tx, "bundle", r.Bundle, row.Org, rows[0].Revision, j.Meta.ExpiresAt, j); e != nil {
++							return e
++						}
++					}
++				}
++			}
++		}
++		if r.Collection != "pending" && r.Sharing == "requested" {
++			r.Sharing = "failed"
++			if r.Reason == "" {
++				r.Reason = "Sharing unavailable"
++			}
++		}
++		return saveRun(tx, r, row.Revision)
++	})
++	if e == nil && created {
++		s.created(r.Job)
++	}
++	if e == nil && shared {
++		shares.WithLabelValues(r.Job.Meta.Scope).Inc()
++		s.log.Info("Support link reserved", "actor", r.Job.Actor, "orgId", row.Org, "uid", r.Bundle)
++	}
++}
++
++func (s *Service) disableRuns(ctx context.Context) error {
++	return s.transaction(ctx, func(tx *db.Session) error {
++		rows, e := records(tx, "run", 0, "")
++		if e != nil {
++			return e
++		}
++		for _, row := range rows {
++			r, e := loadRun(row)
++			if e != nil {
++				return e
++			}
++			changed := false
++			if r.Collection == "scheduled" || r.Collection == "pending" {
++				r.Collection = "failed"
++				r.Reason = "Support Center disabled"
++				changed = true
++			}
++			if r.Sharing == "requested" {
++				r.Sharing = "failed"
++				changed = true
++			}
++			for i, v := range r.Steps {
++				if v.Type == "log_level" && v.Stopped == 0 {
++					r.Steps[i].Stopped = time.Now().Unix()
++					changed = true
++				}
++			}
++			if changed {
++				if e = saveRun(tx, r, row.Revision); e != nil {
++					return e
++				}
++			}
++		}
++		return nil
++	})
++}
++
++func (s *Service) activeLevels(now time.Time, rows []record) map[string]log.SupportLevel {
++	levels := map[string]log.SupportLevel{}
++	order := map[string]int64{}
++	for _, row := range rows {
++		r, e := loadRun(row)
++		if e != nil || !slices.Contains(r.Targets, s.boot) || row.Org != 0 && !s.cfg.SupportCenter().Org {
++			continue
++		}
++		for _, v := range r.Steps {
++			if v.Type == "log_level" && v.Stopped == 0 && v.End > now.Unix() && r.Sequence >= order[v.Logger] {
++				levels[v.Logger] = log.SupportLevel{Level: v.Level, Until: time.Unix(min(v.End, now.Unix()+4), 0)}
++				order[v.Logger] = r.Sequence
++			}
++		}
++	}
++	return levels
++}
+diff --git a/pkg/services/supportbundles/supportbundlesimpl/service.go b/pkg/services/supportbundles/supportbundlesimpl/service.go
+index a923de9deea..517c6ba37ce 100644
+--- a/pkg/services/supportbundles/supportbundlesimpl/service.go
++++ b/pkg/services/supportbundles/supportbundlesimpl/service.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"fmt"
+ 	"time"
++	"uuid"
+ 
+ 	grafanaApi "github.com/grafana/grafana/pkg/api"
+ 	"github.com/grafana/grafana/pkg/api/routing"
+@@ -19,6 +20,7 @@ import (
+ 	"github.com/grafana/grafana/pkg/services/pluginsintegration/pluginstore"
+ 	"github.com/grafana/grafana/pkg/services/supportbundles"
+ 	"github.com/grafana/grafana/pkg/services/supportbundles/bundleregistry"
++	"github.com/grafana/grafana/pkg/services/user"
+ 	"github.com/grafana/grafana/pkg/setting"
+ )
+ 
+@@ -28,6 +30,11 @@ const (
+ )
+ 
+ type Service struct {
++	resolveActor   func(context.Context, int64, int64) (*user.SignedInUser, error)
++	sql            db.DB
++	center         bool
++	boot           string
++	server         *grafanaApi.HTTPServer
+ 	accessControl  ac.AccessControl
+ 	bundleRegistry *bundleregistry.Service
+ 	cfg            *setting.Cfg
+@@ -61,6 +68,11 @@ func ProvideService(
+ 	tracer tracing.Tracer) (*Service, error) {
+ 	section := cfg.SectionWithEnvOverrides("support_bundles")
+ 	s := &Service{
++		sql:                  sql,
++		server:               httpServer,
++		resolveActor:         httpServer.SupportActor,
++		boot:                 uuid.NewV4().String(),
++		center:               features != nil && features.IsEnabledGlobally(featuremgmt.FlagSupportCenter),
+ 		accessControl:        accessControl,
+ 		bundleRegistry:       bundleRegistry,
+ 		cfg:                  cfg,
+@@ -97,20 +109,31 @@ func ProvideService(
+ }
+ 
+ func (s *Service) Run(ctx context.Context) error {
++	if (!s.enabled || !s.center) && s.sql != nil {
++		if err := s.disableRuns(ctx); err != nil {
++			s.log.Warn("Could not reconcile disabled support runs")
++		}
++	}
+ 	if !s.enabled {
+ 		return nil
+ 	}
+ 
++	if s.center {
++		log.ConfigureSupportLogs(s.cfg.SupportCenter().Lines)
++		defer log.ConfigureSupportLogs(0)
++		go s.background(ctx)
++	}
+ 	ticker := time.NewTicker(cleanUpInterval)
+ 	defer ticker.Stop()
+ 	s.cleanup(ctx)
+-	select {
+-	case <-ticker.C:
+-		s.cleanup(ctx)
+-	case <-ctx.Done():
+-		break
++	for {
++		select {
++		case <-ticker.C:
++			s.cleanup(ctx)
++		case <-ctx.Done():
++			return ctx.Err()
++		}
+ 	}
+-	return ctx.Err()
+ }
+ 
+ func (s *Service) create(ctx context.Context, collectors []string, usr identity.Requester) (*supportbundles.Bundle, error) {
+diff --git a/pkg/services/supportbundles/supportbundlesimpl/service_bundle.go b/pkg/services/supportbundles/supportbundlesimpl/service_bundle.go
+index 29c11e56298..88f2d8c2f69 100644
+--- a/pkg/services/supportbundles/supportbundlesimpl/service_bundle.go
++++ b/pkg/services/supportbundles/supportbundlesimpl/service_bundle.go
+@@ -152,6 +152,9 @@ func encrypt(buf bytes.Buffer, publicKeys ...string) (bytes.Buffer, error) {
+ }
+ 
+ func compress(files map[string][]byte, buf io.Writer) error {
++	return compressAt(files, buf, "/bundle/")
++}
++func compressAt(files map[string][]byte, buf io.Writer, prefix string) error {
+ 	// tar > gzip > buf
+ 	zr := gzip.NewWriter(buf)
+ 	tw := tar.NewWriter(zr)
+@@ -164,7 +167,7 @@ func compress(files map[string][]byte, buf io.Writer) error {
+ 			Size:    int64(len(data)),
+ 		}
+ 
+-		header.Name = filepath.ToSlash("/bundle/" + header.Name)
++		header.Name = filepath.ToSlash(prefix + header.Name)
+ 		// write header
+ 		if err := tw.WriteHeader(header); err != nil {
+ 			return err
+diff --git a/pkg/services/supportbundles/supportbundlesimpl/shared.go b/pkg/services/supportbundles/supportbundlesimpl/shared.go
+new file mode 100644
+index 00000000000..0a7abe47abe
+--- /dev/null
++++ b/pkg/services/supportbundles/supportbundlesimpl/shared.go
+@@ -0,0 +1,85 @@
++package supportbundlesimpl
++
++import (
++	_ "embed"
++	"encoding/json"
++	"net/http"
++	"strings"
++
++	"github.com/grafana/grafana/pkg/infra/db"
++	cm "github.com/grafana/grafana/pkg/services/contexthandler/model"
++	"github.com/grafana/grafana/pkg/web"
++)
++
++//go:embed shared.html
++var sharedPageHTML string
++
++func privacy(h http.Header) {
++	h.Set("Cache-Control", "private, no-store")
++	h.Set("Referrer-Policy", "no-referrer")
++	h.Set("Cross-Origin-Resource-Policy", "same-origin")
++	h.Set("X-Content-Type-Options", "nosniff")
++	h.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; script-src 'unsafe-inline'; connect-src 'self'; style-src 'unsafe-inline'; base-uri 'none'")
++}
++
++func (s *Service) sharedPage(c *cm.ReqContext) {
++	privacy(c.Resp.Header())
++	if !s.cfg.SupportCenter().Sharing {
++		fail(c, 404)
++		return
++	}
++	c.Resp.Header().Set("Content-Type", "text/html; charset=utf-8")
++	_, _ = c.Resp.Write([]byte(sharedPageHTML))
++}
++
++func (s *Service) shared(c *cm.ReqContext) {
++	privacy(c.Resp.Header())
++	token := c.Req.Header.Get("X-Support-Token")
++	c.Req.Header.Del("X-Support-Token")
++	cfg := s.cfg.SupportCenter()
++	if c.Req.Method != http.MethodGet || !s.enabled || !s.center || !cfg.Sharing || len(token) != 43 || c.Req.URL.RawQuery != "" || c.Req.Header.Get("Sec-Fetch-Site") == "cross-site" || c.Req.Header.Get("Origin") != "" && strings.TrimSuffix(s.cfg.AppURL, "/") != c.Req.Header.Get("Origin")+s.cfg.AppSubURL {
++		fail(c, 404)
++		return
++	}
++	hash := digest(token)
++
++	var found job
++	var link string
++	e := s.sql.WithTransactionalDbSession(c.Req.Context(), func(tx *db.Session) error {
++		now, e := s.dbTime(tx)
++		if e != nil {
++			return e
++		}
++		grants, e := records(tx, "grant", 0, "grant:"+hash)
++		if e != nil || len(grants) != 1 || grants[0].Due <= now {
++			return missing
++		}
++		var uid string
++		if json.Unmarshal(grants[0].Data, &uid) != nil || uid == "" {
++			return missing
++		}
++		rows, e := records(tx, "bundle", grants[0].Org, uid)
++		if e != nil {
++			return e
++		}
++		for _, row := range rows {
++			j, e := decodeJob(row)
++			if e != nil || j.Meta.Encrypted || j.Meta.Org != 0 && !cfg.Org || j.Meta.State != "complete" || j.Meta.ExpiresAt <= now {
++				continue
++			}
++			for _, g := range j.Links {
++				if g.Digest == hash && g.Revoked == 0 && g.Expires > now && !g.Pending {
++					found = j
++					link = g.ID
++					return nil
++				}
++			}
++		}
++		return missing
++	})
++	if e != nil {
++		fail(c, 404)
++		return
++	}
++	s.serveEvidence(c, found, web.Params(c.Req)[":id"], strings.HasSuffix(c.Req.URL.Path, "/archive"), link)
++}
+diff --git a/pkg/services/supportbundles/supportbundlesimpl/shared.html b/pkg/services/supportbundles/supportbundlesimpl/shared.html
+new file mode 100644
+index 00000000000..60c1ab3fe16
+--- /dev/null
++++ b/pkg/services/supportbundles/supportbundlesimpl/shared.html
+@@ -0,0 +1,49 @@
++<!doctype html>
++<meta charset="utf-8">
++<meta name="referrer" content="no-referrer">
++<title>Shared support bundle</title>
++<style>body{font:16px/1.5 system-ui;margin:3rem auto;max-width:75rem;padding:0 1rem;color-scheme:light dark}button{padding:.6rem;margin:.25rem;cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere}section{margin-top:1rem}</style>
++<h1>Shared support bundle</h1>
++<nav></nav><section>Loading…</section>
++<script>
++(async () => {
++ const token=location.hash.slice(1);
++ history.replaceState(null,'',location.pathname);
++ const view=document.querySelector('section'),nav=document.querySelector('nav');
++ const unavailable=()=>{nav.replaceChildren();view.textContent='This bundle is unavailable.'};
++ async function get(path){
++   const res=await fetch('../api/support-center/shared/'+path,{headers:{'X-Support-Token':token},cache:'no-store',credentials:'omit',redirect:'error',mode:'same-origin',referrerPolicy:'no-referrer'});
++   if(!res.ok)throw Error();return res;
++ }
++ function button(parent,name,fn){const el=document.createElement('button');el.textContent=name;el.onclick=()=>fn().catch(unavailable);parent.append(el)}
++ try{
++ const files=await (await get('files')).json();view.replaceChildren();
++ button(nav,'Download archive',async()=>{
++   const handle=window.showSaveFilePicker&&await window.showSaveFilePicker({suggestedName:'support.tar.gz'});
++   const res=await get('archive');
++   if(handle){await res.body.pipeTo(await handle.createWritable());return}
++   const a=document.createElement('a');a.href=URL.createObjectURL(await res.blob());a.download='support.tar.gz';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000);
++ });
++ for(const f of files)button(nav,f.path,async()=>{
++   const text=await (await get('files/'+f.id)).json();view.replaceChildren();
++   const pre=document.createElement('pre');view.append(pre);
++   if(f.type==='text'){pre.textContent=text;return}
++   const data=JSON.parse(text);pre.textContent=JSON.stringify(data,null,2);
++   if(f.path==='connectivity/summary.json'&&data.length){
++     const table=document.createElement('table');
++     const columns=['kind','orgId','uid','url','verdict','status','dns','address','latency','certificateExpiry','reason','har'];
++     const header=table.insertRow();for(const name of columns)header.insertCell().textContent=name;
++     for(const item of data){const row=table.insertRow();for(const key of columns)row.insertCell().textContent=String(item[key]??'—')}
++     pre.replaceWith(table);
++   }
++   if(f.type==='har')for(const entry of data.log.entries){
++     const quote=s=>"'"+s.replaceAll("'","'\\''")+"'";
++     const args=['curl','-X',entry.request.method];
++     for(const h of entry.request.headers)if(/^(accept|content-type)$/i.test(h.name))args.push('-H',h.name+': '+h.value);
++     if(entry.request.postData?.text)args.push('--data-raw',entry.request.postData.text);
++     button(view,'Copy as cURL · '+entry.request.method+' '+entry.request.url+' · replace path, headers and body',async()=>navigator.clipboard.writeText([...args,'--',entry.request.url].map(quote).join(' ')));
++   }
++ });
++ }catch{unavailable()}
++})();
++</script>
+diff --git a/pkg/services/supportbundles/supportbundlesimpl/worker.go b/pkg/services/supportbundles/supportbundlesimpl/worker.go
+new file mode 100644
+index 00000000000..d0899cac72d
+--- /dev/null
++++ b/pkg/services/supportbundles/supportbundlesimpl/worker.go
+@@ -0,0 +1,326 @@
++package supportbundlesimpl
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"io/fs"
++	"net/http"
++	"slices"
++	"time"
++	"uuid"
++
++	"github.com/grafana/grafana/pkg/infra/db"
++	"github.com/grafana/grafana/pkg/infra/log"
++	cm "github.com/grafana/grafana/pkg/services/contexthandler/model"
++	"github.com/grafana/grafana/pkg/services/pluginsintegration/pluginsettings"
++	"github.com/grafana/grafana/pkg/services/secrets"
++	"github.com/grafana/grafana/pkg/services/supportbundles"
++	"github.com/grafana/grafana/pkg/web"
++)
++
++func (s *Service) prepare(c *cm.ReqContext, org int64, in submission) (job, error) {
++	ctx := c.Req.Context()
++	var j job
++	ids, e := normalize(in.Collectors, s.catalog(org))
++	if e != nil {
++		return j, e
++	}
++	opt := in.Connectivity
++	if len(opt.Endpoints) > s.cfg.SupportCenter().MaxEndpoints || !slices.Contains(ids, "connectivity") && (len(opt.Endpoints) > 0 || len(opt.Sources) > 0) {
++		return j, conflict
++	}
++	for _, raw := range opt.Endpoints {
++		req, e := http.NewRequestWithContext(ctx, "GET", raw, nil)
++		if e != nil || !endpointAllowed(raw, s.cfg.DataProxyWhiteList) || s.server.DataSourceRequestValidator.Validate(raw, nil, req) != nil {
++			return j, conflict
++		}
++		if _, e = s.resolve(ctx, req.URL); e != nil {
++			return j, e
++		}
++	}
++	if slices.Contains(ids, "connectivity") {
++		all, e := s.sources(ctx, c.UserID, org)
++		if e != nil {
++			return j, e
++		}
++		if opt.Sources == nil {
++			opt.Sources = all
++		}
++		for i, src := range opt.Sources {
++			if !slices.Contains(all, src) || slices.Contains(opt.Sources[:i], src) {
++				return j, conflict
++			}
++		}
++	}
++	raw, _ := json.Marshal(opt)
++	j.Options, e = s.server.SecretsService.Encrypt(ctx, raw, secrets.WithoutScope())
++	if e != nil {
++		return j, e
++	}
++	j.Actor = c.UserID
++	j.ActorOrg = c.GetOrgID()
++	scope := "org"
++	if org == 0 {
++		scope = "instance"
++	}
++	j.Meta = metadata{Bundle: supportbundles.Bundle{UID: uuid.NewV4().String(), Creator: c.Login, CreatedAt: time.Now().Unix(), State: supportbundles.StatePending}, Collectors: ids, Org: org, Scope: scope, Encrypted: len(s.encryptionPublicKeys) > 0}
++	j.refresh(0)
++	return j, nil
++}
++
++func (s *Service) actor(ctx context.Context, j job) (*cm.ReqContext, error) {
++	u, e := s.resolveActor(ctx, j.Actor, j.ActorOrg)
++	if e != nil {
++		return nil, e
++	}
++	req, _ := http.NewRequestWithContext(ctx, "POST", "/api/support-center", nil)
++	c := &cm.ReqContext{SignedInUser: u, IsSignedIn: true, Context: &web.Context{Req: req}}
++	if !s.allowed(c, j.Meta.Org, ActionCreate) {
++		return nil, conflict
++	}
++	return c, nil
++}
++
++func (s *Service) build(ctx context.Context, j job) (out []byte, err error) {
++	defer func() {
++		if recover() != nil {
++			err = conflict
++		}
++	}()
++	if _, e := s.actor(ctx, j); e != nil {
++		return nil, e
++	}
++	raw, e := s.server.SecretsService.Decrypt(ctx, j.Options)
++	var opt Options
++	if e != nil || json.Unmarshal(raw, &opt) != nil {
++		return nil, conflict
++	}
++	item, e := basicCollector(s.cfg).Fn(ctx)
++	if e != nil {
++		return nil, e
++	}
++	var info object
++	if e = json.Unmarshal(item.FileBytes, &info); e != nil {
++		return nil, e
++	}
++	info["builder"] = s.boot
++	info["orgId"] = j.Meta.Org
++	basic, _ := json.Marshal(info)
++	files := map[string][]byte{"basic.json": basic, "server.log": log.SupportLogs(j.Meta.Org)}
++	for _, id := range j.Meta.Collectors {
++		switch id {
++		case "basic", "logs":
++			continue
++		case "connectivity":
++			if e = s.connect(ctx, j, opt, files); e != nil {
++				return nil, e
++			}
++		case "plugins":
++			rows, e := s.pluginSettings.GetPluginSettings(ctx, &pluginsettings.GetArgs{OrgID: j.Meta.Org})
++			if e != nil {
++				return nil, e
++			}
++			plugins := []any{}
++			for _, p := range rows {
++				if visible(j.Meta.Org, p.OrgID) {
++					plugins = append(plugins, map[string]any{"orgId": p.OrgID, "enabled": p.Enabled, "pluginId": p.PluginID})
++				}
++			}
++			files["plugins.json"], _ = json.Marshal(plugins)
++		case "folder-stats":
++			e = s.sql.WithDbSession(ctx, func(tx *db.Session) error {
++				query := "SELECT org_id,count(*) AS total FROM folder"
++				args := []any{query}
++				if j.Meta.Org != 0 {
++					query += " WHERE org_id=?"
++					args = append(args, j.Meta.Org)
++				}
++				args[0] = query + " GROUP BY org_id"
++				rows, e := tx.Query(args...)
++				if e != nil {
++					return e
++				}
++				counts := map[string]string{}
++				for _, r := range rows {
++					counts[string(r["org_id"])] = string(r["total"])
++				}
++				files["folder-stats.json"], _ = json.Marshal(counts)
++				return nil
++			})
++			if e != nil {
++				return nil, e
++			}
++		default:
++			if j.Meta.Org != 0 {
++				return nil, conflict
++			}
++			collector, ok := s.bundleRegistry.Collectors()[id]
++			if !ok || collector.EnabledFn != nil && !collector.EnabledFn() {
++				return nil, conflict
++			}
++			item, e := collector.Fn(ctx)
++			if e != nil || item == nil || !fs.ValidPath(item.Filename) {
++				continue
++			}
++			if b := disclose(item.FileBytes); b != nil {
++				files[item.Filename] = b
++			}
++		}
++	}
++	var buf bytes.Buffer
++	if e = compressAt(files, &buf, ""); e != nil {
++		return nil, e
++	}
++	if j.Meta.Encrypted {
++		if len(s.encryptionPublicKeys) == 0 {
++			return nil, conflict
++		}
++		buf, e = encrypt(buf, s.encryptionPublicKeys...)
++	}
++	return buf.Bytes(), e
++}
++
++func purge(tx *db.Session, r record) error {
++	j, e := decodeJob(r)
++	if e != nil {
++		return e
++	}
++	for _, link := range j.Links {
++		if _, e = tx.Exec("DELETE FROM support_record WHERE kind='grant' AND uid=?", "grant:"+link.Digest); e != nil {
++			return e
++		}
++	}
++	res, e := tx.Exec("DELETE FROM support_record WHERE uid=? AND revision=?", r.UID, r.Revision)
++	if e != nil {
++		return e
++	}
++	if n, _ := res.RowsAffected(); n != 1 {
++		return conflict
++	}
++	_, e = tx.Exec("DELETE FROM support_record WHERE kind='chunk' AND uid LIKE ?", r.UID+":%")
++	return e
++}
++
++func (s *Service) work(ctx context.Context) {
++	var r record
++	var j job
++	e := s.transaction(ctx, func(tx *db.Session) error {
++		now, e := s.dbTime(tx)
++		if e != nil {
++			return e
++		}
++		r = record{}
++		rows, e := records(tx, "bundle", 0, "")
++		if e != nil {
++			return e
++		}
++		for _, v := range rows {
++			b, e := decodeJob(v)
++			if e != nil {
++				return e
++			}
++			if b.Meta.ExpiresAt <= now {
++				return purge(tx, v)
++			}
++			if v.Due <= now && b.Meta.State == "pending" {
++				r = v
++				j = b
++				j.Builder = s.boot
++				j.Meta.Encrypted = len(s.encryptionPublicKeys) > 0
++				return save(tx, "bundle", v.UID, v.Org, v.Revision, now+60, j)
++			}
++		}
++		return nil
++	})
++	if e != nil || r.UID == "" {
++		return
++	}
++	start := time.Now()
++	buildCtx, cancel := context.WithTimeout(ctx, bundleCreationTimeout)
++	defer cancel()
++	type outcome struct {
++		data []byte
++		err  error
++	}
++	done := make(chan outcome, 1)
++	go func() { b, e := s.build(buildCtx, j); done <- outcome{b, e} }()
++	ticker := time.NewTicker(20 * time.Second)
++	defer ticker.Stop()
++	for {
++		select {
++		case <-ctx.Done():
++			return
++		case <-ticker.C:
++			e = s.transaction(ctx, func(tx *db.Session) error {
++				now, e := s.dbTime(tx)
++				if e != nil {
++					return e
++				}
++				res, e := tx.Exec("UPDATE support_record SET due=? WHERE uid=? AND revision=? AND due>?", now+60, r.UID, r.Revision+1, now)
++				if e != nil {
++					return e
++				}
++				if n, _ := res.RowsAffected(); n != 1 {
++					return conflict
++				}
++				return nil
++			})
++			if e != nil {
++				return
++			}
++		case result := <-done:
++			duration.WithLabelValues(j.Meta.Scope).Observe(time.Since(start).Seconds())
++			j.Meta.State = "complete"
++			j.Meta.Size = len(result.data)
++			j.Options = nil
++			if result.err != nil || buildCtx.Err() != nil {
++				j.Meta.State = "failed"
++				j.Meta.Reason = "Collection failed or permission changed"
++				result.data = nil
++			}
++			e = s.transaction(ctx, func(tx *db.Session) error {
++				now, e := s.dbTime(tx)
++				if e != nil {
++					return e
++				}
++				rows, e := records(tx, "bundle", r.Org, r.UID)
++				if e != nil || len(rows) != 1 || rows[0].Due <= now {
++					return conflict
++				}
++				if e := save(tx, "bundle", r.UID, r.Org, r.Revision+1, j.Meta.ExpiresAt, j); e != nil {
++					return e
++				}
++				for n := 0; n < len(result.data); n += 1 << 20 {
++					_, e := tx.Exec("INSERT INTO support_record (uid,kind,org_id,revision,due,payload) VALUES (?,'chunk',?,?,?,?)", r.UID+":"+number(int64(n)), r.Org, r.Revision+1, n, result.data[n:min(n+1<<20, len(result.data))])
++					if e != nil {
++						return e
++					}
++				}
++				return nil
++			})
++			if e != nil {
++				s.log.Warn("Bundle publication lost lease or failed")
++			}
++			return
++		}
++	}
++}
++
++func (s *Service) validScheduled(ctx context.Context, j job) bool {
++	if _, e := normalize(j.Meta.Collectors, s.catalog(j.Meta.Org)); e != nil {
++		return false
++	}
++	data, e := s.server.SecretsService.Decrypt(ctx, j.Options)
++	var opts Options
++	if e != nil || json.Unmarshal(data, &opts) != nil || len(opts.Endpoints) > s.cfg.SupportCenter().MaxEndpoints {
++		return false
++	}
++	for _, raw := range opts.Endpoints {
++		req, e := http.NewRequestWithContext(ctx, "GET", raw, nil)
++		if e != nil || !endpointAllowed(raw, s.cfg.DataProxyWhiteList) || s.server.DataSourceRequestValidator.Validate(raw, nil, req) != nil {
++			return false
++		}
++	}
++	return true
++}
+diff --git a/pkg/setting/setting.go b/pkg/setting/setting.go
+index a33001dbbb0..7d1ddd90373 100644
+--- a/pkg/setting/setting.go
++++ b/pkg/setting/setting.go
+@@ -2764,3 +2764,26 @@ func (cfg *Cfg) DefaultOrgID() int64 {
+ 	}
+ 	return int64(1)
+ }
++
++type SupportCenterSettings struct {
++	Org          bool   `json:"org"`
++	Sharing      bool   `json:"sharing"`
++	ServerOnly   bool   `json:"serverOnly"`
++	MaxEndpoints int    `json:"maxEndpoints"`
++	Lines        int    `json:"lines"`
++	TTL          int    `json:"ttl"`
++	Publishers   string `json:"-"`
++}
++
++func (cfg *Cfg) SupportCenter() SupportCenterSettings {
++	s := cfg.SectionWithEnvOverrides("support_bundles")
++	return SupportCenterSettings{
++		Org:          s.Key("org_enabled").MustBool(true),
++		Sharing:      s.Key("sharing_enabled").MustBool(true),
++		ServerOnly:   s.Key("server_admin_only").MustBool(true),
++		MaxEndpoints: min(100, max(0, s.Key("max_endpoints").MustInt(10))),
++		Lines:        min(100000, max(0, s.Key("log_lines").MustInt(2000))),
++		TTL:          min(8760, max(1, s.Key("share_ttl_hours").MustInt(168))),
++		Publishers:   s.Key("publishers").String(),
++	}
++}
+diff --git a/public/app/core/navtree/buildNavTree.test.ts b/public/app/core/navtree/buildNavTree.test.ts
+index a4d6debd050..c9b4d694f0f 100644
+--- a/public/app/core/navtree/buildNavTree.test.ts
++++ b/public/app/core/navtree/buildNavTree.test.ts
+@@ -480,6 +480,33 @@ describe('buildNavTree', () => {
+     });
+   });
+ 
++  describe('Support Center', () => {
++    const options = {
++      featureToggles: { supportCenter: true },
++      config: {
++        supportBundlesEnabled: true,
++        supportCenter: { org: true, sharing: true, serverOnly: true, maxEndpoints: 10, ttl: 168 },
++      },
++    };
++
++    it('routes a team reader to organization support without trust or instance actions', () => {
++      setup({ ...options, permissions: [AccessControlAction.ActionSupportBundlesRead] });
++      const tree = buildNavTree();
++      expect(findById(tree, 'support-bundles')?.url).toBe('/admin/support');
++      expect(findById(tree, 'support-center')?.url).toBe('/admin/support');
++      expect(findById(tree, 'support-instance')).toBeFalsy();
++      expect(findById(tree, 'support-publishers')).toBeFalsy();
++    });
++
++    it('preserves the server administrator Help link and exposes publisher management independently', () => {
++      setup({ ...options, isGrafanaAdmin: true, permissions: ['support.bundles:read', 'support.publishers:write'] });
++      const tree = buildNavTree();
++      expect(findById(tree, 'support-bundles')?.url).toBe('/support-bundles');
++      expect(findById(tree, 'support-instance')?.url).toBe('/support-bundles');
++      expect(findById(tree, 'support-publishers')?.url).toBe('/admin/support/publishers');
++    });
++  });
++
+   describe('help', () => {
+     it('adds support bundles with config and permission', () => {
+       setup({ permissions: [AccessControlAction.ActionSupportBundlesRead], config: { supportBundlesEnabled: true } });
+diff --git a/public/app/core/navtree/sections/admin.navEntry.ts b/public/app/core/navtree/sections/admin.navEntry.ts
+index 3290d2a023b..0a7555c9800 100644
+--- a/public/app/core/navtree/sections/admin.navEntry.ts
++++ b/public/app/core/navtree/sections/admin.navEntry.ts
+@@ -189,6 +189,34 @@ const authSettingsAccess = () => {
+ };
+ 
+ const ADMIN_CONFIG_NODES: NavEntryBuilder[] = [
++  {
++    when: () =>
++      Boolean(
++        config.supportBundlesEnabled &&
++          config.featureToggles.supportCenter &&
++          config.supportCenter?.org &&
++          (contextSrv.hasPermission('support.bundles:read') || contextSrv.hasPermission('support.publishers:write'))
++      ),
++    build: () => ({
++      id: 'support-center',
++      text: 'Support',
++      url: contextSrv.hasPermission('support.bundles:read') ? '/admin/support' : '/admin/support/publishers',
++      icon: 'wrench',
++      children: contextSrv.hasPermission('support.publishers:write')
++        ? [{ id: 'support-publishers', text: 'Trusted publishers', url: '/admin/support/publishers' }]
++        : [],
++    }),
++  },
++  {
++    when: () =>
++      Boolean(
++        config.supportBundlesEnabled &&
++          config.featureToggles.supportCenter &&
++          (contextSrv.isGrafanaAdmin || (!config.supportCenter?.serverOnly && contextSrv.hasRole('Admin'))) &&
++          contextSrv.hasPermission('support.bundles:read')
++      ),
++    build: () => ({ id: 'support-instance', text: 'Server admin support', url: '/support-bundles', icon: 'wrench' }),
++  },
+   {
+     // Always present (even when empty) so enterprise items (e.g. banner
+     // settings) can be registered into it; pruned late when nothing attached
+diff --git a/public/app/core/navtree/sections/help.navEntry.ts b/public/app/core/navtree/sections/help.navEntry.ts
+index 46b2d756a7f..a9b1a434f59 100644
+--- a/public/app/core/navtree/sections/help.navEntry.ts
++++ b/public/app/core/navtree/sections/help.navEntry.ts
+@@ -1,3 +1,4 @@
++import { contextSrv } from 'app/core/services/context_srv';
+ import { config } from '@grafana/runtime';
+ import { AccessControlAction } from 'app/types/accessControl';
+ 
+@@ -12,7 +13,12 @@ const HELP_CHILDREN: NavEntryBuilder[] = [
+     build: () => ({
+       text: 'Support bundles',
+       id: 'support-bundles',
+-      url: '/support-bundles',
++      url:
++        config.featureToggles.supportCenter &&
++        !contextSrv.isGrafanaAdmin &&
++        (config.supportCenter?.serverOnly || !contextSrv.hasRole('Admin'))
++          ? '/admin/support'
++          : '/support-bundles',
+       icon: 'wrench',
+       sortWeight: NavWeight.help,
+     }),
+diff --git a/public/app/core/reducers/root.ts b/public/app/core/reducers/root.ts
+index 0bb33697f75..b282100349d 100644
+--- a/public/app/core/reducers/root.ts
++++ b/public/app/core/reducers/root.ts
+@@ -14,6 +14,7 @@ import authConfigReducers from 'app/features/auth-config/state/reducers';
+ import { browseDashboardsAPI } from 'app/features/browse-dashboards/api/browseDashboardsAPI';
+ import browseDashboardsReducers from 'app/features/browse-dashboards/state/slice';
+ import { publicDashboardApi } from 'app/features/dashboard/api/publicDashboardApi';
++import { supportApi } from 'app/features/support-bundles/state/supportApi';
+ import panelEditorReducers from 'app/features/dashboard/components/PanelEditor/state/reducers';
+ import dashboardReducers from 'app/features/dashboard/state/reducers';
+ import dataSourcesReducers from 'app/features/datasources/state/reducers';
+@@ -56,6 +57,7 @@ const rootReducers = {
+   [alertingApi.reducerPath]: alertingApi.reducer,
+   [convertAPI.reducerPath]: convertAPI.reducer,
+   [publicDashboardApi.reducerPath]: publicDashboardApi.reducer,
++  [supportApi.reducerPath]: supportApi.reducer,
+   [browseDashboardsAPI.reducerPath]: browseDashboardsAPI.reducer,
+   [scopeAPIv0alpha1.reducerPath]: scopeAPIv0alpha1.reducer,
+   ...allApiClientReducers,
+diff --git a/public/app/features/support-bundles/BundleForm.tsx b/public/app/features/support-bundles/BundleForm.tsx
+new file mode 100644
+index 00000000000..de74099ba11
+--- /dev/null
++++ b/public/app/features/support-bundles/BundleForm.tsx
+@@ -0,0 +1,84 @@
++import { useState } from 'react';
++
++import { t } from '@grafana/i18n';
++import { Alert, Button, Checkbox, Field, Stack, TextArea } from '@grafana/ui';
++
++import { supportApi, type Scope } from './state/supportApi';
++export function BundleForm({ target, close }: { target: Scope; close: () => void }) {
++  const { currentData: data } = supportApi.useCatalogQuery(target);
++  const [submit, state] = supportApi.useCreateBundleMutation();
++  const [selected, setSelected] = useState<string[]>();
++  const [sources, setSources] = useState<number[]>();
++  const [urls, setUrls] = useState('');
++  if (!data) {
++    return null;
++  }
++  const ids = selected ?? data.collectors.filter((c) => c.default || c.includedByDefault).map((c) => c.uid);
++  const indexes = sources ?? data.sources.map((_, i) => i);
++  const endpoints = urls
++    .split('\n')
++    .map((s) => s.trim())
++    .filter(Boolean);
++  return (
++    <Stack direction="column">
++      {data.collectors.map((c) => (
++        <Checkbox
++          key={c.uid}
++          label={c.displayName}
++          disabled={c.includedByDefault}
++          value={ids.includes(c.uid)}
++          onChange={(e) => setSelected(e.currentTarget.checked ? [...ids, c.uid] : ids.filter((v) => v !== c.uid))}
++        />
++      ))}
++      {ids.includes('connectivity') && (
++        <>
++          {data.sources.map((s, i) => (
++            <Checkbox
++              key={s.orgId + ':' + s.uid}
++              label={s.orgId + ' / ' + s.uid}
++              value={indexes.includes(i)}
++              onChange={(e) => setSources(e.currentTarget.checked ? [...indexes, i] : indexes.filter((v) => v !== i))}
++            />
++          ))}
++          <Field
++            noMargin
++            label={t('support-center.endpoints', 'Additional HTTP endpoints, one per line (maximum {{limit}})', {
++              limit: data.limits.maxEndpoints,
++            })}
++          >
++            <TextArea value={urls} onChange={(e) => setUrls(e.currentTarget.value)} />
++          </Field>
++        </>
++      )}
++      {state.isError && (
++        <Alert
++          title={t('support-center.invalid', 'Could not create bundle. Check the selected sources and endpoints.')}
++        />
++      )}
++      <Stack>
++        <Button
++          disabled={state.isLoading || endpoints.length > data.limits.maxEndpoints}
++          onClick={async () => {
++            const result = await submit({
++              ...target,
++              body: {
++                collectors: ids,
++                connectivity: ids.includes('connectivity')
++                  ? { sources: data.sources.filter((_, i) => indexes.includes(i)), endpoints }
++                  : undefined,
++              },
++            });
++            if (result.data) {
++              close();
++            }
++          }}
++        >
++          {t('support-center.create', 'Create bundle')}
++        </Button>
++        <Button variant="secondary" onClick={close}>
++          {t('support-center.cancel', 'Cancel')}
++        </Button>
++      </Stack>
++    </Stack>
++  );
++}
+diff --git a/public/app/features/support-bundles/EvidenceViewer.tsx b/public/app/features/support-bundles/EvidenceViewer.tsx
+new file mode 100644
+index 00000000000..989b1ee68ae
+--- /dev/null
++++ b/public/app/features/support-bundles/EvidenceViewer.tsx
+@@ -0,0 +1,130 @@
++import { useEffect, useState } from 'react';
++
++import { t } from '@grafana/i18n';
++import { Button, Stack } from '@grafana/ui';
++
++import { replay, type RequestEvidence } from './replay';
++interface FileInfo {
++  id: string;
++  path: string;
++  type: string;
++}
++interface Exchange {
++  request: RequestEvidence;
++  _replacements: string;
++}
++export function EvidenceViewer({ load }: { load: <T>(path: string) => Promise<T> }) {
++  const [files, setFiles] = useState<FileInfo[]>([]);
++  const [file, setFile] = useState<FileInfo>();
++  const [text, setText] = useState('');
++  useEffect(() => {
++    let active = true;
++    load<FileInfo[]>('files').then((v) => {
++      if (active) {
++        setFiles(v);
++      }
++    });
++    return () => {
++      active = false;
++    };
++  }, [load]);
++  useEffect(() => {
++    let active = true;
++    if (file) {
++      load<string>('files/' + file.id).then((v) => {
++        if (active) {
++          setText(v);
++        }
++      });
++    }
++    return () => {
++      active = false;
++    };
++  }, [file, load]);
++  let exchanges: Exchange[] = [];
++  let display = text;
++  let summary: Array<Record<string, unknown>> = [];
++  const columns = [
++    'kind',
++    'orgId',
++    'uid',
++    'url',
++    'verdict',
++    'status',
++    'dns',
++    'address',
++    'latency',
++    'certificateExpiry',
++    'reason',
++    'har',
++  ];
++  if (text && file?.type !== 'text') {
++    try {
++      const data = JSON.parse(text);
++      display = JSON.stringify(data, null, 2);
++      if (file?.path === 'connectivity/summary.json' && Array.isArray(data)) {
++        summary = data;
++      }
++      if (file?.type === 'har') {
++        exchanges = data.log.entries;
++      }
++    } catch {
++      display = text;
++    }
++  }
++  return (
++    <Stack direction="column">
++      <Stack wrap="wrap">
++        {files.map((f) => (
++          <Button
++            key={f.id}
++            variant="secondary"
++            onClick={() => {
++              if (file?.id !== f.id) {
++                setText('');
++                setFile(f);
++              }
++            }}
++          >
++            {f.path} ({f.type})
++          </Button>
++        ))}
++      </Stack>
++      {summary.length ? (
++        <table className="filter-table">
++          <thead>
++            <tr>
++              {columns.map((k) => (
++                <th key={k}>{k}</th>
++              ))}
++            </tr>
++          </thead>
++          <tbody>
++            {summary.map((row, i) => (
++              <tr key={i}>
++                {columns.map((k) => (
++                  <td key={k}>{String(row[k] ?? '—')}</td>
++                ))}
++              </tr>
++            ))}
++          </tbody>
++        </table>
++      ) : exchanges.length ? (
++        exchanges.map((entry, i) => (
++          <details key={i}>
++            <summary>
++              {i + 1}. {entry.request.method} {entry.request.url}
++            </summary>
++            <pre>{JSON.stringify(entry, null, 2)}</pre>
++            <p>{entry._replacements}</p>
++            <Button onClick={() => navigator.clipboard.writeText(replay(entry.request))}>
++              {t('support-center.curl', 'Copy as cURL')}
++            </Button>
++          </details>
++        ))
++      ) : (
++        <pre>{display}</pre>
++      )}
++    </Stack>
++  );
++}
+diff --git a/public/app/features/support-bundles/LinkManager.tsx b/public/app/features/support-bundles/LinkManager.tsx
+new file mode 100644
+index 00000000000..3239affe0df
+--- /dev/null
++++ b/public/app/features/support-bundles/LinkManager.tsx
+@@ -0,0 +1,103 @@
++import { useEffect, useState } from 'react';
++
++import { t } from '@grafana/i18n';
++import { getBackendSrv } from '@grafana/runtime';
++import { Button, Input, Stack } from '@grafana/ui';
++export interface Grant {
++  url: string;
++  expiresAt: number;
++}
++interface Link extends Omit<Grant, 'url'> {
++  id: string;
++  label: string;
++  createdAt: number;
++  revokedAt: number;
++  downloadCount: number;
++  lastDownloadAt: number;
++}
++export const date = (n: number) => (n ? new Date(n * 1000).toLocaleString() : '—');
++export function OneTime({ grant }: { grant: Grant }) {
++  const url = new URL(grant.url, window.location.origin).href;
++  return (
++    <Stack direction="column">
++      <p>
++        {t(
++          'support-center.audience',
++          'Anyone with this link can view and download until {{expiry}}. Copy it now. It will not be shown again.',
++          { expiry: date(grant.expiresAt) }
++        )}
++      </p>
++      <Input readOnly value={url} />
++      <Button onClick={() => navigator.clipboard.writeText(url)}>{t('support-center.copy', 'Copy link')}</Button>
++    </Stack>
++  );
++}
++export function LinkManager({ base }: { base: string }) {
++  const [links, setLinks] = useState<Link[]>([]);
++  const [now, setNow] = useState(() => Date.now());
++  const [grant, setGrant] = useState<Grant>();
++  const [label, setLabel] = useState('');
++  const path = base + '/links';
++  useEffect(() => {
++    let active = true;
++    const load = () =>
++      getBackendSrv()
++        .get<Link[]>(path)
++        .then((v) => {
++          if (active) {
++            setLinks(v);
++            setNow(Date.now());
++          }
++        });
++    load();
++    const timer = setInterval(load, 5000);
++    return () => {
++      active = false;
++      clearInterval(timer);
++    };
++  }, [path]);
++  const refresh = async () => setLinks(await getBackendSrv().get<Link[]>(path));
++  return (
++    <Stack direction="column">
++      <Input
++        placeholder={t('support-center.label', 'Optional link label')}
++        maxLength={128}
++        value={label}
++        onChange={(e) => setLabel(e.currentTarget.value)}
++      />
++      <Button
++        disabled={links.filter((l) => !l.revokedAt && l.expiresAt * 1000 > now).length >= 3}
++        onClick={async () => {
++          setGrant(await getBackendSrv().post<Grant>(path, { label }));
++          await refresh();
++        }}
++      >
++        {t('support-center.share', 'Create link')}
++      </Button>
++      {grant && <OneTime grant={grant} />}
++      {links.map((l) => (
++        <Stack key={l.id}>
++          {l.label} · {date(l.createdAt)} – {date(l.expiresAt)} ·{' '}
++          {t('support-center.downloads', 'Downloads {{total}}, last {{last}}', {
++            total: l.downloadCount,
++            last: date(l.lastDownloadAt),
++          })}
++          {l.revokedAt ? (
++            date(l.revokedAt)
++          ) : (
++            <Button
++              variant="destructive"
++              onClick={async () => {
++                await getBackendSrv().delete(path + '/' + l.id);
++                setGrant(undefined);
++                await refresh();
++              }}
++            >
++              {t('support-center.revoke', 'Revoke')}
++            </Button>
++          )}
++        </Stack>
++      ))}
++    </Stack>
++  );
++}
+diff --git a/public/app/features/support-bundles/Recipes.test.tsx b/public/app/features/support-bundles/Recipes.test.tsx
+new file mode 100644
+index 00000000000..91ad0de32ec
+--- /dev/null
++++ b/public/app/features/support-bundles/Recipes.test.tsx
+@@ -0,0 +1,59 @@
++import { http, HttpResponse } from 'msw';
++import { render, screen, waitFor } from 'test/test-utils';
++
++import { setBackendSrv } from '@grafana/runtime';
++import server, { setupMockServer } from '@grafana/test-utils/server';
++import { backendSrv } from 'app/core/services/backend_srv';
++
++import { Recipes } from './Recipes';
++
++setBackendSrv(backendSrv);
++setupMockServer();
++
++it('shows server-wide effects before explicit approval and clears verification when edited', async () => {
++  server.use(
++    http.get('*/api/support-center/org/runs', () => HttpResponse.json([])),
++    http.post('*/api/support-center/org/recipes/verify', () =>
++      HttpResponse.json({
++        publisher: 'Team',
++        title: 'Debug',
++        expiresAt: '2099-01-01T00:00:00Z',
++        steps: [{ type: 'log_level', logger: 'support.fixture', level: 'debug', minutes: 1 }],
++      })
++    )
++  );
++  const { user } = render(<Recipes target={{ scope: 'org', orgId: 1 }} />);
++  await user.type(screen.getByRole('textbox'), 'signed-document');
++  await user.click(screen.getByRole('button', { name: 'Verify' }));
++  expect(await screen.findByText(/Verified · Team/)).toBeVisible();
++  expect(screen.getByText(/every running server/)).toBeVisible();
++  expect(screen.getByRole('button', { name: 'Apply' })).toBeEnabled();
++  await user.clear(screen.getByRole('textbox'));
++  expect(screen.queryByRole('button', { name: 'Apply' })).not.toBeInTheDocument();
++});
++
++it('verifies an uploaded document and sends the original with its digest only on Apply', async () => {
++  const raw = '{"recipe":{"id":"demo"},"signature":"sig"}';
++  let approval: unknown;
++  server.use(
++    http.get('*/api/support-center/org/runs', () => HttpResponse.json([])),
++    http.post('*/api/support-center/org/recipes/verify', async ({ request }) => {
++      expect(await request.text()).toBe(raw);
++      return HttpResponse.json({ publisher: 'Team', title: 'Collect', digest: 'abc', steps: [{ type: 'bundle' }] });
++    }),
++    http.post('*/api/support-center/org/recipes/apply', async ({ request }) => {
++      approval = await request.json();
++      return HttpResponse.json({ id: 'one' });
++    })
++  );
++  const { user } = render(<Recipes target={{ scope: 'org', orgId: 1 }} />);
++  await user.upload(
++    screen.getByLabelText('Upload signed JSON'),
++    new File([raw], 'recipe.json', { type: 'application/json' })
++  );
++  await user.click(await screen.findByRole('button', { name: 'Verify' }));
++  const apply = await screen.findByRole('button', { name: 'Apply' });
++  expect(approval).toBeUndefined();
++  await user.click(apply);
++  await waitFor(() => expect(approval).toEqual({ digest: 'abc', document: JSON.parse(raw) }));
++});
+diff --git a/public/app/features/support-bundles/Recipes.tsx b/public/app/features/support-bundles/Recipes.tsx
+new file mode 100644
+index 00000000000..836f82ce410
+--- /dev/null
++++ b/public/app/features/support-bundles/Recipes.tsx
+@@ -0,0 +1,129 @@
++import { useState } from 'react';
++
++import { t } from '@grafana/i18n';
++import { config, getBackendSrv } from '@grafana/runtime';
++import { Button, Stack, TextArea, Alert } from '@grafana/ui';
++
++import { OneTime, type Grant } from './LinkManager';
++import { supportApi, type Scope, type Run } from './state/supportApi';
++export function Recipes({ target }: { target: Scope }) {
++  const [raw, setRaw] = useState('');
++  const [verified, setVerified] = useState<Run>();
++  const [grant, setGrant] = useState<Grant>();
++  const [busy, setBusy] = useState(false);
++  const [error, setError] = useState(false);
++  const { currentData: runs, refetch } = supportApi.useRunsQuery(target, { pollingInterval: 1000 });
++  const base = '/api/support-center/' + target.scope;
++  function edit(value: string) {
++    setRaw(value);
++    setVerified(undefined);
++    setError(false);
++  }
++  async function check(apply: boolean) {
++    setBusy(true);
++    setError(false);
++    try {
++      const body = apply ? '{"digest":' + JSON.stringify(verified?.digest) + ',"document":' + raw + '}' : raw;
++      const res = await fetch(config.appSubUrl + base + '/recipes/' + (apply ? 'apply' : 'verify'), {
++        method: 'POST',
++        cache: 'no-store',
++        headers: { 'Content-Type': 'application/json' },
++        body,
++      });
++      if (!res.ok) {
++        throw Error();
++      }
++      const result: Run = await res.json();
++      if (apply) {
++        edit('');
++        refetch();
++      } else {
++        setVerified(result);
++      }
++    } catch {
++      setError(true);
++      setVerified(undefined);
++    } finally {
++      setBusy(false);
++    }
++  }
++  return (
++    <Stack direction="column">
++      <h3>{t('support-center.recipes', 'Signed recipes')}</h3>
++      <TextArea
++        aria-label={t('support-center.paste', 'Paste signed JSON')}
++        disabled={busy}
++        value={raw}
++        onChange={(e) => edit(e.currentTarget.value)}
++      />
++      <input
++        disabled={busy}
++        type="file"
++        aria-label={t('support-center.upload', 'Upload signed JSON')}
++        accept=".json"
++        onChange={async (e) => {
++          const f = e.currentTarget.files?.[0];
++          if (f) {
++            edit(await f.text());
++          }
++        }}
++      />
++      <Button disabled={!raw || busy} onClick={() => check(false)}>
++        {t('support-center.verify', 'Verify')}
++      </Button>
++      {error && <Alert title={t('support-center.bad', 'Recipe rejected')} />}
++      {verified && (
++        <>
++          <strong>{t('support-center.verified', 'Verified · {{name}}', { name: verified.publisher })}</strong>
++          <h4>{verified.title}</h4>
++          {verified.expiresAt}
++          {verified.steps.some((s) => s.type === 'log_level') && (
++            <Alert
++              severity="warning"
++              title={t('support-center.impact', 'Logger changes affect every running server and all organizations.')}
++            />
++          )}
++          <pre>{JSON.stringify(verified.steps, null, 2)}</pre>
++          {verified.collectors?.join(', ')}
++          <Button disabled={busy} onClick={() => check(true)}>
++            {t('support-center.apply', 'Apply')}
++          </Button>
++        </>
++      )}
++      {runs?.map((r) => (
++        <Stack direction="column" key={r.id}>
++          <strong>{r.title}</strong>
++          {r.collection} · {r.sharing} {r.reason} {r.bundleUid}
++          {r.steps
++            .filter((s) => s.endsAt && !s.stoppedAt && s.endsAt > r.serverTime)
++            .map((s, i) => (
++              <span key={i}>
++                {t('support-center.remaining', '{{seconds}} seconds remaining', {
++                  seconds: (s.endsAt ?? 0) - r.serverTime,
++                })}{' '}
++                <Button
++                  onClick={async () => {
++                    await getBackendSrv().post(base + '/runs/' + r.id + '/stop');
++                    refetch();
++                  }}
++                >
++                  {t('support-center.stop', 'Stop now')}
++                </Button>
++              </span>
++            ))}
++          {r.canClaim && (
++            <Button
++              onClick={async () => {
++                setGrant(await getBackendSrv().post<Grant>(base + '/runs/' + r.id + '/claim'));
++                refetch();
++              }}
++            >
++              {t('support-center.claim', 'Reveal link once')}
++            </Button>
++          )}
++        </Stack>
++      ))}
++      {grant && <OneTime grant={grant} />}
++    </Stack>
++  );
++}
+diff --git a/public/app/features/support-bundles/SupportBundles.test.tsx b/public/app/features/support-bundles/SupportBundles.test.tsx
+new file mode 100644
+index 00000000000..6ba80a2da50
+--- /dev/null
++++ b/public/app/features/support-bundles/SupportBundles.test.tsx
+@@ -0,0 +1,82 @@
++import { http, HttpResponse } from 'msw';
++import { render, screen } from 'test/test-utils';
++
++import { setBackendSrv } from '@grafana/runtime';
++import server, { setupMockServer } from '@grafana/test-utils/server';
++import { backendSrv } from 'app/core/services/backend_srv';
++
++import { BundleForm } from './BundleForm';
++import SupportCenter from './SupportCenter';
++
++setBackendSrv(backendSrv);
++setupMockServer();
++
++it('preserves mandatory collectors, defaults and organization-qualified source selections', async () => {
++  server.use(
++    http.get('*/api/support-center/instance/collectors', () =>
++      HttpResponse.json({
++        collectors: [
++          { uid: 'basic', displayName: 'Basic', includedByDefault: true },
++          { uid: 'connectivity', displayName: 'Connectivity', default: true },
++          { uid: 'users', displayName: 'Users', default: false },
++        ],
++        sources: [
++          { orgId: 1, uid: 'same' },
++          { orgId: 2, uid: 'same' },
++        ],
++        limits: { maxEndpoints: 1 },
++      })
++    )
++  );
++  const { user } = render(<BundleForm target={{ scope: 'instance', orgId: 1 }} close={jest.fn()} />);
++  expect(await screen.findByRole('checkbox', { name: 'Basic' })).toBeDisabled();
++  expect(screen.getByRole('checkbox', { name: 'Connectivity' })).toBeChecked();
++  expect(screen.getByRole('checkbox', { name: 'Users' })).not.toBeChecked();
++  await user.click(screen.getByRole('checkbox', { name: '1 / same' }));
++  expect(screen.getByRole('checkbox', { name: '2 / same' })).toBeChecked();
++  await user.type(screen.getByRole('textbox'), 'https://one.example{enter}https://two.example');
++  expect(screen.getByRole('button', { name: 'Create bundle' })).toBeDisabled();
++});
++
++it('reloads metadata on remount and only offers downloads for encrypted evidence', async () => {
++  let state = 'pending';
++  server.use(
++    http.get('*/api/support-center/org/bundles', () =>
++      HttpResponse.json(
++        state === 'empty'
++          ? []
++          : [
++              {
++                uid: 'id',
++                scope: 'org',
++                orgId: 1,
++                creator: 'Alice',
++                size: 42,
++                createdAt: 1,
++                expiresAt: 2,
++                activeShares: 0,
++                encrypted: true,
++                state,
++                actions: state === 'pending' ? [] : ['download'],
++              },
++            ]
++      )
++    ),
++    http.get('*/api/support-center/org/runs', () => HttpResponse.json([]))
++  );
++  const first = render(<SupportCenter />);
++  expect(await screen.findByText('pending')).toBeVisible();
++  first.unmount();
++  state = 'complete';
++  const second = render(<SupportCenter />);
++  expect(await screen.findByRole('link', { name: 'Download' })).toHaveAttribute(
++    'href',
++    '/api/support-center/org/bundles/id/archive'
++  );
++  expect(screen.queryByRole('button', { name: 'View files' })).not.toBeInTheDocument();
++  expect(screen.queryByRole('button', { name: 'Manage links' })).not.toBeInTheDocument();
++  second.unmount();
++  state = 'empty';
++  render(<SupportCenter />);
++  expect(await screen.findByText('No support bundles yet.')).toBeVisible();
++});
+diff --git a/public/app/features/support-bundles/SupportCenter.test.tsx b/public/app/features/support-bundles/SupportCenter.test.tsx
+new file mode 100644
+index 00000000000..fa851a620c2
+--- /dev/null
++++ b/public/app/features/support-bundles/SupportCenter.test.tsx
+@@ -0,0 +1,21 @@
++import { render, screen } from '@testing-library/react';
++import userEvent from '@testing-library/user-event';
++
++import { EvidenceViewer } from './EvidenceViewer';
++import { replay } from './replay';
++
++it('quotes POSIX arguments and terminates curl options before the URL', () => {
++  expect(
++    replay({ method: 'POST', url: "https://example.com/a'b", headers: [{ name: 'Authorization', value: 'synthetic' }] })
++  ).toBe("'curl' '-X' 'POST' '--' 'https://example.com/a'\\''b'");
++});
++
++it('displays a selected log as inert text', async () => {
++  const user = userEvent.setup();
++  const load = async <T,>(path: string) =>
++    (path === 'files' ? [{ path: 'server.log', id: 'id', type: 'text' }] : '<img src="untrusted">') as T;
++  render(<EvidenceViewer load={load} />);
++  await user.click(await screen.findByRole('button', { name: /server.log/ }));
++  expect(await screen.findByText('<img src="untrusted">')).toBeVisible();
++  expect(screen.queryByRole('img')).not.toBeInTheDocument();
++});
+diff --git a/public/app/features/support-bundles/SupportCenter.tsx b/public/app/features/support-bundles/SupportCenter.tsx
+new file mode 100644
+index 00000000000..e8032a492b6
+--- /dev/null
++++ b/public/app/features/support-bundles/SupportCenter.tsx
+@@ -0,0 +1,102 @@
++import { css } from '@emotion/css';
++import { useCallback, useState } from 'react';
++
++import { type GrafanaTheme2 } from '@grafana/data';
++import { t } from '@grafana/i18n';
++import { config, getBackendSrv } from '@grafana/runtime';
++import { Alert, Button, LinkButton, Stack, useStyles2 } from '@grafana/ui';
++import { Page } from 'app/core/components/Page/Page';
++import { contextSrv } from 'app/core/services/context_srv';
++
++import { BundleForm } from './BundleForm';
++import { EvidenceViewer } from './EvidenceViewer';
++import { LinkManager, date } from './LinkManager';
++import { Recipes } from './Recipes';
++import { supportApi, type Bundle, type Scope } from './state/supportApi';
++
++function Row({ bundle: b, target }: { bundle: Bundle; target: Scope }) {
++  const [panel, setPanel] = useState('');
++  const [remove] = supportApi.useDeleteBundleMutation();
++  const base = '/api/support-center/' + target.scope + '/bundles/' + b.uid;
++  const load = useCallback(<T,>(path: string) => getBackendSrv().get<T>(base + '/' + path), [base]);
++  const style = useStyles2(styles);
++  return (
++    <article className={style.row}>
++      <Stack direction="column">
++        <Stack wrap="wrap">
++          <strong>
++            {b.scope} {b.orgId || ''} · {b.creator}
++          </strong>
++          <code>{b.uid}</code>
++          <strong>{b.state}</strong>
++          {b.reason}
++        </Stack>
++        <div>
++          {b.collectors?.join(', ')} · {t('support-center.size', '{{size}} bytes', { size: b.size })} ·{' '}
++          {date(b.createdAt)} – {date(b.expiresAt)} ·{' '}
++          {t('support-center.links', 'Active links {{total}}', { total: b.activeShares })}
++        </div>
++        <Stack wrap="wrap">
++          {b.actions?.includes('download') && (
++            <LinkButton href={config.appSubUrl + base + '/archive'}>
++              {t('support-center.download', 'Download')}
++            </LinkButton>
++          )}
++          {b.actions?.includes('preview') && (
++            <Button variant="secondary" onClick={() => setPanel(panel === 'files' ? '' : 'files')}>
++              {t('support-center.view', 'View files')}
++            </Button>
++          )}
++          {b.actions?.includes('share') && (
++            <Button variant="secondary" onClick={() => setPanel(panel === 'links' ? '' : 'links')}>
++              {t('support-center.manage', 'Manage links')}
++            </Button>
++          )}
++          {b.actions?.includes('delete') && (
++            <Button variant="destructive" onClick={() => remove({ ...target, uid: b.uid })}>
++              {t('support-center.delete', 'Delete')}
++            </Button>
++          )}
++        </Stack>
++        {panel === 'files' && <EvidenceViewer load={load} />}
++        {panel === 'links' && <LinkManager base={base} />}
++      </Stack>
++    </article>
++  );
++}
++const styles = (theme: GrafanaTheme2) => ({
++  row: css({
++    padding: theme.spacing(2),
++    background: theme.colors.background.secondary,
++    borderRadius: theme.shape.radius.default,
++    overflow: 'auto',
++  }),
++});
++export default function SupportCenter() {
++  const instance = window.location.pathname.includes('/support-bundles');
++  const target: Scope = { orgId: contextSrv.user.orgId, scope: instance ? 'instance' : 'org' };
++  const [form, setForm] = useState(window.location.pathname.endsWith('/create'));
++  const canCreate = contextSrv.hasPermission('support.bundles:create');
++  const { currentData: bundles, isError } = supportApi.useBundlesQuery(target, { pollingInterval: 3000 });
++  return (
++    <Page navId={instance ? 'support-bundles' : 'support-center'}>
++      <Page.Contents>
++        <Stack direction="column" gap={2}>
++          <h2>{instance ? t('support-center.instance', 'All organizations and instance') : contextSrv.user.orgName}</h2>
++          {canCreate &&
++            (form ? (
++              <BundleForm target={target} close={() => setForm(false)} />
++            ) : (
++              <Button onClick={() => setForm(true)}>{t('support-center.new', 'New bundle')}</Button>
++            ))}
++          {isError && <Alert title={t('support-center.load', 'Could not load support bundles')} />}
++          {bundles?.length === 0 && <p>{t('support-center.empty', 'No support bundles yet.')}</p>}
++          {bundles?.map((b) => (
++            <Row key={b.uid} bundle={b} target={target} />
++          ))}
++          {canCreate && <Recipes target={target} />}
++        </Stack>
++      </Page.Contents>
++    </Page>
++  );
++}
+diff --git a/public/app/features/support-bundles/TrustedPublishers.test.tsx b/public/app/features/support-bundles/TrustedPublishers.test.tsx
+new file mode 100644
+index 00000000000..26ca71e866b
+--- /dev/null
++++ b/public/app/features/support-bundles/TrustedPublishers.test.tsx
+@@ -0,0 +1,35 @@
++import { http, HttpResponse } from 'msw';
++import { render, screen, waitFor } from 'test/test-utils';
++
++import { setBackendSrv } from '@grafana/runtime';
++import server, { setupMockServer } from '@grafana/test-utils/server';
++import { backendSrv } from 'app/core/services/backend_srv';
++
++import TrustedPublishers from './TrustedPublishers';
++
++setBackendSrv(backendSrv);
++setupMockServer();
++
++it('refreshes the local publisher list after adding and removing a key', async () => {
++  const path = '*/api/support-center/org/publishers';
++  let active = false;
++  server.use(
++    http.get(path, () => HttpResponse.json(active ? [{ name: 'Team', fingerprint: '0123456789abcdef' }] : [])),
++    http.post(path, async ({ request }) => {
++      expect(await request.json()).toEqual({ name: 'Team', publicKey: 'test-key' });
++      active = true;
++      return HttpResponse.json({});
++    }),
++    http.delete(path + '/0123456789abcdef', () => {
++      active = false;
++      return new HttpResponse(null, { status: 204 });
++    })
++  );
++  const { user } = render(<TrustedPublishers />);
++  await user.type(screen.getByLabelText('Publisher name'), 'Team');
++  await user.type(screen.getByLabelText('Base64 Ed25519 public key'), 'test-key');
++  await user.click(screen.getByRole('button', { name: 'Add publisher' }));
++  expect(await screen.findByText('0123456789abcdef')).toBeVisible();
++  await user.click(screen.getByRole('button', { name: 'Remove' }));
++  await waitFor(() => expect(screen.queryByText('0123456789abcdef')).not.toBeInTheDocument());
++});
+diff --git a/public/app/features/support-bundles/TrustedPublishers.tsx b/public/app/features/support-bundles/TrustedPublishers.tsx
+new file mode 100644
+index 00000000000..af99b8ff868
+--- /dev/null
++++ b/public/app/features/support-bundles/TrustedPublishers.tsx
+@@ -0,0 +1,69 @@
++import { useEffect, useState } from 'react';
++
++import { t } from '@grafana/i18n';
++import { getBackendSrv } from '@grafana/runtime';
++import { Button, Field, Input, Stack } from '@grafana/ui';
++import { Page } from 'app/core/components/Page/Page';
++interface Publisher {
++  name: string;
++  fingerprint: string;
++}
++const path = '/api/support-center/org/publishers';
++export default function TrustedPublishers() {
++  const [list, setList] = useState<Publisher[]>([]);
++  const [name, setName] = useState('');
++  const [publicKey, setKey] = useState('');
++  const load = async () => setList(await getBackendSrv().get<Publisher[]>(path));
++  useEffect(() => {
++    let active = true;
++    getBackendSrv()
++      .get<Publisher[]>(path)
++      .then((v) => {
++        if (active) {
++          setList(v);
++        }
++      });
++    return () => {
++      active = false;
++    };
++  }, []);
++  return (
++    <Page navId="support-publishers">
++      <Page.Contents>
++        <Stack direction="column">
++          <Field noMargin label={t('support-center.name', 'Publisher name')}>
++            <Input value={name} onChange={(e) => setName(e.currentTarget.value)} />
++          </Field>
++          <Field noMargin label={t('support-center.key', 'Base64 Ed25519 public key')}>
++            <Input value={publicKey} onChange={(e) => setKey(e.currentTarget.value)} />
++          </Field>
++          <Button
++            disabled={!name.trim() || !publicKey}
++            onClick={async () => {
++              await getBackendSrv().post(path, { name, publicKey });
++              setName('');
++              setKey('');
++              await load();
++            }}
++          >
++            {t('support-center.add', 'Add publisher')}
++          </Button>
++          {list.map((p) => (
++            <Stack key={p.fingerprint}>
++              {p.name} <code>{p.fingerprint}</code>
++              <Button
++                variant="destructive"
++                onClick={async () => {
++                  await getBackendSrv().delete(path + '/' + p.fingerprint);
++                  await load();
++                }}
++              >
++                {t('support-center.remove', 'Remove')}
++              </Button>
++            </Stack>
++          ))}
++        </Stack>
++      </Page.Contents>
++    </Page>
++  );
++}
+diff --git a/public/app/features/support-bundles/replay.ts b/public/app/features/support-bundles/replay.ts
+new file mode 100644
+index 00000000000..659058ecbbf
+--- /dev/null
++++ b/public/app/features/support-bundles/replay.ts
+@@ -0,0 +1,18 @@
++export interface RequestEvidence {
++  method: string;
++  url: string;
++  headers?: Array<{ name: string; value: string }>;
++  postData?: { text?: string };
++}
++export function replay(request: RequestEvidence) {
++  const args = ['curl', '-X', request.method];
++  for (const h of request.headers ?? []) {
++    if (/^(accept|content-type)$/i.test(h.name) && !/[\r\n]/.test(h.value)) {
++      args.push('-H', h.name + ': ' + h.value);
++    }
++  }
++  if (request.postData?.text) {
++    args.push('--data-raw', request.postData.text);
++  }
++  return [...args, '--', request.url].map((value) => "'" + value.replaceAll("'", "'\\''") + "'").join(' ');
++}
+diff --git a/public/app/features/support-bundles/state/supportApi.ts b/public/app/features/support-bundles/state/supportApi.ts
+new file mode 100644
+index 00000000000..09e777e2a50
+--- /dev/null
++++ b/public/app/features/support-bundles/state/supportApi.ts
+@@ -0,0 +1,70 @@
++import { createApi } from '@reduxjs/toolkit/query/react';
++
++import { createBaseQuery } from '@grafana/api-clients/rtkq';
++
++export interface Scope {
++  scope: 'org' | 'instance';
++  orgId: number;
++}
++export interface Bundle {
++  uid: string;
++  scope: string;
++  orgId: number;
++  creator: string;
++  collectors?: string[];
++  createdAt: number;
++  expiresAt: number;
++  size: number;
++  state: string;
++  reason: string;
++  actions?: string[];
++  encrypted: boolean;
++  activeShares: number;
++}
++export interface Source {
++  orgId: number;
++  uid: string;
++}
++interface Catalog {
++  collectors: Array<{ uid: string; displayName: string; default: boolean; includedByDefault: boolean }>;
++  sources: Source[];
++  limits: { maxEndpoints: number };
++}
++export interface Run {
++  id: string;
++  publisher: string;
++  title: string;
++  digest: string;
++  expiresAt: string;
++  steps: Array<{ type: string; endsAt?: number; stoppedAt?: number }>;
++  collectors: string[];
++  serverTime: number;
++  collection: string;
++  sharing: string;
++  bundleUid: string;
++  reason: string;
++  canClaim: boolean;
++}
++export const supportApi = createApi({
++  reducerPath: 'supportCenterApi',
++  baseQuery: createBaseQuery({ baseURL: '/api/support-center' }),
++  keepUnusedDataFor: 0,
++  refetchOnMountOrArgChange: true,
++  tagTypes: ['Bundles'],
++  endpoints: (b) => ({
++    bundles: b.query<Bundle[], Scope>({
++      query: ({ scope }) => ({ url: '/' + scope + '/bundles' }),
++      providesTags: ['Bundles'],
++    }),
++    catalog: b.query<Catalog, Scope>({ query: ({ scope }) => ({ url: '/' + scope + '/collectors' }) }),
++    runs: b.query<Run[], Scope>({ query: ({ scope }) => ({ url: '/' + scope + '/runs' }) }),
++    createBundle: b.mutation<Bundle, Scope & { body: object }>({
++      query: ({ scope, body }) => ({ url: '/' + scope + '/bundles', method: 'POST', body }),
++      invalidatesTags: ['Bundles'],
++    }),
++    deleteBundle: b.mutation<void, Scope & { uid: string }>({
++      query: ({ scope, uid }) => ({ url: '/' + scope + '/bundles/' + uid, method: 'DELETE' }),
++      invalidatesTags: ['Bundles'],
++    }),
++  }),
++});
+diff --git a/public/app/routes/routes.tsx b/public/app/routes/routes.tsx
+index bf413475b1f..7ea687a9c74 100644
+--- a/public/app/routes/routes.tsx
++++ b/public/app/routes/routes.tsx
+@@ -698,6 +698,27 @@ function getSupportBundleRoutes(cfg = config): RouteDescriptor[] {
+     return [];
+   }
+ 
++  if (cfg.featureToggles.supportCenter) {
++    const component = SafeDynamicImport(() => import('app/features/support-bundles/SupportCenter'));
++    const routes: RouteDescriptor[] = [];
++    if (cfg.supportCenter?.org && contextSrv.hasPermission('support.bundles:read')) {
++      routes.push({ path: '/admin/support', component });
++    }
++    if (cfg.supportCenter?.org && contextSrv.hasPermission('support.publishers:write')) {
++      routes.push({
++        path: '/admin/support/publishers',
++        component: SafeDynamicImport(() => import('app/features/support-bundles/TrustedPublishers')),
++      });
++    }
++    if (
++      (contextSrv.isGrafanaAdmin || (cfg.supportCenter?.serverOnly === false && contextSrv.hasRole('Admin'))) &&
++      contextSrv.hasPermission('support.bundles:read')
++    ) {
++      routes.push({ path: '/support-bundles', component }, { path: '/support-bundles/create', component });
++    }
++    return routes;
++  }
++
+   return [
+     {
+       path: '/support-bundles',
+diff --git a/public/app/store/configureStore.ts b/public/app/store/configureStore.ts
+index 696ea672cee..1f932c7ff8b 100644
+--- a/public/app/store/configureStore.ts
++++ b/public/app/store/configureStore.ts
+@@ -15,6 +15,7 @@ import { legacyAPI } from 'app/api/clients/legacy';
+ import { scopeAPIv0alpha1 } from 'app/api/clients/scope/v0alpha1';
+ import { browseDashboardsAPI } from 'app/features/browse-dashboards/api/browseDashboardsAPI';
+ import { publicDashboardApi } from 'app/features/dashboard/api/publicDashboardApi';
++import { supportApi } from 'app/features/support-bundles/state/supportApi';
+ import { type StoreState } from 'app/types/store';
+ 
+ import { buildInitialState } from '../core/reducers/navModel';
+@@ -59,6 +60,7 @@ export function configureStore(initialState?: Partial<StoreState>, options?: Con
+         // API clients that are not in the api-clients package
+         // Anything here is likely to be deprecated
+         publicDashboardApi.middleware,
++        supportApi.middleware,
+         browseDashboardsAPI.middleware,
+ 
+         // Legacy API clients that come from the api-clients package
+diff --git a/public/locales/en-US/grafana.json b/public/locales/en-US/grafana.json
+index 01ef2a0a936..bf8cf9c8fd9 100644
+--- a/public/locales/en-US/grafana.json
++++ b/public/locales/en-US/grafana.json
+@@ -17308,6 +17308,44 @@
+       "tooltip-remove-bundle": "Remove bundle"
+     }
+   },
++  "support-center": {
++    "add": "Add publisher",
++    "apply": "Apply",
++    "audience": "Anyone with this link can view and download until {{expiry}}. Copy it now. It will not be shown again.",
++    "bad": "Recipe rejected",
++    "cancel": "Cancel",
++    "claim": "Reveal link once",
++    "copy": "Copy link",
++    "create": "Create bundle",
++    "curl": "Copy as cURL",
++    "delete": "Delete",
++    "download": "Download",
++    "downloads": "Downloads {{total}}, last {{last}}",
++    "empty": "No support bundles yet.",
++    "endpoints": "Additional HTTP endpoints, one per line (maximum {{limit}})",
++    "impact": "Logger changes affect every running server and all organizations.",
++    "instance": "All organizations and instance",
++    "invalid": "Could not create bundle. Check the selected sources and endpoints.",
++    "key": "Base64 Ed25519 public key",
++    "label": "Optional link label",
++    "links": "Active links {{total}}",
++    "load": "Could not load support bundles",
++    "manage": "Manage links",
++    "name": "Publisher name",
++    "new": "New bundle",
++    "paste": "Paste signed JSON",
++    "recipes": "Signed recipes",
++    "remaining": "{{seconds}} seconds remaining",
++    "remove": "Remove",
++    "revoke": "Revoke",
++    "share": "Create link",
++    "size": "{{size}} bytes",
++    "stop": "Stop now",
++    "upload": "Upload signed JSON",
++    "verified": "Verified · {{name}}",
++    "verify": "Verify",
++    "view": "View files"
++  },
+   "swagger": {
+     "api-picker": {
+       "preferred": "Preferred"

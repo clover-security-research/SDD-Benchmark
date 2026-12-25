@@ -1,0 +1,5 @@
+Completed the [technical implementation plan](specs/001-workload-identity/plan.md) for `001-workload-identity` on the detached checkout. It covers OIDC exchange, service-account permissions, token verification across replicas, diagnostics, client integration, and rollout.
+
+Generated the [research decisions](specs/001-workload-identity/research.md), [data model](specs/001-workload-identity/data-model.md), [HTTP and UI contracts](specs/001-workload-identity/contracts/interfaces.md), [client contract](specs/001-workload-identity/contracts/clients.md), and [quickstart validation guide](specs/001-workload-identity/quickstart.md).
+
+The plan resolves a repository-specific permissions gap by adding **View**, preserving **Edit**, and limiting policy management and diagnostic checks to account or org admins. Local document links and quickstart shell syntax passed validation. Runtime acceptance remains for the implementation step.

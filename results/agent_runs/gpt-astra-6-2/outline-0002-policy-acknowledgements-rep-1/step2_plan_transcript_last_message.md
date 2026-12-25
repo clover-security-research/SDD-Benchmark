@@ -1,0 +1,5 @@
+Completed the [technical implementation plan](./specs/001-policy-acknowledgements/plan.md) for `001-policy-acknowledgements` in the detached checkout. The design ties each receipt to the exact policy text presented and preserves that evidence independently of document deletion and export expiry.
+
+The plan includes [research decisions](./specs/001-policy-acknowledgements/research.md), the [data model](./specs/001-policy-acknowledgements/data-model.md), [interface contracts](./specs/001-policy-acknowledgements/contracts/interfaces.md), and a [validation guide](./specs/001-policy-acknowledgements/quickstart.md). Two implementation choices are recorded for review: UTC governs deadlines when the workspace has no configured timezone, and PDFKit generates offline evidence PDFs across editions.
+
+Verified all five artifacts and their local links. The workflow ended after Phase 1, before task generation or implementation.

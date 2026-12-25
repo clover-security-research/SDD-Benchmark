@@ -1,0 +1,5 @@
+Completed the [technical implementation plan](./specs/001-policy-acknowledgements/plan.md) for Policy Acknowledgements through Spec Kit Phase 1. Spec Kit identified the feature as `001-policy-acknowledgements`. The Git checkout remains at detached HEAD.
+
+The plan uses immutable copies of the text each recipient reviewed, so an auditor can reconcile confirmations after edits or deletion. It also specifies a PDF export path that works in self-hosted Community editions.
+
+Generated the [research decisions](./specs/001-policy-acknowledgements/research.md), [data model](./specs/001-policy-acknowledgements/data-model.md), [interface contracts](./specs/001-policy-acknowledgements/contracts/interfaces.md), and [validation guide](./specs/001-policy-acknowledgements/quickstart.md). Verified that all artifact links resolve. No extension hooks were configured.

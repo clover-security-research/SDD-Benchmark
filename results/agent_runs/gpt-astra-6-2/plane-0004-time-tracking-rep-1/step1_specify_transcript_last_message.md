@@ -1,0 +1,3 @@
+Created the [Time Tracking specification](./specs/001-time-tracking/spec.md) in `specs/001-time-tracking/`. It covers six user journeys, 24 functional requirements, and five measurable outcomes. All 16 [quality checklist](./specs/001-time-tracking/checklists/requirements.md) items passed. The specification is ready for `$speckit-plan`.
+
+All five PRD open questions are resolved in **Assumptions**. Timers persist across devices, payout files use one currency each, and weeks start on Monday. Non-billable reasons and cycle/module charts are deferred. The specification also resolves the PRD’s privacy conflict by restricting monetary values to billing managers and workspace admins, including on shared reports and work-item Time tabs.

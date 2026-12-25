@@ -1,0 +1,1982 @@
+diff --git a/docs/production/compliance.md b/docs/production/compliance.md
+new file mode 100644
+index 0000000000..92a214eaf5
+--- /dev/null
++++ b/docs/production/compliance.md
+@@ -0,0 +1,57 @@
++# Compliance exports
++
++This feature is under development. Keep `COMPLIANCE_EXPORT_ENABLED`
++disabled in production. The delegation and history APIs alone cannot
++preserve data or satisfy a legal hold. Ordinary retention continues.
++
++## Deployment settings
++
++For testing, set `COMPLIANCE_EXPORT_ENABLED = True` in the server
++settings. Provision a private directory outside the web root for
++`COMPLIANCE_STORAGE_ROOT`. Only the server account should have access.
++Generate distinct random 32-byte keys for `COMPLIANCE_BUNDLE_KEY` and
++`COMPLIANCE_DESTINATION_KEY`. Load them from a secret manager. Keep
++recoverable copies separately from database and file backups.
++
++Before rotating a key, pause new work and retain the prior key until
++all wrapped bundle keys and encrypted destination configurations have
++been re-encrypted and verified. Recovery requires matching database,
++private storage and key versions. There is no automated rotation tool.
++
++The intended undelivered bundle lifetime is
++`COMPLIANCE_RETENTION_DAYS` (30 by default). The delivery budget is
++`COMPLIANCE_RETRY_HOURS` (24 by default). These lifetimes do not bound
++hold evidence or unconfirmed schedule journals. A schedule must retain
++changes from its baseline through confirmation or explicit stop.
++
++Leave `COMPLIANCE_ALLOWED_TARGETS` empty and
++`COMPLIANCE_EGRESS_PROXY` unset until transport enforcement is available.
++Any future private store exception must identify the exact HTTPS
++endpoint and bucket prefix. Require the proxy to enforce address policy
++at connection time, including after DNS changes. Protect callback URLs
++as credentials.
++
++## Recovery and rollout
++
++Use `./manage.py process_compliance` to inspect aggregate storage,
++queue age and monthly delivery counts. Open jobs before their deadline
++are pending. A late success remains a missed deadline.
++
++If preservation is in use, disable access and dispatch before rollback.
++Keep capture writers and their schema running. Stop destructive
++maintenance and writes if compatible capture cannot be maintained.
++Never reverse the evidence migrations or delete private storage while
++any hold, unfinished job or journal depends on them.
++
++The following pilot gates remain unverified.
++
++- SC-001 requires three design partners to complete scheduled delivery
++  during the first month.
++- SC-002 requires at least 99% on-time confirmations per acceptance
++  month, including overdue unconfirmed jobs in the denominator.
++- SC-003 requires complete reconciliation, zero unrelated messages and
++  no incomplete-export escalations in the first month.
++- SC-004 requires all held evidence to survive until final release with
++  no disclosure to custodians or unauthorized retrieval.
++- SC-005 requires independent reconstruction of a matter from history
++  after local bundle expiration.
+diff --git a/zerver/actions/compliance.py b/zerver/actions/compliance.py
+new file mode 100644
+index 0000000000..ae9f69d3be
+--- /dev/null
++++ b/zerver/actions/compliance.py
+@@ -0,0 +1,92 @@
++import hashlib
++import secrets
++from typing import Any
++
++from django.utils.timezone import now
++
++from zerver.lib.compliance.audit import record
++from zerver.models import UserProfile
++from zerver.models.compliance import ComplianceGrant, ComplianceState, ComplianceToken
++
++
++class ComplianceError(Exception):
++    def __init__(self, code: str = "INVALID_SCOPE", status: int = 400) -> None:
++        self.code = code
++        self.status = status
++
++
++def local_ids(user: UserProfile, ids: Any) -> list[int]:
++    if (
++        not isinstance(ids, list)
++        or not ids
++        or any(type(i) is not int or not 0 < i < 2**31 for i in ids)
++    ):
++        raise ComplianceError
++    result = sorted(set(ids))
++    if UserProfile.objects.filter(
++        realm_id=user.realm_id, id__in=result, is_active=True, is_bot=False
++    ).count() != len(result):
++        raise ComplianceError
++    return result
++
++
++def operators(user: UserProfile, state: ComplianceState, changes: Any) -> dict[str, Any]:
++    grants = ComplianceGrant.objects.filter(realm_id=user.realm_id, retired_at=None)
++    if not isinstance(changes, dict) or changes.keys() - {"add", "remove"}:
++        raise ComplianceError
++    add, remove = [
++        local_ids(user, changes[key]) if key in changes and changes[key] != [] else []
++        for key in ("add", "remove")
++    ]
++    if set(add) & set(remove):
++        raise ComplianceError
++    for uid in remove:
++        if grants.filter(user_id=uid).update(retired_at=now()):
++            state.group.direct_members.remove(uid)
++            record(user, "operator.remove", scope={"user_id": uid})
++    for uid in add:
++        _, created = grants.get_or_create(realm_id=user.realm_id, user_id=uid, retired_at=None)
++        if created:
++            state.group.direct_members.add(uid)
++            record(user, "operator.add", scope={"user_id": uid})
++    return {
++        "group_id": state.group_id,
++        "user_ids": list(grants.order_by("user_id").values_list("user_id", flat=True)),
++    }
++
++
++def tokens(
++    user: UserProfile, grant: ComplianceGrant, method: str, token_id: int | None, label: str
++) -> dict[str, Any]:
++    items = ComplianceToken.objects.filter(grant=grant)
++    if method in ("GET", "HEAD"):
++        return {
++            "tokens": [
++                {
++                    "token_id": t.id,
++                    "label": t.label,
++                    "created_at": t.created_at.isoformat(),
++                    "revoked_at": t.revoked_at.isoformat() if t.revoked_at else None,
++                }
++                for t in items.order_by("id")
++            ]
++        }
++    if method == "POST":
++        if not label.strip() or len(label) > 100:
++            raise ComplianceError
++        secret = secrets.token_urlsafe(32)
++        issued = items.create(
++            grant=grant, label=label, digest=hashlib.sha256(secret.encode()).hexdigest()
++        )
++        record(user, "token.issue", token_id=issued.id)
++        return {"token_id": issued.id, "secret": secret}
++    if token_id is None or token_id >= 2**63:
++        raise ComplianceError("NOT_FOUND", 404)
++    token = items.filter(id=token_id).first()
++    if token is None:
++        raise ComplianceError("NOT_FOUND", 404)
++    if token.revoked_at is None:
++        token.revoked_at = now()
++        token.save(update_fields=["revoked_at"])
++        record(user, "token.revoke", token_id=token.id)
++    return {"revoked_at": token.revoked_at.isoformat()}
+diff --git a/zerver/actions/create_realm.py b/zerver/actions/create_realm.py
+index f1f3124cce..572f53eee2 100644
+--- a/zerver/actions/create_realm.py
++++ b/zerver/actions/create_realm.py
+@@ -404,5 +404,9 @@ def do_create_realm(
+         billing_session = RealmBillingSession(user=None, realm=realm)
+         billing_session.send_realm_created_internal_admin_message(is_demo_organization)
+ 
++    from zerver.models.compliance import ComplianceState
++    from zerver.models.groups import UserGroup
++
++    ComplianceState.objects.create(realm=realm, group=UserGroup.objects.create(realm=realm))
+     setup_realm_internal_bots(realm)
+     return realm
+diff --git a/zerver/actions/users.py b/zerver/actions/users.py
+index 436a225937..f667e189ab 100644
+--- a/zerver/actions/users.py
++++ b/zerver/actions/users.py
+@@ -442,9 +442,11 @@ def send_events_for_user_deactivation(user_profile: UserProfile) -> None:
+         # data, but guests who cannot access the deactivated user
+         # need an explicit 'user_group/remove_members' event to
+         # update the user groups data.
+-        deactivated_user_groups = user_profile.direct_groups.select_related(
+-            "named_user_group"
+-        ).order_by("id")
++        deactivated_user_groups = (
++            user_profile.direct_groups.filter(compliancestate=None)
++            .select_related("named_user_group")
++            .order_by("id")
++        )
+         deactivated_user_named_groups = []
+         deactivated_user_setting_groups = []
+         for group in deactivated_user_groups:
+diff --git a/zerver/lib/compliance/__init__.py b/zerver/lib/compliance/__init__.py
+new file mode 100644
+index 0000000000..e69de29bb2
+diff --git a/zerver/lib/compliance/audit.py b/zerver/lib/compliance/audit.py
+new file mode 100644
+index 0000000000..325b855bfc
+--- /dev/null
++++ b/zerver/lib/compliance/audit.py
+@@ -0,0 +1,63 @@
++from collections.abc import Generator
++from typing import Any
++
++import orjson
++from django.conf import settings
++
++from zerver.models import UserProfile
++from zerver.models.compliance import (
++    ComplianceEvent,
++    ComplianceGrant,
++    ComplianceState,
++    ComplianceToken,
++)
++
++
++def record(
++    user: UserProfile, action: str, outcome: str = "success", **fields: Any
++) -> ComplianceEvent:
++    return ComplianceEvent.objects.create(
++        realm_id=user.realm_id,
++        actor_id=user.id,
++        actor_name=user.full_name,
++        operator_id=user.id,
++        action=action,
++        outcome=outcome,
++        **fields,
++    )
++
++
++def history(
++    user: UserProfile, high_water: int, filters: dict[str, Any], token_id: int | None, grant_id: int
++) -> Generator[bytes, None, None]:
++    outcome = "interrupted"
++    try:
++        rows = ComplianceEvent.objects.filter(
++            realm_id=user.realm_id, id__lte=high_water, **filters
++        ).order_by("id")
++        cursor = 0
++        while page := list(rows.filter(id__gt=cursor).values()[:1000]):
++            if (
++                not settings.COMPLIANCE_EXPORT_ENABLED
++                or not ComplianceState.objects.filter(
++                    realm_id=user.realm_id, realm__deactivated=False
++                ).exists()
++            ):
++                return
++            if not ComplianceGrant.objects.filter(
++                id=grant_id, realm_id=user.realm_id, user_id=user.id, retired_at=None
++            ).exists():
++                return
++            if (
++                token_id is not None
++                and not ComplianceToken.objects.filter(
++                    id=token_id, grant_id=grant_id, revoked_at=None
++                ).exists()
++            ):
++                return
++            for row in page:
++                yield orjson.dumps(row, option=orjson.OPT_UTC_Z | orjson.OPT_APPEND_NEWLINE)
++            cursor = page[-1]["id"]
++        outcome = "completed"
++    finally:
++        record(user, "history", outcome, token_id=token_id, matter=filters.get("matter", ""))
+diff --git a/zerver/lib/compliance/inventory.py b/zerver/lib/compliance/inventory.py
+new file mode 100644
+index 0000000000..7f54f2bb98
+--- /dev/null
++++ b/zerver/lib/compliance/inventory.py
+@@ -0,0 +1,33 @@
++from collections.abc import Iterator
++from typing import Any
++
++from django.db.models import Q, QuerySet
++
++from zerver.models import ArchivedMessage, Message, Recipient, Subscription
++
++
++def message_ids(realm_id: int, scope: dict[str, Any], *, archived: bool = False) -> Iterator[int]:
++    custodians = scope["custodian_ids"]
++    matches = Q(sender_id__in=custodians)
++    if "channel_ids" in scope:
++        matches &= Q(recipient__type=Recipient.STREAM, recipient__type_id__in=scope["channel_ids"])
++    else:
++        recipients = Subscription.objects.filter(
++            user_profile_id__in=custodians, recipient__type=Recipient.DIRECT_MESSAGE_GROUP
++        ).values("recipient_id")
++        matches |= Q(recipient_id__in=recipients)
++    if scope.get("start"):
++        matches &= Q(date_sent__gte=scope["start"])
++    if scope.get("end"):
++        matches &= Q(date_sent__lt=scope["end"])
++    rows: QuerySet[Any, int]
++    if archived:
++        rows = ArchivedMessage.objects.filter(
++            matches, realm_id=realm_id, archive_transaction__restored=False
++        ).values_list("id", flat=True)
++    else:
++        rows = Message.objects.filter(matches, realm_id=realm_id).values_list("id", flat=True)
++    cursor = 0
++    while page := list(rows.filter(id__gt=cursor).order_by("id")[:1000]):
++        yield from page
++        cursor = page[-1]
+diff --git a/zerver/lib/compliance/metrics.py b/zerver/lib/compliance/metrics.py
+new file mode 100644
+index 0000000000..69e25feaf0
+--- /dev/null
++++ b/zerver/lib/compliance/metrics.py
+@@ -0,0 +1,43 @@
++from typing import Any
++
++from django.db.models import Count, F, Min, Q, Sum
++from django.db.models.functions import TruncMonth
++from django.utils.timezone import now
++
++from zerver.models.compliance import ComplianceBundle, ComplianceEvent, ComplianceJob
++
++
++def operational_metrics() -> dict[str, Any]:
++    timestamp = now()
++    queued = ComplianceJob.objects.filter(state="queued", deleted_at=None).aggregate(
++        first=Min("accepted_at")
++    )["first"]
++    pending = ComplianceBundle.objects.filter(
++        Q(expires_at__lte=timestamp)
++        | Q(job__deleted_at__isnull=False)
++        | Q(job__confirmed_at__isnull=False)
++    )
++    return {
++        "queue_age_seconds": (timestamp - queued).total_seconds() if queued else 0,
++        "capture_failures": ComplianceEvent.objects.filter(
++            action="capture", outcome="failed"
++        ).count(),
++        "storage_bytes": ComplianceBundle.objects.aggregate(total=Sum("size", default=0))["total"],
++        "pending_cleanup": pending.count(),
++        "delivery_months": list(
++            ComplianceJob.objects.filter(destination__isnull=False)
++            .annotate(month=TruncMonth("accepted_at"))
++            .values("month")
++            .annotate(
++                accepted=Count("id", distinct=True),
++                on_time=Count("id", distinct=True, filter=Q(confirmed_at__lte=F("deadline"))),
++                missed=Count(
++                    "id",
++                    distinct=True,
++                    filter=Q(confirmed_at__gt=F("deadline"))
++                    | Q(confirmed_at=None, deadline__lt=timestamp),
++                ),
++            )
++            .order_by("month")
++        ),
++    }
+diff --git a/zerver/lib/compliance/storage.py b/zerver/lib/compliance/storage.py
+new file mode 100644
+index 0000000000..57ff3f95e2
+--- /dev/null
++++ b/zerver/lib/compliance/storage.py
+@@ -0,0 +1,75 @@
++import os
++import secrets
++import tempfile
++from collections.abc import Iterator
++from pathlib import Path
++from typing import BinaryIO, Protocol
++
++from nacl import bindings as sodium
++from nacl.secret import SecretBox
++
++CHUNK_SIZE = 1024 * 1024
++
++
++class Writer(Protocol):
++    def write(self, data: bytes, /) -> int: ...
++
++
++def encrypt(source: BinaryIO, target: Writer, master_key: bytes) -> bytes:
++    key = sodium.crypto_secretstream_xchacha20poly1305_keygen()
++    wrapped = bytes(SecretBox(master_key).encrypt(key))
++    state = sodium.crypto_secretstream_xchacha20poly1305_state()
++    target.write(sodium.crypto_secretstream_xchacha20poly1305_init_push(state, key))
++    while True:
++        chunk = source.read(CHUNK_SIZE)
++        tag = (
++            sodium.crypto_secretstream_xchacha20poly1305_TAG_MESSAGE
++            if chunk
++            else sodium.crypto_secretstream_xchacha20poly1305_TAG_FINAL
++        )
++        frame = sodium.crypto_secretstream_xchacha20poly1305_push(state, chunk, tag=tag)
++        target.write(len(frame).to_bytes(4, "big"))
++        target.write(frame)
++        if not chunk:
++            return wrapped
++
++
++def decrypt(source: BinaryIO, wrapped: bytes, master_key: bytes) -> Iterator[bytes]:
++    key = SecretBox(master_key).decrypt(wrapped)
++    state = sodium.crypto_secretstream_xchacha20poly1305_state()
++    header = source.read(sodium.crypto_secretstream_xchacha20poly1305_HEADERBYTES)
++    sodium.crypto_secretstream_xchacha20poly1305_init_pull(state, header, key)
++    overhead = sodium.crypto_secretstream_xchacha20poly1305_ABYTES
++    while True:
++        length = source.read(4)
++        size = int.from_bytes(length, "big")
++        if len(length) != 4 or not overhead <= size <= CHUNK_SIZE + overhead:
++            raise ValueError("Invalid frame length")
++        frame = source.read(size)
++        if len(frame) != size:
++            raise ValueError("Incomplete frame")
++        chunk, tag = sodium.crypto_secretstream_xchacha20poly1305_pull(state, frame)
++        if tag == sodium.crypto_secretstream_xchacha20poly1305_TAG_FINAL:
++            if chunk or source.read(1):
++                raise ValueError("Invalid stream ending")
++            return
++        if tag != sodium.crypto_secretstream_xchacha20poly1305_TAG_MESSAGE:
++            raise ValueError("Unexpected frame type")
++        yield chunk
++
++
++def store_bundle(root: Path, source: BinaryIO, master_key: bytes) -> tuple[str, bytes]:
++    root.mkdir(mode=0o700, parents=True, exist_ok=True)
++    if root.is_symlink() or root.stat().st_mode & 0o077:
++        raise ValueError("Storage directory must be private")
++    name = secrets.token_hex(32)
++    with tempfile.NamedTemporaryFile(dir=root, delete=False) as output:
++        staging = Path(output.name)
++        try:
++            wrapped = encrypt(source, output, master_key)
++            output.flush()
++            os.fsync(output.fileno())
++            os.link(staging, root / name)
++        finally:
++            staging.unlink(missing_ok=True)
++    return name, wrapped
+diff --git a/zerver/lib/compliance/transport.py b/zerver/lib/compliance/transport.py
+new file mode 100644
+index 0000000000..6d6148dd9d
+--- /dev/null
++++ b/zerver/lib/compliance/transport.py
+@@ -0,0 +1,114 @@
++import re
++from typing import Any
++from urllib.parse import urlsplit
++
++import orjson
++from django.conf import settings
++from nacl.secret import SecretBox
++
++from zerver.lib.outgoing_http import OutgoingSession
++
++
++class DestinationBlockedError(Exception):
++    pass
++
++
++def validate_destination(config: object) -> str:
++    if not isinstance(config, dict) or any(
++        not isinstance(v, str) or not v for v in config.values()
++    ):
++        raise DestinationBlockedError
++    if config.get("type") == "callback" and config.keys() == {"type", "url"}:
++        url: str = config["url"]
++        target = url.partition("?")[0]
++    elif config.get("type") == "s3" and config.keys() - {"prefix"} == {
++        "type",
++        "endpoint",
++        "bucket",
++        "region",
++        "access_key_id",
++        "secret_access_key",
++    }:
++        url = config["endpoint"]
++        if (
++            "?" in url
++            or url.endswith("/")
++            or not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", config["bucket"])
++            or not re.fullmatch(r"[a-z0-9-]+", config["region"])
++        ):
++            raise DestinationBlockedError
++        target = url + "/" + config["bucket"]
++        if "prefix" in config:
++            target += "/" + config["prefix"]
++    else:
++        raise DestinationBlockedError
++    proxy = settings.COMPLIANCE_EGRESS_PROXY
++    if (
++        not proxy
++        or not proxy.startswith(("http://", "https://"))
++        or target not in settings.COMPLIANCE_ALLOWED_TARGETS
++    ):
++        raise DestinationBlockedError
++    if (
++        not url.isascii()
++        or any(ord(c) <= 32 or ord(c) == 127 for c in url)
++        or "#" in url
++        or "\\" in url
++    ):
++        raise DestinationBlockedError
++    try:
++        parts = urlsplit(target)
++        port = parts.port
++    except ValueError:
++        raise DestinationBlockedError from None
++    if (
++        parts.scheme != "https"
++        or not parts.hostname
++        or parts.username is not None
++        or port == 0
++        or parts.query
++        or parts.fragment
++    ):
++        raise DestinationBlockedError
++    if not re.fullmatch(r"/[a-zA-Z0-9._/-]*", parts.path) or any(
++        segment in {".", ".."} for segment in parts.path.split("/")
++    ):
++        raise DestinationBlockedError
++    return target
++
++
++def credential_box() -> SecretBox:
++    key = settings.COMPLIANCE_DESTINATION_KEY
++    if (
++        not isinstance(key, bytes)
++        or len(key) != SecretBox.KEY_SIZE
++        or key == settings.COMPLIANCE_BUNDLE_KEY
++    ):
++        raise DestinationBlockedError
++    return SecretBox(key)
++
++
++def seal(config: dict[str, str]) -> bytes:
++    validate_destination(config)
++    return bytes(credential_box().encrypt(orjson.dumps(config)))
++
++
++def unseal(ciphertext: bytes) -> dict[str, str]:
++    config: dict[str, str] = orjson.loads(credential_box().decrypt(ciphertext))
++    validate_destination(config)
++    return config
++
++
++def notify(config: dict[str, str], payload: dict[str, Any]) -> int:
++    validate_destination(config)
++    proxy = settings.COMPLIANCE_EGRESS_PROXY
++    if config["type"] != "callback" or not proxy:
++        raise DestinationBlockedError
++    with OutgoingSession(role="compliance", timeout=30, proxies={"https": proxy}) as session:
++        session.trust_env = False
++        with session.post(
++            config["url"], json=payload, allow_redirects=False, stream=True, verify=True
++        ) as response:
++            if 300 <= response.status_code < 400:
++                raise DestinationBlockedError
++            return response.status_code
+diff --git a/zerver/lib/export.py b/zerver/lib/export.py
+index c813a2bf57..883eca9c3a 100644
+--- a/zerver/lib/export.py
++++ b/zerver/lib/export.py
+@@ -126,7 +126,27 @@ class MessagePartial(TypedDict):
+ ORJSON_ITERABLE_BATCH_SIZE = 1000
+ MESSAGE_BATCH_CHUNK_SIZE = 1000
+ 
++COMPLIANCE_TABLES = {
++    "zerver_complianceattempt",
++    "zerver_compliancebundle",
++    "zerver_compliancecustodian",
++    "zerver_compliancedestination",
++    "zerver_complianceevent",
++    "zerver_compliancefile",
++    "zerver_compliancegrant",
++    "zerver_compliancehold",
++    "zerver_compliancejob",
++    "zerver_compliancejournal",
++    "zerver_compliancelink",
++    "zerver_compliancepin",
++    "zerver_complianceschedule",
++    "zerver_compliancestate",
++    "zerver_compliancetoken",
++    "zerver_complianceversion",
++}
++
+ ALL_ZULIP_TABLES = {
++    *COMPLIANCE_TABLES,
+     "analytics_fillstate",
+     "analytics_installationcount",
+     "analytics_realmcount",
+@@ -225,6 +245,7 @@ ALL_ZULIP_TABLES = {
+ # every table in the database is either exported or listed here, to
+ # ensure we never accidentally fail to export a table.
+ NON_EXPORTED_TABLES = {
++    *COMPLIANCE_TABLES,
+     # These invitation/confirmation flow tables don't make sense to
+     # export, since invitations links will be broken by the server URL
+     # change anyway:
+@@ -1019,6 +1040,7 @@ def get_realm_config() -> Config:
+         table="zerver_usergroup",
+         model=UserGroup,
+         normal_parent=realm_config,
++        filter_args={"compliancestate__isnull": True},
+         include_rows="realm_id__in",
+         exclude=["direct_members", "direct_subgroups"],
+         use_iterator=False,
+diff --git a/zerver/lib/import_realm.py b/zerver/lib/import_realm.py
+index f0ff114701..a2b3f0a0c1 100644
+--- a/zerver/lib/import_realm.py
++++ b/zerver/lib/import_realm.py
+@@ -1617,6 +1617,9 @@ def do_import_realm(
+                 setattr(realm, setting_name + "_id", -1)
+ 
+         realm.save()
++        from zerver.models.compliance import ComplianceState
++
++        ComplianceState.objects.create(realm=realm, group=UserGroup.objects.create(realm=realm))
+ 
+         if on_realm_created is not None:
+             on_realm_created(realm)
+diff --git a/zerver/lib/rest.py b/zerver/lib/rest.py
+index 30383556c6..2def977af9 100644
+--- a/zerver/lib/rest.py
++++ b/zerver/lib/rest.py
+@@ -27,8 +27,8 @@ METHODS = ("GET", "HEAD", "POST", "PUT", "DELETE", "PATCH")
+ 
+ 
+ def default_never_cache_responses(
+-    view_func: Callable[Concatenate[HttpRequest, ParamT], HttpResponse],
+-) -> Callable[Concatenate[HttpRequest, ParamT], HttpResponse]:
++    view_func: Callable[Concatenate[HttpRequest, ParamT], HttpResponseBase],
++) -> Callable[Concatenate[HttpRequest, ParamT], HttpResponseBase]:
+     """Patched version of the standard Django never_cache_responses
+     decorator that adds headers to a response so that it will never be
+     cached, unless the view code has already set a Cache-Control
+@@ -38,7 +38,7 @@ def default_never_cache_responses(
+     @wraps(view_func)
+     def _wrapped_view_func(
+         request: HttpRequest, /, *args: ParamT.args, **kwargs: ParamT.kwargs
+-    ) -> HttpResponse:
++    ) -> HttpResponseBase:
+         response = view_func(request, *args, **kwargs)
+         if response.has_header("Cache-Control"):
+             return response
+@@ -116,7 +116,7 @@ def get_target_view_function_or_response(
+ 
+ @default_never_cache_responses
+ @csrf_exempt
+-def rest_dispatch(request: HttpRequest, /, **kwargs: object) -> HttpResponse:
++def rest_dispatch(request: HttpRequest, /, **kwargs: object) -> HttpResponseBase:
+     """Dispatch to a REST API endpoint.
+ 
+     Authentication is verified in the following ways:
+@@ -165,6 +165,15 @@ def rest_dispatch(request: HttpRequest, /, **kwargs: object) -> HttpResponse:
+             return request.user.is_authenticated
+         return narrow_request_user(request).is_authenticated
+ 
++    if request.path.startswith("/api/v1/compliance/") and request.headers.get(
++        "Authorization", ""
++    ).startswith("Bearer "):
++        from zerver.views.compliance import bearer_history
++
++        if "compliance_bearer" not in view_flags:
++            raise MissingAuthenticationError
++        return bearer_history(request)
++
+     # for some special views (e.g. serving a file that has been
+     # uploaded), we support using the same URL for web and API clients.
+     if "override_api_url_scheme" in view_flags and "Authorization" in request.headers:
+diff --git a/zerver/management/commands/process_compliance.py b/zerver/management/commands/process_compliance.py
+new file mode 100644
+index 0000000000..155cbc8093
+--- /dev/null
++++ b/zerver/management/commands/process_compliance.py
+@@ -0,0 +1,16 @@
++import json
++from typing import Any
++
++from django.core.management.base import BaseCommand
++from django.core.serializers.json import DjangoJSONEncoder
++from typing_extensions import override
++
++from zerver.lib.compliance.metrics import operational_metrics
++
++
++class Command(BaseCommand):
++    help = "Report compliance queue, storage and monthly delivery metrics."
++
++    @override
++    def handle(self, *args: Any, **options: Any) -> None:
++        self.stdout.write(json.dumps(operational_metrics(), cls=DjangoJSONEncoder))
+diff --git a/zerver/migrations/0819_compliance.py b/zerver/migrations/0819_compliance.py
+new file mode 100644
+index 0000000000..6277eba70a
+--- /dev/null
++++ b/zerver/migrations/0819_compliance.py
+@@ -0,0 +1,217 @@
++# Generated by Django 5.2.18 on 2026-12-24 23:16
++
++import django.db.models.deletion
++import django.utils.timezone
++from django.db import migrations, models
++
++
++class Migration(migrations.Migration):
++    dependencies = [
++        ("zerver", "0818_usersetting_web_right_click_opens_message_actions_menu"),
++    ]
++
++    operations = [
++        migrations.CreateModel(
++            name="ComplianceHold",
++            fields=[
++                (
++                    "id",
++                    models.BigAutoField(
++                        auto_created=True, primary_key=True, serialize=False, verbose_name="ID"
++                    ),
++                ),
++                ("realm_id", models.IntegerField(db_index=True)),
++                ("matter", models.TextField()),
++                ("created_by", models.IntegerField()),
++                ("activated_at", models.DateTimeField(default=django.utils.timezone.now)),
++                ("activation_epoch", models.BigIntegerField()),
++                ("released_by", models.IntegerField(null=True)),
++                ("released_at", models.DateTimeField(null=True)),
++                ("release_epoch", models.BigIntegerField(null=True)),
++            ],
++        ),
++        migrations.CreateModel(
++            name="ComplianceEvent",
++            fields=[
++                ("id", models.BigAutoField(primary_key=True, serialize=False)),
++                ("realm_id", models.IntegerField()),
++                ("timestamp", models.DateTimeField(default=django.utils.timezone.now)),
++                ("actor_id", models.IntegerField()),
++                ("actor_name", models.TextField()),
++                ("operator_id", models.IntegerField()),
++                ("token_id", models.BigIntegerField(null=True)),
++                ("schedule_id", models.BigIntegerField(null=True)),
++                ("action", models.TextField()),
++                ("outcome", models.TextField()),
++                ("reason", models.TextField(default="")),
++                ("matter", models.TextField(default="")),
++                ("job_id", models.BigIntegerField(null=True)),
++                ("hold_id", models.BigIntegerField(null=True)),
++                ("scope", models.JSONField(default=dict)),
++                ("destination_alias", models.TextField(default="")),
++                ("transfer_id", models.TextField(default="")),
++            ],
++            options={
++                "indexes": [
++                    models.Index(fields=["realm_id", "id"], name="zerver_comp_realm_i_9628ae_idx")
++                ],
++            },
++        ),
++        migrations.CreateModel(
++            name="ComplianceGrant",
++            fields=[
++                ("id", models.BigAutoField(primary_key=True, serialize=False)),
++                ("realm_id", models.IntegerField()),
++                ("user_id", models.IntegerField()),
++                ("created_at", models.DateTimeField(default=django.utils.timezone.now)),
++                ("retired_at", models.DateTimeField(null=True)),
++            ],
++            options={
++                "constraints": [
++                    models.UniqueConstraint(
++                        condition=models.Q(("retired_at", None)),
++                        fields=("realm_id", "user_id"),
++                        name="active_compliance_grant",
++                    )
++                ],
++            },
++        ),
++        migrations.CreateModel(
++            name="ComplianceState",
++            fields=[
++                (
++                    "id",
++                    models.BigAutoField(
++                        auto_created=True, primary_key=True, serialize=False, verbose_name="ID"
++                    ),
++                ),
++                ("epoch", models.BigIntegerField(default=0)),
++                (
++                    "group",
++                    models.OneToOneField(
++                        on_delete=django.db.models.deletion.RESTRICT, to="zerver.usergroup"
++                    ),
++                ),
++                (
++                    "realm",
++                    models.OneToOneField(
++                        on_delete=django.db.models.deletion.CASCADE, to="zerver.realm"
++                    ),
++                ),
++            ],
++        ),
++        migrations.CreateModel(
++            name="ComplianceToken",
++            fields=[
++                (
++                    "id",
++                    models.BigAutoField(
++                        auto_created=True, primary_key=True, serialize=False, verbose_name="ID"
++                    ),
++                ),
++                ("digest", models.CharField(max_length=64, unique=True)),
++                ("label", models.CharField(max_length=100)),
++                ("created_at", models.DateTimeField(default=django.utils.timezone.now)),
++                ("revoked_at", models.DateTimeField(null=True)),
++                (
++                    "grant",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.PROTECT, to="zerver.compliancegrant"
++                    ),
++                ),
++            ],
++        ),
++        migrations.CreateModel(
++            name="ComplianceVersion",
++            fields=[
++                (
++                    "id",
++                    models.BigAutoField(
++                        auto_created=True, primary_key=True, serialize=False, verbose_name="ID"
++                    ),
++                ),
++                ("realm_id", models.IntegerField()),
++                ("kind", models.TextField()),
++                ("original_id", models.BigIntegerField()),
++                ("birth_epoch", models.BigIntegerField()),
++                ("replacement_epoch", models.BigIntegerField(null=True)),
++                ("source_time", models.DateTimeField()),
++                ("payload", models.JSONField()),
++                ("deleted", models.BooleanField(default=False)),
++                ("sequence", models.BigIntegerField(default=0)),
++            ],
++            options={
++                "unique_together": {("realm_id", "kind", "original_id", "birth_epoch", "sequence")},
++            },
++        ),
++        migrations.CreateModel(
++            name="ComplianceFile",
++            fields=[
++                (
++                    "id",
++                    models.BigAutoField(
++                        auto_created=True, primary_key=True, serialize=False, verbose_name="ID"
++                    ),
++                ),
++                ("storage_key", models.TextField(unique=True)),
++                ("digest", models.CharField(max_length=64)),
++                ("size", models.BigIntegerField()),
++                ("key_reference", models.TextField()),
++                (
++                    "version",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.CASCADE, to="zerver.complianceversion"
++                    ),
++                ),
++            ],
++        ),
++        migrations.CreateModel(
++            name="ComplianceCustodian",
++            fields=[
++                (
++                    "id",
++                    models.BigAutoField(
++                        auto_created=True, primary_key=True, serialize=False, verbose_name="ID"
++                    ),
++                ),
++                ("realm_id", models.IntegerField()),
++                ("custodian_id", models.IntegerField()),
++                (
++                    "hold",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.CASCADE, to="zerver.compliancehold"
++                    ),
++                ),
++            ],
++            options={
++                "indexes": [
++                    models.Index(
++                        fields=["realm_id", "custodian_id"], name="zerver_comp_realm_i_d97d2b_idx"
++                    )
++                ],
++                "unique_together": {("hold", "custodian_id")},
++            },
++        ),
++        migrations.CreateModel(
++            name="CompliancePin",
++            fields=[
++                (
++                    "id",
++                    models.BigAutoField(
++                        auto_created=True, primary_key=True, serialize=False, verbose_name="ID"
++                    ),
++                ),
++                ("owner_kind", models.TextField()),
++                ("owner_id", models.BigIntegerField()),
++                (
++                    "version",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.PROTECT, to="zerver.complianceversion"
++                    ),
++                ),
++            ],
++            options={
++                "unique_together": {("owner_kind", "owner_id", "version")},
++            },
++        ),
++    ]
+diff --git a/zerver/migrations/0820_compliance_realms.py b/zerver/migrations/0820_compliance_realms.py
+new file mode 100644
+index 0000000000..d1918fa8c9
+--- /dev/null
++++ b/zerver/migrations/0820_compliance_realms.py
+@@ -0,0 +1,20 @@
++from django.apps.registry import Apps
++from django.db import migrations
++from django.db.backends.base.schema import BaseDatabaseSchemaEditor
++
++
++def backfill(apps: Apps, schema_editor: BaseDatabaseSchemaEditor) -> None:
++    Realm = apps.get_model("zerver", "Realm")
++    Group = apps.get_model("zerver", "UserGroup")
++    State = apps.get_model("zerver", "ComplianceState")
++    for realm_id in (
++        Realm.objects.filter(compliancestate=None)
++        .values_list("id", flat=True)
++        .iterator(chunk_size=500)
++    ):
++        State.objects.create(realm_id=realm_id, group=Group.objects.create(realm_id=realm_id))
++
++
++class Migration(migrations.Migration):
++    dependencies = [("zerver", "0819_compliance")]
++    operations = [migrations.RunPython(backfill, migrations.RunPython.noop)]
+diff --git a/zerver/migrations/0821_compliance_permissions.py b/zerver/migrations/0821_compliance_permissions.py
+new file mode 100644
+index 0000000000..e8b79a4484
+--- /dev/null
++++ b/zerver/migrations/0821_compliance_permissions.py
+@@ -0,0 +1,36 @@
++from django.db import migrations
++
++
++class Migration(migrations.Migration):
++    dependencies = [("zerver", "0820_compliance_realms")]
++    operations = [
++        migrations.RunSQL(
++            """
++CREATE FUNCTION compliance_event_immutable() RETURNS trigger LANGUAGE plpgsql AS $$
++BEGIN
++    RAISE EXCEPTION 'Compliance events are append-only';
++END $$;
++CREATE TRIGGER compliance_event_immutable BEFORE UPDATE OR DELETE ON zerver_complianceevent
++FOR EACH STATEMENT EXECUTE FUNCTION compliance_event_immutable();
++
++CREATE FUNCTION compliance_retire_grant() RETURNS trigger LANGUAGE plpgsql AS $$
++BEGIN
++    UPDATE zerver_compliancegrant SET retired_at = CURRENT_TIMESTAMP
++    WHERE realm_id = OLD.realm_id AND user_id = OLD.id AND retired_at IS NULL;
++    RETURN OLD;
++END $$;
++CREATE TRIGGER compliance_account_retirement AFTER UPDATE OF is_active, is_bot, realm_id
++ON zerver_userprofile FOR EACH ROW WHEN (NOT NEW.is_active OR NEW.is_bot OR NEW.realm_id <> OLD.realm_id)
++EXECUTE FUNCTION compliance_retire_grant();
++CREATE TRIGGER compliance_account_removal AFTER DELETE ON zerver_userprofile
++FOR EACH ROW EXECUTE FUNCTION compliance_retire_grant();
++""",
++            """
++DROP TRIGGER compliance_account_removal ON zerver_userprofile;
++DROP TRIGGER compliance_account_retirement ON zerver_userprofile;
++DROP FUNCTION compliance_retire_grant();
++DROP TRIGGER compliance_event_immutable ON zerver_complianceevent;
++DROP FUNCTION compliance_event_immutable();
++""",
++        )
++    ]
+diff --git a/zerver/migrations/0822_compliance_delivery.py b/zerver/migrations/0822_compliance_delivery.py
+new file mode 100644
+index 0000000000..9a543b01b8
+--- /dev/null
++++ b/zerver/migrations/0822_compliance_delivery.py
+@@ -0,0 +1,255 @@
++# Generated by Django 5.2.18 on 2026-12-24 23:18
++
++import django.db.models.deletion
++import django.utils.timezone
++from django.db import migrations, models
++
++
++class Migration(migrations.Migration):
++    dependencies = [
++        ("zerver", "0821_compliance_permissions"),
++    ]
++
++    operations = [
++        migrations.CreateModel(
++            name="ComplianceDestination",
++            fields=[
++                (
++                    "id",
++                    models.BigAutoField(
++                        auto_created=True, primary_key=True, serialize=False, verbose_name="ID"
++                    ),
++                ),
++                ("realm_id", models.IntegerField()),
++                ("kind", models.TextField()),
++                ("alias", models.TextField()),
++                ("encrypted_config", models.BinaryField()),
++                ("bucket", models.TextField(default="")),
++                ("region", models.TextField(default="")),
++                ("prefix", models.TextField(default="")),
++            ],
++        ),
++        migrations.CreateModel(
++            name="ComplianceJob",
++            fields=[
++                ("id", models.BigAutoField(primary_key=True, serialize=False)),
++                ("realm_id", models.IntegerField()),
++                ("matter", models.TextField()),
++                ("scope", models.JSONField()),
++                ("accepted_at", models.DateTimeField(default=django.utils.timezone.now)),
++                ("cutoff", models.DateTimeField()),
++                ("epoch", models.BigIntegerField()),
++                ("previous_epoch", models.BigIntegerField(null=True)),
++                ("state", models.TextField(default="queued")),
++                ("counts", models.JSONField(default=dict)),
++                ("exclusions", models.JSONField(default=list)),
++                ("gaps", models.JSONField(default=list)),
++                ("failure_code", models.TextField(default="")),
++                ("lease", models.UUIDField(null=True)),
++                ("lease_until", models.DateTimeField(null=True)),
++                ("cursor", models.JSONField(default=dict)),
++                ("deadline", models.DateTimeField()),
++                ("next_due_at", models.DateTimeField(default=django.utils.timezone.now)),
++                ("deleted_at", models.DateTimeField(null=True)),
++                ("confirmed_at", models.DateTimeField(null=True)),
++                (
++                    "destination",
++                    models.ForeignKey(
++                        null=True,
++                        on_delete=django.db.models.deletion.PROTECT,
++                        to="zerver.compliancedestination",
++                    ),
++                ),
++                (
++                    "grant",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.PROTECT, to="zerver.compliancegrant"
++                    ),
++                ),
++                (
++                    "token",
++                    models.ForeignKey(
++                        null=True,
++                        on_delete=django.db.models.deletion.PROTECT,
++                        to="zerver.compliancetoken",
++                    ),
++                ),
++            ],
++        ),
++        migrations.CreateModel(
++            name="ComplianceBundle",
++            fields=[
++                (
++                    "id",
++                    models.BigAutoField(
++                        auto_created=True, primary_key=True, serialize=False, verbose_name="ID"
++                    ),
++                ),
++                ("storage_key", models.TextField(unique=True)),
++                ("wrapped_key", models.BinaryField(null=True)),
++                ("digest", models.CharField(max_length=64)),
++                ("size", models.BigIntegerField()),
++                ("ready_at", models.DateTimeField(default=django.utils.timezone.now)),
++                ("expires_at", models.DateTimeField(db_index=True)),
++                (
++                    "job",
++                    models.OneToOneField(
++                        on_delete=django.db.models.deletion.CASCADE, to="zerver.compliancejob"
++                    ),
++                ),
++            ],
++        ),
++        migrations.CreateModel(
++            name="ComplianceLink",
++            fields=[
++                (
++                    "id",
++                    models.BigAutoField(
++                        auto_created=True, primary_key=True, serialize=False, verbose_name="ID"
++                    ),
++                ),
++                ("digest", models.CharField(max_length=64, unique=True)),
++                ("expires_at", models.DateTimeField()),
++                ("invalidated_at", models.DateTimeField(null=True)),
++                ("transfer_id", models.UUIDField(null=True)),
++                ("completed_at", models.DateTimeField(null=True)),
++                ("confirmed_at", models.DateTimeField(null=True)),
++                (
++                    "grant",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.PROTECT, to="zerver.compliancegrant"
++                    ),
++                ),
++                (
++                    "job",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.CASCADE, to="zerver.compliancejob"
++                    ),
++                ),
++                (
++                    "token",
++                    models.ForeignKey(
++                        null=True,
++                        on_delete=django.db.models.deletion.PROTECT,
++                        to="zerver.compliancetoken",
++                    ),
++                ),
++            ],
++        ),
++        migrations.CreateModel(
++            name="ComplianceSchedule",
++            fields=[
++                (
++                    "id",
++                    models.BigAutoField(
++                        auto_created=True, primary_key=True, serialize=False, verbose_name="ID"
++                    ),
++                ),
++                ("realm_id", models.IntegerField(db_index=True)),
++                ("scope", models.JSONField()),
++                ("interval_days", models.PositiveIntegerField(default=7)),
++                ("next_run_at", models.DateTimeField(db_index=True)),
++                ("confirmed_epoch", models.BigIntegerField(null=True)),
++                ("confirmed_cutoff", models.DateTimeField(null=True)),
++                ("stopped_at", models.DateTimeField(null=True)),
++                (
++                    "destination",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.PROTECT,
++                        to="zerver.compliancedestination",
++                    ),
++                ),
++                (
++                    "grant",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.PROTECT, to="zerver.compliancegrant"
++                    ),
++                ),
++                (
++                    "token",
++                    models.ForeignKey(
++                        null=True,
++                        on_delete=django.db.models.deletion.PROTECT,
++                        to="zerver.compliancetoken",
++                    ),
++                ),
++            ],
++        ),
++        migrations.AddField(
++            model_name="compliancejob",
++            name="schedule",
++            field=models.ForeignKey(
++                null=True,
++                on_delete=django.db.models.deletion.PROTECT,
++                to="zerver.complianceschedule",
++            ),
++        ),
++        migrations.CreateModel(
++            name="ComplianceAttempt",
++            fields=[
++                (
++                    "id",
++                    models.BigAutoField(
++                        auto_created=True, primary_key=True, serialize=False, verbose_name="ID"
++                    ),
++                ),
++                ("ordinal", models.PositiveIntegerField()),
++                ("transfer_id", models.UUIDField()),
++                ("started_at", models.DateTimeField(default=django.utils.timezone.now)),
++                ("finished_at", models.DateTimeField(null=True)),
++                ("remote_object_id", models.TextField(default="")),
++                ("status", models.TextField()),
++                ("reason", models.TextField(default="")),
++                ("next_due_at", models.DateTimeField(null=True)),
++                (
++                    "job",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.PROTECT, to="zerver.compliancejob"
++                    ),
++                ),
++            ],
++            options={
++                "unique_together": {("job", "ordinal")},
++            },
++        ),
++        migrations.CreateModel(
++            name="ComplianceJournal",
++            fields=[
++                (
++                    "id",
++                    models.BigAutoField(
++                        auto_created=True, primary_key=True, serialize=False, verbose_name="ID"
++                    ),
++                ),
++                ("epoch", models.BigIntegerField()),
++                ("source_id", models.BigIntegerField()),
++                (
++                    "schedule",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.CASCADE, to="zerver.complianceschedule"
++                    ),
++                ),
++            ],
++            options={
++                "unique_together": {("schedule", "epoch", "source_id")},
++            },
++        ),
++        migrations.AddIndex(
++            model_name="compliancejob",
++            index=models.Index(fields=["realm_id", "id"], name="zerver_comp_realm_i_3e5202_idx"),
++        ),
++        migrations.AddIndex(
++            model_name="compliancejob",
++            index=models.Index(
++                fields=["state", "next_due_at"], name="zerver_comp_state_b46bdb_idx"
++            ),
++        ),
++        migrations.AddConstraint(
++            model_name="compliancejob",
++            constraint=models.UniqueConstraint(
++                condition=models.Q(("confirmed_at", None), ("deleted_at", None)),
++                fields=("schedule",),
++                name="one_open_compliance_run",
++            ),
++        ),
++    ]
+diff --git a/zerver/models/__init__.py b/zerver/models/__init__.py
+index 56ec8a7f25..8bc4414ed1 100644
+--- a/zerver/models/__init__.py
++++ b/zerver/models/__init__.py
+@@ -1,3 +1,4 @@
++from zerver.models import compliance as compliance
+ from zerver.models import lookups as lookups
+ from zerver.models.alert_words import AlertWord as AlertWord
+ from zerver.models.bots import BotConfigData as BotConfigData
+diff --git a/zerver/models/compliance.py b/zerver/models/compliance.py
+new file mode 100644
+index 0000000000..d19a9ceecd
+--- /dev/null
++++ b/zerver/models/compliance.py
+@@ -0,0 +1,218 @@
++from django.db import models
++from django.utils.timezone import now
++
++
++class ComplianceState(models.Model):
++    realm = models.OneToOneField("zerver.Realm", on_delete=models.CASCADE)
++    group = models.OneToOneField("zerver.UserGroup", on_delete=models.RESTRICT)
++    epoch = models.BigIntegerField(default=0)
++
++
++class ComplianceGrant(models.Model):
++    id = models.BigAutoField(primary_key=True)
++    realm_id = models.IntegerField()
++    user_id = models.IntegerField()
++    created_at = models.DateTimeField(default=now)
++    retired_at = models.DateTimeField(null=True)
++
++    class Meta:
++        constraints = [
++            models.UniqueConstraint(
++                fields=["realm_id", "user_id"],
++                condition=models.Q(retired_at=None),
++                name="active_compliance_grant",
++            )
++        ]
++
++
++class ComplianceToken(models.Model):
++    grant = models.ForeignKey(ComplianceGrant, on_delete=models.PROTECT)
++    digest = models.CharField(max_length=64, unique=True)
++    label = models.CharField(max_length=100)
++    created_at = models.DateTimeField(default=now)
++    revoked_at = models.DateTimeField(null=True)
++
++
++class ComplianceEvent(models.Model):
++    id = models.BigAutoField(primary_key=True)
++    realm_id = models.IntegerField()
++    timestamp = models.DateTimeField(default=now)
++    actor_id = models.IntegerField()
++    actor_name = models.TextField()
++    operator_id = models.IntegerField()
++    token_id = models.BigIntegerField(null=True)
++    schedule_id = models.BigIntegerField(null=True)
++    action = models.TextField()
++    outcome = models.TextField()
++    reason = models.TextField(default="")
++    matter = models.TextField(default="")
++    job_id = models.BigIntegerField(null=True)
++    hold_id = models.BigIntegerField(null=True)
++    scope = models.JSONField(default=dict)
++    destination_alias = models.TextField(default="")
++    transfer_id = models.TextField(default="")
++
++    class Meta:
++        indexes = [models.Index(fields=["realm_id", "id"])]
++
++
++class ComplianceHold(models.Model):
++    realm_id = models.IntegerField(db_index=True)
++    matter = models.TextField()
++    created_by = models.IntegerField()
++    activated_at = models.DateTimeField(default=now)
++    activation_epoch = models.BigIntegerField()
++    released_by = models.IntegerField(null=True)
++    released_at = models.DateTimeField(null=True)
++    release_epoch = models.BigIntegerField(null=True)
++
++
++class ComplianceCustodian(models.Model):
++    realm_id = models.IntegerField()
++    hold = models.ForeignKey(ComplianceHold, on_delete=models.CASCADE)
++    custodian_id = models.IntegerField()
++
++    class Meta:
++        unique_together = ("hold", "custodian_id")
++        indexes = [models.Index(fields=["realm_id", "custodian_id"])]
++
++
++class ComplianceVersion(models.Model):
++    realm_id = models.IntegerField()
++    kind = models.TextField()
++    original_id = models.BigIntegerField()
++    birth_epoch = models.BigIntegerField()
++    replacement_epoch = models.BigIntegerField(null=True)
++    source_time = models.DateTimeField()
++    payload = models.JSONField()
++    deleted = models.BooleanField(default=False)
++    sequence = models.BigIntegerField(default=0)
++
++    class Meta:
++        unique_together = ("realm_id", "kind", "original_id", "birth_epoch", "sequence")
++
++
++class CompliancePin(models.Model):
++    owner_kind = models.TextField()
++    owner_id = models.BigIntegerField()
++    version = models.ForeignKey(ComplianceVersion, on_delete=models.PROTECT)
++
++    class Meta:
++        unique_together = ("owner_kind", "owner_id", "version")
++
++
++class ComplianceFile(models.Model):
++    version = models.ForeignKey(ComplianceVersion, on_delete=models.CASCADE)
++    storage_key = models.TextField(unique=True)
++    digest = models.CharField(max_length=64)
++    size = models.BigIntegerField()
++    key_reference = models.TextField()
++
++
++class ComplianceDestination(models.Model):
++    realm_id = models.IntegerField()
++    kind = models.TextField()
++    alias = models.TextField()
++    encrypted_config = models.BinaryField()
++    bucket = models.TextField(default="")
++    region = models.TextField(default="")
++    prefix = models.TextField(default="")
++
++
++class ComplianceSchedule(models.Model):
++    realm_id = models.IntegerField(db_index=True)
++    grant = models.ForeignKey(ComplianceGrant, on_delete=models.PROTECT)
++    token = models.ForeignKey(ComplianceToken, null=True, on_delete=models.PROTECT)
++    destination = models.ForeignKey(ComplianceDestination, on_delete=models.PROTECT)
++    scope = models.JSONField()
++    interval_days = models.PositiveIntegerField(default=7)
++    next_run_at = models.DateTimeField(db_index=True)
++    confirmed_epoch = models.BigIntegerField(null=True)
++    confirmed_cutoff = models.DateTimeField(null=True)
++    stopped_at = models.DateTimeField(null=True)
++
++
++class ComplianceJournal(models.Model):
++    schedule = models.ForeignKey(ComplianceSchedule, on_delete=models.CASCADE)
++    epoch = models.BigIntegerField()
++    source_id = models.BigIntegerField()
++
++    class Meta:
++        unique_together = ("schedule", "epoch", "source_id")
++
++
++class ComplianceJob(models.Model):
++    id = models.BigAutoField(primary_key=True)
++    realm_id = models.IntegerField()
++    grant = models.ForeignKey(ComplianceGrant, on_delete=models.PROTECT)
++    token = models.ForeignKey(ComplianceToken, null=True, on_delete=models.PROTECT)
++    schedule = models.ForeignKey(ComplianceSchedule, null=True, on_delete=models.PROTECT)
++    destination = models.ForeignKey(ComplianceDestination, null=True, on_delete=models.PROTECT)
++    matter = models.TextField()
++    scope = models.JSONField()
++    accepted_at = models.DateTimeField(default=now)
++    cutoff = models.DateTimeField()
++    epoch = models.BigIntegerField()
++    previous_epoch = models.BigIntegerField(null=True)
++    state = models.TextField(default="queued")
++    counts = models.JSONField(default=dict)
++    exclusions = models.JSONField(default=list)
++    gaps = models.JSONField(default=list)
++    failure_code = models.TextField(default="")
++    lease = models.UUIDField(null=True)
++    lease_until = models.DateTimeField(null=True)
++    cursor = models.JSONField(default=dict)
++    deadline = models.DateTimeField()
++    next_due_at = models.DateTimeField(default=now)
++    deleted_at = models.DateTimeField(null=True)
++    confirmed_at = models.DateTimeField(null=True)
++
++    class Meta:
++        indexes = [
++            models.Index(fields=["realm_id", "id"]),
++            models.Index(fields=["state", "next_due_at"]),
++        ]
++        constraints = [
++            models.UniqueConstraint(
++                fields=["schedule"],
++                condition=models.Q(confirmed_at=None, deleted_at=None),
++                name="one_open_compliance_run",
++            )
++        ]
++
++
++class ComplianceBundle(models.Model):
++    job = models.OneToOneField(ComplianceJob, on_delete=models.CASCADE)
++    storage_key = models.TextField(unique=True)
++    wrapped_key = models.BinaryField(null=True)
++    digest = models.CharField(max_length=64)
++    size = models.BigIntegerField()
++    ready_at = models.DateTimeField(default=now)
++    expires_at = models.DateTimeField(db_index=True)
++
++
++class ComplianceLink(models.Model):
++    job = models.ForeignKey(ComplianceJob, on_delete=models.CASCADE)
++    grant = models.ForeignKey(ComplianceGrant, on_delete=models.PROTECT)
++    token = models.ForeignKey(ComplianceToken, null=True, on_delete=models.PROTECT)
++    digest = models.CharField(max_length=64, unique=True)
++    expires_at = models.DateTimeField()
++    invalidated_at = models.DateTimeField(null=True)
++    transfer_id = models.UUIDField(null=True)
++    completed_at = models.DateTimeField(null=True)
++    confirmed_at = models.DateTimeField(null=True)
++
++
++class ComplianceAttempt(models.Model):
++    job = models.ForeignKey(ComplianceJob, on_delete=models.PROTECT)
++    ordinal = models.PositiveIntegerField()
++    transfer_id = models.UUIDField()
++    started_at = models.DateTimeField(default=now)
++    finished_at = models.DateTimeField(null=True)
++    remote_object_id = models.TextField(default="")
++    status = models.TextField()
++    reason = models.TextField(default="")
++    next_due_at = models.DateTimeField(null=True)
++
++    class Meta:
++        unique_together = ("job", "ordinal")
+diff --git a/zerver/tests/test_compliance.py b/zerver/tests/test_compliance.py
+new file mode 100644
+index 0000000000..7aa74c226b
+--- /dev/null
++++ b/zerver/tests/test_compliance.py
+@@ -0,0 +1,53 @@
++import json
++
++from django.test import override_settings
++
++from zerver.lib.test_classes import ZulipTestCase
++
++
++class ComplianceTest(ZulipTestCase):
++    def test_delegation(self) -> None:
++        owner = self.example_user("desdemona")
++        operator = self.example_user("hamlet")
++        url = "/api/v1/compliance/operators"
++        self.assert_json_error(self.api_get(owner, url), "Access denied", status_code=403)
++        with override_settings(COMPLIANCE_EXPORT_ENABLED=True):
++            self.assert_json_error(self.api_get(operator, url), "Access denied", status_code=403)
++            self.assert_json_success(
++                self.api_post(owner, url, {"user_ids": json.dumps({"add": [operator.id]})})
++            )
++            self.assert_json_success(
++                self.api_post(operator, "/api/v1/compliance/tokens", {"label": "review"})
++            )
++
++    @override_settings(COMPLIANCE_EXPORT_ENABLED=True)
++    def test_history_grant_generation(self) -> None:
++        owner = self.example_user("desdemona")
++        operator = self.example_user("hamlet")
++        base = "/api/v1/compliance/"
++
++        def change(operation: str) -> None:
++            self.assert_json_success(
++                self.api_post(
++                    owner, base + "operators", {"user_ids": json.dumps({operation: [operator.id]})}
++                )
++            )
++
++        change("add")
++        issued = self.api_post(operator, base + "tokens", {"label": "review"})
++        self.assert_json_success(issued)
++        secret = issued.json()["secret"]
++        headers = {"HTTP_AUTHORIZATION": "Bearer " + secret}
++        listed = self.api_get(operator, base + "tokens")
++        self.assert_json_success(listed)
++        self.assertNotIn(secret, listed.content.decode())
++        stream = self.client_get(base + "history", **headers)
++        self.assertEqual(stream.status_code, 200)
++        events = [json.loads(line) for line in stream]
++        self.assertEqual(
++            [event["action"] for event in events], ["operator.add", "token.issue", "history"]
++        )
++        self.assertNotIn(secret, json.dumps(events))
++        change("remove")
++        change("add")
++        self.assertEqual(self.client_get(base + "history", **headers).status_code, 401)
+diff --git a/zerver/tests/test_compliance_auth.py b/zerver/tests/test_compliance_auth.py
+new file mode 100644
+index 0000000000..073a7121f1
+--- /dev/null
++++ b/zerver/tests/test_compliance_auth.py
+@@ -0,0 +1,38 @@
++import json
++
++from django.test import override_settings
++
++from zerver.lib.test_classes import ZulipTestCase
++from zerver.models.compliance import ComplianceToken
++
++
++@override_settings(COMPLIANCE_EXPORT_ENABLED=True)
++class ComplianceAuthenticationTest(ZulipTestCase):
++    def test_operator_only(self) -> None:
++        owner = self.example_user("desdemona")
++        operator = self.example_user("hamlet")
++        base = "/api/v1/compliance/"
++        self.assert_json_error(
++            self.api_get(owner, base + "history"), "Access denied", status_code=403
++        )
++        self.assert_json_success(
++            self.api_post(
++                owner, base + "operators", {"user_ids": json.dumps({"add": [operator.id]})}
++            )
++        )
++        issued = self.api_post(operator, base + "tokens", {"label": "automation"}).json()
++        self.assertNotEqual(
++            issued["secret"], ComplianceToken.objects.get(id=issued["token_id"]).digest
++        )
++        headers = {"HTTP_AUTHORIZATION": "Bearer " + issued["secret"]}
++        self.assertEqual(self.client_get("/api/v1/users/me", **headers).status_code, 400)
++        for path in [base + "tokens", base + "operators"]:
++            self.assertEqual(self.client_get(path, **headers).status_code, 401)
++        self.assertEqual(
++            self.client_post(base + "tokens", {"label": "other"}, **headers).status_code, 401
++        )
++        self.assertEqual(ComplianceToken.objects.count(), 1)
++        self.assert_json_success(
++            self.api_delete(operator, base + "tokens/" + str(issued["token_id"]))
++        )
++        self.assertEqual(self.client_get(base + "history", **headers).status_code, 401)
+diff --git a/zerver/tests/test_compliance_delivery.py b/zerver/tests/test_compliance_delivery.py
+new file mode 100644
+index 0000000000..7c983dbfbd
+--- /dev/null
++++ b/zerver/tests/test_compliance_delivery.py
+@@ -0,0 +1,60 @@
++from unittest.mock import patch
++
++from django.test import SimpleTestCase, override_settings
++
++from zerver.lib.compliance.transport import (
++    DestinationBlockedError,
++    notify,
++    seal,
++    unseal,
++    validate_destination,
++)
++
++
++@override_settings(
++    COMPLIANCE_ALLOWED_TARGETS=("https://review.example.com/receive",),
++    COMPLIANCE_EGRESS_PROXY="http://localhost:4750",
++    COMPLIANCE_BUNDLE_KEY=b"a" * 32,
++    COMPLIANCE_DESTINATION_KEY=b"b" * 32,
++)
++class ComplianceDeliveryTest(SimpleTestCase):
++    def test_policy(self) -> None:
++        destination = {"type": "callback", "url": "https://review.example.com/receive?key=secret"}
++        sealed = seal(destination)
++        self.assertNotIn(b"secret", sealed)
++        self.assertEqual(unseal(sealed), destination)
++        for url in [
++            "http://review.example.com/receive",
++            "https://review.example.com:444/receive",
++            "https://review.example.com/receive/other",
++            "https://user@review.example.com/receive",
++            "https://review.example.com/receive#x",
++            "https://review.example.com/../receive",
++        ]:
++            with self.assertRaises(DestinationBlockedError):
++                validate_destination({"type": "callback", "url": url})
++        with (
++            self.settings(COMPLIANCE_EGRESS_PROXY=None),
++            self.assertRaises(DestinationBlockedError),
++        ):
++            unseal(sealed)
++        with (
++            self.settings(COMPLIANCE_DESTINATION_KEY=b"a" * 32),
++            self.assertRaises(DestinationBlockedError),
++        ):
++            seal(destination)
++
++    def test_redirect(self) -> None:
++        config = {"type": "callback", "url": "https://review.example.com/receive"}
++        with patch("zerver.lib.compliance.transport.OutgoingSession") as factory:
++            session = factory.return_value.__enter__.return_value
++            session.post.return_value.__enter__.return_value.status_code = 307
++            with self.assertRaises(DestinationBlockedError):
++                notify(config, {"job_id": 1})
++            factory.assert_called_once_with(
++                role="compliance", timeout=30, proxies={"https": "http://localhost:4750"}
++            )
++            self.assertFalse(session.trust_env)
++            session.post.assert_called_once_with(
++                config["url"], json={"job_id": 1}, allow_redirects=False, stream=True, verify=True
++            )
+diff --git a/zerver/tests/test_compliance_history.py b/zerver/tests/test_compliance_history.py
+new file mode 100644
+index 0000000000..b1d35ae457
+--- /dev/null
++++ b/zerver/tests/test_compliance_history.py
+@@ -0,0 +1,44 @@
++import json
++
++from django.test import override_settings
++
++from zerver.lib.compliance.audit import history, record
++from zerver.lib.test_classes import ZulipTestCase
++from zerver.models.compliance import ComplianceEvent, ComplianceGrant
++
++
++@override_settings(COMPLIANCE_EXPORT_ENABLED=True)
++class ComplianceHistoryTest(ZulipTestCase):
++    def test_history_boundary(self) -> None:
++        owner = self.example_user("desdemona")
++        operator = self.example_user("hamlet")
++        self.assert_json_success(
++            self.api_post(
++                owner,
++                "/api/v1/compliance/operators",
++                {"user_ids": json.dumps({"add": [operator.id]})},
++            )
++        )
++        first = record(operator, "hold.create", matter="one")
++        record(self.mit_user("starnine"), "foreign", matter="one")
++        second = record(operator, "hold.create", matter="two")
++        response = self.api_get(operator, "/api/v1/compliance/history", {"matter": "one"})
++        record(operator, "job.create", matter="one")
++        rows = [json.loads(line) for line in response]
++        self.assertEqual([row["action"] for row in rows], ["hold.create", "history"])
++        self.assertEqual(rows[0]["id"], first.id)
++        self.assertEqual(rows[1]["outcome"], "started")
++        self.assertEqual(ComplianceEvent.objects.latest("id").outcome, "completed")
++        start = first.timestamp.isoformat().replace("+00:00", "Z")
++        end = second.timestamp.isoformat().replace("+00:00", "Z")
++        bounded = self.api_get(operator, "/api/v1/compliance/history", {"start": start, "end": end})
++        self.assertEqual([json.loads(line)["id"] for line in bounded], [first.id])
++        self.assert_json_error(
++            self.api_get(operator, "/api/v1/compliance/history", {"start": end, "end": start}),
++            "INVALID_SCOPE",
++        )
++        grant = ComplianceGrant.objects.get(user_id=operator.id)
++        interrupted = history(operator, first.id, {}, None, grant.id)
++        next(interrupted)
++        interrupted.close()
++        self.assertEqual(ComplianceEvent.objects.latest("id").outcome, "interrupted")
+diff --git a/zerver/tests/test_compliance_metrics.py b/zerver/tests/test_compliance_metrics.py
+new file mode 100644
+index 0000000000..fff6e42729
+--- /dev/null
++++ b/zerver/tests/test_compliance_metrics.py
+@@ -0,0 +1,37 @@
++from datetime import timedelta
++
++from django.utils.timezone import now
++
++from zerver.lib.compliance.metrics import operational_metrics
++from zerver.lib.test_classes import ZulipTestCase
++from zerver.models.compliance import ComplianceDestination, ComplianceGrant, ComplianceJob
++
++
++class ComplianceMetricsTest(ZulipTestCase):
++    def test_deadline(self) -> None:
++        user = self.example_user("hamlet")
++        grant = ComplianceGrant.objects.create(realm_id=user.realm_id, user_id=user.id)
++        destination = ComplianceDestination.objects.create(
++            realm_id=user.realm_id, kind="callback", alias="review", encrypted_config=b"opaque"
++        )
++        timestamp = now()
++        deadline = timestamp - timedelta(hours=1)
++        for confirmation in (None, deadline, timestamp):
++            ComplianceJob.objects.create(
++                realm_id=user.realm_id,
++                grant=grant,
++                destination=destination,
++                matter="private",
++                scope={},
++                epoch=1,
++                cutoff=deadline - timedelta(days=1),
++                accepted_at=deadline - timedelta(days=1),
++                deadline=deadline,
++                confirmed_at=confirmation,
++            )
++        result = operational_metrics()
++        month = result["delivery_months"][0]
++        self.assertEqual(month["accepted"], 3)
++        self.assertEqual(month["on_time"], 1)
++        self.assertEqual(month["missed"], 2)
++        self.assertNotIn("private", str(result))
+diff --git a/zerver/tests/test_compliance_preservation.py b/zerver/tests/test_compliance_preservation.py
+new file mode 100644
+index 0000000000..87d805a560
+--- /dev/null
++++ b/zerver/tests/test_compliance_preservation.py
+@@ -0,0 +1,22 @@
++from datetime import timedelta
++
++from django.utils.timezone import now
++
++from zerver.lib.compliance.inventory import message_ids
++from zerver.lib.test_classes import ZulipTestCase
++
++
++class ComplianceInventoryTest(ZulipTestCase):
++    def test_participation(self) -> None:
++        hamlet = self.example_user("hamlet")
++        cordelia = self.example_user("cordelia")
++        self.subscribe(cordelia, "Denmark")
++        start = now()
++        direct = self.send_personal_message(hamlet, cordelia, "direct")
++        authored = self.send_stream_message(cordelia, "Denmark", "authored")
++        self.send_stream_message(hamlet, "Denmark", "unrelated")
++        end = now() + timedelta(seconds=1)
++        scope = {"custodian_ids": [cordelia.id], "start": start.isoformat(), "end": end.isoformat()}
++        self.assertEqual(list(message_ids(hamlet.realm_id, scope)), [direct, authored])
++        scope["channel_ids"] = [self.get_stream_id("Denmark")]
++        self.assertEqual(list(message_ids(hamlet.realm_id, scope)), [authored])
+diff --git a/zerver/tests/test_compliance_storage.py b/zerver/tests/test_compliance_storage.py
+new file mode 100644
+index 0000000000..4ae1b67956
+--- /dev/null
++++ b/zerver/tests/test_compliance_storage.py
+@@ -0,0 +1,36 @@
++import io
++import os
++import tempfile
++from pathlib import Path
++from unittest import TestCase
++
++from nacl.exceptions import CryptoError
++
++from zerver.lib.compliance.storage import decrypt, encrypt, store_bundle
++
++
++class ComplianceStorageTest(TestCase):
++    def test_authenticated_frames(self) -> None:
++        key = os.urandom(32)
++        for data in (b"", os.urandom(1100000)):
++            output = io.BytesIO()
++            wrapped = encrypt(io.BytesIO(data), output, key)
++            encoded = output.getvalue()
++            self.assertEqual(b"".join(decrypt(io.BytesIO(encoded), wrapped, key)), data)
++            for invalid in (encoded[:-1], encoded + b"x", encoded[:-1] + bytes([encoded[-1] ^ 1])):
++                with self.assertRaises((ValueError, CryptoError)):
++                    list(decrypt(io.BytesIO(invalid), wrapped, key))
++            with self.assertRaises(CryptoError):
++                list(decrypt(io.BytesIO(encoded), wrapped, os.urandom(32)))
++
++    def test_staging_cleanup(self) -> None:
++        with tempfile.TemporaryDirectory() as directory:
++            root = Path(directory)
++            with self.assertRaises(ValueError):
++                store_bundle(root, io.BytesIO(b"test"), b"short")
++            self.assertEqual(list(root.iterdir()), [])
++            key = os.urandom(32)
++            name, wrapped = store_bundle(root, io.BytesIO(b"test"), key)
++            self.assertEqual(list(root.iterdir()), [root / name])
++            with (root / name).open("rb") as source:
++                self.assertEqual(list(decrypt(source, wrapped, key)), [b"test"])
+diff --git a/zerver/views/compliance.py b/zerver/views/compliance.py
+new file mode 100644
+index 0000000000..1c403cc2ef
+--- /dev/null
++++ b/zerver/views/compliance.py
+@@ -0,0 +1,131 @@
++import hashlib
++import json
++from datetime import datetime
++from typing import Any
++
++from django.conf import settings
++from django.db import transaction
++from django.http import HttpRequest, HttpResponseBase, JsonResponse, StreamingHttpResponse
++
++from zerver.actions.compliance import ComplianceError, operators, tokens
++from zerver.lib.compliance.audit import history, record
++from zerver.lib.rate_limiter import rate_limit_request_by_ip, rate_limit_user
++from zerver.lib.response import json_success
++from zerver.lib.subdomains import get_subdomain
++from zerver.models import UserProfile
++from zerver.models.compliance import ComplianceGrant, ComplianceState, ComplianceToken
++
++
++def compliance(
++    request: HttpRequest,
++    user_profile: UserProfile,
++    token_id: int | None = None,
++    *,
++    bearer_digest: str | None = None,
++) -> HttpResponseBase:
++    resource = request.path.split("/compliance/")[1].split("/")[0]
++    try:
++        with transaction.atomic():
++            if not settings.COMPLIANCE_EXPORT_ENABLED:
++                raise ComplianceError("FORBIDDEN", 403)
++            state = (
++                ComplianceState.objects.select_for_update()
++                .filter(realm_id=user_profile.realm_id, realm__deactivated=False)
++                .first()
++            )
++            user = UserProfile.objects.filter(
++                id=user_profile.id, realm_id=user_profile.realm_id, is_active=True, is_bot=False
++            ).first()
++            if state is None or user is None:
++                raise ComplianceError("FORBIDDEN", 403)
++            if resource == "operators":
++                if not user.is_realm_owner:
++                    raise ComplianceError("FORBIDDEN", 403)
++                if "subgroup_ids" in request.POST:
++                    raise ComplianceError
++                try:
++                    changes = json.loads(request.POST.get("user_ids", "{}"))
++                except ValueError:
++                    raise ComplianceError
++                return json_success(request, operators(user, state, changes))
++            grant = ComplianceGrant.objects.filter(
++                realm_id=user.realm_id, user_id=user.id, retired_at=None
++            ).first()
++            if grant is None:
++                raise ComplianceError("FORBIDDEN", 403)
++            if resource == "tokens":
++                data = tokens(
++                    user, grant, request.method or "", token_id, request.POST.get("label", "")
++                )
++                response = json_success(request, data)
++                response["Cache-Control"] = "no-store"
++                return response
++            issuer = None
++            if bearer_digest is not None:
++                issuer = ComplianceToken.objects.filter(
++                    grant=grant, digest=bearer_digest, revoked_at=None
++                ).first()
++                if issuer is None:
++                    raise ComplianceError("UNAUTHORIZED", 401)
++            issuer_id = issuer.id if issuer else None
++            filters: dict[str, Any] = {}
++            if "matter" in request.GET:
++                filters["matter"] = request.GET["matter"]
++            for key, lookup in [("start", "timestamp__gte"), ("end", "timestamp__lt")]:
++                if key in request.GET:
++                    value = request.GET[key]
++                    try:
++                        if not value.endswith("Z") or "T" not in value:
++                            raise ValueError
++                        filters[lookup] = datetime.fromisoformat(value[:-1] + "+00:00")
++                    except ValueError:
++                        raise ComplianceError
++            if (
++                "timestamp__gte" in filters
++                and "timestamp__lt" in filters
++                and filters["timestamp__gte"] >= filters["timestamp__lt"]
++            ):
++                raise ComplianceError
++            event = record(
++                user, "history", "started", token_id=issuer_id, matter=request.GET.get("matter", "")
++            )
++            stream = StreamingHttpResponse(
++                history(user, event.id, filters, issuer_id, grant.id),
++                content_type="application/x-ndjson",
++            )
++            stream["Cache-Control"] = "no-store"
++            return stream
++    except ComplianceError as error:
++        record(user_profile, resource, "denied", reason=error.code)
++        return JsonResponse(
++            {
++                "result": "error",
++                "msg": "Access denied" if error.status == 403 else error.code,
++                "code": error.code,
++            },
++            status=error.status,
++        )
++
++
++def bearer_history(request: HttpRequest) -> HttpResponseBase:
++    rate_limit_request_by_ip(request, domain="api_by_ip")
++    digest = hashlib.sha256(request.headers["Authorization"][7:].encode()).hexdigest()
++    token = (
++        ComplianceToken.objects.select_related("grant")
++        .filter(digest=digest, revoked_at=None, grant__retired_at=None)
++        .first()
++    )
++    if token is not None:
++        user = UserProfile.objects.filter(
++            id=token.grant.user_id,
++            realm_id=token.grant.realm_id,
++            realm__string_id=get_subdomain(request),
++            is_active=True,
++            is_bot=False,
++        ).first()
++        if user is not None:
++            rate_limit_user(request, user, domain="api_by_user")
++            return compliance(request, user, bearer_digest=digest)
++    return JsonResponse(
++        {"result": "error", "msg": "Invalid credentials", "code": "UNAUTHORIZED"}, status=401
++    )
+diff --git a/zproject/default_settings.py b/zproject/default_settings.py
+index f91eaeb96e..527a39a4a9 100644
+--- a/zproject/default_settings.py
++++ b/zproject/default_settings.py
+@@ -810,3 +810,12 @@ MIN_PARTIAL_SUBSCRIBERS_CHANNEL_SIZE = 1000
+ # which tend to have less data and run migrations with the server
+ # down anyway.
+ MIGRATIONS_ADD_REMOVE_INDEXES_CONCURRENTLY = False
++
++COMPLIANCE_EXPORT_ENABLED = False
++COMPLIANCE_RETENTION_DAYS = 30
++COMPLIANCE_RETRY_HOURS = 24
++COMPLIANCE_STORAGE_ROOT: str | None = None
++COMPLIANCE_BUNDLE_KEY: bytes | None = None
++COMPLIANCE_DESTINATION_KEY: bytes | None = None
++COMPLIANCE_EGRESS_PROXY: str | None = None
++COMPLIANCE_ALLOWED_TARGETS: tuple[str, ...] = ()
+diff --git a/zproject/urls.py b/zproject/urls.py
+index 2ffe143da1..afc246c530 100644
+--- a/zproject/urls.py
++++ b/zproject/urls.py
+@@ -45,6 +45,7 @@ from zerver.views.channel_folders import (
+     update_channel_folder,
+ )
+ from zerver.views.compatibility import check_global_compatibility
++from zerver.views.compliance import compliance
+ from zerver.views.custom_profile_fields import (
+     create_realm_custom_profile_field,
+     delete_realm_custom_profile_field,
+@@ -312,6 +313,10 @@ INTEGRATION_CATEGORY_REDIRECT_PATHS = [
+ # All of these paths are accessed by either a /json or /api/v1 prefix;
+ # e.g. `PATCH /json/realm` or `PATCH /api/v1/realm`.
+ v1_api_and_json_patterns = [
++    rest_path("compliance/operators", GET=compliance, POST=compliance),
++    rest_path("compliance/tokens", GET=compliance, POST=compliance),
++    rest_path("compliance/tokens/<int:token_id>", DELETE=compliance),
++    rest_path("compliance/history", GET=(compliance, {"compliance_bearer"})),
+     # realm-level calls
+     rest_path("realm", PATCH=update_realm),
+     rest_path("realm/user_settings_defaults", PATCH=update_realm_user_settings_defaults),

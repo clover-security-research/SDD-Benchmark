@@ -1,0 +1,5 @@
+**Git Sync is incomplete.** I completed T001–T003 and marked them in [tasks.md](/data/tmp/ec2-user/agent_worktrees/plane-0006-git-sync-speckit-20261224-225437-25d217/specs/001-git-sync/tasks.md). The working tree contains the shared test fixtures, exported TypeScript response types, and workspace rollout guard.
+
+I stopped at T004 under the speckit-implement rule to halt on a failed sequential task. The private-provider transport I wrote relies on a tenant network namespace. The checkout has no provisioned namespace, and the runtime returned `Operation not permitted` when I tested namespace entry. Private egress remains unverified, and the provider routes and UI are still unimplemented.
+
+The `@plane/types` build succeeded. All 13 focused capability, destination-validation, redirect, and diagnostic tests passed. The full repository build and end-to-end suite remain unverified. All changes are in the working tree, uncommitted.

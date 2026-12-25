@@ -1,0 +1,25 @@
+# Service account data model
+
+Use opaque UUIDs for references, UTC instants for time and immutable snapshots for readers. Treat expiry as exclusive. Persist registry configuration separately from high-frequency runtime records under JENKINS_HOME/serviceAccounts.
+
+## Ownership and grants
+
+- **Folder binding** stores UUID in a sidecar in the item root and records expected full name in the registry. Assign fresh IDs on copy. Check identity and path on load and location events. Missing, duplicated, moved or deleted bindings suspend affected access before path reuse. Reconcile explicitly with fresh permission checks. Rebind an owner under its new full user ID after collision checks and retire the prior identity.
+- **Account** holds UUID, owner UUID, validated local item name without slash, canonical owner/name User ID, creator, createdAt, enabled flag, revision, exchange generation, ordered grants and rules. The User marker stores the UUID. Enforce uniqueness under Jenkins ID strategy. Keep retirement records independent of reusable names.
+- **Grant** holds a unique folder binding and a set of enabled Permission IDs from FR-005. Owner comes first. Require the human editor to possess each permission at owner and target. Validate the whole candidate before replacing any rows. For a target, union ancestor and exact grants including rights implied through Permission.impliedBy within the allowed domain. Evaluate item creation on the parent. Give only Overall/Read at root. Never merge realm or matrix authorities.
+- **Restriction** uses the same grant format, allowing descendants. Prove every proposed right is covered at its subtree root. Omission means full account scope. Intersect scopes pointwise after computing unions and implications, retaining the more specific overlapping subtree.
+
+## Trust and access
+
+- **Provider** holds UUID, revision, unique exact HTTPS issuer, display name and type. Keep validated discovery and signing key cache per revision. **Controller policy** holds maximum duration in minutes, default 720, range 15–1440.
+- **Rule** holds stable ID, revision, unique account-local name, ordered position, selected provider IDs with required repository patterns, optional branch/environment/event/workflow patterns, optional restriction and duration. Default to min(60, maximum), reject outside 15 through maximum. Cap new issuance at current maximum.
+- **Static credential** holds ID, account UUID, name, random secret digest, creation, expiry within 90 days, revocation and last use. Compare digests in constant time. Return the high-entropy secret once.
+- **Issuance** holds random ID, account UUID and generation, provider and rule IDs and revisions, canonical normalized evidence including ref kind, workflow and run ID, original effective grant snapshot, remaining ceiling, lifetime policy, issue and expiry times. Authenticate the ID with a versioned MAC. Index current issuance by all equivalence fields from FR-016 using deterministic encoding. Reuse at remaining time ≥600 seconds without sliding expiry. Below that, replace the index pointer while retaining earlier valid records.
+- **Lifecycle.** Disable increments exchange generation and blocks all access. Enable restores only live static tokens. Deletion retires UUID and all credentials. Rule edits/removal and provider replacement/removal retire affected issuances. On scope shrink intersect outstanding ceilings durably. Each operation checks status, generation, revisions, expiry, revocation, original ceiling, remaining ceiling and live account and rule policies. Static access uses live account scope alone.
+
+## Evidence and recovery
+
+- **Attempt** has sequence, time, provider if known, outcome, first match or ordered condition reasons and skipped markers, verification status and allowlisted original and normalized evidence. Retain only verified claim fields needed for matching, identity, run and timing. For verification failures retain safe reason codes only. Append and trim oldest beyond 200 per account.
+- **Origin** copies account ID and name, provider name and issuer, repository, branch if applicable, workflow and run into build and change records. **Audit** adds actor, action, target and time. Keep independent of attempt eviction and account deletion. Log mutations at INFO and sanitized exchange failures at FINE.
+- **Usage** maintains atomic last-use maxima by credential and account, asynchronously checkpointed. Count exchanges by provider and outcome and authentications by token kind, derive active account gauge from registry. Never use claim values as metric labels.
+- Journal complete revisioned transactions with checksums, flush before acknowledgment, checkpoint via atomic file replacement and replay after snapshot on startup. Ignore incomplete trailing writes, fail closed on inconsistent state. Bind policy revisions to journal commits so recovery cannot resurrect stale grants. Rebuild indexes before accepting requests. Prune expired issuances independently of history.

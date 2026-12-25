@@ -1,0 +1,30 @@
+<!-- SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+
+# Access request data model
+
+Proposed logical records below use app migrations, compact database identifiers and UTC server timestamps. Keep Nextcloud file, account, group and share IDs in their native representations. Resolve live nodes by ID and owner storage, including after renames.
+
+| Record | Fields and invariants |
+| --- | --- |
+| Verification challenge | Opaque reference, candidate item and recipient type, normalized identity, self-reported label, requested level, optional message, contact mailbox, proof purpose, expiry and consumed time. Hold unverified input separately from active requests. Purge expired challenges. Verify the account and mailbox bindings from research before promotion. |
+| Request | Immutable reference, item ID, owner UID, verified recipient type/key, delivery contact, display-name/avatar snapshot or fallback, requested level, message, submitted/due times. Outcome fields hold status, time, actor UID, granted level, decline note, provider-qualified share ID, rule and creator snapshot. Record any replaced request reference and original direct share ID. |
+| Active slot | Unique composite key (item, recipient type, canonical recipient key) and active request reference. Serialize insert/replace/finalize under transaction with uniqueness conflict retry. History has its own primary key. Index requests by status/due time and item/status. |
+| Notified decider | Unique (request, UID), display name at dispatch, per-channel delivery state. Preserve snapshot for status. Current authority governs list visibility and decision rights. |
+| Capability | Token digest, request reference, purpose (status/withdraw, verification, specific decider action), recipient, allowed level/action, expiration and revocation/use state. Generate independent opaque secrets. Exchange URL secrets for scoped browser state and redirect to clean URLs. Disable caching/referrers and exclude secrets from logs. |
+| Rule | ID, folder ID, owner, creator UID, group ID or canonical exact email domain, created and removed time. Index folder and active status. Resolve current ancestry on the owner node. Match nearest folder first, then oldest ID for deterministic attribution. |
+| Grant operation and delivery | Unique request operation and stable provider correlation, reserved actor, level, channel and phase. Persist delivery events with unique (transition, channel, recipient) keys, attempts and next attempt time. Store only what is needed to retry securely. |
+| Lifecycle event | Reference, time, event type, actor, item ID and owner-relative path snapshot, requester type/key, levels, decider, rule/creator and share ID when applicable. Restrict audit details to the audit sink. Deliver Activity only to entitled recipients, filtering on read. |
+| Settings | Typed files_sharing config for master, email, federation, automatic approvals, expiry, partner destinations and reporting consent. Validate server-side. Snapshot expiry at submission. |
+
+## Transition rules
+
+- Verified creation inserts a pending request and reserves its slot. Replacement atomically marks the predecessor withdrawn with reason “replaced”, revokes its actions and closes its notifications. After terminal outcomes a new request gets a fresh reference. Generic receipts for ineligible or missing targets must have indistinguishable external behavior, including after verification and on status lookup. Maintain a private generic pending receipt through withdrawal/expiry without item details, decider identities or actionable grant.
+- Withdrawal, decline, expiry and grant reservations compete using the active reference and a conditional transition. Compare expiry with the server clock on every decision. A job finalizes overdue requests and schedules expiry mail. Once final, keep status readable through its independent retention period, revoke mutations and dismiss all decision notifications. Preserve recipient-bound read-only stale decision receipts while their links remain valid.
+- At grant time resolve the live target, reject trash/excluded mounts, re-evaluate settings, effective authority, requested ceiling and provider policy. A rule also requires active ancestry, creator authority, current creator and requester group membership or proven exact mailbox domain. Recheck these conditions when queued work first performs the grant. Define the committed local grant or durable authorized remote dispatch before expiry as the ordering point. A remote reservation alone conveys no grant.
+- For upgrades lock the exact owner-managed individual share for this item and recipient. Re-read its permissions and union the approved bits, preserving unrelated attributes, other recipients and higher existing rights. Reconcile concurrent creation with the same direct share. If an explicitly targeted share has been revoked, require fresh review. With inherited-only access, create an individual share.
+- An approved state requires a confirmed provider result. Commit local persistence, outcome and delivery events together. For external delivery, persist the operation and provider correlation before sending. An uncertain send retains its exclusive reservation and returns processing on retry. Reconcile the original invitation with the partner or provider before finalizing or releasing the reservation. A definitive failure grants nothing and returns the request to review or expires it if overdue. Close side effects using the recorded outcome even after worker restart.
+
+## Validation
+
+Use read for View, read/update for file Edit, add create/delete for folder Edit, and add share for Edit & share. Accept only those levels. Count Unicode characters server-side and client-side, with a maximum of 1,000 for the request message. Keep local UIDs authoritative, normalize email domains case-insensitively using consistent provider identity rules, preserve mailbox local-part semantics, and canonicalize remote IDs with the federation service. Render all submitted text as plain text.

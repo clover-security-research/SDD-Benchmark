@@ -1,0 +1,13 @@
+# Quickstart: validating Service Accounts
+
+Prerequisites: a dev instance (`occ maintenance:install`), the `service_accounts` app enabled, an admin `admin`, users `mgr` and `dr.aydin`, `curl`, and a throwaway HTTP listener for delivery. Endpoint shapes are in [contracts/ocs-api.md](./contracts/ocs-api.md); tables are in [data-model.md](./data-model.md).
+
+1. **Create and own (US1)**: `POST /accounts` as admin with manager `mgr`. Check the badge and filter in the Accounts list, the sharing dialog result, and `mgr`'s notification. Creating with no user manager must return 400.
+2. **Passwordless (SC-003)**: Try web login, Login Flow v2 and password reset for the account; all must fail.
+3. **Tokens (US2)**: As `mgr` create a token and use it with WebDAV (`curl -u acct:<token> .../remote.php/dav/files/acct/`). Check the list, renew, revoke (next request fails), disable (all fail), re-enable. A request beyond the maximum lifetime returns 400. A service token calling `getapppassword` is refused.
+4. **Pairing (US3)**: Create a code for 2 devices. Pair twice with `POST /pair`; the third fails. Create another code and submit 5 wrong codes: the code is used up, the manager is notified, and the correct code fails. Compare the response of an unknown account with a wrong code: identical. Run 51 parallel pair requests against a 50-device code and confirm 50 tokens and 1 refusal.
+5. **Delivery (US5)**: Add the listener's host to the allow list (`occ service_accounts:allow-list:add`), set the delivery URL, run `occ background-job:execute` for the rotation job after backdating `rotated_at`. Check the payload, the log entry, and that the old token works until the listener returns 2xx. Make the listener fail to see retries. A URL on a non-listed private address must be rejected.
+6. **Scan to me (US4)**: Enable it for the account, issue a token with the scan scope, upload by username and by badge, check `/Scans`, list the newest 5, download one, and confirm that a user outside the permitted groups and a token without the scope are refused.
+7. **Conversion (US6)**: Create a user with an app password and a share, run `occ service_accounts:convert`, and confirm the app password works and is listed as legacy, password login fails, and files and shares are intact.
+8. **Lifecycle (US7)**: Delete the sole manager and check the notification, then delete the account and confirm no tokens, codes or log rows remain. Check the audit log for the events in FR-032.
+9. **Automated**: `NOCOVERAGE=0 ./autotest.sh sqlite apps/service_accounts/tests`, the Behat features under `build/integration`, `npm run test` for the frontend, and `build/autoloaderchecker.sh` after adding PHP files.

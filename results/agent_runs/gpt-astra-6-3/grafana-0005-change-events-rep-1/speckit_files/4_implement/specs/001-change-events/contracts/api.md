@@ -1,0 +1,27 @@
+# Proposed HTTP and integration contracts
+
+Use JSON under `/api/change-events/v1`. Management uses Grafana session or service account in the active org. Enforce CSRF on session writes. Resolve resources within that org. Return 401 for missing authentication, 403 for insufficient permission, 404 for invisible resources, 400 for validation, 409 for version/name conflicts and 429 for quotas. Errors contain a stable code and safe message.
+
+## Management
+
+- GET `sources?deleted=false` and GET `sources/{uid}` require changesources:read. Return source fields from [model](../data-model.md), version, tokenConfigured and destination state. Only explicit owner detail includes current secret and private URL, with Cache-Control no-store. Never return saved provider tokens.
+- POST `sources` returns 201. PATCH `sources/{uid}` merges supplied settings including enabled. DELETE soft deletes with 204. POST suffixes `/restore`, `/rotate` return 200, with the new signing secret and URL shown once in rotation UI. Require If-Match version for existing mutations. Owner immutable. Omit enrichment token to retain, null to clear. Require changesources:write for mutations and POST `/test` (202 through real signed ingestion using a harmless custom sample). Writer-only responses exclude read-only protected fields except newly issued credentials.
+- GET `destinations` lists caller memberships with eligibility. Destination admins PUT or DELETE `grants/{sourceUid}` in their org with publication and silence booleans. Create owner first for new sharing, then approve and PATCH destination IDs. Require membership on selection and current grants, separately checking local annotation publication and silence authority for approval. Reject entire invalid edits. Revocation stops subsequent work. GET `sources/{uid}/deliveries` returns owner-readable tracking and per-target stage outcomes without target content.
+- Server admin YAML under `provisioning/change-events` uses apiVersion 1, sources keyed by orgId and uid, same settings, secret references and explicit lifecycle operations with unique operation IDs. Validate before applying, reconcile repeated loads without rotation or deletion by omission. Require destination grants even for server admins. Terraform resource grafana_change_source imports orgId/uid, maps CRUD, enabled, restore and rotation generation to the same API. Mark secrets sensitive, prefer write-only token input, protect state and never persist replay output. Test provider drift and idempotent reapply.
+
+## Webhook
+
+POST `ingest/{uid}/{privateToken}` with JSON only. No session required. Match the private capability in constant time, then choose exactly one format in table order. Reject missing or invalid credentials with 401, inactive sources with 410 for known valid URLs, malformed supported input with 400 and excess rate with 429. Return 503 on admission failure. No event or silence on rejection. Return 202 with {"trackingId":"…"} after commit or {"ignored":true} for authenticated unsupported activity.
+
+| Detection | Verification and mapping |
+|---|---|
+| X-GitHub-Event present | X-Hub-Signature-256 equals sha256= plus hex HMAC-SHA256 of raw body. deployment and deployment_status use deployment.id, sha, repository.full_name and status.state. push uses ref against repository.default_branch and head_commit/after. release uses release title/tag. |
+| X-Gitlab-Event present | Constant-time X-Gitlab-Token comparison. Deployment Hook uses deployment_id, status and commit SHA. Push Hook checks ref against project.default_branch. Release Hook uses tag and commit. Take project.path_with_namespace. |
+| User-Agent starting argocd-notifications (case insensitive) or app object | Private URL sufficient. Notification template includes trigger and app.metadata.name plus app.status.sync.revision. Use spec.source.repoURL and tuple of name and revision. on-sync-running starts, on-sync-succeeded and on-deployed finish, on-sync-failed fails. |
+| Generic | X-Change-Timestamp Unix seconds within ±300s, X-Change-Signature sha256= plus hex HMAC-SHA256 over timestamp, dot and original bytes using signing secret as UTF-8. Require kind and message. Optional occurredAt RFC3339, labels, links, author, repository, commit and deploymentId. |
+
+Map created/running/in_progress to deploy.started, success/deployed to deploy.finished and failure/failed/error to deploy.failed. Default branch pushes and releases are custom. Ignore other branches and unsupported states. Generic accepts those three deployment kinds plus rollback, config.change, flag.change and custom. Fall back to receipt time. Missing ID never prevents a marker.
+
+## Discovery
+
+GET `events?from=&to=&service=&env=&kind=&q=&cursor=` uses inclusive epoch milliseconds, repeated values OR within each filter, AND across filters, wildcard absent service, case-insensitive literal substring on message and commit/review titles. Return items and opaque nextCursor ordered by occurrence then ID descending. GET `events/{id}` adds available context. Both require local org annotation read and live local copy. No raw bytes, credentials or destination lists. GET `events/{id}/raw` additionally requires owner source read. POST `events/{id}/replay-command` also requires owner write. Return no-store original JSON or shell-escaped curl with original bytes, discriminator and fresh authentication. Replay creates a new delivery. Warn about clipboard exposure and Generic expiry.

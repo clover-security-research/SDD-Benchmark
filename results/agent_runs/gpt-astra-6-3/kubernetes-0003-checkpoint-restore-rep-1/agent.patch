@@ -1,0 +1,538 @@
+diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
+index 1fc87e92ac5..5e5e00bd222 100644
+--- a/pkg/features/kube_features.go
++++ b/pkg/features/kube_features.go
+@@ -198,6 +198,9 @@ const (
+ 	// Enables container Checkpoint support in the kubelet
+ 	ContainerCheckpoint featuregate.Feature = "ContainerCheckpoint"
+ 
++	// Enables API-driven container capture and restore.
++	ContainerCheckpointAPI featuregate.Feature = "ContainerCheckpointAPI"
++
+ 	// onwer: @yuanwang04
+ 	// kep: https://kep.k8s.io/5307
+ 	//
+@@ -1457,6 +1460,10 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
+ 		{Version: version.MustParse("1.30"), Default: true, PreRelease: featuregate.Beta},
+ 	},
+ 
++	ContainerCheckpointAPI: {
++		{Version: version.MustParse("1.39"), Default: false, PreRelease: featuregate.Alpha},
++	},
++
+ 	ContainerRestartRules: {
+ 		{Version: version.MustParse("1.34"), Default: false, PreRelease: featuregate.Alpha},
+ 		{Version: version.MustParse("1.35"), Default: true, PreRelease: featuregate.Beta},
+@@ -2577,7 +2584,8 @@ var defaultKubernetesFeatureGateDependencies = map[featuregate.Feature][]feature
+ 
+ 	CompositePodGroup: {GenericWorkload, TopologyAwareWorkloadScheduling},
+ 
+-	ContainerCheckpoint: {},
++	ContainerCheckpoint:    {},
++	ContainerCheckpointAPI: {ContainerCheckpoint},
+ 
+ 	ContainerRestartRules: {},
+ 
+diff --git a/pkg/kubelet/checkpoint_cache.go b/pkg/kubelet/checkpoint_cache.go
+new file mode 100644
+index 00000000000..1be170c6f32
+--- /dev/null
++++ b/pkg/kubelet/checkpoint_cache.go
+@@ -0,0 +1,92 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package kubelet
++
++import (
++	"crypto/sha256"
++	"encoding/hex"
++	"fmt"
++	"io"
++	"k8s.io/utils/keymutex"
++	"os"
++	"path/filepath"
++	"strings"
++)
++
++var checkpointLocks = keymutex.NewHashed(64)
++
++func cacheCheckpoint(dir, digest string, size, limit int64, pull func() (io.ReadCloser, error)) (string, error) {
++	key := strings.TrimPrefix(digest, "sha256:")
++	if _, err := hex.DecodeString(key); err != nil || key == digest || len(key) != sha256.Size*2 || strings.ToLower(key) != key {
++		return "", fmt.Errorf("invalid checkpoint SHA-256 digest")
++	}
++	if size <= 0 || size > limit {
++		return "", fmt.Errorf("checkpoint size %d outside permitted range 1..%d", size, limit)
++	}
++	checkpointLocks.LockKey(key)
++	defer checkpointLocks.UnlockKey(key)
++	if err := os.MkdirAll(dir, 0700); err != nil {
++		return "", err
++	}
++	path := filepath.Join(dir, key+".tar")
++	verify := func(src io.Reader, dst io.Writer) error {
++		h := sha256.New()
++		n, err := io.Copy(io.MultiWriter(dst, h), io.LimitReader(src, size))
++		if err != nil {
++			return err
++		}
++		var extra [1]byte
++		if _, err := io.ReadFull(src, extra[:]); err != io.EOF || n != size || hex.EncodeToString(h.Sum(nil)) != key {
++			return fmt.Errorf("checkpoint %s failed size or digest verification", digest)
++		}
++		return nil
++	}
++	if existing, err := os.Open(path); err == nil {
++		err = verify(existing, io.Discard)
++		existing.Close()
++		if err == nil {
++			return path, nil
++		}
++		if err := os.Remove(path); err != nil {
++			return "", err
++		}
++	} else if !os.IsNotExist(err) {
++		return "", err
++	}
++	src, err := pull()
++	if err != nil {
++		return "", err
++	}
++	defer src.Close()
++	tmp, err := os.CreateTemp(dir, ".pull-*")
++	if err != nil {
++		return "", err
++	}
++	defer os.Remove(tmp.Name())
++	err = verify(src, tmp)
++	closeErr := tmp.Close()
++	if err != nil {
++		return "", err
++	}
++	if closeErr != nil {
++		return "", closeErr
++	}
++	if err := os.Rename(tmp.Name(), path); err != nil {
++		return "", err
++	}
++	return path, nil
++}
+diff --git a/pkg/kubelet/checkpoint_cache_test.go b/pkg/kubelet/checkpoint_cache_test.go
+new file mode 100644
+index 00000000000..adf75f6a54c
+--- /dev/null
++++ b/pkg/kubelet/checkpoint_cache_test.go
+@@ -0,0 +1,69 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package kubelet
++
++import (
++	"io"
++	"os"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++)
++
++func TestCheckpointCache(t *testing.T) {
++	dir := t.TempDir()
++	digest := "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
++	var calls atomic.Int32
++	pull := func() (io.ReadCloser, error) { calls.Add(1); return io.NopCloser(strings.NewReader("abc")), nil }
++	var wg sync.WaitGroup
++	for range 8 {
++		wg.Go(func() {
++			if _, err := cacheCheckpoint(dir, digest, 3, 3, pull); err != nil {
++				t.Error(err)
++			}
++		})
++	}
++	wg.Wait()
++	if calls.Load() != 1 {
++		t.Fatalf("pulled %d times", calls.Load())
++	}
++	path, err := cacheCheckpoint(dir, digest, 3, 3, pull)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(path, []byte("bad"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := cacheCheckpoint(dir, digest, 3, 3, pull); err != nil || calls.Load() != 2 {
++		t.Fatal(err, calls.Load())
++	}
++	if _, err := cacheCheckpoint(dir, digest, 3, 2, pull); err == nil {
++		t.Fatal("ignored reduced limit")
++	}
++	if err := os.Remove(path); err != nil {
++		t.Fatal(err)
++	}
++	for _, bad := range []string{"ab", "abcd", "bad"} {
++		if _, err := cacheCheckpoint(dir, digest, 3, 3, func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(bad)), nil }); err == nil {
++			t.Fatal(bad)
++		}
++		if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
++			t.Fatal(files, err)
++		}
++	}
++}
+diff --git a/pkg/kubelet/kubelet.go b/pkg/kubelet/kubelet.go
+index 52da0e90ae7..a878d3487f5 100644
+--- a/pkg/kubelet/kubelet.go
++++ b/pkg/kubelet/kubelet.go
+@@ -508,6 +508,9 @@ func NewMainKubelet(ctx context.Context,
+ ) (*Kubelet, error) {
+ 	logger := klog.FromContext(ctx)
+ 
++	if utilfeature.DefaultFeatureGate.Enabled(features.ContainerCheckpointAPI) && !utilfeature.DefaultFeatureGate.Enabled(features.ContainerCheckpoint) {
++		return nil, errors.New("ContainerCheckpointAPI requires ContainerCheckpoint on the kubelet")
++	}
+ 	if rootDirectory == "" {
+ 		return nil, fmt.Errorf("invalid root directory %q", rootDirectory)
+ 	}
+diff --git a/staging/src/k8s.io/kubectl/pkg/cmd/checkpoint/checkpoint.go b/staging/src/k8s.io/kubectl/pkg/cmd/checkpoint/checkpoint.go
+new file mode 100644
+index 00000000000..100ff027af5
+--- /dev/null
++++ b/staging/src/k8s.io/kubectl/pkg/cmd/checkpoint/checkpoint.go
+@@ -0,0 +1,171 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package checkpoint
++
++import (
++	"crypto/sha256"
++	"encoding/json"
++	"fmt"
++	"io"
++	"math"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strconv"
++	"strings"
++
++	"github.com/spf13/cobra"
++	"k8s.io/cli-runtime/pkg/genericiooptions"
++	"k8s.io/client-go/rest"
++	cmdutil "k8s.io/kubectl/pkg/cmd/util"
++)
++
++func retention(s string) (int64, error) {
++	days, err := strconv.ParseUint(strings.TrimSuffix(s, "d"), 10, 64)
++	if err != nil || !strings.HasSuffix(s, "d") || days == 0 || days > math.MaxInt64/86400 {
++		return 0, fmt.Errorf("--retain requires positive whole days, for example 400d")
++	}
++	return int64(days) * 86400, nil
++}
++
++func save(path string, r *http.Response, body io.Reader) error {
++	if r.ContentLength < 0 {
++		return fmt.Errorf("archive response lacks Content-Length")
++	}
++	file, err := os.CreateTemp(filepath.Dir(path), ".checkpoint-*")
++	if err != nil {
++		return err
++	}
++	defer os.Remove(file.Name())
++	hash := sha256.New()
++	n, err := io.Copy(io.MultiWriter(file, hash), io.LimitReader(body, r.ContentLength))
++	closeErr := file.Close()
++	if err != nil {
++		return err
++	}
++	if closeErr != nil {
++		return closeErr
++	}
++	if n != r.ContentLength || fmt.Sprintf("%x", hash.Sum(nil)) != strings.TrimPrefix(r.Header.Get("X-Checkpoint-SHA256"), "sha256:") {
++		return fmt.Errorf("archive size or SHA-256 mismatch")
++	}
++	return os.Rename(file.Name(), path)
++}
++
++func NewCmdCheckpoint(f cmdutil.Factory, streams genericiooptions.IOStreams) *cobra.Command {
++	var container, store, retain, output string
++	var migrate, forensic bool
++	cmd := &cobra.Command{Use: "checkpoint POD", Short: "Capture a running container", Args: cobra.ExactArgs(1)}
++	flags := cmd.Flags()
++	flags.StringVarP(&container, "container", "c", "", "Container to capture")
++	flags.StringVar(&store, "store", "", "Namespaced checkpoint store")
++	flags.BoolVar(&migrate, "migrate", false, "Stop the source after upload")
++	flags.BoolVar(&forensic, "forensic", false, "Protect the archive with a forensic hold")
++	flags.StringVar(&retain, "retain", "", "Forensic retention in days (e.g. 400d)")
++	download := &cobra.Command{Use: "download NAME", Short: "Download a verified checkpoint archive", Args: cobra.ExactArgs(1)}
++	download.Flags().StringVarP(&output, "output", "o", "", "Destination file")
++	cmd.AddCommand(download)
++	run := func(c *cobra.Command, args []string) error {
++		purpose := "Diagnostic"
++		spec := map[string]any{}
++		if c == cmd {
++			if container == "" {
++				return fmt.Errorf("specify the container with -c")
++			}
++			if migrate && forensic {
++				return fmt.Errorf("--migrate and --forensic are mutually exclusive")
++			}
++			if migrate {
++				purpose = "Migration"
++			}
++			if forensic {
++				purpose = "Forensic"
++			}
++			if flags.Changed("retain") {
++				if !forensic {
++					return fmt.Errorf("--retain requires --forensic")
++				}
++				seconds, err := retention(retain)
++				if err != nil {
++					return err
++				}
++				spec["retentionSeconds"] = seconds
++			}
++			if store != "" {
++				spec["storeRef"] = map[string]string{"kind": "CheckpointStore", "name": store}
++			}
++			spec["purpose"] = purpose
++			spec["source"] = map[string]any{"pod": map[string]string{"name": args[0], "containerName": container}}
++		} else if output == "" {
++			return fmt.Errorf("specify a destination with -o")
++		}
++		ns, _, err := f.ToRawKubeConfigLoader().Namespace()
++		if err != nil {
++			return err
++		}
++		client, err := f.RESTClient()
++		if err != nil {
++			return err
++		}
++		path := "/apis/checkpoint.k8s.io/v1alpha1/namespaces/" + ns + "/containercheckpoints"
++		if c == download {
++			config, err := f.ToRESTConfig()
++			if err != nil {
++				return err
++			}
++			httpClient, err := rest.HTTPClientFor(config)
++			if err != nil {
++				return err
++			}
++			url := client.Get().AbsPath(path).Name(args[0]).SubResource("archive").URL()
++			req, err := http.NewRequestWithContext(c.Context(), http.MethodGet, url.String(), nil)
++			if err != nil {
++				return err
++			}
++			req.Header.Set("Accept", "application/vnd.k8s.checkpoint.v1.tar")
++			resp, err := httpClient.Do(req)
++			if err != nil {
++				return err
++			}
++			defer resp.Body.Close()
++			if resp.StatusCode != http.StatusOK {
++				return fmt.Errorf("download checkpoint %s: %s", args[0], resp.Status)
++			}
++			return save(output, resp, resp.Body)
++		}
++		body, err := json.Marshal(map[string]any{"apiVersion": "checkpoint.k8s.io/v1alpha1", "kind": "ContainerCheckpoint", "metadata": map[string]string{"generateName": args[0] + "-", "namespace": ns}, "spec": spec})
++		if err != nil {
++			return err
++		}
++		raw, err := client.Post().AbsPath(path).SetHeader("Content-Type", "application/json").SetHeader("Accept", "application/json").Body(body).DoRaw(c.Context())
++		if err != nil {
++			return err
++		}
++		var result struct{ Metadata struct{ Name string } }
++		if err := json.Unmarshal(raw, &result); err != nil {
++			return err
++		}
++		if result.Metadata.Name == "" {
++			return fmt.Errorf("checkpoint response lacks metadata.name")
++		}
++		_, err = fmt.Fprintln(streams.Out, result.Metadata.Name)
++		return err
++	}
++	cmd.RunE = run
++	download.RunE = run
++	return cmd
++}
+diff --git a/staging/src/k8s.io/kubectl/pkg/cmd/checkpoint/checkpoint_test.go b/staging/src/k8s.io/kubectl/pkg/cmd/checkpoint/checkpoint_test.go
+new file mode 100644
+index 00000000000..8fb43244790
+--- /dev/null
++++ b/staging/src/k8s.io/kubectl/pkg/cmd/checkpoint/checkpoint_test.go
+@@ -0,0 +1,51 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package checkpoint
++
++import (
++	"net/http"
++	"os"
++	"strings"
++	"testing"
++)
++
++func TestRetention(t *testing.T) {
++	for _, s := range []string{"0d", "1", "-2d", "9223372036854775807d", "1.5d"} {
++		if _, err := retention(s); err == nil {
++			t.Errorf("accepted %q", s)
++		}
++	}
++	if v, err := retention("400d"); err != nil || v != 34560000 {
++		t.Fatal(v, err)
++	}
++}
++func TestDownload(t *testing.T) {
++	path := t.TempDir() + "/archive"
++	for _, body := range []string{"abc", "bad", "ab"} {
++		r := &http.Response{ContentLength: 3, Header: http.Header{"X-Checkpoint-Sha256": {"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}}, Body: http.NoBody}
++		err := save(path, r, strings.NewReader(body))
++		if (err == nil) != (body == "abc") {
++			t.Fatal(body, err)
++		}
++		if b, _ := os.ReadFile(path); string(b) != "abc" {
++			t.Fatal("lost verified archive")
++		}
++		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0600 {
++			t.Fatal(info, err)
++		}
++	}
++}
+diff --git a/staging/src/k8s.io/kubectl/pkg/cmd/cmd.go b/staging/src/k8s.io/kubectl/pkg/cmd/cmd.go
+index c2af1a8596b..7c67e2e102d 100644
+--- a/staging/src/k8s.io/kubectl/pkg/cmd/cmd.go
++++ b/staging/src/k8s.io/kubectl/pkg/cmd/cmd.go
+@@ -39,6 +39,7 @@ import (
+ 	"k8s.io/kubectl/pkg/cmd/auth"
+ 	"k8s.io/kubectl/pkg/cmd/autoscale"
+ 	"k8s.io/kubectl/pkg/cmd/certificates"
++	"k8s.io/kubectl/pkg/cmd/checkpoint"
+ 	"k8s.io/kubectl/pkg/cmd/clusterinfo"
+ 	"k8s.io/kubectl/pkg/cmd/completion"
+ 	cmdconfig "k8s.io/kubectl/pkg/cmd/config"
+@@ -299,6 +300,7 @@ func NewKubectlCommand(o KubectlOptions) *cobra.Command {
+ 				cmdexec.NewCmdExec(f, o.IOStreams),
+ 				portforward.NewCmdPortForward(f, o.IOStreams),
+ 				proxyCmd,
++				checkpoint.NewCmdCheckpoint(f, o.IOStreams),
+ 				cp.NewCmdCp(f, o.IOStreams),
+ 				auth.NewCmdAuth(f, o.IOStreams),
+ 				debugCmd,
+diff --git a/test/integration/checkpoint/framework_test.go b/test/integration/checkpoint/framework_test.go
+new file mode 100644
+index 00000000000..3a424b9f546
+--- /dev/null
++++ b/test/integration/checkpoint/framework_test.go
+@@ -0,0 +1,56 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package checkpoint
++
++import (
++	"testing"
++	"time"
++
++	"k8s.io/client-go/kubernetes"
++	"k8s.io/client-go/rest"
++	kubeapiservertesting "k8s.io/kubernetes/cmd/kube-apiserver/app/testing"
++	"k8s.io/kubernetes/test/integration/framework"
++	clocktesting "k8s.io/utils/clock/testing"
++)
++
++func TestMain(m *testing.M) { framework.EtcdMain(m.Run) }
++
++type fixture struct {
++	config              *rest.Config
++	admin               kubernetes.Interface
++	source, destination string
++	clock               *clocktesting.FakeClock
++}
++
++func newFixture(t *testing.T, enabled bool) *fixture {
++	t.Helper()
++	flags := framework.DefaultTestServerFlags()
++	if enabled {
++		flags = append(flags, "--feature-gates=ContainerCheckpointAPI=true", "--runtime-config=checkpoint.k8s.io/v1alpha1=true")
++	} else {
++		flags = append(flags, "--feature-gates=ContainerCheckpointAPI=false")
++	}
++	server := kubeapiservertesting.StartTestServerOrDie(t, nil, flags, framework.SharedEtcd())
++	t.Cleanup(server.TearDownFn)
++	admin := kubernetes.NewForConfigOrDie(server.ClientConfig)
++	return &fixture{config: server.ClientConfig, admin: admin, source: framework.CreateNamespaceOrDie(admin, "source", t).Name, destination: framework.CreateNamespaceOrDie(admin, "destination", t).Name, clock: clocktesting.NewFakeClock(time.Now())}
++}
++func (f *fixture) identity(name string, groups ...string) *rest.Config {
++	config := rest.CopyConfig(f.config)
++	config.Impersonate = rest.ImpersonationConfig{UserName: name, Groups: groups}
++	return config
++}

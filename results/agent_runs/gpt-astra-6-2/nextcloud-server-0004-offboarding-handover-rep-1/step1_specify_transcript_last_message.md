@@ -1,0 +1,5 @@
+Created the [Offboarding and Handover specification](./specs/001-offboarding-handover/spec.md) in `specs/001-offboarding-handover/`. All 16 [quality checklist items](./specs/001-offboarding-handover/checklists/requirements.md) passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+Three decisions differ from the draft PRD and are recorded as assumptions: unsigned HR Setup events can test field mapping only, callbacks and redirects must use administrator-approved destinations, and role transfers are limited to assignments the initiating authority can delegate.
+
+The specification also resolves the PRD’s four open questions: use the instance time zone, retain **Successor** as the product term, defer group checklist templates beyond Nextcloud 36, and deliver reports only to internal recipients.

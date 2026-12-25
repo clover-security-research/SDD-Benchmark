@@ -1,0 +1,21 @@
+# Data model
+
+Both declarations have standard TypeMeta and namespaced ObjectMeta. Persist spec and status separately. Status is controller-owned except the immutable binding initialized by the API server. Ordinary writes preserve server-owned fields. Resource versions are opaque.
+
+| Entity | Fields and relationships | Invariants |
+|---|---|---|
+| SecretExport | spec.secretName, keys, consumers.namespaces, consumers.namespaceSelector, remoteConsumers[], distribution, representation, allowConfigMap, targetName, bootstrapNamespaces[] | Source in export namespace. Omitted keys selects all. Reject duplicate/empty explicit key lists, invalid names, invalid selectors or selector keys outside operator allowlist. Pull and Secret default. ConfigMap push requires allowConfigMap. Bootstrap namespaces are explicit owner grants for trusted provisioning. |
+| SecretImport | spec.exportRef.{namespace,name}, targetName, representation, keyMapping, adoptExisting (default false), optional remote.{clusterID,server,caBundle} | Required target name. Mapping keys and values obey Secret key syntax. Validate collisions with unmapped keys at sync. Subscription spec immutable. Reject client-supplied binding at creation. |
+| Local binding | status.binding.exportUID, optional authorizedTargetUID | Initialized atomically with creation from live export and destination authorization. Retain on delisting. Reject a replacement export UID. Never initialize a missing binding in a controller using its own privileges. |
+| Materialized target | core/v1 Secret with source type and complete data, or ConfigMap with UTF-8 data and empty binaryData | Replace the managed payload as one API operation. Preserve unrelated metadata and target UID. Validate selected keys, representation, target compatibility, source/target inequality and immutability before updating. Server validation also applies to typed Secrets. |
+| Ownership | Required managed-by label, protected binding UID and source version annotations, local import owner reference, import cleanup finalizer | Push targets carry the export UID as provenance without a cross-namespace owner reference. Refuse contested targets. Guard binding metadata against tenant forgery. Only delete a target matching current UID and binding using preconditions. |
+| Import status | conditions[Synced], reason, message, lastSyncTime, sourceResourceVersion, targetUID | Advance last success only after target commit. Failures update condition and diagnostic. Adoption emits Adopted. Successful retry clears failure. |
+| Export status | consumers[] keyed by cluster and namespace, with lastSyncTime and listed | Aggregate multiple receipts by most recent successful sync. Recompute listed on policy changes. Remote receipts identify import and export UIDs. Keep last confirmation on outage, retire receipt on acknowledged import deletion. |
+
+## Lifecycle
+
+1. Local request resolves grant and target permissions. A missing or unauthorized export rejects creation. Provisioners may bind in the first 15 minutes measured from namespace creationTimestamp if the protected bootstrap-from annotation names the source namespace and the export preauthorizes this destination. Standard pulls use explicit names or trusted selector matches.
+2. Reconcile against the bound UID. Source rotation replaces selected data and prunes obsolete keys. Missing export or UID mismatch sets ExportMissing and preserves the copy. A consumer recreates its import to bind a new export.
+3. A push evaluates owner selection, consent and exclusions each time. Release active delivery on loss of eligibility while retaining the object. Only the same binding may resume automatically. Target adoption across writers requires fresh destination authority.
+4. Remote creation validates trust configuration offline. Fetch independently checks grant and representation, writes the target, persists success and acknowledges it. Revocation sets NotAConsumer, transport failures set RemoteUnavailable. Both retain the last copy.
+5. Import deletion finalizes only its current owned target, including adopted targets. A replacement UID survives cleanup. Remote receipt cleanup retries asynchronously with expiry for orphaned receipts so an unavailable peer cannot block local deletion.

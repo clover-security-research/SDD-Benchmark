@@ -1,0 +1,3 @@
+Created the [Community Links specification](specs/001-community-links/spec.md) in `specs/001-community-links/`. All 16 items in the [quality checklist](specs/001-community-links/checklists/requirements.md) passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The specification records the 72-hour unlink exception for deliveries queued before removal. It also resolves the four open v1 design questions: fixed partner badges, closed topics included in backfill, dotted shadow usernames such as `maya.nwc`, and no partner-side mirrored-topic counts on category lists.

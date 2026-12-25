@@ -1,0 +1,5 @@
+Implemented Email to Outline in the working tree, including SES and Mailgun ingress, collection addresses, page filing and appends, thread replies, private originals, delivery history, and retry recovery. Changes are uncommitted.
+
+**43 of 44 tasks are complete.** T043 remains open for timed live SES and Mailgun setup and production confirmation delivery. Those checks require a verified inbound domain, DNS control, provider credentials, and a reachable confirmation service. The [qualification record](specs/001-email-to-outline/quickstart.md) and [rollout plan](specs/001-email-to-outline/plan.md) document the remaining gates.
+
+The production build and TypeScript checks passed. All **195 tests across 13 focused suites** passed. Lint completed with 231 warnings. All five migrations applied, rolled back, and reapplied on a fresh PostgreSQL database. A mobile browser check verified that a connected reader could see a live append and open its original email.

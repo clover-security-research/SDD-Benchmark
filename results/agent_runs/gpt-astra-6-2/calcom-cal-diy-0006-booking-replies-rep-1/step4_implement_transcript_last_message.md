@@ -1,0 +1,3 @@
+Implemented Booking Replies and left the changes uncommitted in the working tree. The production web build and forced CI type check passed. All 67 regression tests, nine integration scenarios, and four browser scenarios passed.
+
+**34 of 35 tasks are complete.** T035 remains open because it requires real partner journeys and beta traffic measurements from the January–April 2027 rollout. The [task list](specs/001-booking-replies/tasks.md) and [validation record](specs/001-booking-replies/quickstart.md) document the remaining evidence.

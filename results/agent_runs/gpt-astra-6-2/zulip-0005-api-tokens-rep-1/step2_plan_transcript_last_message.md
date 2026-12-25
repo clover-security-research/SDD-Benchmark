@@ -1,0 +1,5 @@
+Completed the [technical implementation plan](./specs/001-api-tokens-apps/plan.md) for **`001-api-tokens-apps`** through Phase 1. The checkout remains at detached HEAD.
+
+The plan covers scoped authorization across Django and Tornado, versioned app consent, one-time credential pickup, rotation, revocation, and compatibility with existing API keys. Supporting artifacts include the [research decisions](./specs/001-api-tokens-apps/research.md), [data model](./specs/001-api-tokens-apps/data-model.md), [authorization contract](./specs/001-api-tokens-apps/contracts/authorization.md), [management and delivery contract](./specs/001-api-tokens-apps/contracts/integrations.md), and [validation quickstart](./specs/001-api-tokens-apps/quickstart.md).
+
+The repository constitution is an unratified template, so the plan uses Zulip’s contribution requirements as its design gates. I verified that all six artifacts exist, their relative links resolve, and no clarification markers remain. Only planning documents were generated.

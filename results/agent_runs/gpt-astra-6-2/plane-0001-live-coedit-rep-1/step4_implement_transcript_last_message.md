@@ -1,0 +1,5 @@
+Live Co-edit is incomplete. **4 of 42 tasks** are marked complete in [tasks.md](./specs/001-live-coedit/tasks.md). The working tree contains the v1 contracts, two-instance test fixtures, default-off capability negotiation, and the generated Django migration for collaboration heads, journal entries, receipts, and checkpoints.
+
+T005 is partially implemented. The API checks a configured workspace Grants adapter and returns HTTP 503 when it is unavailable. I did not find an authoritative Grants implementation or a page-specific publication decision source in this checkout. Live connection revocation and expiry enforcement remain unfinished. The `speckit-implement` skill requires a halt when a sequential task fails, so T005–T042 remain open.
+
+Six negotiation tests passed. `@plane/types` built and type-checked, and Django confirmed that the migration graph and lockfile agree. The full application build and end-to-end acceptance scenarios remain unverified. All changes are uncommitted.

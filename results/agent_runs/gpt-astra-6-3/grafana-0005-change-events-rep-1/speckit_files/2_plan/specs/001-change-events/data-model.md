@@ -1,0 +1,20 @@
+# Change Events data model
+
+Use additive SQL migrations, UTC millisecond timestamps, opaque globally unique public IDs and org-qualified foreign lookups. Validate JSON maps in Go. Index hot predicates in scalar columns or child rows across SQLite, PostgreSQL and MySQL.
+
+| Record | Identity and fields | Invariants |
+|---|---|---|
+| Source | uid, ownerOrg, name, type, defaultLabels, dashboard/folder UIDs, enabled, quiet, duration, secret references, enrichment origin/token reference, version, deletedAt, purgeAt | Unique normalized name per owner including trash. Validate links in owner. Quiet defaults off, duration 900 seconds in (0,7200]. |
+| Credential version | source, generation, current signing key and private URL token, previous pair, graceUntil | Generate independent high-entropy values. Rotation replaces previous pair. Accept previous only before rotation + 24h. Never expose previous values. |
+| Grant | source, targetOrg, publication, silence, approving actor/time, generation, revokedAt | Unique pair. Silence requires publication. Owner implicit with local authority. Revocation increments generation. Reapproval cannot revive old jobs. |
+| Delivery | eventId also tracking ID, source UID/name snapshot, sequence, format, kind, occurredAt, receivedAt, message, author, repository, revisions, links, deploymentId, labels, encrypted original bytes and safe event discriminator | Unique source sequence. Immutable normalized snapshot. Delivery string labels override defaults. Missing service is wildcard. No authentication headers retained. |
+| Publication | eventId, org, grant generation, quiet snapshot, annotation ID, stage states, attempts, nextAttempt, lease owner/expiry and fencing version, safe error code | Unique event/org and local org/annotation mapping. Index due work and org/occurrence/event. Separate annotation, silence and enrichment progression. |
+| Repository context | scope, provider, canonical origin including port, project, revision, fetchedAt, expiresAt, commit title/author/URL, review number/title/URL/author, additions/deletions, diagnostic | Scope includes owner, source, credential version and sharing policy version. Unique cache key through revision. Cache successful results 24h. Persist linked event context independently of cache expiry. |
+| Window | org, source, deploymentId, last sequence, generation, eventId, exact matcher map, deadline, desired state, observed silence ID, reconciliation state | Unique first three fields. Index deadline and org/silence ID. Retain terminal sequence until all earlier operations drain. |
+| Admission | source, receipt time, event/request key | Indexed rolling 60-second count across replicas. Prune expired entries. |
+
+## Transitions
+
+- Create enabled by default. Disable and re-enable preserve history. Delete overlays prior state. Restore strictly before purgeAt resumes prior state and checks capacity. Count nondeleted sources including disabled. Purge removes credentials, grants and settings, clears protected evidence and keeps safe historical snapshots until ordinary annotation cleanup. Remove evidence earlier when all copies have expired and work has drained.
+- Commit delivery and distinct pending publications together. Claim due stages with conditional leases. Pending becomes running then complete, retry with capped exponential backoff and jitter, or cancelled on lost authorization. Fence stale completions. Never republish a completed stage when its annotation later expires. Exclude missing annotations from search and prune local context.
+- Serialize window intent in acceptance order per key. A valid start sets deadline to receipt plus configured duration, replacing matchers and origin. Finish or failure closes matching intent immediately. Persist a sequence barrier even for unmatched terminals. Ignore older retries, skip elapsed opens and allow a newer start as a new generation after closure. Expiry closes naturally. Disable/delete prevent fresh opens and extensions while existing silences age out.

@@ -1,0 +1,5 @@
+Created the [feature specification](./specs/001-rulesets-push-protection/spec.md) in `specs/001-rulesets-push-protection/`. All 16 [quality checklist](./specs/001-rulesets-push-protection/checklists/requirements.md) items passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The specification resolves the PRD’s main conflict in favor of the organization policy floor. Repository admins can add protections, but only organization owners can downgrade inherited enforcement. It also records that approvals cover repeated pushes for 24 hours, distinguishes the verified signer from the declared author, restricts raw credential visibility, and applies instance destination policy to external checks.
+
+For 1.27, the specification selects 40 built-in secret patterns, places Evaluate-mode violations in Insights only, and defers CSV export and branch-protection conversion.

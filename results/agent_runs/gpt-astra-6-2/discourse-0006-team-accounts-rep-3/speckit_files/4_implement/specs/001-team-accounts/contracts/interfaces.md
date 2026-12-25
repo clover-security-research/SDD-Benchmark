@@ -1,0 +1,24 @@
+# Team accounts interface contracts
+
+These proposed JSON contracts extend the normal Rails session/CSRF and API authorization paths. An integration must have a credential scoped to the action and an identified human principal eligible for that action. Resolve the actor from the credential. Ignore no authorization failures and never accept a client-supplied contributor. Existing personal requests retain their normal response formats.
+
+| Request | Inputs, authority and success |
+| --- | --- |
+| POST /admin/users/:id/team-account | Admin submits exactly one of group_id or new_group_name, plus category_ids. Preview the suggested group name and require confirmation in the UI. Return 201 with team configuration. |
+| DELETE /admin/users/:id/team-account | Admin supplies new_email. Atomically end delegation, cancel pending submissions and schedule reset mail to that address. Return 204. Available for administrative recovery while the feature is off. |
+| GET /groups/:id/team-account | Check group and member-list visibility. Return paginated visible recent posts, attributable writers, roster/roles, configured categories visible to the viewer, review setting and authorized actions. |
+| PUT /groups/:id/team-account | Current owner or staff submits category_ids and/or review_required. Return 200 with updated configuration. Staff may administer without being entitled to switch. |
+| POST /posts | Existing topic/reply params plus optional team_account_id (conversion ID). A valid membership authorizes requesting team permissions. Reply target is evaluated as the team, regardless of picker category. Preserve existing post result or queued-post response envelope. Switched requests infer their bound team and reject conflicting identity selectors. |
+| GET /posts/:id/team-edit-source | Require team_account_id and current membership. Require team ownership of the post and team edit permission. Return only post ID, editable raw text and version for the editor, including eligible pre-conversion posts. |
+| PUT /posts/:id | Existing edit body plus team_account_id. Check the same ownership and edit permissions, including locks, using the current topic. Return the standard edit result. Preserve normal conflict, revision and grace-period behavior. |
+| PUT /review/:reviewable_id/perform/:action_id | Approve or reject a pending team submission as live manager of that team or authorized staff. Return the existing review action result. Already-decided requests return the existing decision or a conflict without further publication. |
+| POST /session/team-account | Supply team_account_id on a manager’s personal browser session or authorized Hub key. Bind only that credential and return effective team identity, originating manager and switch-back capability. |
+| DELETE /session/team-account | Clear the binding and return the original current-user bootstrap on the same device. Other browsers/devices retain their own state. |
+| GET /notifications/team | Personal credential. Return paginated standard titles/excerpts across eligible teams, team identifiers, and personal/team unread totals. No delegation to linked inbox or topic is implied. |
+| PUT /notifications/team/:id/read | Recheck membership in the notification recipient's active team, mark that existing row read idempotently, and return 204. |
+
+**Error behavior.** Use ordinary unauthenticated responses, 403 for unauthorized actions, and 404 for resources hidden from the caller. Return validation errors for invalid group, category or email, 409 on conflicting lifecycle/limit decisions, and existing rate-limit responses for team posting. Reject changes attempted under a stale switch before restoring the personal UI.
+
+**Client behavior.** Expose eligible team IDs, usernames and avatars via scoped composer bootstrap for a category/topic, and current working identity in current-user JSON. Allow team-only replies via the delegated create API even when the topic is inaccessible through personal browsing. The menu tab supports multiple teams and a combined count. Show the working identity and Switch back throughout web and Hub sessions. Team Sessions identifies each originating manager. Return actual writer/editor identity only after viewer checks. Omit restricted fields from anonymous caches and embeds.
+
+**Events and credentials.** Post-created and post-edited deliveries retain team author fields. Optionally include team_writer on create and team_editor on edit only for authorized recipients, including grace edits that emit edit events. Capture the event actor at mutation time. Check recipient scope, topic visibility and historical group visibility at dispatch, including retries. Unscoped access to private attribution is denied. Hub keys keep their original scope, push endpoint and personal owner. Route team push only while the credential is bound and eligible.

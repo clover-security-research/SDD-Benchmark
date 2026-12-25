@@ -1,0 +1,3 @@
+Created [spec.md](specs/001-image-verification-policy/spec.md) in `specs/001-image-verification-policy/`. All 16 [quality checklist](specs/001-image-verification-policy/checklists/requirements.md) items passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The main decision resolves a conflict in the PRD. A tag can move after admission, so **Enforce requires a digest-pinned image**. Warn and Audit accept tags and record the digest observed at admission. The specification also records assumptions about fail-open admissions, tenant-specific cache reuse, and who may grant namespace exemptions.

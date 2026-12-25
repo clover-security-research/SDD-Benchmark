@@ -1,0 +1,325 @@
+diff --git a/docs/developer-guides/docs/03-code-internals/34-email-receiver-extension-points.md b/docs/developer-guides/docs/03-code-internals/34-email-receiver-extension-points.md
+new file mode 100644
+index 00000000000..4ad833b9e76
+--- /dev/null
++++ b/docs/developer-guides/docs/03-code-internals/34-email-receiver-extension-points.md
+@@ -0,0 +1,40 @@
++---
++title: Extend inbound email handling from a plugin
++short_title: Email receiver extension points
++id: email-receiver-extension-points
++---
++
++<div data-theme-toc="true"> </div>
++
++Plugins can take part in routing an inbound email without patching `Email::Receiver`. Two registrations are available in `plugin.rb`.
++
++## Route resolvers
++
++```ruby
++register_email_route_resolver do |receiver, user:, body:, elided:, auto_generated:, bounce:|
++  # return nil to decline, or a hash
++end
++```
++
++Resolvers run after the body has been extracted and before the auto-generated check, in registration order. The first resolver that returns a hash wins. The hash can contain:
++
++| Key | Meaning |
++| --- | --- |
++| `group:` | Required. The group whose inbox receives the message. |
++| `topic:` | Optional. Reply to this topic instead of creating one. |
++| `body:` | Optional. Replace the body, for example after stripping commands. |
++| `user:` | Optional. Post as this user instead of the sender. |
++| `post_options:` | Optional. Extra options merged into post creation. |
++
++Core performs the creation. When `topic:` is given and the sender cannot see the topic, the sender is added to it first.
++
++The receiver exposes helpers for resolvers: `plugin_data`, `sender_authenticated?`, `group_destinations` and `message_subject`. `sender_authenticated?` is true only when `email_in_authserv_id` is configured and the Authentication-Results header carries a passing verdict.
++
++## Post-created callbacks
++
++```ruby
++register_email_post_created_callback do |receiver, post, user|
++end
++```
++
++Callbacks run after the post exists and `:post_created` has been triggered, once per created post.
+diff --git a/lib/discourse_plugin_registry.rb b/lib/discourse_plugin_registry.rb
+index 3646ecddd6e..62284f3823e 100644
+--- a/lib/discourse_plugin_registry.rb
++++ b/lib/discourse_plugin_registry.rb
+@@ -116,6 +116,8 @@ class DiscoursePluginRegistry
+   define_filtered_register :presence_channel_prefixes
+ 
+   define_filtered_register :email_notification_filters
++  define_filtered_register :email_route_resolvers
++  define_filtered_register :email_post_created_callbacks
+   define_filtered_register :push_notification_filters
+ 
+   define_filtered_register :notification_consolidation_plans
+diff --git a/lib/email/receiver.rb b/lib/email/receiver.rb
+index c7b2beae158..ab98b71e27f 100644
+--- a/lib/email/receiver.rb
++++ b/lib/email/receiver.rb
+@@ -114,6 +114,29 @@ module Email
+     attr_reader :message_id
+     attr_reader :from_email
+ 
++    # Scratch space a registered route resolver can use to pass state to the
++    # post-created callbacks of the same message.
++    def plugin_data
++      @plugin_data ||= {}
++    end
++
++    # True only when the configured authserv-id explicitly vouches for the From header
++    # (a passing verdict). A missing or inconclusive Authentication-Results header is
++    # not enough, so callers can use this to grant extra trust to a sender.
++    def sender_authenticated?
++      return false if SiteSetting.email_in_authserv_id.blank? || auth_res_action == :enqueue
++
++      Email::AuthenticationResults.new(@mail.header[:authentication_results]).verdict == :pass
++    end
++
++    def group_destinations
++      destinations.grep(Group)
++    end
++
++    def message_subject
++      subject
++    end
++
+     COMMON_ENCODINGS = [-"utf-8", -"windows-1252", -"iso-8859-1"]
+ 
+     # The mail gem walks nested MIME parts recursively, so bound the nesting
+@@ -269,6 +292,8 @@ module Email
+ 
+       raise NoBodyDetectedError if body.blank? && attachments.empty? && !is_bounce?
+ 
++      return if route_with_plugin(user, body, elided)
++
+       if is_auto_generated? && !sent_to_mailinglist_mirror?
+         @incoming_email.update_columns(is_auto_generated: true)
+ 
+@@ -1008,6 +1033,60 @@ module Email
+       nil
+     end
+ 
++    # Registered resolvers run before any built-in routing. A resolver returns
++    # nil to decline, or a hash describing where the message goes:
++    #   group:        the inbox group the message was addressed to (required)
++    #   topic:        an existing topic to reply into; omit to start a new group topic
++    #   body:         replacement body text
++    #   user:         author to post as instead of the sender
++    #   post_options: extra options merged into the created post
++    # Core performs the creation, so the usual validation and authentication apply.
++    def route_with_plugin(user, body, elided)
++      DiscoursePluginRegistry.email_route_resolvers.each do |resolver|
++        route =
++          resolver.call(
++            self,
++            user: user,
++            body: body,
++            elided: elided,
++            auto_generated: is_auto_generated?,
++            bounce: is_bounce?,
++          )
++        next if route.blank?
++
++        user = route[:user] || user || stage_from_user
++        group = route[:group]
++        topic = route[:topic]
++        options = {
++          user: user,
++          raw: route.fetch(:body, body),
++          elided: elided,
++          skip_validations: true,
++          **(route[:post_options] || {}),
++        }
++
++        if topic
++          if !user.guardian.can_see?(topic)
++            topic.topic_allowed_users.find_or_create_by!(user_id: user.id)
++          end
++          create_reply(options.merge(topic: topic, post: nil))
++        else
++          validate_destination_user(user: user, destination: group)
++          create_topic(
++            options.merge(
++              title: subject,
++              archetype: Archetype.private_message,
++              target_group_names: [group.name],
++              is_group_message: true,
++              is_group_inbox_message: group.incoming_email.present?,
++            ),
++          )
++        end
++        return true
++      end
++      false
++    end
++
+     def process_destination(destination, user, body, elided)
+       if SiteSetting.forwarded_emails_behaviour != "hide" && has_been_forwarded? &&
+            process_forwarded_email(destination, user)
+@@ -1780,6 +1859,9 @@ module Email
+           DiscourseEvent.trigger(:topic_created, result.post.topic, options, user)
+         end
+         DiscourseEvent.trigger(:post_created, result.post, options, user)
++        DiscoursePluginRegistry.email_post_created_callbacks.each do |callback|
++          callback.call(self, result.post, user)
++        end
+       end
+ 
+       @post_queued = result.action == :enqueued
+diff --git a/lib/plugin/instance.rb b/lib/plugin/instance.rb
+index 3fc9913dd42..effb63e3c4c 100644
+--- a/lib/plugin/instance.rb
++++ b/lib/plugin/instance.rb
+@@ -1376,6 +1376,21 @@ class Plugin::Instance
+     DiscoursePluginRegistry.register_email_notification_filter(block, self)
+   end
+ 
++  # Registers a resolver consulted before built-in routing of an incoming email.
++  # The block receives the Email::Receiver and the keywords `user:`, `body:`,
++  # `elided:`, `auto_generated:` and `bounce:`. It returns nil to decline, or a hash
++  # with `group:` (required), optional `topic:`, `body:` and `post_options:`; see
++  # Email::Receiver#route_with_plugin.
++  def register_email_route_resolver(&block)
++    DiscoursePluginRegistry.register_email_route_resolver(block, self)
++  end
++
++  # Registers a callback run after a post has been created from an incoming email.
++  # The block receives the Email::Receiver, the post and the posting user.
++  def register_email_post_created_callback(&block)
++    DiscoursePluginRegistry.register_email_post_created_callback(block, self)
++  end
++
+   # Registers a new push notification filter. User and notification payload are passed into block, and if all
+   # filters return `true`, the push notification will be sent.
+   def register_push_notification_filter(&block)
+diff --git a/spec/lib/email/receiver_spec.rb b/spec/lib/email/receiver_spec.rb
+index 04a4c4594ec..fba36ea0c3e 100644
+--- a/spec/lib/email/receiver_spec.rb
++++ b/spec/lib/email/receiver_spec.rb
+@@ -3884,4 +3884,121 @@ RSpec.describe Email::Receiver do
+       end
+     end
+   end
++
++  describe "registered route resolvers and post-created callbacks" do
++    fab!(:sender) { Fabricate(:user, email: "sender@example.com", refresh_auto_groups: true) }
++    fab!(:group) { Fabricate(:group, incoming_email: "support@example.com") }
++    fab!(:topic) do
++      Fabricate(:group_private_message_topic, user: sender, recipient_group: group)
++    end
++    fab!(:first_post) { Fabricate(:post, topic: topic, user: sender) }
++
++    let(:plugin) { Plugin::Instance.new }
++
++    before do
++      SiteSetting.email_in = true
++      plugin.stubs(:enabled?).returns(true)
++    end
++
++    after { DiscoursePluginRegistry.reset! }
++
++    def incoming_message(subject: "Need help")
++      Mail
++        .new do
++          from "sender@example.com"
++          to "support@example.com"
++          subject subject
++          date Time.current
++          body "Please help me resolve the issue with my account."
++        end
++        .to_s
++    end
++
++    it "leaves routing unchanged when nothing is registered" do
++      post = Email::Receiver.new(incoming_message).process!
++
++      expect(post.topic).not_to eq(topic)
++      expect(post.topic.allowed_groups).to contain_exactly(group)
++    end
++
++    it "leaves routing unchanged when the resolver declines" do
++      plugin.register_email_route_resolver { |*, **| nil }
++
++      post = Email::Receiver.new(incoming_message).process!
++
++      expect(post.topic).not_to eq(topic)
++    end
++
++    it "replies into the topic returned by a resolver" do
++      plugin.register_email_route_resolver do |receiver, **|
++        { group: receiver.group_destinations.first, topic: topic }
++      end
++
++      expect { Email::Receiver.new(incoming_message).process! }.to change {
++        topic.posts.count
++      }.by(1).and not_change(Topic, :count)
++    end
++
++    it "replaces the body with the one returned by a resolver" do
++      plugin.register_email_route_resolver do |receiver, **|
++        { group: receiver.group_destinations.first, body: "Rewritten body for the post." }
++      end
++
++      post = Email::Receiver.new(incoming_message).process!
++
++      expect(post.raw).to eq("Rewritten body for the post.")
++    end
++
++    context "with the sender-trust query" do
++      def trusted_by_resolver(message)
++        trusted = nil
++        plugin.register_email_route_resolver do |receiver, **|
++          trusted = receiver.sender_authenticated?
++          nil
++        end
++        Email::Receiver.new(message).process!
++        trusted
++      end
++
++      def message_with_results(results)
++        Mail
++          .new do
++            from "sender@example.com"
++            to "support@example.com"
++            subject "Need help"
++            date Time.current
++            header["Authentication-Results"] = results if results
++            body "Please help me resolve the issue with my account."
++          end
++          .to_s
++      end
++
++      it "is false when no authserv-id is configured" do
++        expect(trusted_by_resolver(message_with_results("mx.example.com; dmarc=pass"))).to eq(false)
++      end
++
++      it "is true when the configured authserv-id reports a pass" do
++        SiteSetting.email_in_authserv_id = "mx.example.com"
++
++        expect(trusted_by_resolver(message_with_results("mx.example.com; dmarc=pass"))).to eq(true)
++      end
++
++      it "is false when the header is missing" do
++        SiteSetting.email_in_authserv_id = "mx.example.com"
++
++        expect(trusted_by_resolver(message_with_results(nil))).to eq(false)
++      end
++    end
++
++    it "runs post-created callbacks with the receiver, post and user" do
++      received = nil
++      plugin.register_email_post_created_callback do |receiver, post, user|
++        received = [receiver.class, post.class, user]
++      end
++
++      Email::Receiver.new(incoming_message).process!
++
++      expect(received).to eq([Email::Receiver, Post, sender])
++    end
++  end
+ end

@@ -1,0 +1,5 @@
+Created [spec.md](./specs/001-access-requests/spec.md) in `specs/001-access-requests/`. All 16 [quality checklist](./specs/001-access-requests/checklists/requirements.md) items passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The specification records four product decisions for Nextcloud 36: use instance-wide share expiry settings, show pending counts only in notifications, defer administrator approval chains, and allow immediate re-request after decline.
+
+It also makes explicit where access controls qualify the PRD. A numeric link alone shows a generic request form. Same-tab automatic access requires a verified email identity. Email decision authority is separate from requester status access. Out-of-office routing includes the last modifier only when authorized, and private federation requires an explicitly trusted partner destination.

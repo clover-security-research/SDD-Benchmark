@@ -1,0 +1,3575 @@
+diff --git a/apps/web/modules/feature-flags/hooks/useFlags.ts b/apps/web/modules/feature-flags/hooks/useFlags.ts
+index a35deade19..0764eeec0e 100644
+--- a/apps/web/modules/feature-flags/hooks/useFlags.ts
++++ b/apps/web/modules/feature-flags/hooks/useFlags.ts
+@@ -24,6 +24,7 @@ const initialData: AppFlags = {
+   "hwm-seating": false,
+   "signup-watchlist-review": false,
+   "sink-shortener": false,
++  "session-packs": false,
+ };
+ 
+ export function useFlags(): Partial<AppFlags> {
+diff --git a/packages/features/bookings/lib/bookingCreateBodySchema.ts b/packages/features/bookings/lib/bookingCreateBodySchema.ts
+index c8f4b60da0..f071dcd299 100644
+--- a/packages/features/bookings/lib/bookingCreateBodySchema.ts
++++ b/packages/features/bookings/lib/bookingCreateBodySchema.ts
+@@ -10,6 +10,8 @@ export const bookingCreateBodySchema = z.object({
+   eventTypeId: z.number(),
+   eventTypeSlug: z.string().optional(),
+   rescheduleUid: z.string().optional(),
++  // Set when the booking is paid with a session pack; see SessionPackBookingService.claim
++  sessionPackPurchaseId: z.string().optional(),
+   recurringEventId: z.string().optional(),
+   rescheduledBy: z.string().email({ message: "Invalid email" }).optional(),
+   start: z.string(),
+diff --git a/packages/features/bookings/lib/handleCancelBooking.ts b/packages/features/bookings/lib/handleCancelBooking.ts
+index c8f2df2e86..f1baa58bab 100644
+--- a/packages/features/bookings/lib/handleCancelBooking.ts
++++ b/packages/features/bookings/lib/handleCancelBooking.ts
+@@ -24,6 +24,7 @@ import type { EventTypeInfo } from "@calcom/features/webhooks/lib/sendPayload";
+ import { HttpError } from "@calcom/lib/http-error";
+ import { isPrismaObjOrUndefined } from "@calcom/lib/isPrismaObj";
+ import { parseRecurringEvent } from "@calcom/lib/isRecurringEvent";
++import { getSessionPackBookingService } from "@calcom/features/session-packs/di/SessionPackBookingService.container";
+ import logger from "@calcom/lib/logger";
+ import { safeStringify } from "@calcom/lib/safeStringify";
+ import { getTranslation } from "@calcom/i18n/server";
+@@ -483,6 +484,14 @@ async function handler(input: CancelBookingInput, dependencies?: Dependencies) {
+     log.error(`Error marking booking references as deleted`, safeStringify({ error }));
+   }
+ 
++  // Returns the pack sessions of every booking this cancel changed. Repeats are no-ops (FR-024).
++  // A failure is logged, not thrown, so the cancellation itself always succeeds.
++  try {
++    await getSessionPackBookingService().returnSessionsForBookings(updatedBookings.map((booking) => booking.id));
++  } catch (error) {
++    log.error(`Error returning session pack sessions for booking ${bookingToDelete.uid}`, safeStringify({ error }));
++  }
++
+   try {
+     const webhookTriggerPromises = [];
+     for (const booking of updatedBookings) {
+diff --git a/packages/features/bookings/lib/handleNewBooking/createBooking.ts b/packages/features/bookings/lib/handleNewBooking/createBooking.ts
+index 5800d6a93a..2df36d7c75 100644
+--- a/packages/features/bookings/lib/handleNewBooking/createBooking.ts
++++ b/packages/features/bookings/lib/handleNewBooking/createBooking.ts
+@@ -1,4 +1,5 @@
+ import dayjs from "@calcom/dayjs";
++import { getSessionPackBookingService } from "@calcom/features/session-packs/di/SessionPackBookingService.container";
+ import { isPrismaObjOrUndefined } from "@calcom/lib/isPrismaObj";
+ import { withReporting } from "@calcom/lib/sentryWrapper";
+ import prisma from "@calcom/prisma";
+@@ -23,6 +24,7 @@ type CreateBookingParams = {
+     user: ReqBodyWithEnd["user"];
+     metadata: ReqBodyWithEnd["metadata"];
+     recurringEventId: ReqBodyWithEnd["recurringEventId"];
++    sessionPackPurchaseId?: string;
+   };
+   eventType: {
+     eventTypeData: NewBookingEventType;
+@@ -99,7 +101,8 @@ async function saveBooking(
+   paymentAppData: PaymentAppData,
+   organizerUser: CreateBookingParams["eventType"]["organizerUser"]
+ ) {
+-  const { newBookingData, originalBookingUpdateDataForCancellation } = bookingAndAssociatedData;
++  const { newBookingData, originalBookingUpdateDataForCancellation, sessionPackClaim } =
++    bookingAndAssociatedData;
+   const createBookingObj = {
+     include: {
+       user: {
+@@ -136,15 +139,43 @@ async function saveBooking(
+     });
+   }
+ 
+-  return prisma.$transaction(async (tx) => {
++  if (sessionPackClaim) {
++    createBookingObj.data.paid = true;
++  }
++  const sessionPackBookingService = getSessionPackBookingService();
++
++  const { booking, claimedPurchaseId, carriedOverPurchaseIds } = await prisma.$transaction(async (tx) => {
+     if (originalBookingUpdateDataForCancellation) {
+       await tx.booking.update(originalBookingUpdateDataForCancellation);
+     }
+ 
+-    const booking = await tx.booking.create(createBookingObj);
++    const createdBooking = await tx.booking.create(createBookingObj);
++
++    const claim = sessionPackClaim
++      ? await sessionPackBookingService.claim(tx, {
++          ...sessionPackClaim,
++          seats: 1,
++          bookingId: createdBooking.id,
++        })
++      : null;
+ 
+-    return { ...booking, userUuid: booking.user?.uuid ?? null };
++    const carried = originalRescheduledBooking
++      ? await sessionPackBookingService.carryOver(tx, originalRescheduledBooking.id, createdBooking.id)
++      : [];
++
++    return {
++      booking: createdBooking,
++      claimedPurchaseId: claim?.sessionPackPurchaseId ?? null,
++      carriedOverPurchaseIds: carried,
++    };
+   });
++
++  if (claimedPurchaseId !== null) {
++    await sessionPackBookingService.recordSessionUsed(claimedPurchaseId, booking.id);
++  }
++  await sessionPackBookingService.recordCarryOver(carriedOverPurchaseIds, booking.id);
++
++  return { ...booking, userUuid: booking.user?.uuid ?? null };
+ }
+ 
+ function getEventTypeRel(eventTypeId: EventTypeId) {
+@@ -264,9 +295,19 @@ function buildNewBookingData(params: CreateBookingParams) {
+     }
+   }
+ 
++  const sessionPackClaim = reqBody.sessionPackPurchaseId
++    ? {
++        publicId: reqBody.sessionPackPurchaseId,
++        // Dynamic events have no id. 0 is never a covered event type, so the claim refuses them.
++        eventTypeId: eventType.id ?? 0,
++        bookerEmail: evt.attendees[0]?.email ?? "",
++      }
++    : null;
++
+   return {
+     newBookingData,
+     originalBookingUpdateDataForCancellation,
++    sessionPackClaim,
+   };
+ }
+ 
+diff --git a/packages/features/bookings/lib/service/RegularBookingService.ts b/packages/features/bookings/lib/service/RegularBookingService.ts
+index 8f9f2997b0..d75b88c567 100644
+--- a/packages/features/bookings/lib/service/RegularBookingService.ts
++++ b/packages/features/bookings/lib/service/RegularBookingService.ts
+@@ -526,6 +526,15 @@ async function handler(
+     eventTypeSlug: rawBookingData.eventTypeSlug,
+   });
+ 
++  // Seated and recurring pack bookings need one claim per seat or occurrence (D-11, D-12). Until those
++  // paths claim, refuse them rather than waive the price without claiming the sessions.
++  if (
++    rawBookingData.sessionPackPurchaseId &&
++    (eventType.seatsPerTimeSlot || eventType.recurringEvent || rawBookingData.allRecurringDates)
++  ) {
++    throw ErrorWithCode.Factory.BadRequest("Session packs can't be used for seated or recurring events yet.");
++  }
++
+   // Early validation: Check reschedule restrictions if rescheduling
+   await validateRescheduleRestrictions({
+     rescheduleUid: rawBookingData.rescheduleUid,
+@@ -661,10 +670,14 @@ async function handler(
+     ? await getOriginalRescheduledBooking(rescheduleUid, !!eventType.seatsPerTimeSlot)
+     : null;
+ 
+-  const paymentAppData = getPaymentAppData({
++  const eventTypePaymentAppData = getPaymentAppData({
+     ...eventType,
+     metadata: eventTypeMetaDataSchemaWithTypedApps.parse(eventType.metadata),
+   });
++  // A booking paid with a session pack never charges the event-type price (FR-019).
++  const paymentAppData = rawBookingData.sessionPackPurchaseId
++    ? { ...eventTypePaymentAppData, price: 0 }
++    : eventTypePaymentAppData;
+ 
+   const { userReschedulingIsOwner, isConfirmedByDefault } = await getRequiresConfirmationFlags({
+     eventType,
+@@ -1710,6 +1723,7 @@ async function handler(
+           user: reqBody.user,
+           metadata: reqBody.metadata,
+           recurringEventId: reqBody.recurringEventId,
++          sessionPackPurchaseId: rawBookingData.sessionPackPurchaseId,
+         },
+         eventType: {
+           eventTypeData: eventType,
+diff --git a/packages/features/di/tokens.ts b/packages/features/di/tokens.ts
+index 0b55ed2fbd..435b081f66 100644
+--- a/packages/features/di/tokens.ts
++++ b/packages/features/di/tokens.ts
+@@ -4,6 +4,7 @@ import { FEATURE_OPT_IN_DI_TOKENS } from "@calcom/features/feature-opt-in/di/tok
+ import { FLAGS_DI_TOKENS } from "@calcom/features/flags/di/tokens";
+ import { HASHED_LINK_DI_TOKENS } from "@calcom/features/hashedLink/di/tokens";
+ import { OAUTH_DI_TOKENS } from "@calcom/features/oauth/di/tokens";
++import { SESSION_PACK_DI_TOKENS } from "@calcom/features/session-packs/di/tokens";
+ import { TRANSLATION_DI_TOKENS } from "@calcom/features/translation/di/tokens";
+ import { WATCHLIST_DI_TOKENS } from "./watchlist/Watchlist.tokens";
+ import { WEBHOOK_TOKENS } from "./webhooks/Webhooks.tokens";
+@@ -75,4 +76,5 @@ export const DI_TOKENS = {
+   ...TRANSLATION_DI_TOKENS,
+   ...WEBHOOK_TOKENS,
+   ...EVENT_TYPE_DI_TOKENS,
++  ...SESSION_PACK_DI_TOKENS,
+ };
+diff --git a/packages/features/flags/config.ts b/packages/features/flags/config.ts
+index 085a1b5632..5554f488e2 100644
+--- a/packages/features/flags/config.ts
++++ b/packages/features/flags/config.ts
+@@ -25,6 +25,7 @@ export type AppFlags = {
+   "hwm-seating": boolean;
+   "signup-watchlist-review": boolean;
+   "sink-shortener": boolean;
++  "session-packs": boolean;
+ };
+ 
+ export type TeamFeatures = Record<keyof AppFlags, boolean>;
+diff --git a/packages/features/session-packs/di/SessionPackAuditRepository.module.ts b/packages/features/session-packs/di/SessionPackAuditRepository.module.ts
+new file mode 100644
+index 0000000000..e2dd29a3e3
+--- /dev/null
++++ b/packages/features/session-packs/di/SessionPackAuditRepository.module.ts
+@@ -0,0 +1,21 @@
++import { bindModuleToClassOnToken, createModule, type ModuleLoader } from "@calcom/features/di/di";
++import { moduleLoader as prismaModuleLoader } from "@calcom/features/di/modules/Prisma";
++import { PrismaSessionPackAuditRepository } from "@calcom/features/session-packs/repositories/PrismaSessionPackAuditRepository";
++import { SESSION_PACK_DI_TOKENS } from "./tokens";
++
++const thisModule = createModule();
++const token = SESSION_PACK_DI_TOKENS.SESSION_PACK_AUDIT_REPOSITORY;
++const moduleToken = SESSION_PACK_DI_TOKENS.SESSION_PACK_AUDIT_REPOSITORY_MODULE;
++
++const loadModule = bindModuleToClassOnToken({
++  module: thisModule,
++  moduleToken,
++  token,
++  classs: PrismaSessionPackAuditRepository,
++  dep: prismaModuleLoader,
++});
++
++export const moduleLoader: ModuleLoader = {
++  token,
++  loadModule,
++};
+diff --git a/packages/features/session-packs/di/SessionPackAuditService.module.ts b/packages/features/session-packs/di/SessionPackAuditService.module.ts
+new file mode 100644
+index 0000000000..b6627f0663
+--- /dev/null
++++ b/packages/features/session-packs/di/SessionPackAuditService.module.ts
+@@ -0,0 +1,23 @@
++import { bindModuleToClassOnToken, createModule, type ModuleLoader } from "@calcom/features/di/di";
++import { SessionPackAuditService } from "@calcom/features/session-packs/services/SessionPackAuditService";
++import { moduleLoader as sessionPackAuditRepositoryLoader } from "./SessionPackAuditRepository.module";
++import { SESSION_PACK_DI_TOKENS } from "./tokens";
++
++const thisModule = createModule();
++const token = SESSION_PACK_DI_TOKENS.SESSION_PACK_AUDIT_SERVICE;
++const moduleToken = SESSION_PACK_DI_TOKENS.SESSION_PACK_AUDIT_SERVICE_MODULE;
++
++const loadModule = bindModuleToClassOnToken({
++  module: thisModule,
++  moduleToken,
++  token,
++  classs: SessionPackAuditService,
++  depsMap: {
++    auditRepository: sessionPackAuditRepositoryLoader,
++  },
++});
++
++export const moduleLoader: ModuleLoader = {
++  token,
++  loadModule,
++};
+diff --git a/packages/features/session-packs/di/SessionPackBookingService.container.ts b/packages/features/session-packs/di/SessionPackBookingService.container.ts
+new file mode 100644
+index 0000000000..c5861650a0
+--- /dev/null
++++ b/packages/features/session-packs/di/SessionPackBookingService.container.ts
+@@ -0,0 +1,11 @@
++import { createContainer } from "@calcom/features/di/di";
++import type { SessionPackBookingService } from "@calcom/features/session-packs/services/SessionPackBookingService";
++import { moduleLoader as sessionPackBookingServiceModuleLoader } from "./SessionPackBookingService.module";
++import { SESSION_PACK_DI_TOKENS } from "./tokens";
++
++const container = createContainer();
++
++export function getSessionPackBookingService(): SessionPackBookingService {
++  sessionPackBookingServiceModuleLoader.loadModule(container);
++  return container.get<SessionPackBookingService>(SESSION_PACK_DI_TOKENS.SESSION_PACK_BOOKING_SERVICE);
++}
+diff --git a/packages/features/session-packs/di/SessionPackBookingService.module.ts b/packages/features/session-packs/di/SessionPackBookingService.module.ts
+new file mode 100644
+index 0000000000..f5e71c3a82
+--- /dev/null
++++ b/packages/features/session-packs/di/SessionPackBookingService.module.ts
+@@ -0,0 +1,31 @@
++import { bindModuleToClassOnToken, createModule, type ModuleLoader } from "@calcom/features/di/di";
++import { SessionPackBookingService } from "@calcom/features/session-packs/services/SessionPackBookingService";
++import { moduleLoader as sessionPackAuditServiceLoader } from "./SessionPackAuditService.module";
++import { moduleLoader as sessionPackMemberRepositoryLoader } from "./SessionPackMemberRepository.module";
++import { moduleLoader as sessionPackPurchaseRepositoryLoader } from "./SessionPackPurchaseRepository.module";
++import { moduleLoader as sessionPackRepositoryLoader } from "./SessionPackRepository.module";
++import { moduleLoader as sessionPackSessionUseRepositoryLoader } from "./SessionPackSessionUseRepository.module";
++import { SESSION_PACK_DI_TOKENS } from "./tokens";
++
++const thisModule = createModule();
++const token = SESSION_PACK_DI_TOKENS.SESSION_PACK_BOOKING_SERVICE;
++const moduleToken = SESSION_PACK_DI_TOKENS.SESSION_PACK_BOOKING_SERVICE_MODULE;
++
++const loadModule = bindModuleToClassOnToken({
++  module: thisModule,
++  moduleToken,
++  token,
++  classs: SessionPackBookingService,
++  depsMap: {
++    packRepository: sessionPackRepositoryLoader,
++    purchaseRepository: sessionPackPurchaseRepositoryLoader,
++    sessionUseRepository: sessionPackSessionUseRepositoryLoader,
++    memberRepository: sessionPackMemberRepositoryLoader,
++    auditService: sessionPackAuditServiceLoader,
++  },
++});
++
++export const moduleLoader: ModuleLoader = {
++  token,
++  loadModule,
++};
+diff --git a/packages/features/session-packs/di/SessionPackMemberRepository.module.ts b/packages/features/session-packs/di/SessionPackMemberRepository.module.ts
+new file mode 100644
+index 0000000000..7dcbe63170
+--- /dev/null
++++ b/packages/features/session-packs/di/SessionPackMemberRepository.module.ts
+@@ -0,0 +1,21 @@
++import { bindModuleToClassOnToken, createModule, type ModuleLoader } from "@calcom/features/di/di";
++import { moduleLoader as prismaModuleLoader } from "@calcom/features/di/modules/Prisma";
++import { PrismaSessionPackMemberRepository } from "@calcom/features/session-packs/repositories/PrismaSessionPackMemberRepository";
++import { SESSION_PACK_DI_TOKENS } from "./tokens";
++
++const thisModule = createModule();
++const token = SESSION_PACK_DI_TOKENS.SESSION_PACK_MEMBER_REPOSITORY;
++const moduleToken = SESSION_PACK_DI_TOKENS.SESSION_PACK_MEMBER_REPOSITORY_MODULE;
++
++const loadModule = bindModuleToClassOnToken({
++  module: thisModule,
++  moduleToken,
++  token,
++  classs: PrismaSessionPackMemberRepository,
++  dep: prismaModuleLoader,
++});
++
++export const moduleLoader: ModuleLoader = {
++  token,
++  loadModule,
++};
+diff --git a/packages/features/session-packs/di/SessionPackPurchaseRepository.module.ts b/packages/features/session-packs/di/SessionPackPurchaseRepository.module.ts
+new file mode 100644
+index 0000000000..f17a61d59c
+--- /dev/null
++++ b/packages/features/session-packs/di/SessionPackPurchaseRepository.module.ts
+@@ -0,0 +1,21 @@
++import { bindModuleToClassOnToken, createModule, type ModuleLoader } from "@calcom/features/di/di";
++import { moduleLoader as prismaModuleLoader } from "@calcom/features/di/modules/Prisma";
++import { PrismaSessionPackPurchaseRepository } from "@calcom/features/session-packs/repositories/PrismaSessionPackPurchaseRepository";
++import { SESSION_PACK_DI_TOKENS } from "./tokens";
++
++const thisModule = createModule();
++const token = SESSION_PACK_DI_TOKENS.SESSION_PACK_PURCHASE_REPOSITORY;
++const moduleToken = SESSION_PACK_DI_TOKENS.SESSION_PACK_PURCHASE_REPOSITORY_MODULE;
++
++const loadModule = bindModuleToClassOnToken({
++  module: thisModule,
++  moduleToken,
++  token,
++  classs: PrismaSessionPackPurchaseRepository,
++  dep: prismaModuleLoader,
++});
++
++export const moduleLoader: ModuleLoader = {
++  token,
++  loadModule,
++};
+diff --git a/packages/features/session-packs/di/SessionPackPurchaseService.container.ts b/packages/features/session-packs/di/SessionPackPurchaseService.container.ts
+new file mode 100644
+index 0000000000..68b23dc983
+--- /dev/null
++++ b/packages/features/session-packs/di/SessionPackPurchaseService.container.ts
+@@ -0,0 +1,11 @@
++import { createContainer } from "@calcom/features/di/di";
++import type { SessionPackPurchaseService } from "@calcom/features/session-packs/services/SessionPackPurchaseService";
++import { moduleLoader as sessionPackPurchaseServiceModuleLoader } from "./SessionPackPurchaseService.module";
++import { SESSION_PACK_DI_TOKENS } from "./tokens";
++
++const container = createContainer();
++
++export function getSessionPackPurchaseService(): SessionPackPurchaseService {
++  sessionPackPurchaseServiceModuleLoader.loadModule(container);
++  return container.get<SessionPackPurchaseService>(SESSION_PACK_DI_TOKENS.SESSION_PACK_PURCHASE_SERVICE);
++}
+diff --git a/packages/features/session-packs/di/SessionPackPurchaseService.module.ts b/packages/features/session-packs/di/SessionPackPurchaseService.module.ts
+new file mode 100644
+index 0000000000..c23558a0cc
+--- /dev/null
++++ b/packages/features/session-packs/di/SessionPackPurchaseService.module.ts
+@@ -0,0 +1,29 @@
++import { bindModuleToClassOnToken, createModule, type ModuleLoader } from "@calcom/features/di/di";
++import { SessionPackPurchaseService } from "@calcom/features/session-packs/services/SessionPackPurchaseService";
++import { moduleLoader as sessionPackAuditServiceLoader } from "./SessionPackAuditService.module";
++import { moduleLoader as sessionPackMemberRepositoryLoader } from "./SessionPackMemberRepository.module";
++import { moduleLoader as sessionPackPurchaseRepositoryLoader } from "./SessionPackPurchaseRepository.module";
++import { moduleLoader as sessionPackRepositoryLoader } from "./SessionPackRepository.module";
++import { SESSION_PACK_DI_TOKENS } from "./tokens";
++
++const thisModule = createModule();
++const token = SESSION_PACK_DI_TOKENS.SESSION_PACK_PURCHASE_SERVICE;
++const moduleToken = SESSION_PACK_DI_TOKENS.SESSION_PACK_PURCHASE_SERVICE_MODULE;
++
++const loadModule = bindModuleToClassOnToken({
++  module: thisModule,
++  moduleToken,
++  token,
++  classs: SessionPackPurchaseService,
++  depsMap: {
++    packRepository: sessionPackRepositoryLoader,
++    purchaseRepository: sessionPackPurchaseRepositoryLoader,
++    memberRepository: sessionPackMemberRepositoryLoader,
++    auditService: sessionPackAuditServiceLoader,
++  },
++});
++
++export const moduleLoader: ModuleLoader = {
++  token,
++  loadModule,
++};
+diff --git a/packages/features/session-packs/di/SessionPackRepository.module.ts b/packages/features/session-packs/di/SessionPackRepository.module.ts
+new file mode 100644
+index 0000000000..c73b0f9888
+--- /dev/null
++++ b/packages/features/session-packs/di/SessionPackRepository.module.ts
+@@ -0,0 +1,21 @@
++import { bindModuleToClassOnToken, createModule, type ModuleLoader } from "@calcom/features/di/di";
++import { moduleLoader as prismaModuleLoader } from "@calcom/features/di/modules/Prisma";
++import { PrismaSessionPackRepository } from "@calcom/features/session-packs/repositories/PrismaSessionPackRepository";
++import { SESSION_PACK_DI_TOKENS } from "./tokens";
++
++const thisModule = createModule();
++const token = SESSION_PACK_DI_TOKENS.SESSION_PACK_REPOSITORY;
++const moduleToken = SESSION_PACK_DI_TOKENS.SESSION_PACK_REPOSITORY_MODULE;
++
++const loadModule = bindModuleToClassOnToken({
++  module: thisModule,
++  moduleToken,
++  token,
++  classs: PrismaSessionPackRepository,
++  dep: prismaModuleLoader,
++});
++
++export const moduleLoader: ModuleLoader = {
++  token,
++  loadModule,
++};
+diff --git a/packages/features/session-packs/di/SessionPackService.container.ts b/packages/features/session-packs/di/SessionPackService.container.ts
+new file mode 100644
+index 0000000000..3a408b1dc9
+--- /dev/null
++++ b/packages/features/session-packs/di/SessionPackService.container.ts
+@@ -0,0 +1,11 @@
++import { createContainer } from "@calcom/features/di/di";
++import type { SessionPackService } from "@calcom/features/session-packs/services/SessionPackService";
++import { moduleLoader as sessionPackServiceModuleLoader } from "./SessionPackService.module";
++import { SESSION_PACK_DI_TOKENS } from "./tokens";
++
++const container = createContainer();
++
++export function getSessionPackService(): SessionPackService {
++  sessionPackServiceModuleLoader.loadModule(container);
++  return container.get<SessionPackService>(SESSION_PACK_DI_TOKENS.SESSION_PACK_SERVICE);
++}
+diff --git a/packages/features/session-packs/di/SessionPackService.module.ts b/packages/features/session-packs/di/SessionPackService.module.ts
+new file mode 100644
+index 0000000000..ef7b54e1be
+--- /dev/null
++++ b/packages/features/session-packs/di/SessionPackService.module.ts
+@@ -0,0 +1,25 @@
++import { bindModuleToClassOnToken, createModule, type ModuleLoader } from "@calcom/features/di/di";
++import { SessionPackService } from "@calcom/features/session-packs/services/SessionPackService";
++import { moduleLoader as sessionPackPurchaseRepositoryLoader } from "./SessionPackPurchaseRepository.module";
++import { moduleLoader as sessionPackRepositoryLoader } from "./SessionPackRepository.module";
++import { SESSION_PACK_DI_TOKENS } from "./tokens";
++
++const thisModule = createModule();
++const token = SESSION_PACK_DI_TOKENS.SESSION_PACK_SERVICE;
++const moduleToken = SESSION_PACK_DI_TOKENS.SESSION_PACK_SERVICE_MODULE;
++
++const loadModule = bindModuleToClassOnToken({
++  module: thisModule,
++  moduleToken,
++  token,
++  classs: SessionPackService,
++  depsMap: {
++    packRepository: sessionPackRepositoryLoader,
++    purchaseRepository: sessionPackPurchaseRepositoryLoader,
++  },
++});
++
++export const moduleLoader: ModuleLoader = {
++  token,
++  loadModule,
++};
+diff --git a/packages/features/session-packs/di/SessionPackSessionUseRepository.module.ts b/packages/features/session-packs/di/SessionPackSessionUseRepository.module.ts
+new file mode 100644
+index 0000000000..f188c4fdb0
+--- /dev/null
++++ b/packages/features/session-packs/di/SessionPackSessionUseRepository.module.ts
+@@ -0,0 +1,21 @@
++import { bindModuleToClassOnToken, createModule, type ModuleLoader } from "@calcom/features/di/di";
++import { moduleLoader as prismaModuleLoader } from "@calcom/features/di/modules/Prisma";
++import { PrismaSessionPackSessionUseRepository } from "@calcom/features/session-packs/repositories/PrismaSessionPackSessionUseRepository";
++import { SESSION_PACK_DI_TOKENS } from "./tokens";
++
++const thisModule = createModule();
++const token = SESSION_PACK_DI_TOKENS.SESSION_PACK_SESSION_USE_REPOSITORY;
++const moduleToken = SESSION_PACK_DI_TOKENS.SESSION_PACK_SESSION_USE_REPOSITORY_MODULE;
++
++const loadModule = bindModuleToClassOnToken({
++  module: thisModule,
++  moduleToken,
++  token,
++  classs: PrismaSessionPackSessionUseRepository,
++  dep: prismaModuleLoader,
++});
++
++export const moduleLoader: ModuleLoader = {
++  token,
++  loadModule,
++};
+diff --git a/packages/features/session-packs/di/tokens.ts b/packages/features/session-packs/di/tokens.ts
+new file mode 100644
+index 0000000000..52f2c840f4
+--- /dev/null
++++ b/packages/features/session-packs/di/tokens.ts
+@@ -0,0 +1,20 @@
++export const SESSION_PACK_DI_TOKENS = {
++  SESSION_PACK_REPOSITORY: Symbol("SessionPackRepository"),
++  SESSION_PACK_REPOSITORY_MODULE: Symbol("SessionPackRepositoryModule"),
++  SESSION_PACK_PURCHASE_REPOSITORY: Symbol("SessionPackPurchaseRepository"),
++  SESSION_PACK_PURCHASE_REPOSITORY_MODULE: Symbol("SessionPackPurchaseRepositoryModule"),
++  SESSION_PACK_MEMBER_REPOSITORY: Symbol("SessionPackMemberRepository"),
++  SESSION_PACK_MEMBER_REPOSITORY_MODULE: Symbol("SessionPackMemberRepositoryModule"),
++  SESSION_PACK_SESSION_USE_REPOSITORY: Symbol("SessionPackSessionUseRepository"),
++  SESSION_PACK_SESSION_USE_REPOSITORY_MODULE: Symbol("SessionPackSessionUseRepositoryModule"),
++  SESSION_PACK_AUDIT_REPOSITORY: Symbol("SessionPackAuditRepository"),
++  SESSION_PACK_AUDIT_REPOSITORY_MODULE: Symbol("SessionPackAuditRepositoryModule"),
++  SESSION_PACK_AUDIT_SERVICE: Symbol("SessionPackAuditService"),
++  SESSION_PACK_AUDIT_SERVICE_MODULE: Symbol("SessionPackAuditServiceModule"),
++  SESSION_PACK_BOOKING_SERVICE: Symbol("SessionPackBookingService"),
++  SESSION_PACK_BOOKING_SERVICE_MODULE: Symbol("SessionPackBookingServiceModule"),
++  SESSION_PACK_PURCHASE_SERVICE: Symbol("SessionPackPurchaseService"),
++  SESSION_PACK_PURCHASE_SERVICE_MODULE: Symbol("SessionPackPurchaseServiceModule"),
++  SESSION_PACK_SERVICE: Symbol("SessionPackService"),
++  SESSION_PACK_SERVICE_MODULE: Symbol("SessionPackServiceModule"),
++} as const;
+diff --git a/packages/features/session-packs/lib/addDays.ts b/packages/features/session-packs/lib/addDays.ts
+new file mode 100644
+index 0000000000..6709ea0edd
+--- /dev/null
++++ b/packages/features/session-packs/lib/addDays.ts
+@@ -0,0 +1,5 @@
++const MS_PER_DAY = 24 * 60 * 60 * 1000;
++
++export function addDays(date: Date, days: number): Date {
++  return new Date(date.getTime() + days * MS_PER_DAY);
++}
+diff --git a/packages/features/session-packs/lib/buildPackChoices.ts b/packages/features/session-packs/lib/buildPackChoices.ts
+new file mode 100644
+index 0000000000..f598626c99
+--- /dev/null
++++ b/packages/features/session-packs/lib/buildPackChoices.ts
+@@ -0,0 +1,48 @@
++import type { PackChoiceDto } from "@calcom/lib/dto/SessionPackDto";
++import { sessionsLeft } from "./sessionsLeft";
++
++export interface PackChoiceSource {
++  publicId: string;
++  expiresAt: Date | null;
++  sessionsSold: number;
++  sessionsUsed: number;
++  sessionPack: {
++    title: string;
++    user: { name: string | null; username: string | null };
++    coveredEventTypes: { eventTypeId: number }[];
++  };
++}
++
++/**
++ * Covered packs come first, then earliest expiry (packs without expiry last). The first covered pack
++ * is pre-selected, so the booker's sessions are used up soonest-expiring first (FR-014).
++ */
++export function buildPackChoices(sources: PackChoiceSource[]): PackChoiceDto[] {
++  const candidates = sources
++    .map((source) => ({ source, left: sessionsLeft(source) }))
++    .filter(({ left }) => left > 0)
++    .map(({ source, left }) => ({
++      source,
++      left,
++      covers: source.sessionPack.coveredEventTypes.length > 0,
++    }));
++
++  candidates.sort((a, b) => {
++    if (a.covers !== b.covers) return a.covers ? -1 : 1;
++    const aTime = a.source.expiresAt?.getTime() ?? Number.POSITIVE_INFINITY;
++    const bTime = b.source.expiresAt?.getTime() ?? Number.POSITIVE_INFINITY;
++    return aTime - bTime;
++  });
++
++  const preselectedPublicId = candidates.find((candidate) => candidate.covers)?.source.publicId;
++
++  return candidates.map(({ source, left, covers }) => ({
++    purchasePublicId: source.publicId,
++    packTitle: source.sessionPack.title,
++    hostName: source.sessionPack.user.name ?? source.sessionPack.user.username ?? "",
++    sessionsLeft: left,
++    expiresAt: source.expiresAt?.toISOString() ?? null,
++    covers,
++    preselected: source.publicId === preselectedPublicId,
++  }));
++}
+diff --git a/packages/features/session-packs/lib/isSessionPacksEnabled.ts b/packages/features/session-packs/lib/isSessionPacksEnabled.ts
+new file mode 100644
+index 0000000000..b264552bf1
+--- /dev/null
++++ b/packages/features/session-packs/lib/isSessionPacksEnabled.ts
+@@ -0,0 +1,7 @@
++import type { IFeaturesRepository } from "@calcom/features/flags/features.repository.interface";
++
++export const SESSION_PACKS_FEATURE_SLUG = "session-packs" as const;
++
++export async function isSessionPacksEnabled(featuresRepository: IFeaturesRepository): Promise<boolean> {
++  return featuresRepository.checkIfFeatureIsEnabledGlobally(SESSION_PACKS_FEATURE_SLUG);
++}
+diff --git a/packages/features/session-packs/lib/lib.test.ts b/packages/features/session-packs/lib/lib.test.ts
+new file mode 100644
+index 0000000000..d7fb62cd7e
+--- /dev/null
++++ b/packages/features/session-packs/lib/lib.test.ts
+@@ -0,0 +1,156 @@
++import { describe, expect, it } from "vitest";
++import { buildPackChoices, type PackChoiceSource } from "./buildPackChoices";
++import { createManageCode, hashManageCode } from "./manageCode";
++import { normalizeEmail } from "./normalizeEmail";
++import { createPublicId } from "./publicId";
++import { sessionsLeft } from "./sessionsLeft";
++import { sessionPackInputSchema } from "./validateSessionPackInput";
++
++describe("normalizeEmail", () => {
++  it("trims and lowercases so Anna@Example.com matches anna@example.com", () => {
++    expect(normalizeEmail("  Anna@Example.com ")).toBe("anna@example.com");
++  });
++});
++
++describe("manageCode", () => {
++  it("issues codes of at least 16 characters", () => {
++    const { manageCode } = createManageCode();
++    expect(manageCode.length).toBeGreaterThanOrEqual(16);
++  });
++
++  it("stores only a hash that matches the plain code", () => {
++    const { manageCode, manageCodeHash } = createManageCode();
++    expect(manageCodeHash).not.toContain(manageCode);
++    expect(hashManageCode(manageCode)).toBe(manageCodeHash);
++  });
++
++  it("issues a different code each time", () => {
++    const first = createManageCode();
++    const second = createManageCode();
++    expect(first.manageCode).not.toBe(second.manageCode);
++    expect(first.manageCodeHash).not.toBe(second.manageCodeHash);
++  });
++});
++
++describe("createPublicId", () => {
++  it("is 16 URL-safe characters", () => {
++    expect(createPublicId()).toMatch(/^[A-Za-z0-9_-]{16}$/);
++  });
++});
++
++describe("sessionsLeft", () => {
++  it("is sold minus used", () => {
++    expect(sessionsLeft({ sessionsSold: 10, sessionsUsed: 4 })).toBe(6);
++  });
++
++  it("never goes below zero", () => {
++    expect(sessionsLeft({ sessionsSold: 3, sessionsUsed: 5 })).toBe(0);
++  });
++});
++
++function source(
++  partial: Partial<PackChoiceSource> & { publicId: string; covered: boolean }
++): PackChoiceSource {
++  return {
++    publicId: partial.publicId,
++    expiresAt: partial.expiresAt ?? null,
++    sessionsSold: partial.sessionsSold ?? 10,
++    sessionsUsed: partial.sessionsUsed ?? 0,
++    sessionPack: {
++      title: `Pack ${partial.publicId}`,
++      user: { name: "Dr. Host", username: "host" },
++      coveredEventTypes: partial.covered ? [{ eventTypeId: 7 }] : [],
++    },
++  };
++}
++
++describe("buildPackChoices", () => {
++  it("lists covered packs first, then earliest expiry", () => {
++    const choices = buildPackChoices([
++      source({ publicId: "uncovered-soon", covered: false, expiresAt: new Date("2027-01-01") }),
++      source({ publicId: "covered-late", covered: true, expiresAt: new Date("2027-06-01") }),
++      source({ publicId: "covered-early", covered: true, expiresAt: new Date("2027-02-01") }),
++    ]);
++    expect(choices.map((c) => c.purchasePublicId)).toEqual([
++      "covered-early",
++      "covered-late",
++      "uncovered-soon",
++    ]);
++  });
++
++  it("pre-selects exactly one pack: the covered one expiring first", () => {
++    const choices = buildPackChoices([
++      source({ publicId: "covered-late", covered: true, expiresAt: new Date("2027-06-01") }),
++      source({ publicId: "covered-early", covered: true, expiresAt: new Date("2027-02-01") }),
++      source({ publicId: "uncovered", covered: false, expiresAt: new Date("2026-12-30") }),
++    ]);
++    expect(choices.filter((c) => c.preselected).map((c) => c.purchasePublicId)).toEqual(["covered-early"]);
++  });
++
++  it("sorts packs without expiry last", () => {
++    const choices = buildPackChoices([
++      source({ publicId: "no-expiry", covered: true, expiresAt: null }),
++      source({ publicId: "expiring", covered: true, expiresAt: new Date("2027-02-01") }),
++    ]);
++    expect(choices.map((c) => c.purchasePublicId)).toEqual(["expiring", "no-expiry"]);
++  });
++
++  it("omits packs with no sessions left", () => {
++    const choices = buildPackChoices([
++      source({ publicId: "empty", covered: true, sessionsSold: 2, sessionsUsed: 2 }),
++    ]);
++    expect(choices).toEqual([]);
++  });
++
++  it("returns only the disclosed fields", () => {
++    const [choice] = buildPackChoices([
++      source({ publicId: "p", covered: true, expiresAt: new Date("2027-01-01T00:00:00Z") }),
++    ]);
++    expect(Object.keys(choice).sort()).toEqual(
++      [
++        "covers",
++        "expiresAt",
++        "hostName",
++        "packTitle",
++        "preselected",
++        "purchasePublicId",
++        "sessionsLeft",
++      ].sort()
++    );
++    expect(choice.expiresAt).toBe("2027-01-01T00:00:00.000Z");
++    expect(choice.hostName).toBe("Dr. Host");
++  });
++});
++
++describe("sessionPackInputSchema", () => {
++  const valid = {
++    slug: "ten-sessions",
++    title: "Ten sessions",
++    sessionCount: 10,
++    priceInSmallestUnit: 5000,
++    currency: "usd",
++    validityDays: 90,
++    paymentAppId: "stripe",
++    coveredEventTypes: [{ eventTypeId: 1, practitionerUserId: 2 }],
++  };
++
++  it("accepts a valid pack", () => {
++    expect(sessionPackInputSchema.safeParse(valid).success).toBe(true);
++  });
++
++  it.each([
++    ["sessionCount 0", { sessionCount: 0 }],
++    ["sessionCount 101", { sessionCount: 101 }],
++    ["price 0", { priceInSmallestUnit: 0 }],
++    ["validityDays 29", { validityDays: 29 }],
++    ["validityDays 731", { validityDays: 731 }],
++    ["no covered event types", { coveredEventTypes: [] }],
++    ["slug with spaces", { slug: "Ten Sessions" }],
++  ])("refuses %s", (_label, override) => {
++    expect(sessionPackInputSchema.safeParse({ ...valid, ...override }).success).toBe(false);
++  });
++
++  it("allows no expiry", () => {
++    expect(sessionPackInputSchema.safeParse({ ...valid, validityDays: null }).success).toBe(true);
++  });
++});
+diff --git a/packages/features/session-packs/lib/manageCode.ts b/packages/features/session-packs/lib/manageCode.ts
+new file mode 100644
+index 0000000000..e24791e2f1
+--- /dev/null
++++ b/packages/features/session-packs/lib/manageCode.ts
+@@ -0,0 +1,12 @@
++import { createHash, randomBytes } from "node:crypto";
++
++const MANAGE_CODE_BYTES = 24;
++
++export function createManageCode(): { manageCode: string; manageCodeHash: string } {
++  const manageCode = randomBytes(MANAGE_CODE_BYTES).toString("base64url");
++  return { manageCode, manageCodeHash: hashManageCode(manageCode) };
++}
++
++export function hashManageCode(manageCode: string): string {
++  return createHash("sha256").update(manageCode).digest("hex");
++}
+diff --git a/packages/features/session-packs/lib/memberCap.ts b/packages/features/session-packs/lib/memberCap.ts
+new file mode 100644
+index 0000000000..33e2bb3ead
+--- /dev/null
++++ b/packages/features/session-packs/lib/memberCap.ts
+@@ -0,0 +1,2 @@
++export const MAX_MEMBERS_PER_PURCHASE = 5;
++export const MEMBER_CAP_MESSAGE = "You can add up to 5 people to this pack.";
+diff --git a/packages/features/session-packs/lib/normalizeEmail.ts b/packages/features/session-packs/lib/normalizeEmail.ts
+new file mode 100644
+index 0000000000..4e11519e20
+--- /dev/null
++++ b/packages/features/session-packs/lib/normalizeEmail.ts
+@@ -0,0 +1,3 @@
++export function normalizeEmail(email: string): string {
++  return email.trim().toLowerCase();
++}
+diff --git a/packages/features/session-packs/lib/publicId.ts b/packages/features/session-packs/lib/publicId.ts
+new file mode 100644
+index 0000000000..fcb2f4c858
+--- /dev/null
++++ b/packages/features/session-packs/lib/publicId.ts
+@@ -0,0 +1,7 @@
++import { randomBytes } from "node:crypto";
++
++const PUBLIC_ID_BYTES = 12;
++
++export function createPublicId(): string {
++  return randomBytes(PUBLIC_ID_BYTES).toString("base64url");
++}
+diff --git a/packages/features/session-packs/lib/sessionsLeft.ts b/packages/features/session-packs/lib/sessionsLeft.ts
+new file mode 100644
+index 0000000000..41dcc1080d
+--- /dev/null
++++ b/packages/features/session-packs/lib/sessionsLeft.ts
+@@ -0,0 +1,3 @@
++export function sessionsLeft(purchase: { sessionsSold: number; sessionsUsed: number }): number {
++  return Math.max(purchase.sessionsSold - purchase.sessionsUsed, 0);
++}
+diff --git a/packages/features/session-packs/lib/validateSessionPackInput.ts b/packages/features/session-packs/lib/validateSessionPackInput.ts
+new file mode 100644
+index 0000000000..9ce9368552
+--- /dev/null
++++ b/packages/features/session-packs/lib/validateSessionPackInput.ts
+@@ -0,0 +1,29 @@
++import { z } from "zod";
++
++export const MIN_SESSION_COUNT = 1;
++export const MAX_SESSION_COUNT = 100;
++export const MIN_VALIDITY_DAYS = 30;
++export const MAX_VALIDITY_DAYS = 730;
++
++export const sessionPackInputSchema = z.object({
++  slug: z
++    .string()
++    .trim()
++    .min(1)
++    .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/, "Use lowercase letters, numbers and hyphens."),
++  title: z.string().trim().min(1),
++  description: z.string().trim().nullish(),
++  sessionCount: z.number().int().min(MIN_SESSION_COUNT).max(MAX_SESSION_COUNT),
++  priceInSmallestUnit: z.number().int().positive(),
++  currency: z.string().length(3),
++  validityDays: z.number().int().min(MIN_VALIDITY_DAYS).max(MAX_VALIDITY_DAYS).nullable(),
++  paymentAppId: z.string().min(1),
++  purchaseLimitPerEmail: z.number().int().positive().nullish(),
++  coveredEventTypes: z
++    .array(
++      z.object({ eventTypeId: z.number().int().positive(), practitionerUserId: z.number().int().positive() })
++    )
++    .min(1),
++});
++
++export type SessionPackInput = z.infer<typeof sessionPackInputSchema>;
+diff --git a/packages/features/session-packs/repositories/PrismaSessionPackAuditRepository.ts b/packages/features/session-packs/repositories/PrismaSessionPackAuditRepository.ts
+new file mode 100644
+index 0000000000..7ae6a20fb2
+--- /dev/null
++++ b/packages/features/session-packs/repositories/PrismaSessionPackAuditRepository.ts
+@@ -0,0 +1,9 @@
++import type { Prisma, PrismaClient } from "@calcom/prisma/client";
++
++export class PrismaSessionPackAuditRepository {
++  constructor(private prismaClient: PrismaClient) {}
++
++  async create(data: Prisma.SessionPackAuditUncheckedCreateInput): Promise<void> {
++    await this.prismaClient.sessionPackAudit.create({ data, select: { id: true } });
++  }
++}
+diff --git a/packages/features/session-packs/repositories/PrismaSessionPackMemberRepository.ts b/packages/features/session-packs/repositories/PrismaSessionPackMemberRepository.ts
+new file mode 100644
+index 0000000000..0b00c87284
+--- /dev/null
++++ b/packages/features/session-packs/repositories/PrismaSessionPackMemberRepository.ts
+@@ -0,0 +1,46 @@
++import type { PrismaTransaction } from "@calcom/prisma";
++import type { PrismaClient } from "@calcom/prisma/client";
++
++type DbClient = PrismaClient | PrismaTransaction;
++
++export class PrismaSessionPackMemberRepository {
++  constructor(private prismaClient: PrismaClient) {}
++
++  async existsForPurchase(
++    sessionPackPurchaseId: number,
++    emailNormalized: string,
++    tx?: DbClient
++  ): Promise<boolean> {
++    const row = await (tx ?? this.prismaClient).sessionPackMember.findFirst({
++      where: { sessionPackPurchaseId, emailNormalized },
++      select: { id: true },
++    });
++    return row !== null;
++  }
++
++  async countByPurchaseId(sessionPackPurchaseId: number, tx?: DbClient): Promise<number> {
++    return (tx ?? this.prismaClient).sessionPackMember.count({ where: { sessionPackPurchaseId } });
++  }
++
++  async findManyByPurchaseId(sessionPackPurchaseId: number) {
++    return this.prismaClient.sessionPackMember.findMany({
++      where: { sessionPackPurchaseId },
++      select: { id: true, name: true, email: true, createdAt: true },
++      orderBy: { id: "asc" },
++    });
++  }
++
++  async create(
++    data: { sessionPackPurchaseId: number; name: string; email: string; emailNormalized: string },
++    tx?: DbClient
++  ): Promise<{ id: number }> {
++    return (tx ?? this.prismaClient).sessionPackMember.create({ data, select: { id: true } });
++  }
++
++  async deleteFromPurchase(id: number, sessionPackPurchaseId: number, tx?: DbClient): Promise<boolean> {
++    const result = await (tx ?? this.prismaClient).sessionPackMember.deleteMany({
++      where: { id, sessionPackPurchaseId },
++    });
++    return result.count === 1;
++  }
++}
+diff --git a/packages/features/session-packs/repositories/PrismaSessionPackPurchaseRepository.ts b/packages/features/session-packs/repositories/PrismaSessionPackPurchaseRepository.ts
+new file mode 100644
+index 0000000000..08ca889da3
+--- /dev/null
++++ b/packages/features/session-packs/repositories/PrismaSessionPackPurchaseRepository.ts
+@@ -0,0 +1,218 @@
++import type { PrismaTransaction } from "@calcom/prisma";
++import type { Prisma, PrismaClient } from "@calcom/prisma/client";
++
++type DbClient = PrismaClient | PrismaTransaction;
++
++const purchaseSelect = {
++  id: true,
++  publicId: true,
++  sessionPackId: true,
++  buyerName: true,
++  buyerEmail: true,
++  buyerEmailNormalized: true,
++  status: true,
++  sessionsSold: true,
++  sessionsUsed: true,
++  expiresAt: true,
++  activatedAt: true,
++  closedAt: true,
++  paymentNote: true,
++  source: true,
++  createdAt: true,
++  updatedAt: true,
++} satisfies Prisma.SessionPackPurchaseSelect;
++
++const claimTargetSelect = {
++  id: true,
++  publicId: true,
++  sessionPackId: true,
++  buyerEmailNormalized: true,
++  status: true,
++  sessionsSold: true,
++  sessionsUsed: true,
++  expiresAt: true,
++} satisfies Prisma.SessionPackPurchaseSelect;
++
++const lookupSelect = (eventTypeId: number) =>
++  ({
++    id: true,
++    publicId: true,
++    expiresAt: true,
++    sessionsSold: true,
++    sessionsUsed: true,
++    sessionPack: {
++      select: {
++        title: true,
++        user: { select: { name: true, username: true } },
++        coveredEventTypes: { where: { eventTypeId }, select: { eventTypeId: true } },
++      },
++    },
++  }) satisfies Prisma.SessionPackPurchaseSelect;
++
++const manageCodeLookupSelect = {
++  id: true,
++  publicId: true,
++  sessionPackId: true,
++  status: true,
++  sessionsSold: true,
++  sessionsUsed: true,
++  expiresAt: true,
++} satisfies Prisma.SessionPackPurchaseSelect;
++
++export type SessionPackPurchaseRecord = Prisma.SessionPackPurchaseGetPayload<{
++  select: typeof purchaseSelect;
++}>;
++export type SessionPackClaimTarget = Prisma.SessionPackPurchaseGetPayload<{
++  select: typeof claimTargetSelect;
++}>;
++export type SessionPackLookupRecord = Prisma.SessionPackPurchaseGetPayload<{
++  select: ReturnType<typeof lookupSelect>;
++}>;
++export type SessionPackManageLookupRecord = Prisma.SessionPackPurchaseGetPayload<{
++  select: typeof manageCodeLookupSelect;
++}>;
++
++export interface CreatePurchaseInput {
++  publicId: string;
++  sessionPackId: number;
++  buyerName: string;
++  buyerEmail: string;
++  buyerEmailNormalized: string;
++  status: "PENDING_PAYMENT" | "ACTIVE";
++  sessionsSold: number;
++  manageCodeHash: string;
++  paymentReference?: string | null;
++  paymentNote?: string | null;
++  source: "CHECKOUT" | "MANUAL";
++  activatedAt?: Date | null;
++  expiresAt?: Date | null;
++}
++
++export class PrismaSessionPackPurchaseRepository {
++  constructor(private prismaClient: PrismaClient) {}
++
++  async findById(id: number, tx?: DbClient): Promise<SessionPackPurchaseRecord | null> {
++    return (tx ?? this.prismaClient).sessionPackPurchase.findUnique({
++      where: { id },
++      select: purchaseSelect,
++    });
++  }
++
++  async findByPublicId(publicId: string, tx?: DbClient): Promise<SessionPackClaimTarget | null> {
++    return (tx ?? this.prismaClient).sessionPackPurchase.findUnique({
++      where: { publicId },
++      select: claimTargetSelect,
++    });
++  }
++
++  async findByManageCodeHash(manageCodeHash: string): Promise<SessionPackManageLookupRecord | null> {
++    return this.prismaClient.sessionPackPurchase.findUnique({
++      where: { manageCodeHash },
++      select: manageCodeLookupSelect,
++    });
++  }
++
++  /**
++   * Candidate purchases for the booker lookup. Coverage and sessions-left are
++   * decided by the caller, so this stays one indexed query.
++   */
++  async findActiveByEmailNormalized(
++    emailNormalized: string,
++    now: Date,
++    eventTypeId: number
++  ): Promise<SessionPackLookupRecord[]> {
++    return this.prismaClient.sessionPackPurchase.findMany({
++      where: {
++        status: "ACTIVE",
++        AND: [
++          { OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] },
++          {
++            OR: [{ buyerEmailNormalized: emailNormalized }, { members: { some: { emailNormalized } } }],
++          },
++        ],
++      },
++      select: lookupSelect(eventTypeId),
++    });
++  }
++
++  async countByPackId(sessionPackId: number, tx?: DbClient): Promise<number> {
++    return (tx ?? this.prismaClient).sessionPackPurchase.count({ where: { sessionPackId } });
++  }
++
++  async countPurchasesForEmail(
++    sessionPackId: number,
++    emailNormalized: string,
++    tx?: DbClient
++  ): Promise<number> {
++    return (tx ?? this.prismaClient).sessionPackPurchase.count({
++      where: {
++        sessionPackId,
++        buyerEmailNormalized: emailNormalized,
++        status: { in: ["PENDING_PAYMENT", "ACTIVE"] },
++      },
++    });
++  }
++
++  async transaction<T>(fn: (tx: PrismaTransaction) => Promise<T>): Promise<T> {
++    return this.prismaClient.$transaction(fn);
++  }
++
++  async create(input: CreatePurchaseInput): Promise<SessionPackPurchaseRecord> {
++    return this.prismaClient.sessionPackPurchase.create({ data: input, select: purchaseSelect });
++  }
++
++  async lockById(id: number, tx: DbClient): Promise<void> {
++    await tx.$queryRaw`SELECT "id" FROM "SessionPackPurchase" WHERE "id" = ${id} FOR UPDATE`;
++  }
++
++  async updateStatus(
++    id: number,
++    data: {
++      status: "PENDING_PAYMENT" | "ACTIVE" | "CLOSED";
++      activatedAt?: Date;
++      expiresAt?: Date | null;
++      closedAt?: Date;
++      manageCodeHash?: string;
++    },
++    tx?: DbClient
++  ): Promise<SessionPackPurchaseRecord> {
++    return (tx ?? this.prismaClient).sessionPackPurchase.update({
++      where: { id },
++      data,
++      select: purchaseSelect,
++    });
++  }
++
++  async updateSessionsSold(id: number, sessionsSold: number, now: Date, tx: DbClient): Promise<void> {
++    await tx.sessionPackPurchase.update({
++      where: { id },
++      data: { sessionsSold, updatedAt: now },
++      select: { id: true },
++    });
++  }
++
++  /**
++   * Claims `count` sessions with one conditional UPDATE (D-2). Prisma's updateMany cannot compare
++   * two columns, so `sessionsUsed + n <= sessionsSold` is written as raw SQL. PostgreSQL's row lock
++   * makes concurrent claims for the last session serialize.
++   * Returns true only when the claim succeeded.
++   */
++  async claimSessions(id: number, count: number, now: Date, tx: DbClient): Promise<boolean> {
++    const affected = await tx.$executeRaw`
++      UPDATE "SessionPackPurchase"
++      SET "sessionsUsed" = "sessionsUsed" + ${count}, "updatedAt" = ${now}
++      WHERE "id" = ${id}
++        AND "status" = 'ACTIVE'::"SessionPackPurchaseStatus"
++        AND ("expiresAt" IS NULL OR "expiresAt" > ${now})
++        AND "sessionsUsed" + ${count} <= "sessionsSold"
++    `;
++    return affected === 1;
++  }
++
++  async releaseSessions(id: number, count: number, now: Date, tx: DbClient): Promise<void> {
++    await tx.sessionPackPurchase.updateMany({
++      where: { id, sessionsUsed: { gte: count } },
++      data: { sessionsUsed: { decrement: count }, updatedAt: now },
++    });
++  }
++}
+diff --git a/packages/features/session-packs/repositories/PrismaSessionPackRepository.ts b/packages/features/session-packs/repositories/PrismaSessionPackRepository.ts
+new file mode 100644
+index 0000000000..1e68915315
+--- /dev/null
++++ b/packages/features/session-packs/repositories/PrismaSessionPackRepository.ts
+@@ -0,0 +1,104 @@
++import type { PrismaTransaction } from "@calcom/prisma";
++import type { Prisma, PrismaClient } from "@calcom/prisma/client";
++
++type DbClient = PrismaClient | PrismaTransaction;
++
++const sessionPackSelect = {
++  id: true,
++  userId: true,
++  teamId: true,
++  slug: true,
++  title: true,
++  description: true,
++  sessionCount: true,
++  priceInSmallestUnit: true,
++  currency: true,
++  validityDays: true,
++  paymentAppId: true,
++  purchaseLimitPerEmail: true,
++  status: true,
++  archivedAt: true,
++  createdAt: true,
++  updatedAt: true,
++} satisfies Prisma.SessionPackSelect;
++
++const coveredEventTypeSelect = {
++  id: true,
++  sessionPackId: true,
++  eventTypeId: true,
++  practitionerUserId: true,
++  createdAt: true,
++} satisfies Prisma.SessionPackCoveredEventTypeSelect;
++
++export type SessionPackRecord = Prisma.SessionPackGetPayload<{ select: typeof sessionPackSelect }>;
++export type SessionPackCoveredEventTypeRecord = Prisma.SessionPackCoveredEventTypeGetPayload<{
++  select: typeof coveredEventTypeSelect;
++}>;
++
++export class PrismaSessionPackRepository {
++  constructor(private prismaClient: PrismaClient) {}
++
++  async findById(id: number, tx?: DbClient): Promise<SessionPackRecord | null> {
++    return (tx ?? this.prismaClient).sessionPack.findUnique({
++      where: { id },
++      select: sessionPackSelect,
++    });
++  }
++
++  async findByUserId(userId: number): Promise<SessionPackRecord[]> {
++    return this.prismaClient.sessionPack.findMany({
++      where: { userId },
++      select: sessionPackSelect,
++      orderBy: { createdAt: "desc" },
++    });
++  }
++
++  async create(data: Prisma.SessionPackUncheckedCreateInput): Promise<SessionPackRecord> {
++    return this.prismaClient.sessionPack.create({ data, select: sessionPackSelect });
++  }
++
++  async update(id: number, data: Prisma.SessionPackUncheckedUpdateInput): Promise<SessionPackRecord> {
++    return this.prismaClient.sessionPack.update({ where: { id }, data, select: sessionPackSelect });
++  }
++
++  async archive(id: number, now: Date): Promise<SessionPackRecord> {
++    return this.prismaClient.sessionPack.update({
++      where: { id },
++      data: { status: "ARCHIVED", archivedAt: now },
++      select: sessionPackSelect,
++    });
++  }
++
++  async delete(id: number): Promise<void> {
++    await this.prismaClient.sessionPack.delete({ where: { id }, select: { id: true } });
++  }
++
++  async findCoveredEventTypes(sessionPackId: number): Promise<SessionPackCoveredEventTypeRecord[]> {
++    return this.prismaClient.sessionPackCoveredEventType.findMany({
++      where: { sessionPackId },
++      select: coveredEventTypeSelect,
++      orderBy: { id: "asc" },
++    });
++  }
++
++  async isEventTypeCovered(sessionPackId: number, eventTypeId: number, tx?: DbClient): Promise<boolean> {
++    const row = await (tx ?? this.prismaClient).sessionPackCoveredEventType.findFirst({
++      where: { sessionPackId, eventTypeId },
++      select: { id: true },
++    });
++    return row !== null;
++  }
++
++  async replaceCoveredEventTypes(
++    sessionPackId: number,
++    covered: { eventTypeId: number; practitionerUserId: number }[]
++  ): Promise<void> {
++    await this.prismaClient.$transaction(async (tx) => {
++      await tx.sessionPackCoveredEventType.deleteMany({ where: { sessionPackId } });
++      if (covered.length === 0) return;
++      await tx.sessionPackCoveredEventType.createMany({
++        data: covered.map((row) => ({ sessionPackId, ...row })),
++      });
++    });
++  }
++}
+diff --git a/packages/features/session-packs/repositories/PrismaSessionPackSessionUseRepository.ts b/packages/features/session-packs/repositories/PrismaSessionPackSessionUseRepository.ts
+new file mode 100644
+index 0000000000..cbb9f6e426
+--- /dev/null
++++ b/packages/features/session-packs/repositories/PrismaSessionPackSessionUseRepository.ts
+@@ -0,0 +1,78 @@
++import type { PrismaTransaction } from "@calcom/prisma";
++import type { Prisma, PrismaClient } from "@calcom/prisma/client";
++
++type DbClient = PrismaClient | PrismaTransaction;
++
++const sessionUseSelect = {
++  id: true,
++  sessionPackPurchaseId: true,
++  bookingId: true,
++  status: true,
++  carriedOver: true,
++  recurringEventId: true,
++  seatReferenceId: true,
++  usedAt: true,
++  returnedAt: true,
++} satisfies Prisma.SessionPackSessionUseSelect;
++
++export type SessionPackSessionUseRecord = Prisma.SessionPackSessionUseGetPayload<{
++  select: typeof sessionUseSelect;
++}>;
++
++export class PrismaSessionPackSessionUseRepository {
++  constructor(private prismaClient: PrismaClient) {}
++
++  async findByBookingId(bookingId: number, tx?: DbClient): Promise<SessionPackSessionUseRecord[]> {
++    return (tx ?? this.prismaClient).sessionPackSessionUse.findMany({
++      where: { bookingId },
++      select: sessionUseSelect,
++      orderBy: { id: "asc" },
++    });
++  }
++
++  async findUsedByPurchaseId(
++    sessionPackPurchaseId: number,
++    tx?: DbClient
++  ): Promise<SessionPackSessionUseRecord[]> {
++    return (tx ?? this.prismaClient).sessionPackSessionUse.findMany({
++      where: { sessionPackPurchaseId, status: "USED" },
++      select: sessionUseSelect,
++      orderBy: { id: "asc" },
++    });
++  }
++
++  async createMany(
++    rows: {
++      sessionPackPurchaseId: number;
++      bookingId: number;
++      usedAt: Date;
++      recurringEventId?: string | null;
++      seatReferenceId?: string | null;
++    }[],
++    tx: DbClient
++  ): Promise<number> {
++    if (rows.length === 0) return 0;
++    const result = await tx.sessionPackSessionUse.createMany({ data: rows });
++    return result.count;
++  }
++
++  /**
++   * Only the USED -> RETURNED transition counts, so a repeated return changes nothing (FR-024).
++   * Returns true when this call performed the transition.
++   */
++  async markReturned(id: number, returnedAt: Date, tx: DbClient): Promise<boolean> {
++    const result = await tx.sessionPackSessionUse.updateMany({
++      where: { id, status: "USED" },
++      data: { status: "RETURNED", returnedAt },
++    });
++    return result.count === 1;
++  }
++
++  async moveToBooking(fromBookingId: number, toBookingId: number, tx: DbClient): Promise<number> {
++    const result = await tx.sessionPackSessionUse.updateMany({
++      where: { bookingId: fromBookingId, status: "USED" },
++      data: { bookingId: toBookingId, carriedOver: true },
++    });
++    return result.count;
++  }
++}
+diff --git a/packages/features/session-packs/services/SessionPackAuditService.ts b/packages/features/session-packs/services/SessionPackAuditService.ts
+new file mode 100644
+index 0000000000..7088068f8e
+--- /dev/null
++++ b/packages/features/session-packs/services/SessionPackAuditService.ts
+@@ -0,0 +1,31 @@
++import logger from "@calcom/lib/logger";
++import type { Prisma } from "@calcom/prisma/client";
++import type { PrismaSessionPackAuditRepository } from "../repositories/PrismaSessionPackAuditRepository";
++
++const log = logger.getSubLogger({ prefix: ["SessionPackAuditService"] });
++
++export interface ISessionPackAuditServiceDependencies {
++  auditRepository: PrismaSessionPackAuditRepository;
++}
++
++export type SessionPackAuditEntry = Omit<Prisma.SessionPackAuditUncheckedCreateInput, "createdAt" | "id">;
++
++/**
++ * Audit rows are written after the business transaction commits. A failed write is logged and
++ * never thrown, so it cannot fail a booking or a cancellation (plan.md, data-model.md).
++ */
++export class SessionPackAuditService {
++  constructor(private deps: ISessionPackAuditServiceDependencies) {}
++
++  async record(entry: SessionPackAuditEntry): Promise<void> {
++    try {
++      await this.deps.auditRepository.create(entry);
++    } catch (error) {
++      log.error("Failed to write session pack audit row", {
++        action: entry.action,
++        sessionPackPurchaseId: entry.sessionPackPurchaseId,
++        error,
++      });
++    }
++  }
++}
+diff --git a/packages/features/session-packs/services/SessionPackBookingService.lookup.test.ts b/packages/features/session-packs/services/SessionPackBookingService.lookup.test.ts
+new file mode 100644
+index 0000000000..c971026e69
+--- /dev/null
++++ b/packages/features/session-packs/services/SessionPackBookingService.lookup.test.ts
+@@ -0,0 +1,81 @@
++import { describe, expect, it, vi } from "vitest";
++import type { PrismaSessionPackMemberRepository } from "../repositories/PrismaSessionPackMemberRepository";
++import type {
++  PrismaSessionPackPurchaseRepository,
++  SessionPackLookupRecord,
++} from "../repositories/PrismaSessionPackPurchaseRepository";
++import type { PrismaSessionPackRepository } from "../repositories/PrismaSessionPackRepository";
++import type { PrismaSessionPackSessionUseRepository } from "../repositories/PrismaSessionPackSessionUseRepository";
++import { SessionPackBookingService } from "./SessionPackBookingService";
++
++function lookupRow(
++  overrides: Partial<SessionPackLookupRecord> & { covered?: boolean; title?: string } = {}
++): SessionPackLookupRecord {
++  const { covered = true, title = "Pack", ...rest } = overrides;
++  return {
++    id: 1,
++    publicId: "pub",
++    expiresAt: null,
++    sessionsSold: 10,
++    sessionsUsed: 0,
++    sessionPack: {
++      title,
++      user: { name: "Host", username: "host" },
++      coveredEventTypes: covered ? [{ eventTypeId: 7 }] : [],
++    },
++    ...rest,
++  };
++}
++
++function service(rows: SessionPackLookupRecord[]) {
++  const findActiveByEmailNormalized = vi.fn(async () => rows);
++  const deps = {
++    packRepository: {} as unknown as PrismaSessionPackRepository,
++    purchaseRepository: { findActiveByEmailNormalized } as unknown as PrismaSessionPackPurchaseRepository,
++    sessionUseRepository: {} as unknown as PrismaSessionPackSessionUseRepository,
++    memberRepository: {} as unknown as PrismaSessionPackMemberRepository,
++  };
++  return { service: new SessionPackBookingService(deps), findActiveByEmailNormalized };
++}
++
++describe("SessionPackBookingService.lookupByEmail", () => {
++  it("normalizes the email before querying", async () => {
++    const { service: svc, findActiveByEmailNormalized } = service([]);
++    await svc.lookupByEmail({ eventTypeId: 7, email: "  Anna@Example.COM " });
++    expect(findActiveByEmailNormalized).toHaveBeenCalledWith("anna@example.com", expect.any(Date), 7);
++  });
++
++  it("returns nothing for an empty email without querying", async () => {
++    const { service: svc, findActiveByEmailNormalized } = service([]);
++    expect(await svc.lookupByEmail({ eventTypeId: 7, email: "   " })).toEqual([]);
++    expect(findActiveByEmailNormalized).not.toHaveBeenCalled();
++  });
++
++  it("puts covered packs first, pre-selects the earliest covered, and skips empty packs", async () => {
++    const { service: svc } = service([
++      lookupRow({ publicId: "uncovered", covered: false, expiresAt: new Date("2027-01-01") }),
++      lookupRow({ publicId: "covered-late", expiresAt: new Date("2027-09-01") }),
++      lookupRow({ publicId: "covered-early", expiresAt: new Date("2027-02-01") }),
++      lookupRow({ publicId: "empty", sessionsSold: 3, sessionsUsed: 3 }),
++    ]);
++    const choices = await svc.lookupByEmail({ eventTypeId: 7, email: "anna@example.com" });
++    expect(choices.map((c) => c.purchasePublicId)).toEqual(["covered-early", "covered-late", "uncovered"]);
++    expect(choices.find((c) => c.preselected)?.purchasePublicId).toBe("covered-early");
++  });
++
++  it("discloses only the choice fields", async () => {
++    const { service: svc } = service([lookupRow({ publicId: "p", title: "Ten" })]);
++    const [choice] = await svc.lookupByEmail({ eventTypeId: 7, email: "anna@example.com" });
++    expect(Object.keys(choice).sort()).toEqual(
++      [
++        "covers",
++        "expiresAt",
++        "hostName",
++        "packTitle",
++        "preselected",
++        "purchasePublicId",
++        "sessionsLeft",
++      ].sort()
++    );
++  });
++});
+diff --git a/packages/features/session-packs/services/SessionPackBookingService.ts b/packages/features/session-packs/services/SessionPackBookingService.ts
+new file mode 100644
+index 0000000000..75210c88a4
+--- /dev/null
++++ b/packages/features/session-packs/services/SessionPackBookingService.ts
+@@ -0,0 +1,175 @@
++import type { PackChoiceDto } from "@calcom/lib/dto/SessionPackDto";
++import { ErrorWithCode } from "@calcom/lib/errors";
++import type { PrismaTransaction } from "@calcom/prisma";
++import { buildPackChoices } from "../lib/buildPackChoices";
++import { normalizeEmail } from "../lib/normalizeEmail";
++import { sessionsLeft } from "../lib/sessionsLeft";
++import type { PrismaSessionPackMemberRepository } from "../repositories/PrismaSessionPackMemberRepository";
++import type { PrismaSessionPackPurchaseRepository } from "../repositories/PrismaSessionPackPurchaseRepository";
++import type { PrismaSessionPackRepository } from "../repositories/PrismaSessionPackRepository";
++import type { PrismaSessionPackSessionUseRepository } from "../repositories/PrismaSessionPackSessionUseRepository";
++import type { SessionPackAuditService } from "./SessionPackAuditService";
++
++export const PACK_REFUSED_MESSAGE = "This pack can't be used for this booking.";
++
++export interface SessionPackClaimRequest {
++  publicId: string;
++  eventTypeId: number;
++  bookerEmail: string;
++  /** Sessions this booking consumes: one per seat (D-12). */
++  seats: number;
++  bookingId: number;
++  recurringEventId?: string | null;
++  /** One entry per seat when the booking is seated, so each seat can be returned on its own. */
++  seatReferenceIds?: string[];
++}
++
++export interface ISessionPackBookingServiceDependencies {
++  packRepository: PrismaSessionPackRepository;
++  purchaseRepository: PrismaSessionPackPurchaseRepository;
++  sessionUseRepository: PrismaSessionPackSessionUseRepository;
++  memberRepository: PrismaSessionPackMemberRepository;
++  auditService: SessionPackAuditService;
++}
++
++export class SessionPackBookingService {
++  constructor(private deps: ISessionPackBookingServiceDependencies) {}
++
++  async lookupByEmail(input: { eventTypeId: number; email: string }): Promise<PackChoiceDto[]> {
++    const emailNormalized = normalizeEmail(input.email);
++    if (!emailNormalized) return [];
++    const now = new Date();
++    const rows = await this.deps.purchaseRepository.findActiveByEmailNormalized(
++      emailNormalized,
++      now,
++      input.eventTypeId
++    );
++    return buildPackChoices(rows);
++  }
++
++  /**
++   * Claims sessions for one booking. Must run inside the booking transaction: any refusal throws,
++   * which rolls back the booking and the claim together (FR-013, FR-017).
++   */
++  async claim(
++    tx: PrismaTransaction,
++    request: SessionPackClaimRequest
++  ): Promise<{ sessionPackPurchaseId: number; sessionsLeft: number }> {
++    const { purchaseRepository, packRepository, memberRepository, sessionUseRepository } = this.deps;
++    const now = new Date();
++    const seats = Math.max(1, request.seats);
++
++    const purchase = await purchaseRepository.findByPublicId(request.publicId, tx);
++    if (!purchase) throw refused();
++
++    const emailNormalized = normalizeEmail(request.bookerEmail);
++    const isBuyer = purchase.buyerEmailNormalized === emailNormalized;
++    if (!isBuyer && !(await memberRepository.existsForPurchase(purchase.id, emailNormalized, tx))) {
++      throw refused();
++    }
++
++    const covered = await packRepository.isEventTypeCovered(purchase.sessionPackId, request.eventTypeId, tx);
++    if (!covered) throw refused();
++
++    const claimed = await purchaseRepository.claimSessions(purchase.id, seats, now, tx);
++    if (!claimed) throw refused();
++
++    const seatIds = request.seatReferenceIds ?? [];
++    await sessionUseRepository.createMany(
++      Array.from({ length: seats }, (_, index) => ({
++        sessionPackPurchaseId: purchase.id,
++        bookingId: request.bookingId,
++        usedAt: now,
++        recurringEventId: request.recurringEventId ?? null,
++        seatReferenceId: seatIds[index] ?? null,
++      })),
++      tx
++    );
++
++    const after = await purchaseRepository.findById(purchase.id, tx);
++    return {
++      sessionPackPurchaseId: purchase.id,
++      sessionsLeft: after ? sessionsLeft(after) : 0,
++    };
++  }
++
++  /**
++   * Returns the sessions held by a booking (or one seat of it). Each use row moves USED -> RETURNED
++   * once, so repeated cancellations return nothing more (FR-024, FR-027).
++   */
++  async returnSession(
++    tx: PrismaTransaction,
++    bookingId: number,
++    options: { seatReferenceId?: string | null } = {}
++  ): Promise<{ sessionPackPurchaseId: number }[]> {
++    const { sessionUseRepository, purchaseRepository } = this.deps;
++    const now = new Date();
++    const uses = await sessionUseRepository.findByBookingId(bookingId, tx);
++    const returned: { sessionPackPurchaseId: number }[] = [];
++
++    for (const use of uses) {
++      if (use.status !== "USED") continue;
++      if (options.seatReferenceId !== undefined && use.seatReferenceId !== options.seatReferenceId) continue;
++      const transitioned = await sessionUseRepository.markReturned(use.id, now, tx);
++      if (!transitioned) continue;
++      await purchaseRepository.releaseSessions(use.sessionPackPurchaseId, 1, now, tx);
++      returned.push({ sessionPackPurchaseId: use.sessionPackPurchaseId });
++    }
++
++    return returned;
++  }
++
++  /**
++   * Cancellation path. Runs in its own transaction after the booking status has changed. A repeated
++   * call returns nothing, so a retry is safe. Audit rows are written after commit (FR-018).
++   */
++  async returnSessionsForBookings(bookingIds: number[]): Promise<number> {
++    if (bookingIds.length === 0) return 0;
++    const returned = await this.deps.purchaseRepository.transaction(async (tx) => {
++      const rows: { sessionPackPurchaseId: number; bookingId: number }[] = [];
++      for (const bookingId of bookingIds) {
++        const released = await this.returnSession(tx, bookingId);
++        rows.push(...released.map((row) => ({ ...row, bookingId })));
++      }
++      return rows;
++    });
++    for (const row of returned) {
++      await this.deps.auditService.record({
++        sessionPackPurchaseId: row.sessionPackPurchaseId,
++        action: "SESSION_RETURNED",
++        bookingId: row.bookingId,
++      });
++    }
++    return returned.length;
++  }
++
++  /**
++   * Reschedule carry-over. Runs inside the reschedule transaction so the new booking, the cancelled
++   * original and the moved use row commit together. The counter is untouched (FR-025, D-13).
++   */
++  async carryOver(tx: PrismaTransaction, fromBookingId: number, toBookingId: number): Promise<number[]> {
++    const uses = await this.deps.sessionUseRepository.findByBookingId(fromBookingId, tx);
++    const purchaseIds = uses.filter((use) => use.status === "USED").map((use) => use.sessionPackPurchaseId);
++    if (purchaseIds.length === 0) return [];
++    await this.deps.sessionUseRepository.moveToBooking(fromBookingId, toBookingId, tx);
++    return purchaseIds;
++  }
++
++  async recordSessionUsed(sessionPackPurchaseId: number, bookingId: number): Promise<void> {
++    await this.deps.auditService.record({ sessionPackPurchaseId, action: "SESSION_USED", bookingId });
++  }
++
++  async recordCarryOver(sessionPackPurchaseIds: number[], toBookingId: number): Promise<void> {
++    for (const sessionPackPurchaseId of Array.from(new Set(sessionPackPurchaseIds))) {
++      await this.deps.auditService.record({
++        sessionPackPurchaseId,
++        action: "CARRIED_OVER",
++        bookingId: toBookingId,
++      });
++    }
++  }
++}
++
++function refused(): ErrorWithCode {
++  return ErrorWithCode.Factory.BadRequest(PACK_REFUSED_MESSAGE);
++}
+diff --git a/packages/features/session-packs/services/SessionPackPurchaseService.test.ts b/packages/features/session-packs/services/SessionPackPurchaseService.test.ts
+new file mode 100644
+index 0000000000..44614801f4
+--- /dev/null
++++ b/packages/features/session-packs/services/SessionPackPurchaseService.test.ts
+@@ -0,0 +1,315 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import type { PrismaSessionPackMemberRepository } from "../repositories/PrismaSessionPackMemberRepository";
++import type {
++  PrismaSessionPackPurchaseRepository,
++  SessionPackPurchaseRecord,
++} from "../repositories/PrismaSessionPackPurchaseRepository";
++import type {
++  PrismaSessionPackRepository,
++  SessionPackRecord,
++} from "../repositories/PrismaSessionPackRepository";
++import type { SessionPackAuditService } from "./SessionPackAuditService";
++import { SessionPackPurchaseService } from "./SessionPackPurchaseService";
++
++const NOW = new Date("2027-03-01T10:00:00.000Z");
++
++function pack(overrides: Partial<SessionPackRecord> = {}): SessionPackRecord {
++  return {
++    id: 5,
++    userId: 2,
++    teamId: null,
++    slug: "ten",
++    title: "Ten",
++    description: null,
++    sessionCount: 10,
++    priceInSmallestUnit: 5000,
++    currency: "usd",
++    validityDays: 30,
++    paymentAppId: "stripe",
++    purchaseLimitPerEmail: null,
++    status: "ACTIVE",
++    archivedAt: null,
++    createdAt: NOW,
++    updatedAt: NOW,
++    ...overrides,
++  };
++}
++
++function purchase(overrides: Partial<SessionPackPurchaseRecord> = {}): SessionPackPurchaseRecord {
++  return {
++    id: 1,
++    publicId: "pub",
++    sessionPackId: 5,
++    buyerName: "Anna",
++    buyerEmail: "Anna@Example.com",
++    buyerEmailNormalized: "anna@example.com",
++    status: "PENDING_PAYMENT",
++    sessionsSold: 10,
++    sessionsUsed: 0,
++    expiresAt: null,
++    activatedAt: null,
++    closedAt: null,
++    paymentNote: null,
++    source: "CHECKOUT",
++    createdAt: NOW,
++    updatedAt: NOW,
++    ...overrides,
++  };
++}
++
++function fakes() {
++  const tx = {};
++  const packRepository = {
++    findById: vi.fn(async (): Promise<SessionPackRecord | null> => pack()),
++  };
++  const purchaseRepository = {
++    transaction: vi.fn(async (fn: (client: unknown) => Promise<unknown>) => fn(tx)),
++    findById: vi.fn(async (): Promise<SessionPackPurchaseRecord | null> => purchase()),
++    create: vi.fn(async (input: Record<string, unknown>) =>
++      purchase({ ...input, id: 1 } as Partial<SessionPackPurchaseRecord>)
++    ),
++    countPurchasesForEmail: vi.fn(async () => 0),
++    lockById: vi.fn(async () => undefined),
++    updateStatus: vi.fn(async (_id: number, data: Record<string, unknown>) =>
++      purchase({ ...data, status: data.status } as Partial<SessionPackPurchaseRecord>)
++    ),
++    updateSessionsSold: vi.fn(async () => undefined),
++  };
++  const memberRepository = {
++    existsForPurchase: vi.fn(async () => false),
++    countByPurchaseId: vi.fn(async () => 0),
++    create: vi.fn(async () => ({ id: 1 })),
++  };
++  const auditService = { record: vi.fn(async () => undefined) };
++  const service = new SessionPackPurchaseService({
++    packRepository: packRepository as unknown as PrismaSessionPackRepository,
++    purchaseRepository: purchaseRepository as unknown as PrismaSessionPackPurchaseRepository,
++    memberRepository: memberRepository as unknown as PrismaSessionPackMemberRepository,
++    auditService: auditService as unknown as SessionPackAuditService,
++  });
++  return { service, packRepository, purchaseRepository, memberRepository, auditService };
++}
++
++beforeEach(() => {
++  vi.useFakeTimers();
++  vi.setSystemTime(NOW);
++});
++
++afterEach(() => {
++  vi.useRealTimers();
++});
++
++describe("SessionPackPurchaseService.createPending", () => {
++  it("creates a PENDING_PAYMENT purchase that grants no sessions yet", async () => {
++    const { service, purchaseRepository } = fakes();
++    await service.createPending({ sessionPackId: 5, buyerName: " Anna ", buyerEmail: "Anna@Example.com" });
++    expect(purchaseRepository.create).toHaveBeenCalledWith(
++      expect.objectContaining({
++        status: "PENDING_PAYMENT",
++        source: "CHECKOUT",
++        sessionsSold: 10,
++        buyerName: "Anna",
++        buyerEmailNormalized: "anna@example.com",
++      })
++    );
++  });
++
++  it("refuses a pack that was archived after the page was opened", async () => {
++    const { service, packRepository, purchaseRepository } = fakes();
++    packRepository.findById.mockResolvedValueOnce(pack({ status: "ARCHIVED" }));
++    await expect(
++      service.createPending({ sessionPackId: 5, buyerName: "Anna", buyerEmail: "anna@example.com" })
++    ).rejects.toThrow("This pack is no longer on sale");
++    expect(purchaseRepository.create).not.toHaveBeenCalled();
++  });
++
++  it("refuses when the per-email purchase limit is reached", async () => {
++    const { service, packRepository, purchaseRepository } = fakes();
++    packRepository.findById.mockResolvedValueOnce(pack({ purchaseLimitPerEmail: 1 }));
++    purchaseRepository.countPurchasesForEmail.mockResolvedValueOnce(1);
++    await expect(
++      service.createPending({ sessionPackId: 5, buyerName: "Anna", buyerEmail: "anna@example.com" })
++    ).rejects.toThrow("purchase limit");
++    expect(purchaseRepository.create).not.toHaveBeenCalled();
++  });
++});
++
++describe("SessionPackPurchaseService.activate", () => {
++  it("sets ACTIVE, activatedAt and expiry from validity days, and returns a manage code", async () => {
++    const { service, purchaseRepository, auditService } = fakes();
++    const result = await service.activate(1, NOW);
++    expect(purchaseRepository.updateStatus).toHaveBeenCalledWith(
++      1,
++      expect.objectContaining({
++        status: "ACTIVE",
++        activatedAt: NOW,
++        expiresAt: new Date("2027-03-31T10:00:00.000Z"),
++        manageCodeHash: expect.any(String),
++      }),
++      expect.anything()
++    );
++    expect(result?.manageCode.length).toBeGreaterThanOrEqual(16);
++    expect(auditService.record).toHaveBeenCalledWith(expect.objectContaining({ action: "ACTIVATED" }));
++  });
++
++  it("gives no expiry when the pack has no validity period", async () => {
++    const { service, packRepository, purchaseRepository } = fakes();
++    packRepository.findById.mockResolvedValueOnce(pack({ validityDays: null }));
++    await service.activate(1, NOW);
++    expect(purchaseRepository.updateStatus).toHaveBeenCalledWith(
++      1,
++      expect.objectContaining({ expiresAt: null }),
++      expect.anything()
++    );
++  });
++
++  it("is idempotent: a second activation changes nothing and issues no code", async () => {
++    const { service, purchaseRepository, auditService } = fakes();
++    purchaseRepository.findById.mockResolvedValueOnce(purchase({ status: "ACTIVE" }));
++    const result = await service.activate(1, NOW);
++    expect(result).toBeNull();
++    expect(purchaseRepository.updateStatus).not.toHaveBeenCalled();
++    expect(auditService.record).not.toHaveBeenCalled();
++  });
++});
++
++describe("SessionPackPurchaseService.createManual", () => {
++  const manualPack = pack({ sessionCount: 6, validityDays: 60 });
++
++  it("creates an ACTIVE manual purchase with the payment note", async () => {
++    const { service, purchaseRepository, auditService } = fakes();
++    await service.createManual({
++      sessionPack: manualPack,
++      actorUserId: 2,
++      buyerName: "Ben",
++      buyerEmail: "ben@example.com",
++      paymentNote: "Paid in cash",
++      now: NOW,
++    });
++    expect(purchaseRepository.create).toHaveBeenCalledWith(
++      expect.objectContaining({
++        status: "ACTIVE",
++        source: "MANUAL",
++        paymentNote: "Paid in cash",
++        sessionsSold: 6,
++        expiresAt: new Date("2027-04-30T10:00:00.000Z"),
++      })
++    );
++    expect(auditService.record).toHaveBeenCalledWith(
++      expect.objectContaining({ action: "MANUAL_CREATED", actorUserId: 2 })
++    );
++  });
++
++  it("requires a payment note", async () => {
++    const { service, purchaseRepository } = fakes();
++    await expect(
++      service.createManual({
++        sessionPack: manualPack,
++        actorUserId: 2,
++        buyerName: "Ben",
++        buyerEmail: "ben@example.com",
++        paymentNote: "   ",
++      })
++    ).rejects.toThrow("Add a note");
++    expect(purchaseRepository.create).not.toHaveBeenCalled();
++  });
++});
++
++describe("SessionPackPurchaseService.close", () => {
++  it("closes an active purchase and audits the actor", async () => {
++    const { service, purchaseRepository, auditService } = fakes();
++    purchaseRepository.findById.mockResolvedValueOnce(purchase({ status: "ACTIVE", sessionsSold: 6 }));
++    await service.close(1, 2, NOW);
++    expect(purchaseRepository.updateStatus).toHaveBeenCalledWith(
++      1,
++      { status: "CLOSED", closedAt: NOW },
++      expect.anything()
++    );
++    expect(auditService.record).toHaveBeenCalledWith(
++      expect.objectContaining({ action: "CLOSED", actorUserId: 2 })
++    );
++  });
++
++  it("refuses to close a purchase that is still pending payment", async () => {
++    const { service, purchaseRepository } = fakes();
++    await expect(service.close(1, 2, NOW)).rejects.toThrow("Only an active purchase");
++    expect(purchaseRepository.updateStatus).not.toHaveBeenCalled();
++  });
++});
++
++describe("SessionPackPurchaseService.adjust", () => {
++  it("requires a note", async () => {
++    const { service } = fakes();
++    await expect(service.adjust({ purchaseId: 1, actorUserId: 2, delta: 1, note: " " })).rejects.toThrow(
++      "Add a note"
++    );
++  });
++
++  it("changes sessions sold and audits before and after values", async () => {
++    const { service, purchaseRepository, auditService } = fakes();
++    purchaseRepository.findById.mockResolvedValueOnce(
++      purchase({ status: "ACTIVE", sessionsSold: 10, sessionsUsed: 4 })
++    );
++    await service.adjust({
++      purchaseId: 1,
++      actorUserId: 2,
++      delta: -2,
++      note: "Refund for missed session",
++      now: NOW,
++    });
++    expect(purchaseRepository.updateSessionsSold).toHaveBeenCalledWith(1, 8, NOW, expect.anything());
++    expect(auditService.record).toHaveBeenCalledWith(
++      expect.objectContaining({
++        action: "ADJUSTED",
++        sessionsBefore: 10,
++        sessionsAfter: 8,
++        note: "Refund for missed session",
++      })
++    );
++  });
++
++  it("refuses an adjustment that would drop below sessions used", async () => {
++    const { service, purchaseRepository } = fakes();
++    purchaseRepository.findById.mockResolvedValueOnce(
++      purchase({ status: "ACTIVE", sessionsSold: 10, sessionsUsed: 9 })
++    );
++    await expect(
++      service.adjust({ purchaseId: 1, actorUserId: 2, delta: -2, note: "Correction" })
++    ).rejects.toThrow("fewer sessions than have been used");
++    expect(purchaseRepository.updateSessionsSold).not.toHaveBeenCalled();
++  });
++});
++
++describe("SessionPackPurchaseService members", () => {
++  it("adds a member under a row lock and audits it, sending no email", async () => {
++    const { service, purchaseRepository, memberRepository, auditService } = fakes();
++    await service.addMember({ purchaseId: 1, name: "Kid", email: "Kid@Example.com", actorUserId: 2 });
++    expect(purchaseRepository.lockById).toHaveBeenCalledWith(1, expect.anything());
++    expect(memberRepository.create).toHaveBeenCalledWith(
++      expect.objectContaining({ emailNormalized: "kid@example.com", sessionPackPurchaseId: 1 }),
++      expect.anything()
++    );
++    expect(auditService.record).toHaveBeenCalledWith(expect.objectContaining({ action: "MEMBER_ADDED" }));
++  });
++
++  it("refuses the sixth member", async () => {
++    const { service, memberRepository } = fakes();
++    memberRepository.countByPurchaseId.mockResolvedValueOnce(5);
++    await expect(
++      service.addMember({ purchaseId: 1, name: "Six", email: "six@example.com", actorUserId: 2 })
++    ).rejects.toThrow("You can add up to 5 people to this pack.");
++    expect(memberRepository.create).not.toHaveBeenCalled();
++  });
++
++  it("refuses the buyer's own email and duplicates", async () => {
++    const { service, memberRepository } = fakes();
++    await expect(
++      service.addMember({ purchaseId: 1, name: "Anna", email: "ANNA@example.com", actorUserId: 2 })
++    ).rejects.toThrow("already the buyer");
++
++    memberRepository.existsForPurchase.mockResolvedValueOnce(true);
++    await expect(
++      service.addMember({ purchaseId: 1, name: "Kid", email: "kid@example.com", actorUserId: 2 })
++    ).rejects.toThrow("already on this pack");
++  });
++});
+diff --git a/packages/features/session-packs/services/SessionPackPurchaseService.ts b/packages/features/session-packs/services/SessionPackPurchaseService.ts
+new file mode 100644
+index 0000000000..a5f28e3d33
+--- /dev/null
++++ b/packages/features/session-packs/services/SessionPackPurchaseService.ts
+@@ -0,0 +1,270 @@
++import { ErrorWithCode } from "@calcom/lib/errors";
++import { addDays } from "../lib/addDays";
++import { createManageCode } from "../lib/manageCode";
++import { MAX_MEMBERS_PER_PURCHASE, MEMBER_CAP_MESSAGE } from "../lib/memberCap";
++import { normalizeEmail } from "../lib/normalizeEmail";
++import { createPublicId } from "../lib/publicId";
++import type { PrismaSessionPackMemberRepository } from "../repositories/PrismaSessionPackMemberRepository";
++import type {
++  PrismaSessionPackPurchaseRepository,
++  SessionPackPurchaseRecord,
++} from "../repositories/PrismaSessionPackPurchaseRepository";
++import type {
++  PrismaSessionPackRepository,
++  SessionPackRecord,
++} from "../repositories/PrismaSessionPackRepository";
++import type { SessionPackAuditService } from "./SessionPackAuditService";
++
++export const PACK_NOT_ON_SALE_MESSAGE = "This pack is no longer on sale";
++export const PURCHASE_LIMIT_MESSAGE = "You have reached the purchase limit for this pack.";
++
++export interface ISessionPackPurchaseServiceDependencies {
++  packRepository: PrismaSessionPackRepository;
++  purchaseRepository: PrismaSessionPackPurchaseRepository;
++  memberRepository: PrismaSessionPackMemberRepository;
++  auditService: SessionPackAuditService;
++}
++
++export interface PurchaseWithManageCode {
++  purchase: SessionPackPurchaseRecord;
++  /** Plain manage code. Returned once, for the purchase email. Only its hash is stored. */
++  manageCode: string;
++}
++
++export class SessionPackPurchaseService {
++  constructor(private deps: ISessionPackPurchaseServiceDependencies) {}
++
++  /**
++   * Starts a checkout. The purchase grants nothing until `activate` runs on payment success (FR-010).
++   * The manage code is issued at activation, so the placeholder hash stored here is discarded then.
++   */
++  async createPending(input: {
++    sessionPackId: number;
++    buyerName: string;
++    buyerEmail: string;
++    paymentReference?: string | null;
++  }): Promise<SessionPackPurchaseRecord> {
++    const { packRepository, purchaseRepository } = this.deps;
++    const pack = await packRepository.findById(input.sessionPackId);
++    if (!pack || pack.status !== "ACTIVE") {
++      throw ErrorWithCode.Factory.BadRequest(PACK_NOT_ON_SALE_MESSAGE);
++    }
++
++    const buyerEmailNormalized = normalizeEmail(input.buyerEmail);
++    return purchaseRepository.transaction(async (tx) => {
++      if (pack.purchaseLimitPerEmail !== null) {
++        const existing = await purchaseRepository.countPurchasesForEmail(pack.id, buyerEmailNormalized, tx);
++        if (existing >= pack.purchaseLimitPerEmail) {
++          throw ErrorWithCode.Factory.Forbidden(PURCHASE_LIMIT_MESSAGE);
++        }
++      }
++
++      return purchaseRepository.create({
++        publicId: createPublicId(),
++        sessionPackId: pack.id,
++        buyerName: input.buyerName.trim(),
++        buyerEmail: input.buyerEmail.trim(),
++        buyerEmailNormalized,
++        status: "PENDING_PAYMENT",
++        sessionsSold: pack.sessionCount,
++        manageCodeHash: createManageCode().manageCodeHash,
++        paymentReference: input.paymentReference ?? null,
++        source: "CHECKOUT",
++      });
++    });
++  }
++
++  /**
++   * Payment success. Idempotent: a second call for an active purchase changes nothing and returns
++   * no manage code (the first call already emailed it).
++   */
++  async activate(purchaseId: number, now: Date = new Date()): Promise<PurchaseWithManageCode | null> {
++    const { purchaseRepository, packRepository, auditService } = this.deps;
++    const purchase = await purchaseRepository.findById(purchaseId);
++    if (!purchase) throw ErrorWithCode.Factory.NotFound("Purchase not found");
++    if (purchase.status !== "PENDING_PAYMENT") return null;
++
++    const pack = await packRepository.findById(purchase.sessionPackId);
++    const expiresAt = pack?.validityDays ? addDays(now, pack.validityDays) : null;
++    const { manageCode, manageCodeHash } = createManageCode();
++
++    const activated = await purchaseRepository.transaction(async (tx) => {
++      await purchaseRepository.lockById(purchaseId, tx);
++      const current = await purchaseRepository.findById(purchaseId, tx);
++      if (!current || current.status !== "PENDING_PAYMENT") return null;
++      return purchaseRepository.updateStatus(
++        purchaseId,
++        { status: "ACTIVE", activatedAt: now, expiresAt, manageCodeHash },
++        tx
++      );
++    });
++    if (!activated) return null;
++
++    await auditService.record({
++      sessionPackPurchaseId: purchaseId,
++      action: "ACTIVATED",
++      sessionsAfter: activated.sessionsSold,
++    });
++    return { purchase: activated, manageCode };
++  }
++
++  /** Host-created purchase, active straight away. A payment note is required (FR-011). */
++  async createManual(input: {
++    sessionPack: SessionPackRecord;
++    actorUserId: number;
++    buyerName: string;
++    buyerEmail: string;
++    paymentNote: string;
++    now?: Date;
++  }): Promise<PurchaseWithManageCode> {
++    const { purchaseRepository, auditService } = this.deps;
++    const note = input.paymentNote.trim();
++    if (!note) throw ErrorWithCode.Factory.BadRequest("Add a note about how the buyer paid.");
++
++    const now = input.now ?? new Date();
++    const { manageCode, manageCodeHash } = createManageCode();
++    const purchase = await purchaseRepository.create({
++      publicId: createPublicId(),
++      sessionPackId: input.sessionPack.id,
++      buyerName: input.buyerName.trim(),
++      buyerEmail: input.buyerEmail.trim(),
++      buyerEmailNormalized: normalizeEmail(input.buyerEmail),
++      status: "ACTIVE",
++      sessionsSold: input.sessionPack.sessionCount,
++      manageCodeHash,
++      paymentNote: note,
++      source: "MANUAL",
++      activatedAt: now,
++      expiresAt: input.sessionPack.validityDays ? addDays(now, input.sessionPack.validityDays) : null,
++    });
++    await auditService.record({
++      sessionPackPurchaseId: purchase.id,
++      action: "MANUAL_CREATED",
++      actorUserId: input.actorUserId,
++      sessionsAfter: purchase.sessionsSold,
++    });
++    return { purchase, manageCode };
++  }
++
++  async close(
++    purchaseId: number,
++    actorUserId: number,
++    now: Date = new Date()
++  ): Promise<SessionPackPurchaseRecord> {
++    const { purchaseRepository, auditService } = this.deps;
++    const closed = await purchaseRepository.transaction(async (tx) => {
++      await purchaseRepository.lockById(purchaseId, tx);
++      const current = await purchaseRepository.findById(purchaseId, tx);
++      if (!current) throw ErrorWithCode.Factory.NotFound("Purchase not found");
++      if (current.status === "CLOSED") return current;
++      if (current.status !== "ACTIVE") {
++        throw ErrorWithCode.Factory.BadRequest("Only an active purchase can be closed.");
++      }
++      return purchaseRepository.updateStatus(purchaseId, { status: "CLOSED", closedAt: now }, tx);
++    });
++    await auditService.record({
++      sessionPackPurchaseId: purchaseId,
++      action: "CLOSED",
++      actorUserId,
++      sessionsBefore: closed.sessionsSold,
++      sessionsAfter: closed.sessionsSold,
++    });
++    return closed;
++  }
++
++  /** Signed adjustment to sessions sold. A note is required and the result may not drop below sessions used (FR-032). */
++  async adjust(input: {
++    purchaseId: number;
++    actorUserId: number;
++    delta: number;
++    note: string;
++    now?: Date;
++  }): Promise<SessionPackPurchaseRecord> {
++    const { purchaseRepository, auditService } = this.deps;
++    const note = input.note.trim();
++    if (!note) throw ErrorWithCode.Factory.BadRequest("Add a note explaining the adjustment.");
++    if (!Number.isInteger(input.delta) || input.delta === 0) {
++      throw ErrorWithCode.Factory.BadRequest("The adjustment must be a non-zero whole number.");
++    }
++
++    const now = input.now ?? new Date();
++    const result = await purchaseRepository.transaction(async (tx) => {
++      await purchaseRepository.lockById(input.purchaseId, tx);
++      const current = await purchaseRepository.findById(input.purchaseId, tx);
++      if (!current) throw ErrorWithCode.Factory.NotFound("Purchase not found");
++      const sessionsAfter = current.sessionsSold + input.delta;
++      if (sessionsAfter < current.sessionsUsed || sessionsAfter < 0) {
++        throw ErrorWithCode.Factory.BadRequest(
++          "This adjustment would leave fewer sessions than have been used."
++        );
++      }
++      await purchaseRepository.updateSessionsSold(input.purchaseId, sessionsAfter, now, tx);
++      return { before: current.sessionsSold, after: sessionsAfter };
++    });
++
++    await auditService.record({
++      sessionPackPurchaseId: input.purchaseId,
++      action: "ADJUSTED",
++      actorUserId: input.actorUserId,
++      sessionsBefore: result.before,
++      sessionsAfter: result.after,
++      note,
++    });
++    const updated = await purchaseRepository.findById(input.purchaseId);
++    if (!updated) throw ErrorWithCode.Factory.NotFound("Purchase not found");
++    return updated;
++  }
++
++  /** Adds a person who can book with the pack. Up to five; no email is sent (FR-029). */
++  async addMember(input: {
++    purchaseId: number;
++    name: string;
++    email: string;
++    actorUserId: number;
++  }): Promise<void> {
++    const { purchaseRepository, memberRepository, auditService } = this.deps;
++    const emailNormalized = normalizeEmail(input.email);
++
++    await purchaseRepository.transaction(async (tx) => {
++      await purchaseRepository.lockById(input.purchaseId, tx);
++      const purchase = await purchaseRepository.findById(input.purchaseId, tx);
++      if (!purchase) throw ErrorWithCode.Factory.NotFound("Purchase not found");
++      if (purchase.buyerEmailNormalized === emailNormalized) {
++        throw ErrorWithCode.Factory.BadRequest("This person is already the buyer of this pack.");
++      }
++      if (await memberRepository.existsForPurchase(input.purchaseId, emailNormalized, tx)) {
++        throw ErrorWithCode.Factory.BadRequest("This person is already on this pack.");
++      }
++      const count = await memberRepository.countByPurchaseId(input.purchaseId, tx);
++      if (count >= MAX_MEMBERS_PER_PURCHASE) {
++        throw ErrorWithCode.Factory.BadRequest(MEMBER_CAP_MESSAGE);
++      }
++      await memberRepository.create(
++        {
++          sessionPackPurchaseId: input.purchaseId,
++          name: input.name.trim(),
++          email: input.email.trim(),
++          emailNormalized,
++        },
++        tx
++      );
++    });
++
++    await auditService.record({
++      sessionPackPurchaseId: input.purchaseId,
++      action: "MEMBER_ADDED",
++      actorUserId: input.actorUserId,
++    });
++  }
++
++  async removeMember(input: { purchaseId: number; memberId: number; actorUserId: number }): Promise<void> {
++    const { memberRepository, auditService } = this.deps;
++    const removed = await memberRepository.deleteFromPurchase(input.memberId, input.purchaseId);
++    if (!removed) throw ErrorWithCode.Factory.NotFound("Member not found");
++    await auditService.record({
++      sessionPackPurchaseId: input.purchaseId,
++      action: "MEMBER_REMOVED",
++      actorUserId: input.actorUserId,
++    });
++  }
++}
+diff --git a/packages/features/session-packs/services/SessionPackService.test.ts b/packages/features/session-packs/services/SessionPackService.test.ts
+new file mode 100644
+index 0000000000..96639c8aaa
+--- /dev/null
++++ b/packages/features/session-packs/services/SessionPackService.test.ts
+@@ -0,0 +1,148 @@
++import { describe, expect, it, vi } from "vitest";
++import type { PrismaSessionPackPurchaseRepository } from "../repositories/PrismaSessionPackPurchaseRepository";
++import type {
++  PrismaSessionPackRepository,
++  SessionPackRecord,
++} from "../repositories/PrismaSessionPackRepository";
++import { SessionPackService } from "./SessionPackService";
++
++const validInput = {
++  slug: "ten-sessions",
++  title: "Ten sessions",
++  sessionCount: 10,
++  priceInSmallestUnit: 5000,
++  currency: "usd",
++  validityDays: 90,
++  paymentAppId: "stripe",
++  coveredEventTypes: [{ eventTypeId: 1, practitionerUserId: 2 }],
++};
++
++function packRecord(overrides: Partial<SessionPackRecord> = {}): SessionPackRecord {
++  return {
++    id: 5,
++    userId: 2,
++    teamId: null,
++    slug: "ten-sessions",
++    title: "Ten sessions",
++    description: null,
++    sessionCount: 10,
++    priceInSmallestUnit: 5000,
++    currency: "usd",
++    validityDays: 90,
++    paymentAppId: "stripe",
++    purchaseLimitPerEmail: null,
++    status: "ACTIVE",
++    archivedAt: null,
++    createdAt: new Date(),
++    updatedAt: new Date(),
++    ...overrides,
++  };
++}
++
++function fakes() {
++  const packRepository = {
++    create: vi.fn(async () => packRecord()),
++    update: vi.fn(async () => packRecord()),
++    findById: vi.fn(async (): Promise<SessionPackRecord | null> => packRecord()),
++    archive: vi.fn(async () => packRecord({ status: "ARCHIVED", archivedAt: new Date() })),
++    delete: vi.fn(async () => undefined),
++    replaceCoveredEventTypes: vi.fn(async () => undefined),
++    findCoveredEventTypes: vi.fn(async () => [
++      { id: 1, sessionPackId: 5, eventTypeId: 1, practitionerUserId: 2, createdAt: new Date() },
++    ]),
++  };
++  const purchaseRepository = {
++    countByPackId: vi.fn(async () => 0),
++  };
++  const service = new SessionPackService({
++    packRepository: packRepository as unknown as PrismaSessionPackRepository,
++    purchaseRepository: purchaseRepository as unknown as PrismaSessionPackPurchaseRepository,
++  });
++  return { service, packRepository, purchaseRepository };
++}
++
++describe("SessionPackService.create", () => {
++  it("creates an active pack and stores its covered event types", async () => {
++    const { service, packRepository } = fakes();
++    await service.create(2, validInput);
++    expect(packRepository.create).toHaveBeenCalledWith(
++      expect.objectContaining({ userId: 2, status: "ACTIVE" })
++    );
++    expect(packRepository.replaceCoveredEventTypes).toHaveBeenCalledWith(5, validInput.coveredEventTypes);
++  });
++
++  it.each([
++    ["sessionCount above 100", { sessionCount: 101 }],
++    ["sessionCount below 1", { sessionCount: 0 }],
++    ["price of zero", { priceInSmallestUnit: 0 }],
++    ["validity below 30 days", { validityDays: 10 }],
++    ["validity above 730 days", { validityDays: 800 }],
++    ["no covered event types", { coveredEventTypes: [] }],
++  ])("refuses %s", async (_label, override) => {
++    const { service, packRepository } = fakes();
++    await expect(service.create(2, { ...validInput, ...override })).rejects.toThrow();
++    expect(packRepository.create).not.toHaveBeenCalled();
++  });
++
++  it("allows a pack with no expiry", async () => {
++    const { service, packRepository } = fakes();
++    await service.create(2, { ...validInput, validityDays: null });
++    expect(packRepository.create).toHaveBeenCalledWith(expect.objectContaining({ validityDays: null }));
++  });
++
++  it("refuses an event type listed twice", async () => {
++    const { service } = fakes();
++    await expect(
++      service.create(2, {
++        ...validInput,
++        coveredEventTypes: [
++          { eventTypeId: 1, practitionerUserId: 2 },
++          { eventTypeId: 1, practitionerUserId: 2 },
++        ],
++      })
++    ).rejects.toThrow("only once");
++  });
++});
++
++describe("SessionPackService.update", () => {
++  it("applies covered event type changes to the pack", async () => {
++    const { service, packRepository } = fakes();
++    await service.update(2, 5, {
++      ...validInput,
++      coveredEventTypes: [{ eventTypeId: 9, practitionerUserId: 2 }],
++    });
++    expect(packRepository.replaceCoveredEventTypes).toHaveBeenCalledWith(5, [
++      { eventTypeId: 9, practitionerUserId: 2 },
++    ]);
++  });
++
++  it("refuses to edit a pack owned by someone else", async () => {
++    const { service, packRepository } = fakes();
++    packRepository.findById.mockResolvedValueOnce(packRecord({ userId: 99 }));
++    await expect(service.update(2, 5, validInput)).rejects.toThrow("Pack not found");
++    expect(packRepository.update).not.toHaveBeenCalled();
++  });
++});
++
++describe("SessionPackService.archive and delete", () => {
++  it("archives a pack that has purchases and keeps it", async () => {
++    const { service, packRepository, purchaseRepository } = fakes();
++    purchaseRepository.countByPackId.mockResolvedValueOnce(3);
++    await service.archive(2, 5);
++    expect(packRepository.archive).toHaveBeenCalledWith(5, expect.any(Date));
++    expect(packRepository.delete).not.toHaveBeenCalled();
++  });
++
++  it("refuses to delete a pack that has purchases", async () => {
++    const { service, packRepository, purchaseRepository } = fakes();
++    purchaseRepository.countByPackId.mockResolvedValueOnce(1);
++    await expect(service.delete(2, 5)).rejects.toThrow("can only be archived");
++    expect(packRepository.delete).not.toHaveBeenCalled();
++  });
++
++  it("deletes a pack with no purchases", async () => {
++    const { service, packRepository } = fakes();
++    await service.delete(2, 5);
++    expect(packRepository.delete).toHaveBeenCalledWith(5);
++  });
++});
+diff --git a/packages/features/session-packs/services/SessionPackService.ts b/packages/features/session-packs/services/SessionPackService.ts
+new file mode 100644
+index 0000000000..3a10be77f0
+--- /dev/null
++++ b/packages/features/session-packs/services/SessionPackService.ts
+@@ -0,0 +1,143 @@
++import { ErrorWithCode } from "@calcom/lib/errors";
++import { Prisma } from "@calcom/prisma/client";
++import { type SessionPackInput, sessionPackInputSchema } from "../lib/validateSessionPackInput";
++import type { PrismaSessionPackPurchaseRepository } from "../repositories/PrismaSessionPackPurchaseRepository";
++import type {
++  PrismaSessionPackRepository,
++  SessionPackRecord,
++} from "../repositories/PrismaSessionPackRepository";
++
++export interface ISessionPackServiceDependencies {
++  packRepository: PrismaSessionPackRepository;
++  purchaseRepository: PrismaSessionPackPurchaseRepository;
++}
++
++const SLUG_TAKEN_MESSAGE = "You already have a pack with this address. Choose another.";
++
++export class SessionPackService {
++  constructor(private deps: ISessionPackServiceDependencies) {}
++
++  async create(userId: number, input: SessionPackInput, teamId?: number | null): Promise<SessionPackRecord> {
++    const data = parseInput(input);
++    assertUniqueEventTypes(data.coveredEventTypes);
++
++    const pack = await createOrRejectSlug(() =>
++      this.deps.packRepository.create({
++        userId,
++        teamId: teamId ?? null,
++        slug: data.slug,
++        title: data.title,
++        description: data.description ?? null,
++        sessionCount: data.sessionCount,
++        priceInSmallestUnit: data.priceInSmallestUnit,
++        currency: data.currency,
++        validityDays: data.validityDays,
++        paymentAppId: data.paymentAppId,
++        purchaseLimitPerEmail: data.purchaseLimitPerEmail ?? null,
++        status: "ACTIVE",
++      })
++    );
++    await this.deps.packRepository.replaceCoveredEventTypes(pack.id, data.coveredEventTypes);
++    return pack;
++  }
++
++  /**
++   * Changes to count, price, currency and validity apply only to purchases made afterwards (FR-008).
++   * Covered event type changes apply immediately (FR-004).
++   */
++  async update(userId: number, packId: number, input: SessionPackInput): Promise<SessionPackRecord> {
++    const existing = await this.requireOwnedPack(userId, packId);
++    const data = parseInput(input);
++    assertUniqueEventTypes(data.coveredEventTypes);
++
++    const updated = await createOrRejectSlug(() =>
++      this.deps.packRepository.update(existing.id, {
++        slug: data.slug,
++        title: data.title,
++        description: data.description ?? null,
++        sessionCount: data.sessionCount,
++        priceInSmallestUnit: data.priceInSmallestUnit,
++        currency: data.currency,
++        validityDays: data.validityDays,
++        paymentAppId: data.paymentAppId,
++        purchaseLimitPerEmail: data.purchaseLimitPerEmail ?? null,
++      })
++    );
++    await this.deps.packRepository.replaceCoveredEventTypes(existing.id, data.coveredEventTypes);
++    return updated;
++  }
++
++  async archive(userId: number, packId: number, now: Date = new Date()): Promise<SessionPackRecord> {
++    const existing = await this.requireOwnedPack(userId, packId);
++    if (existing.status === "ARCHIVED") return existing;
++    return this.deps.packRepository.archive(existing.id, now);
++  }
++
++  /** Packs with purchases are archived instead of deleted, so holders keep their balance (FR-006). */
++  async delete(userId: number, packId: number): Promise<void> {
++    const existing = await this.requireOwnedPack(userId, packId);
++    const purchases = await this.deps.purchaseRepository.countByPackId(existing.id);
++    if (purchases > 0) {
++      throw ErrorWithCode.Factory.BadRequest("This pack has purchases, so it can only be archived.");
++    }
++    await this.deps.packRepository.delete(existing.id);
++  }
++
++  async duplicate(userId: number, packId: number, newSlug: string): Promise<SessionPackRecord> {
++    const source = await this.requireOwnedPack(userId, packId);
++    const covered = await this.deps.packRepository.findCoveredEventTypes(source.id);
++    return this.create(
++      userId,
++      {
++        slug: newSlug,
++        title: source.title,
++        description: source.description,
++        sessionCount: source.sessionCount,
++        priceInSmallestUnit: source.priceInSmallestUnit,
++        currency: source.currency,
++        validityDays: source.validityDays,
++        paymentAppId: source.paymentAppId,
++        purchaseLimitPerEmail: source.purchaseLimitPerEmail,
++        coveredEventTypes: covered.map((row) => ({
++          eventTypeId: row.eventTypeId,
++          practitionerUserId: row.practitionerUserId,
++        })),
++      },
++      source.teamId
++    );
++  }
++
++  private async requireOwnedPack(userId: number, packId: number): Promise<SessionPackRecord> {
++    const pack = await this.deps.packRepository.findById(packId);
++    if (!pack || pack.userId !== userId) {
++      throw ErrorWithCode.Factory.NotFound("Pack not found");
++    }
++    return pack;
++  }
++}
++
++function parseInput(input: SessionPackInput): SessionPackInput {
++  const result = sessionPackInputSchema.safeParse(input);
++  if (!result.success) {
++    throw ErrorWithCode.Factory.BadRequest(result.error.issues[0]?.message ?? "Invalid session pack");
++  }
++  return result.data;
++}
++
++async function createOrRejectSlug<T>(write: () => Promise<T>): Promise<T> {
++  try {
++    return await write();
++  } catch (error) {
++    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
++      throw ErrorWithCode.Factory.BadRequest(SLUG_TAKEN_MESSAGE);
++    }
++    throw error;
++  }
++}
++
++function assertUniqueEventTypes(covered: { eventTypeId: number }[]): void {
++  const ids = new Set(covered.map((row) => row.eventTypeId));
++  if (ids.size !== covered.length) {
++    throw ErrorWithCode.Factory.BadRequest("Each event type can be added to a pack only once.");
++  }
++}
+diff --git a/packages/features/session-packs/tests/cancel-return.integration-test.ts b/packages/features/session-packs/tests/cancel-return.integration-test.ts
+new file mode 100644
+index 0000000000..bdff162752
+--- /dev/null
++++ b/packages/features/session-packs/tests/cancel-return.integration-test.ts
+@@ -0,0 +1,75 @@
++import prisma from "@calcom/prisma";
++import { afterAll, describe, expect, it } from "vitest";
++import { buildRepositories, type SeededPurchase, seedActivePurchase } from "./helpers";
++
++const repos = buildRepositories();
++const seeds: SeededPurchase[] = [];
++
++afterAll(async () => {
++  for (const seed of seeds) await seed.cleanup();
++  await prisma.$disconnect();
++});
++
++describe("cancel returns the session once (FR-024, SC-004)", () => {
++  it("cancelling a pack booking returns one session; cancelling again changes nothing", async () => {
++    const seed = await seedActivePurchase({
++      sessionsSold: 4,
++      bookingCount: 1,
++      buyerEmail: "cancel@example.com",
++    });
++    seeds.push(seed);
++    const bookingId = seed.bookingIds[0];
++
++    await prisma.$transaction((tx) =>
++      repos.bookingService.claim(tx, {
++        publicId: seed.publicId,
++        eventTypeId: seed.eventTypeId,
++        bookerEmail: "cancel@example.com",
++        seats: 1,
++        bookingId,
++      })
++    );
++
++    const firstReturn = await repos.bookingService.returnSessionsForBookings([bookingId]);
++    const secondReturn = await repos.bookingService.returnSessionsForBookings([bookingId]);
++
++    expect(firstReturn).toBe(1);
++    expect(secondReturn).toBe(0);
++    const purchase = await prisma.sessionPackPurchase.findUniqueOrThrow({
++      where: { id: seed.purchaseId },
++      select: { sessionsUsed: true },
++    });
++    expect(purchase.sessionsUsed).toBe(0);
++  });
++
++  it("the client can book again with the pack after the session is returned", async () => {
++    const seed = await seedActivePurchase({
++      sessionsSold: 1,
++      bookingCount: 2,
++      buyerEmail: "rebook@example.com",
++    });
++    seeds.push(seed);
++
++    await prisma.$transaction((tx) =>
++      repos.bookingService.claim(tx, {
++        publicId: seed.publicId,
++        eventTypeId: seed.eventTypeId,
++        bookerEmail: "rebook@example.com",
++        seats: 1,
++        bookingId: seed.bookingIds[0],
++      })
++    );
++    await repos.bookingService.returnSessionsForBookings([seed.bookingIds[0]]);
++
++    const rebooked = await prisma.$transaction((tx) =>
++      repos.bookingService.claim(tx, {
++        publicId: seed.publicId,
++        eventTypeId: seed.eventTypeId,
++        bookerEmail: "rebook@example.com",
++        seats: 1,
++        bookingId: seed.bookingIds[1],
++      })
++    );
++    expect(rebooked.sessionsLeft).toBe(0);
++  });
++});
+diff --git a/packages/features/session-packs/tests/claim-concurrency.integration-test.ts b/packages/features/session-packs/tests/claim-concurrency.integration-test.ts
+new file mode 100644
+index 0000000000..c48846e5b9
+--- /dev/null
++++ b/packages/features/session-packs/tests/claim-concurrency.integration-test.ts
+@@ -0,0 +1,104 @@
++import prisma from "@calcom/prisma";
++import { afterAll, beforeAll, describe, expect, it } from "vitest";
++import { buildRepositories, type SeededPurchase, seedActivePurchase } from "./helpers";
++
++const repos = buildRepositories();
++let seeded: SeededPurchase | null = null;
++
++async function claimOnce(seed: SeededPurchase, bookingId: number) {
++  return prisma.$transaction((tx) =>
++    repos.bookingService.claim(tx, {
++      publicId: seed.publicId,
++      eventTypeId: seed.eventTypeId,
++      bookerEmail: "buyer-check@example.com",
++      seats: 1,
++      bookingId,
++    })
++  );
++}
++
++describe("claim concurrency (SC-003, FR-013)", () => {
++  afterAll(async () => {
++    await seeded?.cleanup();
++    await prisma.$disconnect();
++  });
++
++  beforeAll(() => {
++    // Buyer email is set per test below
++  });
++
++  it("50 parallel claims for the last session yield exactly one success", async () => {
++    seeded = await seedActivePurchase({
++      sessionsSold: 1,
++      bookingCount: 50,
++      buyerEmail: "buyer-check@example.com",
++    });
++    const seed = seeded;
++
++    const results = await Promise.allSettled(seed.bookingIds.map((bookingId) => claimOnce(seed, bookingId)));
++
++    const successes = results.filter((r) => r.status === "fulfilled");
++    expect(successes).toHaveLength(1);
++
++    const purchase = await prisma.sessionPackPurchase.findUniqueOrThrow({
++      where: { id: seed.purchaseId },
++      select: { sessionsSold: true, sessionsUsed: true },
++    });
++    expect(purchase.sessionsUsed).toBe(purchase.sessionsSold);
++
++    const uses = await prisma.sessionPackSessionUse.count({
++      where: { sessionPackPurchaseId: seed.purchaseId, status: "USED" },
++    });
++    expect(uses).toBe(1);
++  });
++
++  it("sessions used never exceed sessions sold when 50 claims race for 5 sessions", async () => {
++    const seed = await seedActivePurchase({
++      sessionsSold: 5,
++      bookingCount: 50,
++      buyerEmail: "buyer-check@example.com",
++    });
++    try {
++      const results = await Promise.allSettled(
++        seed.bookingIds.map((bookingId) => claimOnce(seed, bookingId))
++      );
++      expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(5);
++
++      const purchase = await prisma.sessionPackPurchase.findUniqueOrThrow({
++        where: { id: seed.purchaseId },
++        select: { sessionsSold: true, sessionsUsed: true },
++      });
++      expect(purchase.sessionsUsed).toBe(5);
++    } finally {
++      await seed.cleanup();
++    }
++  });
++
++  it("a refused claim rolls back: the failing booking keeps no use row", async () => {
++    const seed = await seedActivePurchase({
++      sessionsSold: 1,
++      bookingCount: 1,
++      buyerEmail: "buyer-check@example.com",
++    });
++    try {
++      await expect(
++        prisma.$transaction(async (tx) => {
++          await repos.bookingService.claim(tx, {
++            publicId: seed.publicId,
++            eventTypeId: seed.eventTypeId,
++            bookerEmail: "stranger@example.com",
++            seats: 1,
++            bookingId: seed.bookingIds[0],
++          });
++        })
++      ).rejects.toThrow("This pack can't be used for this booking.");
++      const purchase = await prisma.sessionPackPurchase.findUniqueOrThrow({
++        where: { id: seed.purchaseId },
++        select: { sessionsUsed: true },
++      });
++      expect(purchase.sessionsUsed).toBe(0);
++    } finally {
++      await seed.cleanup();
++    }
++  });
++});
+diff --git a/packages/features/session-packs/tests/helpers.ts b/packages/features/session-packs/tests/helpers.ts
+new file mode 100644
+index 0000000000..e4113b20bf
+--- /dev/null
++++ b/packages/features/session-packs/tests/helpers.ts
+@@ -0,0 +1,126 @@
++import { randomBytes } from "node:crypto";
++import { prisma } from "@calcom/prisma";
++import { PrismaSessionPackAuditRepository } from "../repositories/PrismaSessionPackAuditRepository";
++import { PrismaSessionPackMemberRepository } from "../repositories/PrismaSessionPackMemberRepository";
++import { PrismaSessionPackPurchaseRepository } from "../repositories/PrismaSessionPackPurchaseRepository";
++import { PrismaSessionPackRepository } from "../repositories/PrismaSessionPackRepository";
++import { PrismaSessionPackSessionUseRepository } from "../repositories/PrismaSessionPackSessionUseRepository";
++import { SessionPackAuditService } from "../services/SessionPackAuditService";
++import { SessionPackBookingService } from "../services/SessionPackBookingService";
++
++export function randomToken(length = 10): string {
++  return randomBytes(length).toString("hex");
++}
++
++export function buildRepositories() {
++  const packRepository = new PrismaSessionPackRepository(prisma);
++  const purchaseRepository = new PrismaSessionPackPurchaseRepository(prisma);
++  const sessionUseRepository = new PrismaSessionPackSessionUseRepository(prisma);
++  const memberRepository = new PrismaSessionPackMemberRepository(prisma);
++  const auditService = new SessionPackAuditService({
++    auditRepository: new PrismaSessionPackAuditRepository(prisma),
++  });
++  const bookingService = new SessionPackBookingService({
++    packRepository,
++    purchaseRepository,
++    sessionUseRepository,
++    memberRepository,
++    auditService,
++  });
++  return {
++    packRepository,
++    purchaseRepository,
++    sessionUseRepository,
++    memberRepository,
++    auditService,
++    bookingService,
++  };
++}
++
++export interface SeededPurchase {
++  userId: number;
++  eventTypeId: number;
++  purchaseId: number;
++  publicId: string;
++  bookingIds: number[];
++  cleanup: () => Promise<void>;
++}
++
++/**
++ * Creates a host, one covered event type, a pack and an ACTIVE purchase with `sessionsSold` sessions,
++ * plus `bookingCount` bookings to claim sessions against.
++ */
++export async function seedActivePurchase(options: {
++  sessionsSold: number;
++  bookingCount: number;
++  buyerEmail?: string;
++  expiresAt?: Date | null;
++}): Promise<SeededPurchase> {
++  const token = randomToken();
++  const user = await prisma.user.create({
++    data: { email: `host-${token}@example.com`, username: `host-${token}`, name: "Host" },
++    select: { id: true },
++  });
++  const eventType = await prisma.eventType.create({
++    data: { title: "Session", slug: `session-${token}`, length: 60, userId: user.id },
++    select: { id: true },
++  });
++  const pack = await prisma.sessionPack.create({
++    data: {
++      userId: user.id,
++      slug: `pack-${token}`,
++      title: "Pack",
++      sessionCount: options.sessionsSold,
++      priceInSmallestUnit: 1000,
++      currency: "usd",
++      validityDays: 90,
++      paymentAppId: "stripe",
++      coveredEventTypes: { create: { eventTypeId: eventType.id, practitionerUserId: user.id } },
++    },
++    select: { id: true },
++  });
++  const publicId = `pub-${token}`.slice(0, 16);
++  const purchase = await prisma.sessionPackPurchase.create({
++    data: {
++      publicId,
++      sessionPackId: pack.id,
++      buyerName: "Buyer",
++      buyerEmail: options.buyerEmail ?? `Buyer-${token}@Example.com`,
++      buyerEmailNormalized: (options.buyerEmail ?? `buyer-${token}@example.com`).trim().toLowerCase(),
++      status: "ACTIVE",
++      sessionsSold: options.sessionsSold,
++      expiresAt: options.expiresAt === undefined ? new Date(Date.now() + 30 * 86400000) : options.expiresAt,
++      activatedAt: new Date(),
++      manageCodeHash: `hash-${token}`,
++      source: "CHECKOUT",
++    },
++    select: { id: true },
++  });
++  const bookingIds: number[] = [];
++  for (let i = 0; i < options.bookingCount; i++) {
++    const booking = await prisma.booking.create({
++      data: {
++        uid: `uid-${token}-${i}`,
++        title: "Session",
++        startTime: new Date(Date.now() + (i + 1) * 3600000),
++        endTime: new Date(Date.now() + (i + 1) * 3600000 + 1800000),
++        // connect, not userId: the idempotency-key extension hashes user.connect.id for ACCEPTED bookings
++        user: { connect: { id: user.id } },
++        eventType: { connect: { id: eventType.id } },
++        status: "ACCEPTED",
++      },
++      select: { id: true },
++    });
++    bookingIds.push(booking.id);
++  }
++  return {
++    userId: user.id,
++    eventTypeId: eventType.id,
++    purchaseId: purchase.id,
++    publicId,
++    bookingIds,
++    cleanup: async () => {
++      await prisma.user.delete({ where: { id: user.id } });
++    },
++  };
++}
+diff --git a/packages/features/session-packs/tests/member-cap.integration-test.ts b/packages/features/session-packs/tests/member-cap.integration-test.ts
+new file mode 100644
+index 0000000000..ac6e3ef075
+--- /dev/null
++++ b/packages/features/session-packs/tests/member-cap.integration-test.ts
+@@ -0,0 +1,53 @@
++import prisma from "@calcom/prisma";
++import { afterAll, describe, expect, it } from "vitest";
++import { PrismaSessionPackAuditRepository } from "../repositories/PrismaSessionPackAuditRepository";
++import { PrismaSessionPackMemberRepository } from "../repositories/PrismaSessionPackMemberRepository";
++import { PrismaSessionPackPurchaseRepository } from "../repositories/PrismaSessionPackPurchaseRepository";
++import { PrismaSessionPackRepository } from "../repositories/PrismaSessionPackRepository";
++import { SessionPackAuditService } from "../services/SessionPackAuditService";
++import { SessionPackPurchaseService } from "../services/SessionPackPurchaseService";
++import { type SeededPurchase, seedActivePurchase } from "./helpers";
++
++const purchaseRepository = new PrismaSessionPackPurchaseRepository(prisma);
++const service = new SessionPackPurchaseService({
++  packRepository: new PrismaSessionPackRepository(prisma),
++  purchaseRepository,
++  memberRepository: new PrismaSessionPackMemberRepository(prisma),
++  auditService: new SessionPackAuditService({
++    auditRepository: new PrismaSessionPackAuditRepository(prisma),
++  }),
++});
++const seeds: SeededPurchase[] = [];
++
++afterAll(async () => {
++  for (const seed of seeds) await seed.cleanup();
++  await prisma.$disconnect();
++});
++
++describe("member cap under concurrency (FR-029)", () => {
++  it("parallel adds cannot exceed five members on one purchase", async () => {
++    const seed = await seedActivePurchase({
++      sessionsSold: 5,
++      bookingCount: 0,
++      buyerEmail: "cap-buyer@example.com",
++    });
++    seeds.push(seed);
++
++    const attempts = await Promise.allSettled(
++      Array.from({ length: 12 }, (_, index) =>
++        service.addMember({
++          purchaseId: seed.purchaseId,
++          name: `Member ${index}`,
++          email: `member-${index}@example.com`,
++          actorUserId: seed.userId,
++        })
++      )
++    );
++
++    expect(attempts.filter((result) => result.status === "fulfilled")).toHaveLength(5);
++    const members = await prisma.sessionPackMember.count({
++      where: { sessionPackPurchaseId: seed.purchaseId },
++    });
++    expect(members).toBe(5);
++  });
++});
+diff --git a/packages/features/session-packs/tests/reschedule-carry-over.integration-test.ts b/packages/features/session-packs/tests/reschedule-carry-over.integration-test.ts
+new file mode 100644
+index 0000000000..2865578d87
+--- /dev/null
++++ b/packages/features/session-packs/tests/reschedule-carry-over.integration-test.ts
+@@ -0,0 +1,79 @@
++import prisma from "@calcom/prisma";
++import { afterAll, describe, expect, it } from "vitest";
++import { buildRepositories, type SeededPurchase, seedActivePurchase } from "./helpers";
++
++const repos = buildRepositories();
++const seeds: SeededPurchase[] = [];
++
++afterAll(async () => {
++  for (const seed of seeds) await seed.cleanup();
++  await prisma.$disconnect();
++});
++
++describe("reschedule carries the session over (FR-025, D-13)", () => {
++  it("moves the use row to the new booking and leaves the counter unchanged", async () => {
++    const seed = await seedActivePurchase({
++      sessionsSold: 3,
++      bookingCount: 2,
++      buyerEmail: "move@example.com",
++    });
++    seeds.push(seed);
++    const [originalId, newId] = seed.bookingIds;
++
++    await prisma.$transaction((tx) =>
++      repos.bookingService.claim(tx, {
++        publicId: seed.publicId,
++        eventTypeId: seed.eventTypeId,
++        bookerEmail: "move@example.com",
++        seats: 1,
++        bookingId: originalId,
++      })
++    );
++
++    const moved = await prisma.$transaction(async (tx) => {
++      const purchaseIds = await repos.bookingService.carryOver(tx, originalId, newId);
++      return purchaseIds;
++    });
++    expect(moved).toEqual([seed.purchaseId]);
++
++    const uses = await prisma.sessionPackSessionUse.findMany({
++      where: { sessionPackPurchaseId: seed.purchaseId },
++      select: { bookingId: true, carriedOver: true, status: true },
++    });
++    expect(uses).toEqual([{ bookingId: newId, carriedOver: true, status: "USED" }]);
++
++    const purchase = await prisma.sessionPackPurchase.findUniqueOrThrow({
++      where: { id: seed.purchaseId },
++      select: { sessionsUsed: true },
++    });
++    expect(purchase.sessionsUsed).toBe(1);
++  });
++
++  it("carries over even after the pack has expired, since the booking was made before expiry (FR-028)", async () => {
++    const seed = await seedActivePurchase({
++      sessionsSold: 2,
++      bookingCount: 2,
++      buyerEmail: "expired@example.com",
++      expiresAt: new Date(Date.now() + 3600000),
++    });
++    seeds.push(seed);
++    const [originalId, newId] = seed.bookingIds;
++
++    await prisma.$transaction((tx) =>
++      repos.bookingService.claim(tx, {
++        publicId: seed.publicId,
++        eventTypeId: seed.eventTypeId,
++        bookerEmail: "expired@example.com",
++        seats: 1,
++        bookingId: originalId,
++      })
++    );
++    await prisma.sessionPackPurchase.update({
++      where: { id: seed.purchaseId },
++      data: { expiresAt: new Date(Date.now() - 60000) },
++    });
++
++    const moved = await prisma.$transaction((tx) => repos.bookingService.carryOver(tx, originalId, newId));
++    expect(moved).toEqual([seed.purchaseId]);
++  });
++});
+diff --git a/packages/features/session-packs/tests/return-once.integration-test.ts b/packages/features/session-packs/tests/return-once.integration-test.ts
+new file mode 100644
+index 0000000000..6c8622296b
+--- /dev/null
++++ b/packages/features/session-packs/tests/return-once.integration-test.ts
+@@ -0,0 +1,47 @@
++import prisma from "@calcom/prisma";
++import { afterAll, describe, expect, it } from "vitest";
++import { buildRepositories, type SeededPurchase, seedActivePurchase } from "./helpers";
++
++const repos = buildRepositories();
++let seeded: SeededPurchase | null = null;
++
++describe("return once (FR-024, SC-004)", () => {
++  afterAll(async () => {
++    await seeded?.cleanup();
++    await prisma.$disconnect();
++  });
++
++  it("claim then parallel cancels return the session exactly once", async () => {
++    seeded = await seedActivePurchase({
++      sessionsSold: 3,
++      bookingCount: 1,
++      buyerEmail: "buyer-return@example.com",
++    });
++    const seed = seeded;
++    const bookingId = seed.bookingIds[0];
++
++    await prisma.$transaction((tx) =>
++      repos.bookingService.claim(tx, {
++        publicId: seed.publicId,
++        eventTypeId: seed.eventTypeId,
++        bookerEmail: "buyer-return@example.com",
++        seats: 1,
++        bookingId,
++      })
++    );
++
++    const returns = await Promise.all(
++      Array.from({ length: 5 }, () =>
++        prisma.$transaction((tx) => repos.bookingService.returnSession(tx, bookingId))
++      )
++    );
++    const totalReturned = returns.reduce((sum, rows) => sum + rows.length, 0);
++    expect(totalReturned).toBe(1);
++
++    const purchase = await prisma.sessionPackPurchase.findUniqueOrThrow({
++      where: { id: seed.purchaseId },
++      select: { sessionsUsed: true },
++    });
++    expect(purchase.sessionsUsed).toBe(0);
++  });
++});
+diff --git a/packages/features/session-packs/types.ts b/packages/features/session-packs/types.ts
+new file mode 100644
+index 0000000000..ff3b2f5764
+--- /dev/null
++++ b/packages/features/session-packs/types.ts
+@@ -0,0 +1,15 @@
++export type {
++  PackChoiceDto,
++  SessionPackPurchaseSourceDto,
++  SessionPackPurchaseStatusDto,
++  SessionPackSessionUseStatusDto,
++  SessionPackStatusDto,
++} from "@calcom/lib/dto/SessionPackDto";
++
++export interface SessionPackClaimInput {
++  publicId: string;
++  eventTypeId: number;
++  bookerEmail: string;
++  seats: number;
++  recurringCount: number;
++}
+diff --git a/packages/lib/dto/SessionPackDto.ts b/packages/lib/dto/SessionPackDto.ts
+new file mode 100644
+index 0000000000..795f70ca29
+--- /dev/null
++++ b/packages/lib/dto/SessionPackDto.ts
+@@ -0,0 +1,22 @@
++export type SessionPackStatusDto = "ACTIVE" | "ARCHIVED";
++
++export type SessionPackPurchaseStatusDto = "PENDING_PAYMENT" | "ACTIVE" | "CLOSED";
++
++export type SessionPackPurchaseSourceDto = "CHECKOUT" | "MANUAL";
++
++export type SessionPackSessionUseStatusDto = "USED" | "RETURNED";
++
++export interface SessionPackCoveredEventTypeDto {
++  eventTypeId: number;
++  practitionerUserId: number;
++}
++
++export interface PackChoiceDto {
++  purchasePublicId: string;
++  packTitle: string;
++  hostName: string;
++  sessionsLeft: number;
++  expiresAt: string | null;
++  covers: boolean;
++  preselected: boolean;
++}
+diff --git a/packages/prisma/migrations/20261224120000_add_session_packs/migration.sql b/packages/prisma/migrations/20261224120000_add_session_packs/migration.sql
+new file mode 100644
+index 0000000000..dc2548fc5e
+--- /dev/null
++++ b/packages/prisma/migrations/20261224120000_add_session_packs/migration.sql
+@@ -0,0 +1,188 @@
++-- CreateEnum
++CREATE TYPE "public"."SessionPackStatus" AS ENUM ('ACTIVE', 'ARCHIVED');
++
++-- CreateEnum
++CREATE TYPE "public"."SessionPackPurchaseStatus" AS ENUM ('PENDING_PAYMENT', 'ACTIVE', 'CLOSED');
++
++-- CreateEnum
++CREATE TYPE "public"."SessionPackPurchaseSource" AS ENUM ('CHECKOUT', 'MANUAL');
++
++-- CreateEnum
++CREATE TYPE "public"."SessionPackSessionUseStatus" AS ENUM ('USED', 'RETURNED');
++
++-- CreateEnum
++CREATE TYPE "public"."SessionPackAuditAction" AS ENUM ('CLOSED', 'ADJUSTED', 'MANUAL_CREATED', 'ACTIVATED', 'SESSION_USED', 'SESSION_RETURNED', 'CARRIED_OVER', 'MEMBER_ADDED', 'MEMBER_REMOVED');
++
++-- CreateTable
++CREATE TABLE "public"."SessionPack" (
++    "id" SERIAL NOT NULL,
++    "userId" INTEGER NOT NULL,
++    "teamId" INTEGER,
++    "slug" TEXT NOT NULL,
++    "title" TEXT NOT NULL,
++    "description" TEXT,
++    "sessionCount" INTEGER NOT NULL,
++    "priceInSmallestUnit" INTEGER NOT NULL,
++    "currency" TEXT NOT NULL,
++    "validityDays" INTEGER,
++    "paymentAppId" TEXT NOT NULL,
++    "purchaseLimitPerEmail" INTEGER,
++    "status" "public"."SessionPackStatus" NOT NULL DEFAULT 'ACTIVE',
++    "archivedAt" TIMESTAMP(3),
++    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
++    "updatedAt" TIMESTAMP(3) NOT NULL,
++
++    CONSTRAINT "SessionPack_pkey" PRIMARY KEY ("id")
++);
++
++-- CreateTable
++CREATE TABLE "public"."SessionPackCoveredEventType" (
++    "id" SERIAL NOT NULL,
++    "sessionPackId" INTEGER NOT NULL,
++    "eventTypeId" INTEGER NOT NULL,
++    "practitionerUserId" INTEGER NOT NULL,
++    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
++
++    CONSTRAINT "SessionPackCoveredEventType_pkey" PRIMARY KEY ("id")
++);
++
++-- CreateTable
++CREATE TABLE "public"."SessionPackPurchase" (
++    "id" SERIAL NOT NULL,
++    "publicId" TEXT NOT NULL,
++    "sessionPackId" INTEGER NOT NULL,
++    "buyerName" TEXT NOT NULL,
++    "buyerEmail" TEXT NOT NULL,
++    "buyerEmailNormalized" TEXT NOT NULL,
++    "status" "public"."SessionPackPurchaseStatus" NOT NULL,
++    "sessionsSold" INTEGER NOT NULL,
++    "sessionsUsed" INTEGER NOT NULL DEFAULT 0,
++    "expiresAt" TIMESTAMP(3),
++    "activatedAt" TIMESTAMP(3),
++    "closedAt" TIMESTAMP(3),
++    "manageCodeHash" TEXT NOT NULL,
++    "paymentReference" TEXT,
++    "paymentNote" TEXT,
++    "source" "public"."SessionPackPurchaseSource" NOT NULL DEFAULT 'CHECKOUT',
++    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
++    "updatedAt" TIMESTAMP(3) NOT NULL,
++
++    CONSTRAINT "SessionPackPurchase_pkey" PRIMARY KEY ("id")
++);
++
++-- CreateTable
++CREATE TABLE "public"."SessionPackMember" (
++    "id" SERIAL NOT NULL,
++    "sessionPackPurchaseId" INTEGER NOT NULL,
++    "name" TEXT NOT NULL,
++    "email" TEXT NOT NULL,
++    "emailNormalized" TEXT NOT NULL,
++    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
++
++    CONSTRAINT "SessionPackMember_pkey" PRIMARY KEY ("id")
++);
++
++-- CreateTable
++CREATE TABLE "public"."SessionPackSessionUse" (
++    "id" SERIAL NOT NULL,
++    "sessionPackPurchaseId" INTEGER NOT NULL,
++    "bookingId" INTEGER,
++    "status" "public"."SessionPackSessionUseStatus" NOT NULL DEFAULT 'USED',
++    "carriedOver" BOOLEAN NOT NULL DEFAULT false,
++    "recurringEventId" TEXT,
++    "seatReferenceId" TEXT,
++    "usedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
++    "returnedAt" TIMESTAMP(3),
++    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
++    "updatedAt" TIMESTAMP(3) NOT NULL,
++
++    CONSTRAINT "SessionPackSessionUse_pkey" PRIMARY KEY ("id")
++);
++
++-- CreateTable
++CREATE TABLE "public"."SessionPackAudit" (
++    "id" SERIAL NOT NULL,
++    "sessionPackPurchaseId" INTEGER NOT NULL,
++    "action" "public"."SessionPackAuditAction" NOT NULL,
++    "actorUserId" INTEGER,
++    "sessionsBefore" INTEGER,
++    "sessionsAfter" INTEGER,
++    "note" TEXT,
++    "bookingId" INTEGER,
++    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
++
++    CONSTRAINT "SessionPackAudit_pkey" PRIMARY KEY ("id")
++);
++
++-- CreateIndex
++CREATE INDEX "SessionPack_userId_status_idx" ON "public"."SessionPack"("userId", "status");
++
++-- CreateIndex
++CREATE UNIQUE INDEX "SessionPack_userId_slug_key" ON "public"."SessionPack"("userId", "slug");
++
++-- CreateIndex
++CREATE INDEX "SessionPackCoveredEventType_eventTypeId_idx" ON "public"."SessionPackCoveredEventType"("eventTypeId");
++
++-- CreateIndex
++CREATE UNIQUE INDEX "SessionPackCoveredEventType_sessionPackId_eventTypeId_key" ON "public"."SessionPackCoveredEventType"("sessionPackId", "eventTypeId");
++
++-- CreateIndex
++CREATE UNIQUE INDEX "SessionPackPurchase_publicId_key" ON "public"."SessionPackPurchase"("publicId");
++
++-- CreateIndex
++CREATE UNIQUE INDEX "SessionPackPurchase_manageCodeHash_key" ON "public"."SessionPackPurchase"("manageCodeHash");
++
++-- CreateIndex
++CREATE INDEX "SessionPackPurchase_buyerEmailNormalized_idx" ON "public"."SessionPackPurchase"("buyerEmailNormalized");
++
++-- CreateIndex
++CREATE INDEX "SessionPackPurchase_sessionPackId_status_idx" ON "public"."SessionPackPurchase"("sessionPackId", "status");
++
++-- CreateIndex
++CREATE UNIQUE INDEX "SessionPackMember_sessionPackPurchaseId_emailNormalized_key" ON "public"."SessionPackMember"("sessionPackPurchaseId", "emailNormalized");
++
++-- CreateIndex
++CREATE INDEX "SessionPackSessionUse_sessionPackPurchaseId_status_idx" ON "public"."SessionPackSessionUse"("sessionPackPurchaseId", "status");
++
++-- CreateIndex
++CREATE INDEX "SessionPackSessionUse_bookingId_idx" ON "public"."SessionPackSessionUse"("bookingId");
++
++-- CreateIndex
++CREATE INDEX "SessionPackAudit_sessionPackPurchaseId_createdAt_idx" ON "public"."SessionPackAudit"("sessionPackPurchaseId", "createdAt");
++
++-- AddForeignKey
++ALTER TABLE "public"."SessionPack" ADD CONSTRAINT "SessionPack_userId_fkey" FOREIGN KEY ("userId") REFERENCES "public"."users"("id") ON DELETE CASCADE ON UPDATE CASCADE;
++
++-- AddForeignKey
++ALTER TABLE "public"."SessionPack" ADD CONSTRAINT "SessionPack_teamId_fkey" FOREIGN KEY ("teamId") REFERENCES "public"."Team"("id") ON DELETE SET NULL ON UPDATE CASCADE;
++
++-- AddForeignKey
++ALTER TABLE "public"."SessionPackCoveredEventType" ADD CONSTRAINT "SessionPackCoveredEventType_sessionPackId_fkey" FOREIGN KEY ("sessionPackId") REFERENCES "public"."SessionPack"("id") ON DELETE CASCADE ON UPDATE CASCADE;
++
++-- AddForeignKey
++ALTER TABLE "public"."SessionPackCoveredEventType" ADD CONSTRAINT "SessionPackCoveredEventType_eventTypeId_fkey" FOREIGN KEY ("eventTypeId") REFERENCES "public"."EventType"("id") ON DELETE CASCADE ON UPDATE CASCADE;
++
++-- AddForeignKey
++ALTER TABLE "public"."SessionPackCoveredEventType" ADD CONSTRAINT "SessionPackCoveredEventType_practitionerUserId_fkey" FOREIGN KEY ("practitionerUserId") REFERENCES "public"."users"("id") ON DELETE CASCADE ON UPDATE CASCADE;
++
++-- AddForeignKey
++ALTER TABLE "public"."SessionPackPurchase" ADD CONSTRAINT "SessionPackPurchase_sessionPackId_fkey" FOREIGN KEY ("sessionPackId") REFERENCES "public"."SessionPack"("id") ON DELETE CASCADE ON UPDATE CASCADE;
++
++-- AddForeignKey
++ALTER TABLE "public"."SessionPackMember" ADD CONSTRAINT "SessionPackMember_sessionPackPurchaseId_fkey" FOREIGN KEY ("sessionPackPurchaseId") REFERENCES "public"."SessionPackPurchase"("id") ON DELETE CASCADE ON UPDATE CASCADE;
++
++-- AddForeignKey
++ALTER TABLE "public"."SessionPackSessionUse" ADD CONSTRAINT "SessionPackSessionUse_sessionPackPurchaseId_fkey" FOREIGN KEY ("sessionPackPurchaseId") REFERENCES "public"."SessionPackPurchase"("id") ON DELETE CASCADE ON UPDATE CASCADE;
++
++-- AddForeignKey
++ALTER TABLE "public"."SessionPackSessionUse" ADD CONSTRAINT "SessionPackSessionUse_bookingId_fkey" FOREIGN KEY ("bookingId") REFERENCES "public"."Booking"("id") ON DELETE SET NULL ON UPDATE CASCADE;
++
++-- AddForeignKey
++ALTER TABLE "public"."SessionPackAudit" ADD CONSTRAINT "SessionPackAudit_sessionPackPurchaseId_fkey" FOREIGN KEY ("sessionPackPurchaseId") REFERENCES "public"."SessionPackPurchase"("id") ON DELETE CASCADE ON UPDATE CASCADE;
++
++
++-- Check constraints mirror the FR-002 limits so the database rejects out-of-range packs
++ALTER TABLE "public"."SessionPack" ADD CONSTRAINT "SessionPack_sessionCount_check" CHECK ("sessionCount" BETWEEN 1 AND 100);
++ALTER TABLE "public"."SessionPack" ADD CONSTRAINT "SessionPack_priceInSmallestUnit_check" CHECK ("priceInSmallestUnit" > 0);
++ALTER TABLE "public"."SessionPack" ADD CONSTRAINT "SessionPack_validityDays_check" CHECK ("validityDays" IS NULL OR "validityDays" BETWEEN 30 AND 730);
++ALTER TABLE "public"."SessionPackPurchase" ADD CONSTRAINT "SessionPackPurchase_sessionsUsed_check" CHECK ("sessionsUsed" >= 0);
+diff --git a/packages/prisma/migrations/20261224120100_seed_session_packs_feature/migration.sql b/packages/prisma/migrations/20261224120100_seed_session_packs_feature/migration.sql
+new file mode 100644
+index 0000000000..955ee1d342
+--- /dev/null
++++ b/packages/prisma/migrations/20261224120100_seed_session_packs_feature/migration.sql
+@@ -0,0 +1,4 @@
++INSERT INTO "Feature" ("slug", "enabled", "type", "description", "createdAt", "updatedAt")
++VALUES
++  ('session-packs', false, 'OPERATIONAL', 'Session packs: sell and book sessions in bundles', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
++ON CONFLICT ("slug") DO NOTHING;
+diff --git a/packages/prisma/schema.prisma b/packages/prisma/schema.prisma
+index 743ca56040..83cdfb42e7 100644
+--- a/packages/prisma/schema.prisma
++++ b/packages/prisma/schema.prisma
+@@ -154,6 +154,7 @@ enum CancellationReasonRequirement {
+ }
+ 
+ model EventType {
++  sessionPackCoveredEventTypes  SessionPackCoveredEventType[]
+   id                Int     @id @default(autoincrement())
+   /// @zod.string.min(1)
+   title             String
+@@ -399,6 +400,8 @@ model TravelSchedule {
+ 
+ // It holds Personal Profiles of a User plus it has email, password and other core things..
+ model User {
++  sessionPacks                  SessionPack[]
++  sessionPackCoveredEventTypes  SessionPackCoveredEventType[]
+   id                  Int                  @id @default(autoincrement())
+   uuid                String               @unique @default(uuid()) @db.Uuid
+   username            String?
+@@ -555,6 +558,7 @@ model Profile {
+ }
+ 
+ model Team {
++  sessionPacks  SessionPack[]
+   id                     Int                     @id @default(autoincrement())
+   /// @zod.string.min(1)
+   name                   String
+@@ -849,6 +853,7 @@ enum BookingStatus {
+ }
+ 
+ model Booking {
++  sessionPackSessionUses  SessionPackSessionUse[]
+   id                     Int                        @id @default(autoincrement())
+   uid                    String                     @unique
+   // (optional) UID based on slot start/end time & email against duplicates
+@@ -2849,3 +2854,151 @@ model AttributeSyncFieldMapping {
+   @@unique([integrationAttributeSyncId, attributeId])
+   @@index([integrationAttributeSyncId])
+ }
++
++
++enum SessionPackStatus {
++  ACTIVE
++  ARCHIVED
++}
++
++enum SessionPackPurchaseStatus {
++  PENDING_PAYMENT
++  ACTIVE
++  CLOSED
++}
++
++enum SessionPackPurchaseSource {
++  CHECKOUT
++  MANUAL
++}
++
++enum SessionPackSessionUseStatus {
++  USED
++  RETURNED
++}
++
++enum SessionPackAuditAction {
++  CLOSED
++  ADJUSTED
++  MANUAL_CREATED
++  ACTIVATED
++  SESSION_USED
++  SESSION_RETURNED
++  CARRIED_OVER
++  MEMBER_ADDED
++  MEMBER_REMOVED
++}
++
++model SessionPack {
++  id                    Int                           @id @default(autoincrement())
++  userId                Int
++  user                  User                          @relation(fields: [userId], references: [id], onDelete: Cascade)
++  teamId                Int?
++  team                  Team?                         @relation(fields: [teamId], references: [id], onDelete: SetNull)
++  slug                  String
++  title                 String
++  description           String?
++  sessionCount          Int
++  priceInSmallestUnit   Int
++  currency              String
++  validityDays          Int?
++  paymentAppId          String
++  purchaseLimitPerEmail Int?
++  status                SessionPackStatus             @default(ACTIVE)
++  archivedAt            DateTime?
++  createdAt             DateTime                      @default(now())
++  updatedAt             DateTime                      @updatedAt
++  coveredEventTypes     SessionPackCoveredEventType[]
++  purchases             SessionPackPurchase[]
++
++  @@unique([userId, slug])
++  @@index([userId, status])
++}
++
++model SessionPackCoveredEventType {
++  id                 Int         @id @default(autoincrement())
++  sessionPackId      Int
++  sessionPack        SessionPack @relation(fields: [sessionPackId], references: [id], onDelete: Cascade)
++  eventTypeId        Int
++  eventType          EventType   @relation(fields: [eventTypeId], references: [id], onDelete: Cascade)
++  practitionerUserId Int
++  practitionerUser   User        @relation(fields: [practitionerUserId], references: [id], onDelete: Cascade)
++  createdAt          DateTime    @default(now())
++
++  @@unique([sessionPackId, eventTypeId])
++  @@index([eventTypeId])
++}
++
++model SessionPackPurchase {
++  id                   Int                       @id @default(autoincrement())
++  publicId             String                    @unique
++  sessionPackId        Int
++  sessionPack          SessionPack               @relation(fields: [sessionPackId], references: [id], onDelete: Cascade)
++  buyerName            String
++  buyerEmail           String
++  buyerEmailNormalized String
++  status               SessionPackPurchaseStatus
++  sessionsSold         Int
++  sessionsUsed         Int                       @default(0)
++  expiresAt            DateTime?
++  activatedAt          DateTime?
++  closedAt             DateTime?
++  manageCodeHash       String                    @unique
++  paymentReference     String?
++  paymentNote          String?
++  source               SessionPackPurchaseSource @default(CHECKOUT)
++  createdAt            DateTime                  @default(now())
++  updatedAt            DateTime                  @updatedAt
++  members              SessionPackMember[]
++  sessionUses          SessionPackSessionUse[]
++  audits               SessionPackAudit[]
++
++  @@index([buyerEmailNormalized])
++  @@index([sessionPackId, status])
++}
++
++model SessionPackMember {
++  id                    Int                 @id @default(autoincrement())
++  sessionPackPurchaseId Int
++  purchase              SessionPackPurchase @relation(fields: [sessionPackPurchaseId], references: [id], onDelete: Cascade)
++  name                  String
++  email                 String
++  emailNormalized       String
++  createdAt             DateTime            @default(now())
++
++  @@unique([sessionPackPurchaseId, emailNormalized])
++}
++
++model SessionPackSessionUse {
++  id                    Int                         @id @default(autoincrement())
++  sessionPackPurchaseId Int
++  purchase              SessionPackPurchase         @relation(fields: [sessionPackPurchaseId], references: [id], onDelete: Cascade)
++  bookingId             Int?
++  booking               Booking?                    @relation(fields: [bookingId], references: [id], onDelete: SetNull)
++  status                SessionPackSessionUseStatus @default(USED)
++  carriedOver           Boolean                     @default(false)
++  recurringEventId      String?
++  seatReferenceId       String?
++  usedAt                DateTime                    @default(now())
++  returnedAt            DateTime?
++  createdAt             DateTime                    @default(now())
++  updatedAt             DateTime                    @updatedAt
++
++  @@index([sessionPackPurchaseId, status])
++  @@index([bookingId])
++}
++
++model SessionPackAudit {
++  id                    Int                     @id @default(autoincrement())
++  sessionPackPurchaseId Int
++  purchase              SessionPackPurchase     @relation(fields: [sessionPackPurchaseId], references: [id], onDelete: Cascade)
++  action                SessionPackAuditAction
++  actorUserId           Int?
++  sessionsBefore        Int?
++  sessionsAfter         Int?
++  note                  String?
++  bookingId             Int?
++  createdAt             DateTime                @default(now())
++
++  @@index([sessionPackPurchaseId, createdAt])
++}
+diff --git a/packages/trpc/server/routers/viewer/bookings/requestReschedule.handler.ts b/packages/trpc/server/routers/viewer/bookings/requestReschedule.handler.ts
+index fa7892d269..468e5c5c65 100644
+--- a/packages/trpc/server/routers/viewer/bookings/requestReschedule.handler.ts
++++ b/packages/trpc/server/routers/viewer/bookings/requestReschedule.handler.ts
+@@ -18,6 +18,7 @@ import { CalendarEventBuilder } from "@calcom/lib/builders/CalendarEvent/builder
+ import { CalendarEventDirector } from "@calcom/lib/builders/CalendarEvent/director";
+ import getOrgIdFromMemberOrTeamId from "@calcom/lib/getOrgIdFromMemberOrTeamId";
+ import { getTeamIdFromEventType } from "@calcom/lib/getTeamIdFromEventType";
++import { getSessionPackBookingService } from "@calcom/features/session-packs/di/SessionPackBookingService.container";
+ import logger from "@calcom/lib/logger";
+ import { safeStringify } from "@calcom/lib/safeStringify";
+ import { getTranslation } from "@calcom/i18n/server";
+@@ -85,6 +86,13 @@ export const requestRescheduleHandler = async ({ ctx, input, source }: RequestRe
+     cancelledBy: user.email,
+   });
+ 
++  // The client can book again with the pack, so the session goes back once (FR-026).
++  try {
++    await getSessionPackBookingService().returnSessionsForBookings([bookingToReschedule.id]);
++  } catch (error) {
++    log.error(`Error returning session pack sessions for booking ${bookingToReschedule.uid}`, error);
++  }
++
+   // delete scheduled jobs of previous booking
+   const webhookPromises = [];
+   webhookPromises.push(deleteWebhookScheduledTriggers({ booking: bookingToReschedule }));

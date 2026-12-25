@@ -1,0 +1,5 @@
+Created the [Directory Sync specification](./specs/001-directory-sync/spec.md) in `specs/001-directory-sync/`. All 16 items in the [quality checklist](./specs/001-directory-sync/checklists/requirements.md) passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The specification resolves the PRD’s four open questions by retaining group assignments through suspension, limiting management badges to management views, rejecting group names over 255 characters, and defaulting to Member on every plan.
+
+It also records two decisions that affect acceptance testing. Interactive access must end within 60 seconds, while existing API keys and OAuth authorizations receive the explicit 14-day handover window. Sync logs preserve request and response structure while redacting credentials before storage, display, and export.

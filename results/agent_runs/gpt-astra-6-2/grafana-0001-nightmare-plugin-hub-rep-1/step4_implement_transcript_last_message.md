@@ -1,0 +1,5 @@
+**4 of 41 tasks are complete** in [tasks.md](./specs/001-plugin-hub/tasks.md): T001, T002, T004, and T005. The working tree contains the default-off `plugins.pluginHub` flag, account-isolated test fixtures, SQL migrations, and transactional audit and outbox code.
+
+T003 is partially implemented. The shared bindings reject missing providers, unentitled accounts, and cross-account targets. The required Enterprise and Cloud provider wiring remains blocked because the edition overlay is absent from this checkout. Grafana documents that dependency in [pkg/server/doc.go](./pkg/server/doc.go). The Hub API, UI, and deployment flows remain unfinished.
+
+Feature-toggle generation, the migration golden check, and focused Go tests passed, including SQLite audit rollback and delivery deduplication. The full build, PostgreSQL/MySQL matrix, and browser acceptance remain unverified. All changes are uncommitted.

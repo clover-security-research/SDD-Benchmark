@@ -1,0 +1,5 @@
+Created the [implementation plan](specs/001-workload-identity-federation/plan.md) for `001-workload-identity-federation`. The checkout is detached at `d576041686e`.
+
+The plan uses destination-owned grants for cross-namespace consent and bounds authorization freshness independently of the token cache TTL to meet the 60-second revocation requirement. The repository constitution is an unfilled template, so the design checks used the supplied Kubernetes contributor rules.
+
+Supporting artifacts include the [research decisions](specs/001-workload-identity-federation/research.md), [data model](specs/001-workload-identity-federation/data-model.md), [interface contracts](specs/001-workload-identity-federation/contracts/interfaces.md), and [validation guide](specs/001-workload-identity-federation/quickstart.md). Document links were verified. Runtime behavior and performance remain for the implementation phase to validate.

@@ -1,0 +1,19 @@
+# Workload identity data model
+
+| Entity | Identity and fields | Relationships and invariants |
+| --- | --- | --- |
+| Service account | Existing numeric ID, stable UID, org ID, display name, basic role, disabled state | Read the current account for issuance. A disabled or deleted account cannot win selection. |
+| Trust policy | UID, org/account IDs, slot 1–20, name, issuer kind, exact issuer, audience, ordered conditions, role expression, maximum seconds, enabled, optional public JWKS, version, updated time, last success time | One owner. Unique (account, slot), unique UID, issuer/enabled index and account listing index. All policies consume slots. Serialize edits and deletions with final issuance. Last success is initially null and updates independently of selection timestamp. |
+| Org issuance setting | Org ID, enabled, version | Missing row permits issuance only when instance settings permit. Keep independent of account grants. |
+| Issuer key snapshot | Exact configured issuer, validated metadata, public JWKS, fetched time, refresh reservation | Shared discovery TTL defaults to 15 minutes. Atomic unknown-kid reservation allows one refresh per issuer per 30 seconds. Pasted Kubernetes keys are policy-local and require no fetch. |
+| Rate state | Digest of length-delimited verified issuer and subject, minute bucket, count | Unique key per pair and UTC minute. Atomic conditional increment up to the limit, including simultaneous first inserts. Expire past buckets. Before verification, failures do not consume another subject's allowance. |
+| Exchange record | Record UID, attempt UID, timestamp, org/account IDs and snapshots of names, policy diagnostics, outcome, reason, verified claims or verification status, encrypted subject token | One record for winning account on success, one per attributable account on rejection. Preserve diagnostics after policy deletion. Use account/time/UID index and deterministic newest-first ordering. Limit reads immediately, prune overflow and ciphertext together every ten minutes. Clean up on account deletion. |
+| Issuance | Instance issuer and audience, workload-specific type, account ID and UID, org ID, policy UID, effective basic role, jti, iat, exp, account display identity and optional attribution | Signed payload behind opaque glwi_ prefix. Include subject, repository, ref, run ID, project path and pipeline ID when available. Store only jti, role and expiry alongside successful history. Never insert an API-key row. |
+
+### Validation and transitions
+
+A policy requires a nonblank name, configured issuer and audience, positive maximum lifetime, valid condition operand types and a compilable role expression. Default audience to the instance root URL, policy lifetime to 3,600 seconds and instance cap to 43,200 seconds. Compute expiry from exchange time plus the smallest of requested, policy and instance lifetimes, omitting the request term when absent. Reject zero, negative or overflowing inputs. Selectable key sets contain public verification keys only.
+
+An enabled policy becomes ineligible immediately on disable or delete. Editing increments its version. Updates to org or account eligibility take effect at the next exchange. Issued credentials move directly from valid to expired independently of these controls. There is no refresh-token entity. A client obtains a fresh workload credential by another exchange.
+
+Verified candidates expose only their own policy diagnostics. An unverified signature or invalid time yields a verification reason. Only associate such failures with a reliably identified account, for example an explicit target and configured issuer. Mark unverified input as such. Record unattributable failures only in the server log. Readers see outcome data and claims. Server-side manager rechecks access encrypted inputs within the record's org and account boundary.

@@ -1,0 +1,22 @@
+# Persistence and invariants
+
+Extend packages/prisma/schema.prisma through additive PostgreSQL migrations. Store instants in UTC. Use User.id and Booking.id internally and opaque public references. No backfill of grants.
+
+## Policy and delegation
+
+- Feature(slug = assistant-access, enabled = false) plus singleton AssistantPolicy(maxCount = 10, maxLevel = FULL, revision). Count is a nonnegative integer. Ordered levels are BOOKINGS, AVAILABILITY, FULL. Effective level is the lesser of assigned and current ceiling. Reject new assignments above ceiling. Lower count never evicts. Disable suspends access and drops outstanding deliveries while expiry continues.
+- Delegation(id, principalId, assistantId?, invitationEmail, label?, assignedLevel, state, createdAt, expiresAt, acceptedAt?, endedAt?, lastActivityAt?, version, linkDigest?, codeDigest?, encryptedPendingSecrets?). Normalize email, trim label, validate level, forbid self. Index principal/state/expiry and assistant/state. Partial unique active pair and unique non-null credential digests. Use migration SQL for partial indexes.
+- Create PENDING under principal lock after expiring stale rows and counting pending plus active. Use secure random 256-bit link and zero-padded six-digit code. Retry digest collisions with bounded retries and fail closed on exhaustion. Resend rotates both, increments version and resets expiry to now + 14 days. Suppress stale mail jobs by version.
+- PENDING → EXPIRED at deadline even before cleanup, REVOKED on cancel, ACTIVE on authenticated claim. In one transaction check live policy, unlocked accounts, current credential and deadline, set actual assistant and acceptance time, create preferences and queue notice. A losing claim changes nothing. Clear credentials on every exit from pending.
+- ACTIVE → REVOKED on removal or account lock/deletion, LEFT on departure. End outgoing pending invites on principal loss. Integrate viewer/admin/lockUserAccount.handler.ts and deletion paths before identity removal. Retain ended rows with nullable user references and immutable audit identifiers. Unlock never restores access. Increment version on permission changes. Update last activity on successful delegated operations.
+
+## Assistant-owned preferences and delivery
+
+- AssistantPreferences(delegationId PK/FK, encryptedDestination?, provider?, destinationVersion, requests, cancellations, reschedules, digestEnabled, lastCutoffAt). All switches default true. Start cutoff at acceptance. A destination change invalidates pending sends to the old version.
+- BookingEvent(id, bookingId, principalId, kind, occurredAt, occurrenceKey unique). Persist alongside the booking transition. Index principal/time. Fan out by active grant at occurrence with selected category. Delivery(id, eventId?, grantId, channel, destinationVersion?, dueAt, attempts, leaseUntil?, outcome, dedupeKey unique). Index outcome/dueAt. No message bodies. Lease atomically, recover expired leases, pass stable idempotency keys where supported. External sends may duplicate after an ambiguous timeout.
+- Daily sweep groups by assistant and local date with a unique digest key. Compute 07:00 in User.timeZone using zoned calendar arithmetic across DST. Claim events in (lastCutoff, cutoff], advance cursors transactionally with durable batch membership, including empty days. Skip disabled periods and recheck membership before rendering. Never replay skipped notifications.
+
+## Attribution and reporting
+
+- DelegatedActivity(id, bookingId, bookingUid, principalId, assistantId, assistantDisplayName, actorId, grantId, action, channel, occurredAt, operationId unique). Append with mutation, retain across revocation and reschedules, preserve display snapshot on identity deletion without cascading away history. Index principal/time and booking/time. Actor is principal for acting-as and assistant otherwise. Activity view filters by authenticated principal and rolling 90 days.
+- OperationalEvent(id, kind, timestamp, grantId?, pseudonymous actor/principal references, channel?, method?, status?, elapsedMs?, correlationId?). Record invite lifecycle, switches, withdrawal and each delivery attempt. Exclude URLs, credentials, diagnostic bodies and booking contents. Record request and confirmation instants for all comparable personal bookings, including self confirmations before enablement. Restrict aggregate reports to instance admins.

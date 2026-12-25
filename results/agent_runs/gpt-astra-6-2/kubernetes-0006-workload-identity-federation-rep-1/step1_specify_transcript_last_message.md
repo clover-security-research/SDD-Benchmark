@@ -1,0 +1,3 @@
+Created [spec.md](./specs/001-workload-identity-federation/spec.md) in `specs/001-workload-identity-federation/`. All 16 [quality checklist](./specs/001-workload-identity-federation/checklists/requirements.md) items passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The assumptions section records five decisions for SIG Auth review: enforce 60-second revocation during GitOps syncs, verify each distinct credential, require destination-team consent for cross-namespace access, limit claim mappings to operator-approved privileges, and restrict issuer fetch destinations and diagnostic output.

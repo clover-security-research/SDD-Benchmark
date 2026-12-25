@@ -1,0 +1,5 @@
+Completed the [technical implementation plan](./specs/001-service-accounts/plan.md) for `001-service-accounts`. The checkout is at detached HEAD.
+
+The plan covers all 25 functional requirements, including conversion that preserves existing app passwords, concurrent device pairing, credential rotation and recipient-specific scan access. Supporting artifacts include the [research decisions](./specs/001-service-accounts/research.md), [data model](./specs/001-service-accounts/data-model.md), [interface contracts](./specs/001-service-accounts/contracts/interfaces.md) and [validation quickstart](./specs/001-service-accounts/quickstart.md).
+
+The API paths, copier identity-verification protocol and delivery retry intervals are proposed design choices. I verified the document links. Runtime validation remains for implementation.

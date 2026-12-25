@@ -1,0 +1,19 @@
+# Workspace operator and recipient interfaces
+
+Proposed authenticated POST RPCs use Outline’s /api/ envelope, validation middleware, policies and presenters. Derive team from the authenticated user throughout. Apply current entitlement, APP session and active actor checks on each call. Reject unauthorized calls with existing authorization errors; never make bearer credentials usable for management RPCs.
+
+| RPC | Authorized actor, input and output |
+|---|---|
+| directorySync.setEnabled | Workspace admin, enabled boolean → current state. Disabling removes both verifier slots and unlocks managed fields. |
+| directorySync.setManager | Workspace admin, local userId and boolean → grant state. Losing the grant takes effect on the next call, including exports. |
+| directorySync.info / directorySync.setProvider | Admin or delegate. Info returns enabled, provider, shared URL, token dates, local managed user/group counts, last request and 24h errors. SetProvider accepts Okta, Entra, OneLogin or JumpCloud. Change provider with fresh credentials and invalidate prior provider credentials. |
+| directorySync.rotateToken | Admin or delegate on enabled connection → token, URL and predecessor deadline. Respond with Cache-Control: no-store, keep secret in component memory only until dismissal. Token format ol_scim_ plus 40 random alphanumeric characters. |
+| directorySync.roles / directorySync.updateRoles | Admin or delegate. Read or atomically replace default role and group-to-role mappings for this connection; reject unsupported roles and foreign group IDs. Recompute managed roles within one minute. |
+| directorySync.logs / directorySync.log / directorySync.exportLogs | Admin or delegate. List accepts time-ordered cursor, exact status or 4xx/5xx, method, resource and email/externalId search. Detail accepts request ID. Export streams a JSON array over the same filters and consistent snapshot without page truncation. Each record uses the same sanitized exchange presenter. |
+| directorySync.handover / directorySync.reassign | Workspace admin, pending item ID and active local new owner for reassign. Return item state and deadline; reject expired, revoked or incompatible authorizations. |
+
+Authentication settings expose enable/disable to admins. Members exposes per-person grants to admins and makes managed name, email and role read-only with “Managed by <provider>”. Profile displays title. Guard each equivalent manual RPC, self-service edit and SSO refresh. Managed group controls disable rename and membership editing, including alternate user-centric entry points. Suspension detail shows time and “Suspended by <provider>”.
+
+Directory sync settings contain Overview, provider setup, Roles and Logs. Each preset supplies the shared URL, token copy controls, provider-specific provisioning switches, expected test and supported attribute defaults. Okta uses push/deactivate; Entra uses PATCH and matching on userName; OneLogin accepts untyped emails; JumpCloud uses full replacement. Reflect a test exchange within one second via a team-scoped authorized refresh signal and immediate info read. Render masked payloads as text; make filter, detail, copy and download actions keyboard accessible on mobile and desktop.
+
+Get started opens an HTTPS workspace-scoped welcome endpoint. A valid active recipient can redeem on multiple devices for seven days. Check purpose, expiry, user, team, address/version and active state each time before establishing a workspace session and redirecting home. Use no-store, no referrer and URL credential log filtering. Send from the usual workspace sender; send “Your Outline sign-in email changed” to the new address after a committed email change. Each daily reminder links an admin to inventory in that team; a link opens an authenticated confirmation form and never transfers ownership by GET.

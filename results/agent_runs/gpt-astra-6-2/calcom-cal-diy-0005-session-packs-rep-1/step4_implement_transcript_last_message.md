@@ -1,0 +1,5 @@
+**Session Packs is incomplete.** T001–T014 are checked off in [tasks.md](./specs/001-session-packs/tasks.md). The working tree contains the database schema and migration, rollout controls, transaction helpers, and email-verification foundation.
+
+T015 remains open. A local SMTP receiver accepted the same confirmation twice after its first acknowledgment was lost, despite both sends using the same `Message-ID`. The dispatcher therefore leaves SMTP-only deliveries pending. Its Resend path reuses a stable idempotency key. The `speckit-implement` skill requires a halt when a sequential task fails, so T016–T055 remain open.
+
+Eight focused tests passed, and `yarn type-check:ci --force` passed all nine checks. The migration also preserved an existing booking’s status and payment flag. No changes were committed or pushed.

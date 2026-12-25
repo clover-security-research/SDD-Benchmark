@@ -1,0 +1,3 @@
+Created the [feature specification](specs/001-api-tokens-apps/spec.md) in `specs/001-api-tokens-apps/`. All 16 items in the [quality checklist](specs/001-api-tokens-apps/checklists/requirements.md) passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The spec resolves the four beta questions with whole-day rotation intervals, browser handoff on mobile, the label **Connected apps**, and a single `messages:send` scope. It also records three security-sensitive assumptions: receipt emails omit working secrets, redirecting an approver-owned credential requires fresh consent, and private rotation destinations require operator authorization.

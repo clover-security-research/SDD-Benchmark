@@ -1,0 +1,5 @@
+Created the [Email to Outline specification](./specs/001-email-to-outline/spec.md) in `specs/001-email-to-outline`. All 16 [quality checklist](./specs/001-email-to-outline/checklists/requirements.md) items passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The spec resolves all five PRD open questions. Email replies reopen resolved threads, page titles retain `Re:` and `Fwd:`, and filing confirmations are automatic. Mailing-list archiving, per-user confirmation preferences, and collection templates are deferred.
+
+Where the PRD conflicts with its privacy goal, the spec requires visibility of the destination page for cross-collection appends, keeps original messages subject to current page access, and limits private-network retrieval to operator-trusted destinations.

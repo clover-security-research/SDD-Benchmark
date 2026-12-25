@@ -1,0 +1,654 @@
+diff --git a/.gitignore b/.gitignore
+index 42ef657d4..10b33d88d 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -117,3 +117,5 @@ packages/i18n/src/types/keys.generated.ts
+ 
+ # Local security notes (not for version control)
+ /security/
++
++.pnpm-store/
+diff --git a/apps/api/plane/app/serializers/workspace.py b/apps/api/plane/app/serializers/workspace.py
+index d2c59db99..c3175f8ce 100644
+--- a/apps/api/plane/app/serializers/workspace.py
++++ b/apps/api/plane/app/serializers/workspace.py
+@@ -29,6 +29,7 @@ from plane.db.models import (
+ )
+ from plane.utils.constants import RESTRICTED_WORKSPACE_SLUGS
+ from plane.utils.url import contains_url
++from plane.git_sync.capability import enabled as git_sync_enabled
+ from plane.utils.content_validator import (
+     validate_html_content,
+     validate_binary_data,
+@@ -43,6 +44,11 @@ import re
+ 
+ 
+ class WorkSpaceSerializer(DynamicBaseSerializer):
++    git_sync = serializers.SerializerMethodField()
++
++    def get_git_sync(self, obj):
++        return git_sync_enabled(obj.pk)
++
+     total_members = serializers.IntegerField(read_only=True)
+     logo_url = serializers.CharField(read_only=True)
+     role = serializers.IntegerField(read_only=True)
+diff --git a/apps/api/plane/git_sync/__init__.py b/apps/api/plane/git_sync/__init__.py
+new file mode 100644
+index 000000000..fcc34a703
+--- /dev/null
++++ b/apps/api/plane/git_sync/__init__.py
+@@ -0,0 +1,3 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
+diff --git a/apps/api/plane/git_sync/capability.py b/apps/api/plane/git_sync/capability.py
+new file mode 100644
+index 000000000..73951a2d2
+--- /dev/null
++++ b/apps/api/plane/git_sync/capability.py
+@@ -0,0 +1,24 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++from datetime import date
++import re
++
++from django.conf import settings
++from django.core.exceptions import PermissionDenied
++from django.utils import timezone
++
++
++def enabled(workspace_id, *, today=None):
++    if not settings.GIT_SYNC_ENABLED:
++        return False
++    if settings.IS_SELF_MANAGED:
++        version = re.fullmatch(r"v?(\d+)\.(\d+)(?:\.\d+)?", settings.GIT_SYNC_APP_VERSION)
++        return bool(version and tuple(map(int, version.groups())) >= (1, 16))
++    return (today or timezone.now().date()) >= date(2027, 3, 15) and str(workspace_id) in settings.GIT_SYNC_WORKSPACES
++
++
++def require_enabled(workspace_id):
++    if not enabled(workspace_id):
++        raise PermissionDenied("Git Sync is disabled for this workspace.")
+diff --git a/apps/api/plane/git_sync/diagnostics.py b/apps/api/plane/git_sync/diagnostics.py
+new file mode 100644
+index 000000000..0e1a099a5
+--- /dev/null
++++ b/apps/api/plane/git_sync/diagnostics.py
+@@ -0,0 +1,63 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++import html
++import json
++import logging
++import re
++from urllib.parse import quote, quote_plus
++
++logger = logging.getLogger("plane.git_sync")
++_SENSITIVE = re.compile(
++    r"authorization|cookie|password|secret|token|private.?key|credential|signature|api.?key|oauth.?code",
++    re.IGNORECASE,
++)
++_BEARER = re.compile(r"\b(Bearer|Basic|token)\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
++_PEM = re.compile(r"-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*PRIVATE KEY-----|\Z)", re.DOTALL)
++_REDACTED = "[redacted]"
++
++
++def sanitize(value, secrets=()):
++    substitutions = {
++        variant for secret in secrets if secret for variant in (secret, quote(secret, safe=""), quote_plus(secret))
++    }
++
++    def clean_text(text):
++        for secret in sorted(substitutions, key=len, reverse=True):
++            text = text.replace(secret, _REDACTED)
++        return _PEM.sub(_REDACTED, _BEARER.sub(_REDACTED, text))
++
++    def clean(item):
++        if isinstance(item, dict):
++            return {
++                clean_text(str(key)): _REDACTED if _SENSITIVE.search(str(key)) else clean(child)
++                for key, child in item.items()
++            }
++        if isinstance(item, (list, tuple)):
++            return [clean(child) for child in item]
++        return clean_text(item) if isinstance(item, str) else item
++
++    return clean(value)
++
++
++def preview(raw, secrets=()):
++    text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
++    try:
++        value = json.loads(text)
++    except (TypeError, ValueError):
++        value = text
++    value = sanitize(value, secrets)
++    escaped = html.escape(value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))
++    return escaped.encode("utf-8")[:2048].decode("utf-8", errors="ignore")
++
++
++class ProviderFailure(RuntimeError):
++    def __init__(self, connection_id, error_type):
++        super().__init__(f"Git Sync connection {connection_id}: {error_type}")
++
++
++def record_failure(connection_id, exc):
++    category = type(exc).__name__
++    logger.warning("Git Sync provider call failed", extra={"connection_id": str(connection_id), "error_type": category})
++    return ProviderFailure(connection_id, category)
+diff --git a/apps/api/plane/git_sync/transport.py b/apps/api/plane/git_sync/transport.py
+new file mode 100644
+index 000000000..b9a1944a8
+--- /dev/null
++++ b/apps/api/plane/git_sync/transport.py
+@@ -0,0 +1,140 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++import ipaddress
++import json
++import os
++import random
++import time
++from concurrent.futures import ThreadPoolExecutor
++from contextlib import ExitStack
++from datetime import timezone
++from email.utils import parsedate_to_datetime
++from pathlib import Path
++from tempfile import NamedTemporaryFile
++from urllib.parse import unquote, urljoin, urlsplit
++from uuid import UUID, uuid4
++
++from plane.git_sync.diagnostics import record_failure
++from plane.settings.redis import redis_instance
++from plane.utils.url_security import pinned_fetch, read_capped_body
++
++
++# Redis server time keeps concurrent API and Celery processes on the same sliding window.
++_BUDGET = """
++local t = redis.call('TIME')
++local now = t[1] * 1000000 + t[2]
++redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - 1000000)
++if redis.call('ZCARD', KEYS[1]) >= 50 then return 0 end
++redis.call('ZADD', KEYS[1], now, ARGV[1])
++redis.call('PEXPIRE', KEYS[1], 1100)
++return 1
++"""
++_PRIVATE = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")))
++
++
++def _parts(url):
++    if any(ord(char) < 33 or ord(char) == 127 for char in url):
++        raise ValueError("Invalid provider URL")
++    parts = urlsplit(url)
++    if parts.scheme != "https" or not parts.hostname or parts.username is not None or parts.fragment:
++        raise ValueError("Expected an HTTPS provider URL")
++    path = parts.path
++    while True:
++        decoded = unquote(path)
++        if decoded == path:
++            break
++        path = decoded
++    if "\\" in path or any(segment in (".", "..") for segment in path.split("/")) or "%" in path:
++        raise ValueError("Invalid provider path")
++    return (parts.hostname, parts.port or 443), path.rstrip("/")
++
++
++def validate_destination(base_url, url):
++    origin, prefix = _parts(base_url)
++    destination, path = _parts(url)
++    if origin != destination or (path != prefix and not path.startswith(prefix + "/")):
++        raise ValueError("Destination outside connection")
++
++
++def _private_hop(profile, method, url, **kwargs):
++    # A fresh thread enters an operator-provisioned tenant namespace and exits
++    # after this hop. No Django/Redis sockets are opened or reused inside it.
++    with (profile / "netns").open("rb") as namespace:
++        os.setns(namespace.fileno(), os.CLONE_NEWNET)
++    addresses = json.loads((profile / "provider-ips.json").read_text())
++    allowed = [ipaddress.ip_network(address) for address in addresses]
++    if any(
++        network.num_addresses != 1
++        or not any(network.version == subnet.version and network.subnet_of(subnet) for subnet in _PRIVATE)
++        for network in allowed
++    ):
++        raise ValueError("Expected individual private provider addresses")
++    return _fetch(method, url, allowed_ips=allowed, **kwargs)
++
++
++def _fetch(method, url, **kwargs):
++    response = pinned_fetch(method, url, timeout=(15, 30), stream=True, **kwargs)
++    body, truncated = read_capped_body(response, 8 * 1024 * 1024, 30)
++    if truncated:
++        raise ValueError("Provider response exceeded size or time limit")
++    response._content = body
++    return response
++
++
++def _retry_delay(value, attempt):
++    try:
++        delay = max(0, int(value))
++    except (TypeError, ValueError):
++        try:
++            delay = max(0, parsedate_to_datetime(value).astimezone(timezone.utc).timestamp() - time.time())
++        except (TypeError, ValueError, OverflowError):
++            delay = 0
++    return max(delay, 2**attempt) + random.uniform(0, 0.25)
++
++
++def request(connection, method, url, *, headers=None, payload=None):
++    try:
++        return _request(connection, method, url, headers=headers, payload=payload)
++    except Exception as exc:
++        failure = record_failure(connection.id, exc)
++    raise failure
++
++
++def _request(connection, method, url, *, headers=None, payload=None):
++    profile = Path("/run/plane/git-sync") / str(UUID(str(connection.workspace_id))) / str(UUID(str(connection.id)))
++    method = method.upper()
++    attempts = 0
++    redirects = 0
++    client = redis_instance()
++    with ExitStack() as stack:
++        ca_path = None
++        if connection.ca_bundle:
++            ca = stack.enter_context(NamedTemporaryFile())
++            ca.write(connection.ca_bundle.encode())
++            ca.flush()
++            ca_path = ca.name
++        while True:
++            validate_destination(connection.base_url, url)
++            if not client.eval(_BUDGET, 1, f"git-sync:budget:{connection.id}", str(uuid4())):
++                raise RuntimeError("Connection request budget exhausted")
++            kwargs = dict(headers=headers, json=payload, ca_bundle=ca_path)
++            if profile.is_dir():
++                with ThreadPoolExecutor(max_workers=1) as pool:
++                    response = pool.submit(_private_hop, profile, method, url, **kwargs).result()
++            else:
++                response = _fetch(method, url, **kwargs)
++            if response.is_redirect:
++                if redirects >= 5 or (method != "GET" and response.status_code not in (307, 308)):
++                    raise ValueError("Unsupported provider redirect")
++                url = urljoin(url, response.headers["Location"])
++                redirects += 1
++                continue
++            if method != "GET" or attempts >= 2 or (response.status_code != 429 and response.status_code < 500):
++                return response
++            delay = _retry_delay(response.headers.get("Retry-After"), attempts)
++            if delay > 30:
++                return response
++            attempts += 1
++            time.sleep(delay)
+diff --git a/apps/api/plane/settings/common.py b/apps/api/plane/settings/common.py
+index f9920b003..5039e16c0 100644
+--- a/apps/api/plane/settings/common.py
++++ b/apps/api/plane/settings/common.py
+@@ -53,6 +53,9 @@ DEBUG = int(os.environ.get("DEBUG", "0"))
+ 
+ # Self-hosted mode
+ IS_SELF_MANAGED = True
++GIT_SYNC_ENABLED = os.environ.get("GIT_SYNC_ENABLED", "1") == "1"
++GIT_SYNC_APP_VERSION = os.environ.get("APP_VERSION", "")
++GIT_SYNC_WORKSPACES = frozenset(value.strip() for value in os.environ.get("GIT_SYNC_WORKSPACES", "").split(",") if value.strip())
+ 
+ # Webhook IP allowlist — comma-separated IPs or CIDR ranges that are allowed as
+ # webhook targets even if they resolve to private networks.
+diff --git a/apps/api/plane/tests/conftest.py b/apps/api/plane/tests/conftest.py
+index f014abcc7..bfa83c2f2 100644
+--- a/apps/api/plane/tests/conftest.py
++++ b/apps/api/plane/tests/conftest.py
+@@ -8,6 +8,7 @@ from pytest_django.fixtures import django_db_setup
+ 
+ # conftest_external is not a conftest.py, so pytest only sees its fixtures when imported here
+ from plane.tests.conftest_external import mock_celery, mock_redis  # noqa: F401
++from plane.tests.git_sync_fixtures import git_sync_installation, git_sync_legacy, git_sync_tenants  # noqa: F401
+ 
+ from plane.db.models import User, Workspace, WorkspaceMember
+ from plane.db.models.api import APIToken
+diff --git a/apps/api/plane/tests/git_sync_fixtures.py b/apps/api/plane/tests/git_sync_fixtures.py
+new file mode 100644
+index 000000000..ae7243d2d
+--- /dev/null
++++ b/apps/api/plane/tests/git_sync_fixtures.py
+@@ -0,0 +1,79 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++import pytest
++
++from plane.db.models import (
++    APIToken,
++    GithubCommentSync,
++    GithubIssueSync,
++    GithubRepository,
++    GithubRepositorySync,
++    Integration,
++    Issue,
++    IssueComment,
++    WorkspaceIntegration,
++)
++from plane.tests.factories import (
++    ProjectFactory,
++    ProjectMemberFactory,
++    UserFactory,
++    WorkspaceFactory,
++    WorkspaceMemberFactory,
++)
++
++
++@pytest.fixture
++def git_sync_tenants(db):
++    tenants = []
++    for _ in range(2):
++        workspace = WorkspaceFactory()
++        projects = {key: ProjectFactory(workspace=workspace, name=key, identifier=key) for key in ("WEB", "API")}
++        users = {"admin": workspace.owner, "editor": UserFactory(), "guest": UserFactory()}
++        for name, role in (("admin", 20), ("editor", 15), ("guest", 5)):
++            member = users[name]
++            WorkspaceMemberFactory(workspace=workspace, member=member, role=role)
++            for project in projects.values():
++                if name != "guest" or project.identifier == "WEB":
++                    ProjectMemberFactory(project=project, workspace=workspace, member=member, role=role)
++        tenants.append((workspace, projects, users))
++    return tenants
++
++
++@pytest.fixture
++def git_sync_installation():
++    return {
++        "installation": {"id": 718},
++        "repository": {"id": 923, "full_name": "example/web", "default_branch": "main"},
++    }
++
++
++@pytest.fixture
++def git_sync_legacy(git_sync_tenants, create_bot_user):
++    workspace, projects, users = git_sync_tenants[0]
++    scope = {"workspace": workspace, "project": projects["WEB"]}
++    integration = WorkspaceIntegration.objects.create(
++        workspace=workspace,
++        actor=create_bot_user,
++        integration=Integration.objects.create(provider="github", title="GitHub"),
++        api_token=APIToken.objects.create(workspace=workspace, user=create_bot_user),
++    )
++    repository = GithubRepository.objects.create(**scope, name="web", owner="example", repository_id=923)
++    sync = GithubRepositorySync.objects.create(
++        **scope, repository=repository, workspace_integration=integration, actor=create_bot_user
++    )
++    issue = Issue.objects.create(**scope, name="Legacy issue", created_by=users["admin"])
++    association = GithubIssueSync.objects.create(
++        **scope,
++        repository_sync=sync,
++        issue=issue,
++        repo_issue_id=23,
++        github_issue_id=123,
++        issue_url="https://github.com/example/web/issues/23",
++    )
++    comment = IssueComment.objects.create(
++        **scope, issue=issue, actor=users["admin"], comment_html="<p>Legacy comment</p>"
++    )
++    lineage = GithubCommentSync.objects.create(**scope, issue_sync=association, comment=comment, repo_comment_id=713)
++    return integration, repository, sync, association, lineage
+diff --git a/apps/api/plane/tests/unit/test_git_sync_capability.py b/apps/api/plane/tests/unit/test_git_sync_capability.py
+new file mode 100644
+index 000000000..fd4385174
+--- /dev/null
++++ b/apps/api/plane/tests/unit/test_git_sync_capability.py
+@@ -0,0 +1,30 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++from datetime import date
++
++import pytest
++from django.core.exceptions import PermissionDenied
++
++from plane.git_sync.capability import enabled, require_enabled
++
++
++@pytest.mark.unit
++def test_cloud_rollout(settings):
++    settings.IS_SELF_MANAGED = False
++    settings.GIT_SYNC_WORKSPACES = {"beta"}
++    assert not enabled("beta", today=date(2027, 3, 14))
++    assert enabled("beta", today=date(2027, 3, 15))
++    assert not enabled("other", today=date(2027, 5, 3))
++
++
++@pytest.mark.unit
++@pytest.mark.parametrize(("version", "expected"), [("v1.15.9", False), ("1.16", True), ("v2.0.0", True), ("", False)])
++def test_self_managed_rollout(settings, version, expected):
++    settings.IS_SELF_MANAGED = True
++    settings.GIT_SYNC_APP_VERSION = version
++    assert enabled("test") is expected
++    settings.GIT_SYNC_ENABLED = False
++    with pytest.raises(PermissionDenied):
++        require_enabled("test")
+diff --git a/apps/api/plane/tests/unit/test_git_sync_diagnostics.py b/apps/api/plane/tests/unit/test_git_sync_diagnostics.py
+new file mode 100644
+index 000000000..e0cbe1be5
+--- /dev/null
++++ b/apps/api/plane/tests/unit/test_git_sync_diagnostics.py
+@@ -0,0 +1,23 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++import pytest
++
++from plane.git_sync.diagnostics import preview, sanitize
++
++
++@pytest.mark.unit
++def test_nested_credentials_and_echoed_secrets():
++    values = {"headers": {"Private-Token": "test"}, "result": ["bad abc%2Fdef", "Bearer xyz"]}
++    assert sanitize(values, ["abc/def"]) == {
++        "headers": {"Private-Token": "[redacted]"},
++        "result": ["bad [redacted]", "[redacted]"],
++    }
++
++
++@pytest.mark.unit
++def test_preview_byte_limit_after_escaping():
++    result = preview(("<script>☃" * 1000).encode())
++    assert result.startswith("&lt;script&gt;☃")
++    assert len(result.encode()) <= 2048
+diff --git a/apps/api/plane/tests/unit/test_git_sync_transport.py b/apps/api/plane/tests/unit/test_git_sync_transport.py
+new file mode 100644
+index 000000000..50a872b16
+--- /dev/null
++++ b/apps/api/plane/tests/unit/test_git_sync_transport.py
+@@ -0,0 +1,39 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++from types import SimpleNamespace
++from uuid import uuid4
++from unittest.mock import Mock
++
++import pytest
++
++from plane.git_sync import transport
++
++
++@pytest.mark.unit
++@pytest.mark.parametrize(
++    "target",
++    [
++        "http://git.example/team/api",
++        "https://other.example/team/api",
++        "https://git.example:444/team/api",
++        "https://git.example/teams/api",
++        "https://git.example/team/%252e%252e/api",
++    ],
++)
++def test_destination_is_connection_bound(target):
++    with pytest.raises(ValueError):
++        transport.validate_destination("https://git.example/team", target)
++
++
++@pytest.mark.unit
++def test_revalidates_redirect_before_second_call(monkeypatch):
++    connection = SimpleNamespace(id=uuid4(), workspace_id=uuid4(), base_url="https://git.example/team", ca_bundle="")
++    response = SimpleNamespace(status_code=302, is_redirect=True, headers={"Location": "https://other.example/"})
++    fetch = Mock(return_value=response)
++    monkeypatch.setattr(transport, "redis_instance", Mock())
++    monkeypatch.setattr(transport, "_fetch", fetch)
++    with pytest.raises(RuntimeError, match=str(connection.id)):
++        transport.request(connection, "GET", connection.base_url + "/api")
++    assert fetch.call_count == 1
+diff --git a/apps/api/plane/utils/url_security.py b/apps/api/plane/utils/url_security.py
+index 96fd5eb95..d8b5bc5d9 100644
+--- a/apps/api/plane/utils/url_security.py
++++ b/apps/api/plane/utils/url_security.py
+@@ -101,7 +101,7 @@ def _split_target(url):
+     return scheme, hostname, port, path, auth
+ 
+ 
+-def _request_to_ip(method, scheme, hostname, ip, port, path, *, headers, timeout, auth=None, **kwargs):
++def _request_to_ip(method, scheme, hostname, ip, port, path, *, headers, timeout, auth=None, ca_bundle=None, **kwargs):
+     """Issue a single request whose socket is pinned to ``ip``.
+ 
+     With ``stream=True`` the session is kept open until the caller closes the
+@@ -131,7 +131,7 @@ def _request_to_ip(method, scheme, hostname, ip, port, path, *, headers, timeout
+             headers=request_headers,
+             timeout=timeout,
+             allow_redirects=False,
+-            verify=True,
++            verify=ca_bundle or True,
+             proxies=_NO_PROXIES,
+             auth=auth,
+             **kwargs,
+diff --git a/packages/types/src/git-sync.ts b/packages/types/src/git-sync.ts
+new file mode 100644
+index 000000000..221958cab
+--- /dev/null
++++ b/packages/types/src/git-sync.ts
+@@ -0,0 +1,105 @@
++/**
++ * Copyright (c) 2023-present Plane Software, Inc. and contributors
++ * SPDX-License-Identifier: AGPL-3.0-only
++ * See the LICENSE file for details.
++ */
++
++export type GitSyncProvider = "github" | "gitlab";
++export type GitSyncStatus = "pending_setup" | "active" | "needs_reauthorization" | "removed";
++export type GitSyncEvent = "branch_created" | "opened" | "ready" | "merged" | "closed";
++export type GitSyncMappings = Record<GitSyncEvent, string | null>;
++
++export interface GitSyncConnection {
++  id: string;
++  provider: GitSyncProvider;
++  base_url: string;
++  scope: "workspace" | "personal";
++  owner_id: string | null;
++  connected_by: string;
++  account_id: string;
++  account_label: string;
++  status: GitSyncStatus;
++  last_successful_sync: string | null;
++}
++
++export interface GitSyncProbe {
++  status: number | null;
++  elapsed_ms: number;
++  preview: string;
++  success: boolean;
++}
++
++export interface GitSyncTestResult {
++  version: GitSyncProbe;
++  account: GitSyncProbe;
++}
++
++export interface GitSyncRepository {
++  external_repository_id: string;
++  name: string;
++  web_url: string;
++  default_branch: string;
++  visibility: string;
++}
++
++export interface GitSyncPage<T> {
++  results: T[];
++  next_cursor: string | null;
++}
++
++export interface GitSyncLink {
++  id: string;
++  connection_id: string;
++  repository: GitSyncRepository;
++  generation: number;
++  status: "active" | "removed";
++}
++
++export interface GitSyncBranch {
++  ref: string;
++  head: string;
++  web_url: string;
++}
++
++export interface GitSyncRequest {
++  number: number;
++  title: string;
++  author: string;
++  source_branch: string;
++  source_repository: string;
++  lifecycle: "open" | "closed" | "merged";
++  draft: boolean;
++  ci: "unknown" | "pending" | "passed" | "failed" | "cancelled";
++  web_url: string;
++}
++
++export interface GitSyncCommit {
++  sha: string;
++  subject: string;
++  author: string;
++  committed_at: string;
++  web_url: string;
++}
++
++export interface GitSyncDevelopment {
++  branches: GitSyncBranch[];
++  requests: GitSyncRequest[];
++  commits: GitSyncCommit[];
++}
++
++export type GitSyncActionResult =
++  | { kind: "branch"; branch: GitSyncBranch; created: boolean }
++  | { kind: "draft"; request: GitSyncRequest; created: boolean };
++
++export interface GitSyncLogEntry {
++  id: string;
++  created_at: string;
++  direction: "inbound" | "outbound";
++  connection_id: string;
++  repository_id: string | null;
++  delivery_id: string | null;
++  event: string;
++  result: string;
++  error: string | null;
++  preview: string;
++}
+diff --git a/packages/types/src/index.ts b/packages/types/src/index.ts
+index f066f4946..528da344c 100644
+--- a/packages/types/src/index.ts
++++ b/packages/types/src/index.ts
+@@ -18,6 +18,7 @@ export * from "./dashboard";
+ export * from "./de-dupe";
+ export * from "./description_version";
+ export * from "./editor";
++export * from "./git-sync";
+ export * from "./enums";
+ export * from "./epics";
+ export * from "./estimate";

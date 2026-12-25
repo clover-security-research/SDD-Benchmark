@@ -1,0 +1,1967 @@
+diff --git a/.env.example b/.env.example
+index 012c46b443..825fec17ee 100644
+--- a/.env.example
++++ b/.env.example
+@@ -463,3 +463,7 @@ TRIGGER_DEV_PROJECT_REF=
+ 
+ GOOGLE_ADS_ENABLED=1      # To enable Google Ads tracking (gclid)
+ LINKEDIN_ADS_ENABLED=1    # To enable LinkedIn Ads tracking (li_fat_id)
++
++# Assistant access (specs/001-assistant-access)
++ASSISTANT_ACCESS_MAX_ASSISTANTS_PER_PRINCIPAL=10
++ASSISTANT_ACCESS_MAX_GRANTABLE_LEVEL=FULL_CALENDAR_MANAGEMENT
+diff --git a/packages/features/assistant-access/config/assistantAccessConfig.ts b/packages/features/assistant-access/config/assistantAccessConfig.ts
+new file mode 100644
+index 0000000000..7acb1af8d0
+--- /dev/null
++++ b/packages/features/assistant-access/config/assistantAccessConfig.ts
+@@ -0,0 +1,25 @@
++import process from "node:process";
++import { z } from "zod";
++import { ASSISTANT_ACCESS_LEVELS, type AssistantAccessLevel } from "../policy/AccessLevelPolicy";
++
++const assistantAccessEnvSchema = z.object({
++  ASSISTANT_ACCESS_MAX_ASSISTANTS_PER_PRINCIPAL: z.coerce.number().int().min(1).default(10),
++  ASSISTANT_ACCESS_MAX_GRANTABLE_LEVEL: z.enum(ASSISTANT_ACCESS_LEVELS).default("FULL_CALENDAR_MANAGEMENT"),
++});
++
++export type AssistantAccessConfig = {
++  maxAssistantsPerPrincipal: number;
++  maxGrantableLevel: AssistantAccessLevel;
++};
++
++/** Parsed on each call so a misconfigured value fails only the assistant-access code paths. */
++export function getAssistantAccessConfig(): AssistantAccessConfig {
++  const env = assistantAccessEnvSchema.parse({
++    ASSISTANT_ACCESS_MAX_ASSISTANTS_PER_PRINCIPAL: process.env.ASSISTANT_ACCESS_MAX_ASSISTANTS_PER_PRINCIPAL,
++    ASSISTANT_ACCESS_MAX_GRANTABLE_LEVEL: process.env.ASSISTANT_ACCESS_MAX_GRANTABLE_LEVEL,
++  });
++  return {
++    maxAssistantsPerPrincipal: env.ASSISTANT_ACCESS_MAX_ASSISTANTS_PER_PRINCIPAL,
++    maxGrantableLevel: env.ASSISTANT_ACCESS_MAX_GRANTABLE_LEVEL,
++  };
++}
+diff --git a/packages/features/assistant-access/config/isAssistantAccessEnabled.ts b/packages/features/assistant-access/config/isAssistantAccessEnabled.ts
+new file mode 100644
+index 0000000000..c573b2272e
+--- /dev/null
++++ b/packages/features/assistant-access/config/isAssistantAccessEnabled.ts
+@@ -0,0 +1,10 @@
++export const ASSISTANT_ACCESS_FLAG_SLUG = "assistant-access";
++
++type GlobalFeatureChecker = {
++  checkIfFeatureIsEnabledGlobally(slug: string): Promise<boolean>;
++};
++
++/** Fails closed: when the flag is off, every assistant-access entry point refuses (FR-013). */
++export async function isAssistantAccessEnabled(featuresRepository: GlobalFeatureChecker): Promise<boolean> {
++  return featuresRepository.checkIfFeatureIsEnabledGlobally(ASSISTANT_ACCESS_FLAG_SLUG);
++}
+diff --git a/packages/features/assistant-access/di/buildAssistantAccessServices.ts b/packages/features/assistant-access/di/buildAssistantAccessServices.ts
+new file mode 100644
+index 0000000000..036733c15e
+--- /dev/null
++++ b/packages/features/assistant-access/di/buildAssistantAccessServices.ts
+@@ -0,0 +1,38 @@
++import { FeaturesRepository } from "@calcom/features/flags/features.repository";
++import type { PrismaClient } from "@calcom/prisma/client";
++import { getAssistantAccessConfig } from "../config/assistantAccessConfig";
++import { isAssistantAccessEnabled } from "../config/isAssistantAccessEnabled";
++import { PrismaAssistantDelegationRepository } from "../repositories/PrismaAssistantDelegationRepository";
++import { DelegationService } from "../services/DelegationService";
++import { AssistantAccessError } from "../services/errors";
++import { consumeJoinCodeAttempt, JoinCodeService } from "../services/JoinCodeService";
++
++/**
++ * Composition root for the assistant-access slice. Entry points call this once per request.
++ * Kept as a plain factory for the invitation and join flows; the DI modules in ./ can replace it later.
++ */
++export function buildAssistantAccessServices(prisma: PrismaClient) {
++  const repository = new PrismaAssistantDelegationRepository(prisma);
++  const featuresRepository = new FeaturesRepository(prisma);
++  const delegationService = new DelegationService({
++    repository,
++    config: getAssistantAccessConfig,
++    now: () => new Date(),
++  });
++  const joinCodeService = new JoinCodeService({
++    repository,
++    delegationService,
++    rateLimit: consumeJoinCodeAttempt,
++  });
++
++  return {
++    repository,
++    delegationService,
++    joinCodeService,
++    /** Refuses every entry point while the instance flag is off (FR-013). */
++    assertEnabled: async () => {
++      const enabled = await isAssistantAccessEnabled(featuresRepository);
++      if (!enabled) throw AssistantAccessError.disabled();
++    },
++  };
++}
+diff --git a/packages/features/assistant-access/lib/secretEnvelope.ts b/packages/features/assistant-access/lib/secretEnvelope.ts
+new file mode 100644
+index 0000000000..753197da2a
+--- /dev/null
++++ b/packages/features/assistant-access/lib/secretEnvelope.ts
+@@ -0,0 +1,18 @@
++import type { SecretEnvelopeV1 } from "@calcom/lib/crypto/keyring";
++import { z } from "zod";
++
++const secretEnvelopeSchema = z.object({
++  v: z.literal(1),
++  alg: z.literal("AES-256-GCM"),
++  ring: z.literal("CREDENTIALS"),
++  kid: z.string(),
++  nonce: z.string(),
++  ct: z.string(),
++  tag: z.string(),
++});
++
++/** Prisma returns Json columns as unknown, so the stored envelope is validated before decryption. */
++export function parseSecretEnvelope(value: unknown): SecretEnvelopeV1 | null {
++  const parsed = secretEnvelopeSchema.safeParse(value);
++  return parsed.success ? parsed.data : null;
++}
+diff --git a/packages/features/assistant-access/lib/tokens.ts b/packages/features/assistant-access/lib/tokens.ts
+new file mode 100644
+index 0000000000..6dd597dc16
+--- /dev/null
++++ b/packages/features/assistant-access/lib/tokens.ts
+@@ -0,0 +1,41 @@
++import { createHash, createHmac, randomBytes, randomInt } from "node:crypto";
++import process from "node:process";
++
++const INVITE_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
++const JOIN_CODE_PATTERN = /^\d{6}$/;
++const JOIN_CODE_LOOKUP_CONTEXT = "assistant-access:join-code-lookup";
++
++/** 32 random bytes, base64url without padding: 43 characters. */
++export function generateInviteToken(): string {
++  return randomBytes(32).toString("base64url");
++}
++
++export function isValidInviteTokenFormat(token: string): boolean {
++  return INVITE_TOKEN_PATTERN.test(token);
++}
++
++/** Only this hash is stored, so a leaked database does not reveal usable links. */
++export function hashInviteToken(token: string): string {
++  return createHash("sha256").update(token).digest("hex");
++}
++
++export function generateJoinCode(): string {
++  return randomInt(0, 1_000_000).toString().padStart(6, "0");
++}
++
++export function isValidJoinCodeFormat(code: string): boolean {
++  return JOIN_CODE_PATTERN.test(code);
++}
++
++/**
++ * Keyed lookup hash for join codes. The key is derived from the instance encryption key,
++ * so a 6-digit code cannot be brute-forced from a database dump without that key.
++ */
++export function hashJoinCodeForLookup(code: string): string {
++  const secret = process.env.CALENDSO_ENCRYPTION_KEY;
++  if (!secret) {
++    throw new Error("CALENDSO_ENCRYPTION_KEY must be set to hash assistant join codes");
++  }
++  const key = createHmac("sha256", secret).update(JOIN_CODE_LOOKUP_CONTEXT).digest();
++  return createHmac("sha256", key).update(code).digest("hex");
++}
+diff --git a/packages/features/assistant-access/policy/AccessLevelPolicy.ts b/packages/features/assistant-access/policy/AccessLevelPolicy.ts
+new file mode 100644
+index 0000000000..feaefbc7b8
+--- /dev/null
++++ b/packages/features/assistant-access/policy/AccessLevelPolicy.ts
+@@ -0,0 +1,22 @@
++export const ASSISTANT_ACCESS_LEVELS = [
++  "BOOKINGS",
++  "BOOKINGS_AND_AVAILABILITY",
++  "FULL_CALENDAR_MANAGEMENT",
++] as const;
++
++export type AssistantAccessLevel = (typeof ASSISTANT_ACCESS_LEVELS)[number];
++
++const LEVEL_RANK: Record<AssistantAccessLevel, number> = {
++  BOOKINGS: 0,
++  BOOKINGS_AND_AVAILABILITY: 1,
++  FULL_CALENDAR_MANAGEMENT: 2,
++};
++
++/** A level includes every level below it, so BOOKINGS_AND_AVAILABILITY also grants BOOKINGS. */
++export function levelAllows(level: AssistantAccessLevel, requiredLevel: AssistantAccessLevel): boolean {
++  return LEVEL_RANK[level] >= LEVEL_RANK[requiredLevel];
++}
++
++export function isLevelWithinCeiling(level: AssistantAccessLevel, ceiling: AssistantAccessLevel): boolean {
++  return LEVEL_RANK[level] <= LEVEL_RANK[ceiling];
++}
+diff --git a/packages/features/assistant-access/policy/procedureLevels.ts b/packages/features/assistant-access/policy/procedureLevels.ts
+new file mode 100644
+index 0000000000..a1a9e0e084
+--- /dev/null
++++ b/packages/features/assistant-access/policy/procedureLevels.ts
+@@ -0,0 +1,39 @@
++import type { AssistantAccessLevel } from "./AccessLevelPolicy";
++
++/**
++ * Minimum level required while acting as a principal, keyed by tRPC procedure path
++ * relative to the viewer router. Any path not listed here is denied while acting (FR-016).
++ * `assistants.*` is never listed, so it is always denied while acting (FR-020).
++ */
++export const ASSISTANT_ACCESS_PROCEDURE_LEVELS: Readonly<Record<string, AssistantAccessLevel>> = {
++  "bookings.confirm": "BOOKINGS",
++  "bookings.decline": "BOOKINGS",
++  "bookings.reschedule": "BOOKINGS",
++  "bookings.cancel": "BOOKINGS",
++  "bookings.requestReschedule": "BOOKINGS",
++  "bookings.addGuests": "BOOKINGS",
++  "bookings.editLocation": "BOOKINGS",
++  "bookings.markNoShow": "BOOKINGS",
++  "availability.list": "BOOKINGS_AND_AVAILABILITY",
++  "availability.user": "BOOKINGS_AND_AVAILABILITY",
++  "ooo.outOfOfficeCreateOrUpdate": "BOOKINGS_AND_AVAILABILITY",
++  "ooo.outOfOfficeEntryDelete": "BOOKINGS_AND_AVAILABILITY",
++  "ooo.outOfOfficeEntriesList": "BOOKINGS_AND_AVAILABILITY",
++  "ooo.outOfOfficeReasonList": "BOOKINGS_AND_AVAILABILITY",
++  "travelSchedules.get": "BOOKINGS_AND_AVAILABILITY",
++  "calendars.setDestinationCalendar": "FULL_CALENDAR_MANAGEMENT",
++  "calendars.setDestinationReminder": "FULL_CALENDAR_MANAGEMENT",
++};
++
++const VIEWER_PREFIX = "viewer.";
++
++export type ProcedureAccess = { allowed: true; level: AssistantAccessLevel } | { allowed: false };
++
++export function getProcedureAccess(procedurePath: string): ProcedureAccess {
++  const path = procedurePath.startsWith(VIEWER_PREFIX)
++    ? procedurePath.slice(VIEWER_PREFIX.length)
++    : procedurePath;
++  if (path.startsWith("assistants.")) return { allowed: false };
++  if (!Object.hasOwn(ASSISTANT_ACCESS_PROCEDURE_LEVELS, path)) return { allowed: false };
++  return { allowed: true, level: ASSISTANT_ACCESS_PROCEDURE_LEVELS[path] };
++}
+diff --git a/packages/features/assistant-access/repositories/PrismaAssistantDelegationRepository.ts b/packages/features/assistant-access/repositories/PrismaAssistantDelegationRepository.ts
+new file mode 100644
+index 0000000000..25e94c3546
+--- /dev/null
++++ b/packages/features/assistant-access/repositories/PrismaAssistantDelegationRepository.ts
+@@ -0,0 +1,206 @@
++import type { SecretEnvelopeV1 } from "@calcom/lib/crypto/keyring";
++import { Prisma, type PrismaClient } from "@calcom/prisma/client";
++import type { AssistantAccessLevel } from "../policy/AccessLevelPolicy";
++
++const delegationSelect = {
++  id: true,
++  principalId: true,
++  assistantId: true,
++  invitedEmail: true,
++  status: true,
++  accessLevel: true,
++  label: true,
++  expiresAt: true,
++  acceptedAt: true,
++  revokedAt: true,
++  endedAt: true,
++  lastActivityAt: true,
++  createdAt: true,
++} as const;
++
++const credentialSelect = {
++  id: true,
++  principalId: true,
++  assistantId: true,
++  status: true,
++  expiresAt: true,
++} as const;
++
++export type AssistantDelegationRecord = {
++  id: string;
++  principalId: number;
++  assistantId: number | null;
++  invitedEmail: string;
++  status: "PENDING" | "ACTIVE" | "REVOKED" | "LEFT" | "EXPIRED";
++  accessLevel: AssistantAccessLevel;
++  label: string | null;
++  expiresAt: Date | null;
++  acceptedAt: Date | null;
++  revokedAt: Date | null;
++  endedAt: Date | null;
++  lastActivityAt: Date | null;
++  createdAt: Date;
++};
++
++export type AssistantDelegationCredentialRecord = {
++  id: string;
++  principalId: number;
++  assistantId: number | null;
++  status: AssistantDelegationRecord["status"];
++  expiresAt: Date | null;
++};
++
++export type AssistantDelegationCreateInput = {
++  id: string;
++  principalId: number;
++  invitedEmail: string;
++  accessLevel: AssistantAccessLevel;
++  label: string | null;
++  inviteTokenHash: string;
++  joinCodeLookupHash: string;
++  joinCodeEncrypted: SecretEnvelopeV1;
++  expiresAt: Date;
++};
++
++export type AssistantDelegationCredentialUpdate = {
++  inviteTokenHash: string | null;
++  joinCodeLookupHash: string | null;
++  joinCodeEncrypted: SecretEnvelopeV1 | null;
++  expiresAt: Date | null;
++};
++
++export type AssistantUserSummary = {
++  id: number;
++  name: string | null;
++  avatarUrl: string | null;
++};
++
++/** Only the columns a service needs to decide an action. Credential hashes are not selected here. */
++export class PrismaAssistantDelegationRepository {
++  constructor(private readonly prisma: PrismaClient) {}
++
++  async findById(id: string): Promise<AssistantDelegationRecord | null> {
++    return this.prisma.assistantDelegation.findUnique({ where: { id }, select: delegationSelect });
++  }
++
++  async findPrincipalSummary(userId: number): Promise<AssistantUserSummary | null> {
++    return this.prisma.user.findUnique({
++      where: { id: userId },
++      select: { id: true, name: true, avatarUrl: true },
++    });
++  }
++
++  /** Returns the encrypted join codes of a principal's pending invitations, for display to that principal only. */
++  async findPendingJoinCodeEnvelopesByPrincipalId(
++    principalId: number
++  ): Promise<{ id: string; joinCodeEncrypted: unknown }[]> {
++    return this.prisma.assistantDelegation.findMany({
++      where: { principalId, status: "PENDING" },
++      select: { id: true, joinCodeEncrypted: true },
++    });
++  }
++
++  async findByInviteTokenHash(inviteTokenHash: string): Promise<AssistantDelegationCredentialRecord | null> {
++    return this.prisma.assistantDelegation.findUnique({
++      where: { inviteTokenHash },
++      select: credentialSelect,
++    });
++  }
++
++  async findPendingByJoinCodeLookupHash(
++    joinCodeLookupHash: string
++  ): Promise<AssistantDelegationCredentialRecord | null> {
++    return this.prisma.assistantDelegation.findFirst({
++      where: { joinCodeLookupHash, status: "PENDING" },
++      select: credentialSelect,
++    });
++  }
++
++  async findActiveByPrincipalAndAssistant(
++    principalId: number,
++    assistantId: number
++  ): Promise<AssistantDelegationRecord | null> {
++    return this.prisma.assistantDelegation.findFirst({
++      where: { principalId, assistantId, status: "ACTIVE" },
++      select: delegationSelect,
++    });
++  }
++
++  async findActiveByPrincipalAndInvitedEmail(
++    principalId: number,
++    invitedEmail: string
++  ): Promise<AssistantDelegationRecord | null> {
++    return this.prisma.assistantDelegation.findFirst({
++      where: { principalId, invitedEmail, status: "ACTIVE" },
++      select: delegationSelect,
++    });
++  }
++
++  async findManyByPrincipalId(principalId: number): Promise<AssistantDelegationRecord[]> {
++    return this.prisma.assistantDelegation.findMany({
++      where: { principalId, status: { in: ["PENDING", "ACTIVE"] } },
++      orderBy: { createdAt: "desc" },
++      select: delegationSelect,
++    });
++  }
++
++  async findManyActiveByAssistantId(assistantId: number): Promise<AssistantDelegationRecord[]> {
++    return this.prisma.assistantDelegation.findMany({
++      where: { assistantId, status: "ACTIVE" },
++      orderBy: { createdAt: "asc" },
++      select: delegationSelect,
++    });
++  }
++
++  async countActiveOrPendingByPrincipalId(principalId: number): Promise<number> {
++    return this.prisma.assistantDelegation.count({
++      where: { principalId, status: { in: ["PENDING", "ACTIVE"] } },
++    });
++  }
++
++  async create(data: AssistantDelegationCreateInput): Promise<AssistantDelegationRecord> {
++    return this.prisma.assistantDelegation.create({
++      data: { ...data, status: "PENDING" },
++      select: delegationSelect,
++    });
++  }
++
++  async updateCredentials(id: string, data: AssistantDelegationCredentialUpdate): Promise<void> {
++    await this.prisma.assistantDelegation.update({
++      where: { id },
++      data: { ...data, joinCodeEncrypted: data.joinCodeEncrypted ?? Prisma.DbNull },
++      select: { id: true },
++    });
++  }
++
++  async markActive(id: string, assistantId: number, acceptedAt: Date): Promise<void> {
++    await this.prisma.assistantDelegation.update({
++      where: { id },
++      data: {
++        status: "ACTIVE",
++        assistantId,
++        acceptedAt,
++        inviteTokenHash: null,
++        joinCodeLookupHash: null,
++        joinCodeEncrypted: Prisma.DbNull,
++        expiresAt: null,
++      },
++      select: { id: true },
++    });
++  }
++
++  async markRevoked(id: string, revokedAt: Date): Promise<void> {
++    await this.prisma.assistantDelegation.update({
++      where: { id },
++      data: {
++        status: "REVOKED",
++        revokedAt,
++        inviteTokenHash: null,
++        joinCodeLookupHash: null,
++        joinCodeEncrypted: Prisma.DbNull,
++        expiresAt: null,
++      },
++      select: { id: true },
++    });
++  }
++}
+diff --git a/packages/features/assistant-access/services/DelegationService.ts b/packages/features/assistant-access/services/DelegationService.ts
+new file mode 100644
+index 0000000000..070cd5b086
+--- /dev/null
++++ b/packages/features/assistant-access/services/DelegationService.ts
+@@ -0,0 +1,235 @@
++import { randomUUID } from "node:crypto";
++import { decryptSecret, encryptSecret, type SecretEnvelopeV1 } from "@calcom/lib/crypto/keyring";
++import { ErrorWithCode } from "@calcom/lib/errors";
++import type { AssistantAccessConfig } from "../config/assistantAccessConfig";
++import { parseSecretEnvelope } from "../lib/secretEnvelope";
++import {
++  generateInviteToken,
++  generateJoinCode,
++  hashInviteToken,
++  hashJoinCodeForLookup,
++  isValidInviteTokenFormat,
++} from "../lib/tokens";
++import { type AssistantAccessLevel, isLevelWithinCeiling } from "../policy/AccessLevelPolicy";
++import type {
++  AssistantDelegationCredentialRecord,
++  AssistantDelegationRecord,
++  PrismaAssistantDelegationRepository,
++} from "../repositories/PrismaAssistantDelegationRepository";
++import { AssistantAccessError } from "./errors";
++
++export const INVITATION_TTL_MS = 14 * 24 * 60 * 60 * 1000;
++export const JOIN_CODE_KEYRING_RING = "CREDENTIALS" as const;
++
++export type DelegationRepository = Pick<
++  PrismaAssistantDelegationRepository,
++  | "findById"
++  | "findByInviteTokenHash"
++  | "findPendingByJoinCodeLookupHash"
++  | "findActiveByPrincipalAndAssistant"
++  | "findActiveByPrincipalAndInvitedEmail"
++  | "countActiveOrPendingByPrincipalId"
++  | "findManyByPrincipalId"
++  | "findPrincipalSummary"
++  | "findPendingJoinCodeEnvelopesByPrincipalId"
++  | "create"
++  | "updateCredentials"
++  | "markActive"
++  | "markRevoked"
++>;
++
++export interface DelegationServiceDeps {
++  repository: DelegationRepository;
++  config: () => AssistantAccessConfig;
++  now: () => Date;
++}
++
++export type IssuedInvitation = {
++  delegationId: string;
++  inviteToken: string;
++  joinCode: string;
++  expiresAt: Date;
++};
++
++export function joinCodeAad(delegationId: string) {
++  return { delegationId, field: "joinCode" };
++}
++
++/** Encrypts the code for display to the principal. The AAD binds the ciphertext to one row. */
++export function encryptJoinCodeForRow(delegationId: string, joinCode: string): SecretEnvelopeV1 {
++  return encryptSecret({ ring: JOIN_CODE_KEYRING_RING, plaintext: joinCode, aad: joinCodeAad(delegationId) });
++}
++
++export function decryptJoinCodeForRow(delegationId: string, envelope: SecretEnvelopeV1): string {
++  return decryptSecret({ envelope, aad: joinCodeAad(delegationId) });
++}
++
++export class DelegationService {
++  constructor(private readonly deps: DelegationServiceDeps) {}
++
++  /** Creates a PENDING invitation. The raw token and code are returned only so the caller can email them. */
++  async invite(input: {
++    principalId: number;
++    principalEmail: string;
++    invitedEmail: string;
++    accessLevel: AssistantAccessLevel;
++    label?: string | null;
++  }): Promise<IssuedInvitation> {
++    const { repository, config, now } = this.deps;
++    const invitedEmail = input.invitedEmail.trim().toLowerCase();
++    const principalEmail = input.principalEmail.trim().toLowerCase();
++    const cfg = config();
++
++    if (invitedEmail === principalEmail) {
++      throw AssistantAccessError.inviteRuleViolation("You cannot invite yourself as an assistant");
++    }
++    if (!isLevelWithinCeiling(input.accessLevel, cfg.maxGrantableLevel)) {
++      throw AssistantAccessError.inviteRuleViolation("This access level is not available on this instance");
++    }
++    const existingActive = await repository.findActiveByPrincipalAndInvitedEmail(
++      input.principalId,
++      invitedEmail
++    );
++    if (existingActive) {
++      throw AssistantAccessError.inviteRuleViolation("This person is already your assistant");
++    }
++    const count = await repository.countActiveOrPendingByPrincipalId(input.principalId);
++    if (count >= cfg.maxAssistantsPerPrincipal) {
++      throw AssistantAccessError.limitReached();
++    }
++
++    const delegationId = randomUUID();
++    const inviteToken = generateInviteToken();
++    const joinCode = generateJoinCode();
++    const expiresAt = new Date(now().getTime() + INVITATION_TTL_MS);
++
++    await repository.create({
++      id: delegationId,
++      principalId: input.principalId,
++      invitedEmail,
++      accessLevel: input.accessLevel,
++      label: input.label ?? null,
++      inviteTokenHash: hashInviteToken(inviteToken),
++      joinCodeLookupHash: hashJoinCodeForLookup(joinCode),
++      joinCodeEncrypted: encryptJoinCodeForRow(delegationId, joinCode),
++      expiresAt,
++    });
++
++    return { delegationId, inviteToken, joinCode, expiresAt };
++  }
++
++  /** Accepts a PENDING invitation for the signed-in assistant. Used by the link and by the join code. */
++  async acceptByToken(token: string, assistantId: number): Promise<AssistantDelegationRecord> {
++    if (!isValidInviteTokenFormat(token)) {
++      throw AssistantAccessError.inviteInvalid();
++    }
++    const row = await this.deps.repository.findByInviteTokenHash(hashInviteToken(token));
++    if (!row || row.status !== "PENDING") {
++      throw AssistantAccessError.inviteInvalid();
++    }
++    return this.acceptRow(row, assistantId);
++  }
++
++  async acceptRow(
++    row: AssistantDelegationCredentialRecord,
++    assistantId: number
++  ): Promise<AssistantDelegationRecord> {
++    const { repository, now } = this.deps;
++    if (row.status !== "PENDING" || (row.expiresAt && row.expiresAt.getTime() < now().getTime())) {
++      throw AssistantAccessError.inviteInvalid();
++    }
++    if (row.principalId === assistantId) {
++      throw AssistantAccessError.inviteRuleViolation("You cannot accept your own invitation");
++    }
++    const alreadyAssistant = await repository.findActiveByPrincipalAndAssistant(row.principalId, assistantId);
++    if (alreadyAssistant) {
++      throw AssistantAccessError.inviteRuleViolation("You are already an assistant for this person");
++    }
++
++    await repository.markActive(row.id, assistantId, now());
++    const accepted = await repository.findById(row.id);
++    if (!accepted) {
++      throw AssistantAccessError.inviteInvalid();
++    }
++    return accepted;
++  }
++
++  /** Regenerates the link token and join code, so the previous ones stop working (FR-005). */
++  async resend(input: { principalId: number; delegationId: string }): Promise<IssuedInvitation> {
++    const { repository, now } = this.deps;
++    const row = await this.findOwnedPending(input.principalId, input.delegationId);
++
++    const inviteToken = generateInviteToken();
++    const joinCode = generateJoinCode();
++    const expiresAt = new Date(now().getTime() + INVITATION_TTL_MS);
++    await repository.updateCredentials(row.id, {
++      inviteTokenHash: hashInviteToken(inviteToken),
++      joinCodeLookupHash: hashJoinCodeForLookup(joinCode),
++      joinCodeEncrypted: encryptJoinCodeForRow(row.id, joinCode),
++      expiresAt,
++    });
++
++    return { delegationId: row.id, inviteToken, joinCode, expiresAt };
++  }
++
++  /** Public preview for the join page. Returns null for any link that cannot be accepted (FR-007). */
++  async previewByToken(token: string) {
++    if (!isValidInviteTokenFormat(token)) return null;
++    const { repository, now } = this.deps;
++    const credential = await repository.findByInviteTokenHash(hashInviteToken(token));
++    if (!credential || credential.status !== "PENDING") return null;
++    if (credential.expiresAt && credential.expiresAt.getTime() < now().getTime()) return null;
++    const [delegation, principal] = await Promise.all([
++      repository.findById(credential.id),
++      repository.findPrincipalSummary(credential.principalId),
++    ]);
++    if (!delegation || !principal) return null;
++    return {
++      accessLevel: delegation.accessLevel,
++      principal: { name: principal.name, avatarUrl: principal.avatarUrl },
++    };
++  }
++
++  /** The principal's own invitations and delegations. Join codes are decrypted only for pending rows. */
++  async listAsPrincipal(principalId: number) {
++    const { repository } = this.deps;
++    const [rows, envelopes] = await Promise.all([
++      repository.findManyByPrincipalId(principalId),
++      repository.findPendingJoinCodeEnvelopesByPrincipalId(principalId),
++    ]);
++
++    const joinCodes = new Map<string, string>();
++    for (const { id, joinCodeEncrypted } of envelopes) {
++      const envelope = parseSecretEnvelope(joinCodeEncrypted);
++      if (envelope) joinCodes.set(id, decryptJoinCodeForRow(id, envelope));
++    }
++
++    const assistantIds = Array.from(
++      new Set(rows.map((row) => row.assistantId).filter((id): id is number => id !== null))
++    );
++    const summaries = await Promise.all(assistantIds.map((id) => repository.findPrincipalSummary(id)));
++    const assistantById = new Map(summaries.filter((s) => s !== null).map((s) => [s.id, s]));
++
++    return rows.map((row) => ({
++      ...row,
++      assistant: row.assistantId !== null ? (assistantById.get(row.assistantId) ?? null) : null,
++      joinCode: row.status === "PENDING" ? (joinCodes.get(row.id) ?? null) : null,
++    }));
++  }
++
++  async cancel(input: { principalId: number; delegationId: string }): Promise<void> {
++    const row = await this.findOwnedPending(input.principalId, input.delegationId);
++    await this.deps.repository.markRevoked(row.id, this.deps.now());
++  }
++
++  private async findOwnedPending(principalId: number, delegationId: string) {
++    const row = await this.deps.repository.findById(delegationId);
++    if (!row || row.principalId !== principalId) {
++      throw ErrorWithCode.Factory.NotFound("Invitation not found");
++    }
++    if (row.status !== "PENDING") {
++      throw AssistantAccessError.inviteInvalid();
++    }
++    return row;
++  }
++}
+diff --git a/packages/features/assistant-access/services/JoinCodeService.ts b/packages/features/assistant-access/services/JoinCodeService.ts
+new file mode 100644
+index 0000000000..944da62a1f
+--- /dev/null
++++ b/packages/features/assistant-access/services/JoinCodeService.ts
+@@ -0,0 +1,49 @@
++import { checkRateLimitAndThrowError } from "@calcom/lib/checkRateLimitAndThrowError";
++import { HttpError } from "@calcom/lib/http-error";
++import { hashJoinCodeForLookup, isValidJoinCodeFormat } from "../lib/tokens";
++import type { AssistantDelegationRecord } from "../repositories/PrismaAssistantDelegationRepository";
++import type { DelegationRepository, DelegationService } from "./DelegationService";
++import { AssistantAccessError } from "./errors";
++
++export type JoinCodeRateLimiter = (userId: number) => Promise<void>;
++
++/**
++ * Each join attempt consumes one unit from the shared `core` limiter, keyed by user.
++ * The window and the limit come from the limiter configuration, not from this code (see research R4).
++ */
++export const consumeJoinCodeAttempt: JoinCodeRateLimiter = async (userId) => {
++  try {
++    await checkRateLimitAndThrowError({
++      identifier: `assistant-join-code:${userId}`,
++      rateLimitingType: "core",
++    });
++  } catch (error) {
++    if (error instanceof HttpError && error.statusCode === 429) {
++      throw AssistantAccessError.joinCodeRateLimited();
++    }
++    throw error;
++  }
++};
++
++export interface JoinCodeServiceDeps {
++  repository: Pick<DelegationRepository, "findPendingByJoinCodeLookupHash">;
++  delegationService: Pick<DelegationService, "acceptRow">;
++  rateLimit: JoinCodeRateLimiter;
++}
++
++export class JoinCodeService {
++  constructor(private readonly deps: JoinCodeServiceDeps) {}
++
++  /** Any signed-in user may join with a valid code, whatever email the invitation was sent to (Story 2). */
++  async joinByCode(userId: number, code: string): Promise<AssistantDelegationRecord> {
++    await this.deps.rateLimit(userId);
++    if (!isValidJoinCodeFormat(code)) {
++      throw AssistantAccessError.codeInvalid();
++    }
++    const row = await this.deps.repository.findPendingByJoinCodeLookupHash(hashJoinCodeForLookup(code));
++    if (!row) {
++      throw AssistantAccessError.codeInvalid();
++    }
++    return this.deps.delegationService.acceptRow(row, userId);
++  }
++}
+diff --git a/packages/features/assistant-access/services/errors.ts b/packages/features/assistant-access/services/errors.ts
+new file mode 100644
+index 0000000000..07ebe33b98
+--- /dev/null
++++ b/packages/features/assistant-access/services/errors.ts
+@@ -0,0 +1,35 @@
++/**
++ * Error convention for the assistant-access slice (T027).
++ *
++ * Services throw ErrorWithCode. Routers map these codes to TRPCError codes:
++ *   AssistantAccessDisabled           -> FORBIDDEN
++ *   AssistantInviteInvalid            -> BAD_REQUEST (generic, FR-007)
++ *   AssistantInviteRuleViolation      -> BAD_REQUEST (self invite, duplicate, level above ceiling)
++ *   AssistantDelegationLimitReached   -> BAD_REQUEST
++ *   AssistantJoinCodeRateLimited      -> TOO_MANY_REQUESTS (FR-006)
++ *   AssistantLevelNotGranted          -> FORBIDDEN
++ *   AssistantActingNotAllowed         -> FORBIDDEN
++ *
++ * Codes are defined in packages/lib/errorCodes.ts.
++ */
++import { ErrorCode } from "@calcom/lib/errorCodes";
++import { ErrorWithCode } from "@calcom/lib/errors";
++
++export const AssistantAccessError = {
++  disabled: () => new ErrorWithCode(ErrorCode.AssistantAccessDisabled, "Assistant access is not available"),
++  inviteInvalid: () => new ErrorWithCode(ErrorCode.AssistantInviteInvalid, "This link is not valid"),
++  codeInvalid: () => new ErrorWithCode(ErrorCode.AssistantInviteInvalid, "Code not valid"),
++  inviteRuleViolation: (message: string) =>
++    new ErrorWithCode(ErrorCode.AssistantInviteRuleViolation, message),
++  limitReached: () =>
++    new ErrorWithCode(
++      ErrorCode.AssistantDelegationLimitReached,
++      "This principal has reached the assistant limit"
++    ),
++  joinCodeRateLimited: () =>
++    new ErrorWithCode(ErrorCode.AssistantJoinCodeRateLimited, "Too many attempts. Try again in 15 minutes."),
++  levelNotGranted: () =>
++    new ErrorWithCode(ErrorCode.AssistantLevelNotGranted, "This action is not allowed at your access level"),
++  actingNotAllowed: () =>
++    new ErrorWithCode(ErrorCode.AssistantActingNotAllowed, "This page is not available while acting"),
++} as const;
+diff --git a/packages/features/assistant-access/tests/DelegationService.test.ts b/packages/features/assistant-access/tests/DelegationService.test.ts
+new file mode 100644
+index 0000000000..ddcce21021
+--- /dev/null
++++ b/packages/features/assistant-access/tests/DelegationService.test.ts
+@@ -0,0 +1,231 @@
++import type { SecretEnvelopeV1 } from "@calcom/lib/crypto/keyring";
++import { beforeAll, beforeEach, describe, expect, it } from "vitest";
++import { hashInviteToken } from "../lib/tokens";
++import { DelegationService, decryptJoinCodeForRow, INVITATION_TTL_MS } from "../services/DelegationService";
++import { createFakeDelegationRepository } from "./fakeDelegationRepository";
++import { configureTestSecrets } from "./testKeyring";
++
++const NOW = new Date("2026-12-24T10:00:00.000Z");
++const config = { maxAssistantsPerPrincipal: 2, maxGrantableLevel: "BOOKINGS_AND_AVAILABILITY" as const };
++
++function setup(initial = []) {
++  const repository = createFakeDelegationRepository(initial);
++  const service = new DelegationService({ repository, config: () => config, now: () => NOW });
++  return { repository, service };
++}
++
++const principal = { principalId: 1, principalEmail: "principal@example.com" };
++
++describe("DelegationService.invite", () => {
++  beforeAll(configureTestSecrets);
++  beforeEach(() => configureTestSecrets());
++
++  it("creates a pending invitation with a 14 day expiry and only hashed credentials stored", async () => {
++    const { repository, service } = setup();
++    const issued = await service.invite({
++      ...principal,
++      invitedEmail: "Assistant@Example.com",
++      accessLevel: "BOOKINGS",
++    });
++
++    const row = repository.rows.get(issued.delegationId);
++    expect(row?.status).toBe("PENDING");
++    expect(row?.invitedEmail).toBe("assistant@example.com");
++    expect(row?.expiresAt?.getTime()).toBe(NOW.getTime() + INVITATION_TTL_MS);
++    expect(row?.inviteTokenHash).toBe(hashInviteToken(issued.inviteToken));
++    expect(row?.inviteTokenHash).not.toBe(issued.inviteToken);
++    expect(decryptJoinCodeForRow(issued.delegationId, row?.joinCodeEncrypted as SecretEnvelopeV1)).toBe(
++      issued.joinCode
++    );
++  });
++
++  it("refuses to invite the principal's own address (FR-009)", async () => {
++    const { service } = setup();
++    await expect(
++      service.invite({ ...principal, invitedEmail: "PRINCIPAL@example.com", accessLevel: "BOOKINGS" })
++    ).rejects.toMatchObject({ code: "assistant_invite_rule_violation_error" });
++  });
++
++  it("refuses when the invitee is already an active assistant (FR-009)", async () => {
++    const { service } = setup([
++      {
++        id: "d1",
++        principalId: 1,
++        assistantId: 9,
++        invitedEmail: "assistant@example.com",
++        status: "ACTIVE",
++        accessLevel: "BOOKINGS",
++        label: null,
++        expiresAt: null,
++        acceptedAt: NOW,
++        revokedAt: null,
++        endedAt: null,
++        lastActivityAt: null,
++        createdAt: NOW,
++        inviteTokenHash: null,
++        joinCodeLookupHash: null,
++        joinCodeEncrypted: null,
++      },
++    ]);
++    await expect(
++      service.invite({ ...principal, invitedEmail: "assistant@example.com", accessLevel: "BOOKINGS" })
++    ).rejects.toMatchObject({ code: "assistant_invite_rule_violation_error" });
++  });
++
++  it("counts pending and active rows against the per-principal limit (FR-011)", async () => {
++    const { service } = setup();
++    await service.invite({ ...principal, invitedEmail: "a@example.com", accessLevel: "BOOKINGS" });
++    await service.invite({ ...principal, invitedEmail: "b@example.com", accessLevel: "BOOKINGS" });
++    await expect(
++      service.invite({ ...principal, invitedEmail: "c@example.com", accessLevel: "BOOKINGS" })
++    ).rejects.toMatchObject({ code: "assistant_delegation_limit_reached_error" });
++  });
++
++  it("refuses a level above the instance ceiling (FR-012)", async () => {
++    const { service } = setup();
++    await expect(
++      service.invite({ ...principal, invitedEmail: "a@example.com", accessLevel: "FULL_CALENDAR_MANAGEMENT" })
++    ).rejects.toMatchObject({ code: "assistant_invite_rule_violation_error" });
++  });
++});
++
++describe("DelegationService.acceptByToken", () => {
++  beforeAll(configureTestSecrets);
++  beforeEach(() => configureTestSecrets());
++
++  it("activates the delegation for the assistant and clears the credentials", async () => {
++    const { repository, service } = setup();
++    const issued = await service.invite({
++      ...principal,
++      invitedEmail: "a@example.com",
++      accessLevel: "BOOKINGS",
++    });
++
++    const accepted = await service.acceptByToken(issued.inviteToken, 42);
++
++    expect(accepted.status).toBe("ACTIVE");
++    expect(accepted.assistantId).toBe(42);
++    const row = repository.rows.get(issued.delegationId);
++    expect(row?.inviteTokenHash).toBeNull();
++    expect(row?.joinCodeLookupHash).toBeNull();
++    expect(row?.joinCodeEncrypted).toBeNull();
++    expect(row?.expiresAt).toBeNull();
++  });
++
++  it("returns the same generic error for an unknown token and a malformed token (FR-007)", async () => {
++    const { service } = setup();
++    await expect(service.acceptByToken("x".repeat(43), 42)).rejects.toMatchObject({
++      code: "assistant_invite_invalid_error",
++      message: "This link is not valid",
++    });
++    await expect(service.acceptByToken("not-a-token", 42)).rejects.toMatchObject({
++      code: "assistant_invite_invalid_error",
++    });
++  });
++
++  it("refuses an expired token (FR-008)", async () => {
++    const { repository, service } = setup();
++    const issued = await service.invite({
++      ...principal,
++      invitedEmail: "a@example.com",
++      accessLevel: "BOOKINGS",
++    });
++    const row = repository.rows.get(issued.delegationId);
++    if (row) row.expiresAt = new Date(NOW.getTime() - 1);
++
++    await expect(service.acceptByToken(issued.inviteToken, 42)).rejects.toMatchObject({
++      code: "assistant_invite_invalid_error",
++    });
++  });
++
++  it("refuses when the assistant is already an active assistant for the principal", async () => {
++    const { service } = setup();
++    const first = await service.invite({
++      ...principal,
++      invitedEmail: "a@example.com",
++      accessLevel: "BOOKINGS",
++    });
++    await service.acceptByToken(first.inviteToken, 42);
++    const second = await service.invite({
++      ...principal,
++      invitedEmail: "b@example.com",
++      accessLevel: "BOOKINGS",
++    });
++
++    await expect(service.acceptByToken(second.inviteToken, 42)).rejects.toMatchObject({
++      code: "assistant_invite_rule_violation_error",
++    });
++  });
++
++  it("refuses the principal accepting their own invitation", async () => {
++    const { service } = setup();
++    const issued = await service.invite({
++      ...principal,
++      invitedEmail: "a@example.com",
++      accessLevel: "BOOKINGS",
++    });
++    await expect(service.acceptByToken(issued.inviteToken, 1)).rejects.toMatchObject({
++      code: "assistant_invite_rule_violation_error",
++    });
++  });
++});
++
++describe("DelegationService.resend and cancel", () => {
++  beforeAll(configureTestSecrets);
++  beforeEach(() => configureTestSecrets());
++
++  it("resend invalidates the previous token and code (FR-005)", async () => {
++    const { service } = setup();
++    const first = await service.invite({
++      ...principal,
++      invitedEmail: "a@example.com",
++      accessLevel: "BOOKINGS",
++    });
++    const second = await service.resend({ principalId: 1, delegationId: first.delegationId });
++
++    await expect(service.acceptByToken(first.inviteToken, 42)).rejects.toMatchObject({
++      code: "assistant_invite_invalid_error",
++    });
++    await expect(service.acceptByToken(second.inviteToken, 42)).resolves.toMatchObject({ status: "ACTIVE" });
++  });
++
++  it("only the owning principal may resend or cancel (FR-007)", async () => {
++    const { service } = setup();
++    const issued = await service.invite({
++      ...principal,
++      invitedEmail: "a@example.com",
++      accessLevel: "BOOKINGS",
++    });
++
++    await expect(service.resend({ principalId: 2, delegationId: issued.delegationId })).rejects.toMatchObject(
++      {
++        code: "not_found_error",
++      }
++    );
++    await expect(service.cancel({ principalId: 2, delegationId: issued.delegationId })).rejects.toMatchObject(
++      {
++        code: "not_found_error",
++      }
++    );
++  });
++
++  it("cancel sets REVOKED and clears every credential (FR-039)", async () => {
++    const { repository, service } = setup();
++    const issued = await service.invite({
++      ...principal,
++      invitedEmail: "a@example.com",
++      accessLevel: "BOOKINGS",
++    });
++    await service.cancel({ principalId: 1, delegationId: issued.delegationId });
++
++    const row = repository.rows.get(issued.delegationId);
++    expect(row?.status).toBe("REVOKED");
++    expect(row?.revokedAt).toEqual(NOW);
++    expect(row?.inviteTokenHash).toBeNull();
++    expect(row?.joinCodeLookupHash).toBeNull();
++    expect(row?.joinCodeEncrypted).toBeNull();
++    await expect(service.acceptByToken(issued.inviteToken, 42)).rejects.toMatchObject({
++      code: "assistant_invite_invalid_error",
++    });
++  });
++});
+diff --git a/packages/features/assistant-access/tests/JoinCodeService.test.ts b/packages/features/assistant-access/tests/JoinCodeService.test.ts
+new file mode 100644
+index 0000000000..57b75a24ad
+--- /dev/null
++++ b/packages/features/assistant-access/tests/JoinCodeService.test.ts
+@@ -0,0 +1,124 @@
++import { beforeAll, beforeEach, describe, expect, it } from "vitest";
++import { DelegationService } from "../services/DelegationService";
++import { JoinCodeService } from "../services/JoinCodeService";
++import { createFakeDelegationRepository } from "./fakeDelegationRepository";
++import { configureTestSecrets } from "./testKeyring";
++
++const NOW = new Date("2026-12-24T10:00:00.000Z");
++const config = { maxAssistantsPerPrincipal: 10, maxGrantableLevel: "FULL_CALENDAR_MANAGEMENT" as const };
++
++function setup(rateLimit = async (_userId: number) => {}) {
++  const repository = createFakeDelegationRepository();
++  const delegationService = new DelegationService({ repository, config: () => config, now: () => NOW });
++  const joinCodeService = new JoinCodeService({ repository, delegationService, rateLimit });
++  return { repository, delegationService, joinCodeService };
++}
++
++describe("JoinCodeService.joinByCode", () => {
++  beforeAll(configureTestSecrets);
++  beforeEach(() => configureTestSecrets());
++
++  it("activates the invitation for any signed-in user, whatever email it was sent to", async () => {
++    const { delegationService, joinCodeService } = setup();
++    const issued = await delegationService.invite({
++      principalId: 1,
++      principalEmail: "p@example.com",
++      invitedEmail: "someone-else@example.com",
++      accessLevel: "BOOKINGS",
++    });
++
++    const accepted = await joinCodeService.joinByCode(77, issued.joinCode);
++    expect(accepted).toMatchObject({ status: "ACTIVE", assistantId: 77 });
++  });
++
++  it("returns the same generic error for unknown codes (FR-007)", async () => {
++    const { joinCodeService } = setup();
++    await expect(joinCodeService.joinByCode(77, "000000")).rejects.toMatchObject({
++      code: "assistant_invite_invalid_error",
++      message: "Code not valid",
++    });
++  });
++
++  it("refuses a malformed code before any lookup", async () => {
++    const { joinCodeService } = setup();
++    await expect(joinCodeService.joinByCode(77, "12ab")).rejects.toMatchObject({
++      code: "assistant_invite_invalid_error",
++    });
++  });
++
++  it("refuses a cancelled code and an accepted code the same way (FR-007)", async () => {
++    const { delegationService, joinCodeService } = setup();
++    const cancelled = await delegationService.invite({
++      principalId: 1,
++      principalEmail: "p@example.com",
++      invitedEmail: "a@example.com",
++      accessLevel: "BOOKINGS",
++    });
++    await delegationService.cancel({ principalId: 1, delegationId: cancelled.delegationId });
++    await expect(joinCodeService.joinByCode(77, cancelled.joinCode)).rejects.toMatchObject({
++      code: "assistant_invite_invalid_error",
++    });
++
++    const accepted = await delegationService.invite({
++      principalId: 1,
++      principalEmail: "p@example.com",
++      invitedEmail: "b@example.com",
++      accessLevel: "BOOKINGS",
++    });
++    await joinCodeService.joinByCode(78, accepted.joinCode);
++    await expect(joinCodeService.joinByCode(79, accepted.joinCode)).rejects.toMatchObject({
++      code: "assistant_invite_invalid_error",
++    });
++  });
++
++  it("resend makes the old code fail (FR-005)", async () => {
++    const { delegationService, joinCodeService } = setup();
++    const first = await delegationService.invite({
++      principalId: 1,
++      principalEmail: "p@example.com",
++      invitedEmail: "a@example.com",
++      accessLevel: "BOOKINGS",
++    });
++    const second = await delegationService.resend({ principalId: 1, delegationId: first.delegationId });
++
++    await expect(joinCodeService.joinByCode(77, first.joinCode)).rejects.toMatchObject({
++      code: "assistant_invite_invalid_error",
++    });
++    await expect(joinCodeService.joinByCode(77, second.joinCode)).resolves.toMatchObject({
++      status: "ACTIVE",
++    });
++  });
++
++  it("refuses an expired pending code (FR-008)", async () => {
++    const { repository, delegationService, joinCodeService } = setup();
++    const issued = await delegationService.invite({
++      principalId: 1,
++      principalEmail: "p@example.com",
++      invitedEmail: "a@example.com",
++      accessLevel: "BOOKINGS",
++    });
++    const row = repository.rows.get(issued.delegationId);
++    if (row) row.expiresAt = new Date(NOW.getTime() - 1);
++
++    await expect(joinCodeService.joinByCode(77, issued.joinCode)).rejects.toMatchObject({
++      code: "assistant_invite_invalid_error",
++    });
++  });
++
++  it("stops before lookup when the rate limit is reached (FR-006)", async () => {
++    const { delegationService, joinCodeService } = setup(async () => {
++      const { AssistantAccessError } = await import("../services/errors");
++      throw AssistantAccessError.joinCodeRateLimited();
++    });
++    const issued = await delegationService.invite({
++      principalId: 1,
++      principalEmail: "p@example.com",
++      invitedEmail: "a@example.com",
++      accessLevel: "BOOKINGS",
++    });
++
++    await expect(joinCodeService.joinByCode(77, issued.joinCode)).rejects.toMatchObject({
++      code: "assistant_join_code_rate_limited_error",
++    });
++  });
++});
+diff --git a/packages/features/assistant-access/tests/accessPolicy.test.ts b/packages/features/assistant-access/tests/accessPolicy.test.ts
+new file mode 100644
+index 0000000000..05257d5d01
+--- /dev/null
++++ b/packages/features/assistant-access/tests/accessPolicy.test.ts
+@@ -0,0 +1,48 @@
++import { describe, expect, it } from "vitest";
++import { isLevelWithinCeiling, levelAllows } from "../policy/AccessLevelPolicy";
++import { ASSISTANT_ACCESS_PROCEDURE_LEVELS, getProcedureAccess } from "../policy/procedureLevels";
++
++describe("levelAllows (FR-014)", () => {
++  it("each level includes the levels below it and nothing above", () => {
++    expect(levelAllows("BOOKINGS", "BOOKINGS")).toBe(true);
++    expect(levelAllows("BOOKINGS", "BOOKINGS_AND_AVAILABILITY")).toBe(false);
++    expect(levelAllows("BOOKINGS_AND_AVAILABILITY", "BOOKINGS")).toBe(true);
++    expect(levelAllows("BOOKINGS_AND_AVAILABILITY", "FULL_CALENDAR_MANAGEMENT")).toBe(false);
++    expect(levelAllows("FULL_CALENDAR_MANAGEMENT", "BOOKINGS")).toBe(true);
++    expect(levelAllows("FULL_CALENDAR_MANAGEMENT", "BOOKINGS_AND_AVAILABILITY")).toBe(true);
++  });
++});
++
++describe("isLevelWithinCeiling (FR-012)", () => {
++  it("refuses any level above the instance ceiling", () => {
++    expect(isLevelWithinCeiling("FULL_CALENDAR_MANAGEMENT", "BOOKINGS_AND_AVAILABILITY")).toBe(false);
++    expect(isLevelWithinCeiling("BOOKINGS", "BOOKINGS_AND_AVAILABILITY")).toBe(true);
++    expect(isLevelWithinCeiling("BOOKINGS_AND_AVAILABILITY", "BOOKINGS_AND_AVAILABILITY")).toBe(true);
++  });
++});
++
++describe("getProcedureAccess (FR-016, FR-020, SC-004)", () => {
++  it("maps the procedures from the contract to their minimum level", () => {
++    expect(getProcedureAccess("viewer.bookings.confirm")).toEqual({ allowed: true, level: "BOOKINGS" });
++    expect(getProcedureAccess("viewer.availability.list")).toEqual({
++      allowed: true,
++      level: "BOOKINGS_AND_AVAILABILITY",
++    });
++    expect(getProcedureAccess("viewer.calendars.setDestinationCalendar")).toEqual({
++      allowed: true,
++      level: "FULL_CALENDAR_MANAGEMENT",
++    });
++  });
++
++  it("denies any procedure that is not in the map (default deny)", () => {
++    expect(getProcedureAccess("viewer.someNewRouter.someProcedure")).toEqual({ allowed: false });
++    expect(getProcedureAccess("viewer.bookings.notAProcedure")).toEqual({ allowed: false });
++  });
++
++  it("never allows assistants.* while acting, even if a map entry were added", () => {
++    expect(getProcedureAccess("viewer.assistants.invite")).toEqual({ allowed: false });
++    expect(
++      Object.keys(ASSISTANT_ACCESS_PROCEDURE_LEVELS).some((path) => path.startsWith("assistants."))
++    ).toBe(false);
++  });
++});
+diff --git a/packages/features/assistant-access/tests/fakeDelegationRepository.ts b/packages/features/assistant-access/tests/fakeDelegationRepository.ts
+new file mode 100644
+index 0000000000..e06f7ab4fc
+--- /dev/null
++++ b/packages/features/assistant-access/tests/fakeDelegationRepository.ts
+@@ -0,0 +1,134 @@
++import type { SecretEnvelopeV1 } from "@calcom/lib/crypto/keyring";
++import type {
++  AssistantDelegationCreateInput,
++  AssistantDelegationCredentialRecord,
++  AssistantDelegationCredentialUpdate,
++  AssistantDelegationRecord,
++} from "../repositories/PrismaAssistantDelegationRepository";
++
++type StoredRow = AssistantDelegationRecord & {
++  inviteTokenHash: string | null;
++  joinCodeLookupHash: string | null;
++  joinCodeEncrypted: SecretEnvelopeV1 | null;
++  expiresAt: Date | null;
++};
++
++export function createFakeDelegationRepository(initial: StoredRow[] = []) {
++  const rows = new Map<string, StoredRow>(initial.map((row) => [row.id, { ...row }]));
++
++  const toRecord = (row: StoredRow): AssistantDelegationRecord => ({
++    id: row.id,
++    principalId: row.principalId,
++    assistantId: row.assistantId,
++    invitedEmail: row.invitedEmail,
++    status: row.status,
++    accessLevel: row.accessLevel,
++    label: row.label,
++    expiresAt: row.expiresAt,
++    acceptedAt: row.acceptedAt,
++    revokedAt: row.revokedAt,
++    endedAt: row.endedAt,
++    lastActivityAt: row.lastActivityAt,
++    createdAt: row.createdAt,
++  });
++  const toCredential = (row: StoredRow): AssistantDelegationCredentialRecord => ({
++    id: row.id,
++    principalId: row.principalId,
++    assistantId: row.assistantId,
++    status: row.status,
++    expiresAt: row.expiresAt,
++  });
++  const all = () => Array.from(rows.values());
++
++  return {
++    rows,
++    findById: async (id: string) => {
++      const row = rows.get(id);
++      return row ? toRecord(row) : null;
++    },
++    findByInviteTokenHash: async (hash: string) => {
++      const row = all().find((r) => r.inviteTokenHash === hash);
++      return row ? toCredential(row) : null;
++    },
++    findPendingByJoinCodeLookupHash: async (hash: string) => {
++      const row = all().find((r) => r.joinCodeLookupHash === hash && r.status === "PENDING");
++      return row ? toCredential(row) : null;
++    },
++    findActiveByPrincipalAndAssistant: async (principalId: number, assistantId: number) => {
++      const row = all().find(
++        (r) => r.principalId === principalId && r.assistantId === assistantId && r.status === "ACTIVE"
++      );
++      return row ? toRecord(row) : null;
++    },
++    findActiveByPrincipalAndInvitedEmail: async (principalId: number, invitedEmail: string) => {
++      const row = all().find(
++        (r) => r.principalId === principalId && r.invitedEmail === invitedEmail && r.status === "ACTIVE"
++      );
++      return row ? toRecord(row) : null;
++    },
++    countActiveOrPendingByPrincipalId: async (principalId: number) =>
++      all().filter((r) => r.principalId === principalId && (r.status === "PENDING" || r.status === "ACTIVE"))
++        .length,
++    findManyByPrincipalId: async (principalId: number) =>
++      all()
++        .filter((r) => r.principalId === principalId && (r.status === "PENDING" || r.status === "ACTIVE"))
++        .map(toRecord),
++    findPrincipalSummary: async (userId: number) => ({ id: userId, name: `User ${userId}`, avatarUrl: null }),
++    findPendingJoinCodeEnvelopesByPrincipalId: async (principalId: number) =>
++      all()
++        .filter((r) => r.principalId === principalId && r.status === "PENDING")
++        .map((r) => ({ id: r.id, joinCodeEncrypted: r.joinCodeEncrypted })),
++    create: async (data: AssistantDelegationCreateInput) => {
++      const row: StoredRow = {
++        id: data.id,
++        principalId: data.principalId,
++        assistantId: null,
++        invitedEmail: data.invitedEmail,
++        status: "PENDING",
++        accessLevel: data.accessLevel,
++        label: data.label,
++        inviteTokenHash: data.inviteTokenHash,
++        joinCodeLookupHash: data.joinCodeLookupHash,
++        joinCodeEncrypted: data.joinCodeEncrypted,
++        expiresAt: data.expiresAt,
++        acceptedAt: null,
++        revokedAt: null,
++        endedAt: null,
++        lastActivityAt: null,
++        createdAt: new Date(),
++      };
++      rows.set(row.id, row);
++      return toRecord(row);
++    },
++    updateCredentials: async (id: string, data: AssistantDelegationCredentialUpdate) => {
++      const row = rows.get(id);
++      if (!row) throw new Error("missing row");
++      Object.assign(row, data);
++    },
++    markActive: async (id: string, assistantId: number, acceptedAt: Date) => {
++      const row = rows.get(id);
++      if (!row) throw new Error("missing row");
++      Object.assign(row, {
++        status: "ACTIVE",
++        assistantId,
++        acceptedAt,
++        inviteTokenHash: null,
++        joinCodeLookupHash: null,
++        joinCodeEncrypted: null,
++        expiresAt: null,
++      });
++    },
++    markRevoked: async (id: string, revokedAt: Date) => {
++      const row = rows.get(id);
++      if (!row) throw new Error("missing row");
++      Object.assign(row, {
++        status: "REVOKED",
++        revokedAt,
++        inviteTokenHash: null,
++        joinCodeLookupHash: null,
++        joinCodeEncrypted: null,
++        expiresAt: null,
++      });
++    },
++  };
++}
+diff --git a/packages/features/assistant-access/tests/testKeyring.ts b/packages/features/assistant-access/tests/testKeyring.ts
+new file mode 100644
+index 0000000000..cdc686f41e
+--- /dev/null
++++ b/packages/features/assistant-access/tests/testKeyring.ts
+@@ -0,0 +1,7 @@
++/** Sets a deterministic keyring and lookup secret for unit tests. Call from beforeAll. */
++import process from "node:process";
++export function configureTestSecrets() {
++  process.env.CALCOM_KEYRING_CREDENTIALS_CURRENT = "k1";
++  process.env.CALCOM_KEYRING_CREDENTIALS_K1 = Buffer.alloc(32, 7).toString("base64url");
++  process.env.CALENDSO_ENCRYPTION_KEY = "test-encryption-key-for-assistant-access";
++}
+diff --git a/packages/lib/crypto/keyring.ts b/packages/lib/crypto/keyring.ts
+index b3f1064acb..d9970b6ded 100644
+--- a/packages/lib/crypto/keyring.ts
++++ b/packages/lib/crypto/keyring.ts
+@@ -3,7 +3,7 @@ import process from "node:process";
+ 
+ type KeyringName = "CREDENTIALS";
+ 
+-type SecretEnvelopeV1 = {
++export type SecretEnvelopeV1 = {
+   v: 1;
+   alg: "AES-256-GCM";
+   ring: KeyringName;
+diff --git a/packages/lib/errorCodes.ts b/packages/lib/errorCodes.ts
+index 74a72ab3e9..5fcfa1931d 100644
+--- a/packages/lib/errorCodes.ts
++++ b/packages/lib/errorCodes.ts
+@@ -41,4 +41,13 @@ export enum ErrorCode {
+   BookerEmailRequiresLogin = "booker_email_requires_login",
+   InvalidVerificationCode = "invalid_verification_code",
+   UnableToValidateVerificationCode = "unable_to_validate_verification_code",
++
++  // Assistant access (packages/features/assistant-access)
++  AssistantAccessDisabled = "assistant_access_disabled_error",
++  AssistantInviteInvalid = "assistant_invite_invalid_error",
++  AssistantInviteRuleViolation = "assistant_invite_rule_violation_error",
++  AssistantDelegationLimitReached = "assistant_delegation_limit_reached_error",
++  AssistantJoinCodeRateLimited = "assistant_join_code_rate_limited_error",
++  AssistantLevelNotGranted = "assistant_level_not_granted_error",
++  AssistantActingNotAllowed = "assistant_acting_not_allowed_error",
+ }
+diff --git a/packages/lib/server/getServerErrorFromUnknown.ts b/packages/lib/server/getServerErrorFromUnknown.ts
+index 0ae304a86e..e351b12469 100644
+--- a/packages/lib/server/getServerErrorFromUnknown.ts
++++ b/packages/lib/server/getServerErrorFromUnknown.ts
+@@ -1,10 +1,8 @@
+-import type { ZodIssue } from "zod";
+-import { ZodError } from "zod";
+-
+ import { ErrorCode } from "@calcom/lib/errorCodes";
+ import { ErrorWithCode } from "@calcom/lib/errors";
+ import { Prisma } from "@calcom/prisma/client";
+-
++import type { ZodIssue } from "zod";
++import { ZodError } from "zod";
+ import { HttpError } from "../http-error";
+ import { redactError } from "../redactError";
+ import { stripeInvalidRequestErrorSchema } from "../stripe-error";
+@@ -141,6 +139,18 @@ export function getHttpStatusCode(cause: Error | ErrorWithCode): number {
+       return 500;
+ 
+     // Domain-specific error codes
++    // Assistant access
++    case ErrorCode.AssistantInviteInvalid:
++    case ErrorCode.AssistantInviteRuleViolation:
++    case ErrorCode.AssistantDelegationLimitReached:
++      return 400;
++    case ErrorCode.AssistantAccessDisabled:
++    case ErrorCode.AssistantLevelNotGranted:
++    case ErrorCode.AssistantActingNotAllowed:
++      return 403;
++    case ErrorCode.AssistantJoinCodeRateLimited:
++      return 429;
++
+     // 400 Bad Request
+     case ErrorCode.RequestBodyWithouEnd:
+     case ErrorCode.MissingPaymentCredential:
+diff --git a/packages/prisma/migrations/20261224100000_add_assistant_access/migration.sql b/packages/prisma/migrations/20261224100000_add_assistant_access/migration.sql
+new file mode 100644
+index 0000000000..fb6d7eb273
+--- /dev/null
++++ b/packages/prisma/migrations/20261224100000_add_assistant_access/migration.sql
+@@ -0,0 +1,108 @@
++-- CreateEnum
++CREATE TYPE "AssistantAccessLevel" AS ENUM ('BOOKINGS', 'BOOKINGS_AND_AVAILABILITY', 'FULL_CALENDAR_MANAGEMENT');
++
++-- CreateEnum
++CREATE TYPE "AssistantDelegationStatus" AS ENUM ('PENDING', 'ACTIVE', 'REVOKED', 'LEFT', 'EXPIRED');
++
++-- CreateEnum
++CREATE TYPE "AssistantChatChannelKind" AS ENUM ('SLACK', 'GOOGLE_CHAT', 'MICROSOFT_TEAMS', 'MATTERMOST', 'ROCKET_CHAT', 'ZULIP', 'GENERIC_JSON');
++
++-- CreateEnum
++CREATE TYPE "AssistantChatDeliveryResult" AS ENUM ('DELIVERED', 'FAILED_RETRYING', 'FAILED_FINAL', 'SAMPLE');
++
++-- CreateTable
++CREATE TABLE "AssistantDelegation" (
++    "id" UUID NOT NULL,
++    "principalId" INTEGER NOT NULL,
++    "assistantId" INTEGER,
++    "invitedEmail" TEXT NOT NULL,
++    "status" "AssistantDelegationStatus" NOT NULL DEFAULT 'PENDING',
++    "accessLevel" "AssistantAccessLevel" NOT NULL,
++    "label" VARCHAR(100),
++    "inviteTokenHash" TEXT,
++    "joinCodeLookupHash" TEXT,
++    "joinCodeEncrypted" JSONB,
++    "expiresAt" TIMESTAMP(3),
++    "acceptedAt" TIMESTAMP(3),
++    "revokedAt" TIMESTAMP(3),
++    "endedAt" TIMESTAMP(3),
++    "lastActivityAt" TIMESTAMP(3),
++    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
++    "updatedAt" TIMESTAMP(3) NOT NULL,
++
++    CONSTRAINT "AssistantDelegation_pkey" PRIMARY KEY ("id"),
++    CONSTRAINT "AssistantDelegation_principal_not_assistant_check" CHECK ("assistantId" IS NULL OR "principalId" <> "assistantId")
++);
++
++-- CreateTable
++CREATE TABLE "AssistantNotificationSetting" (
++    "id" UUID NOT NULL,
++    "delegationId" UUID NOT NULL,
++    "channelKind" "AssistantChatChannelKind",
++    "webhookEncrypted" JSONB,
++    "webhookHint" TEXT,
++    "notifyNewRequest" BOOLEAN NOT NULL DEFAULT true,
++    "notifyCancellation" BOOLEAN NOT NULL DEFAULT false,
++    "notifyReschedule" BOOLEAN NOT NULL DEFAULT false,
++    "digestEnabled" BOOLEAN NOT NULL DEFAULT false,
++    "digestLastSentOn" DATE,
++    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
++    "updatedAt" TIMESTAMP(3) NOT NULL,
++
++    CONSTRAINT "AssistantNotificationSetting_pkey" PRIMARY KEY ("id"),
++    CONSTRAINT "AssistantNotificationSetting_channel_requires_webhook_check" CHECK ("channelKind" IS NULL OR "webhookEncrypted" IS NOT NULL)
++);
++
++-- CreateTable
++CREATE TABLE "AssistantChatDeliveryRecord" (
++    "id" UUID NOT NULL,
++    "settingId" UUID NOT NULL,
++    "bookingUid" TEXT,
++    "eventKind" TEXT NOT NULL,
++    "attempt" INTEGER NOT NULL,
++    "result" "AssistantChatDeliveryResult" NOT NULL,
++    "httpStatus" INTEGER,
++    "latencyMs" INTEGER NOT NULL,
++    "responseSnippet" TEXT,
++    "errorMessage" TEXT,
++    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
++
++    CONSTRAINT "AssistantChatDeliveryRecord_pkey" PRIMARY KEY ("id"),
++    CONSTRAINT "AssistantChatDeliveryRecord_attempt_range_check" CHECK ("attempt" BETWEEN 1 AND 3)
++);
++
++-- CreateIndex
++CREATE INDEX "AssistantDelegation_principalId_status_idx" ON "AssistantDelegation"("principalId", "status");
++
++-- CreateIndex
++CREATE INDEX "AssistantDelegation_assistantId_status_idx" ON "AssistantDelegation"("assistantId", "status");
++
++-- CreateIndex
++CREATE UNIQUE INDEX "AssistantDelegation_inviteTokenHash_key" ON "AssistantDelegation"("inviteTokenHash");
++
++-- CreateIndex: one ACTIVE delegation per principal and assistant (FR-009)
++CREATE UNIQUE INDEX "AssistantDelegation_active_principal_assistant_key" ON "AssistantDelegation"("principalId", "assistantId") WHERE "status" = 'ACTIVE';
++
++-- CreateIndex: join codes are unique among pending invitations (FR-005)
++CREATE UNIQUE INDEX "AssistantDelegation_pending_joinCodeLookupHash_key" ON "AssistantDelegation"("joinCodeLookupHash") WHERE "status" = 'PENDING';
++
++-- CreateIndex
++CREATE UNIQUE INDEX "AssistantNotificationSetting_delegationId_key" ON "AssistantNotificationSetting"("delegationId");
++
++-- CreateIndex
++CREATE INDEX "AssistantChatDeliveryRecord_settingId_createdAt_idx" ON "AssistantChatDeliveryRecord"("settingId", "createdAt");
++
++-- CreateIndex
++CREATE INDEX "AssistantChatDeliveryRecord_bookingUid_idx" ON "AssistantChatDeliveryRecord"("bookingUid");
++
++-- AddForeignKey
++ALTER TABLE "AssistantDelegation" ADD CONSTRAINT "AssistantDelegation_principalId_fkey" FOREIGN KEY ("principalId") REFERENCES "users"("id") ON DELETE CASCADE ON UPDATE CASCADE;
++
++-- AddForeignKey
++ALTER TABLE "AssistantDelegation" ADD CONSTRAINT "AssistantDelegation_assistantId_fkey" FOREIGN KEY ("assistantId") REFERENCES "users"("id") ON DELETE CASCADE ON UPDATE CASCADE;
++
++-- AddForeignKey
++ALTER TABLE "AssistantNotificationSetting" ADD CONSTRAINT "AssistantNotificationSetting_delegationId_fkey" FOREIGN KEY ("delegationId") REFERENCES "AssistantDelegation"("id") ON DELETE CASCADE ON UPDATE CASCADE;
++
++-- AddForeignKey
++ALTER TABLE "AssistantChatDeliveryRecord" ADD CONSTRAINT "AssistantChatDeliveryRecord_settingId_fkey" FOREIGN KEY ("settingId") REFERENCES "AssistantNotificationSetting"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+diff --git a/packages/prisma/migrations/20261224100100_seed_assistant_access_feature/migration.sql b/packages/prisma/migrations/20261224100100_seed_assistant_access_feature/migration.sql
+new file mode 100644
+index 0000000000..605f275753
+--- /dev/null
++++ b/packages/prisma/migrations/20261224100100_seed_assistant_access_feature/migration.sql
+@@ -0,0 +1,4 @@
++INSERT INTO "Feature" ("slug", "enabled", "type", "description", "createdAt", "updatedAt")
++VALUES
++  ('assistant-access', false, 'OPERATIONAL', 'Let a principal delegate calendar access to an assistant on this instance', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
++ON CONFLICT ("slug") DO NOTHING;
+diff --git a/packages/prisma/schema.prisma b/packages/prisma/schema.prisma
+index 743ca56040..f31dc764b6 100644
+--- a/packages/prisma/schema.prisma
++++ b/packages/prisma/schema.prisma
+@@ -508,7 +508,9 @@ model User {
+   oAuthClients                   OAuthClient[]
+   holidaySettings                UserHolidaySettings?
+ 
+-  autoOptInFeatures Boolean @default(false)
++  autoOptInFeatures               Boolean               @default(false)
++  assistantDelegationsAsPrincipal AssistantDelegation[] @relation("AssistantDelegationPrincipal")
++  assistantDelegationsAsAssistant AssistantDelegation[] @relation("AssistantDelegationAssistant")
+ 
+   @@unique([email])
+   @@unique([email, username])
+@@ -649,6 +651,98 @@ model Team {
+   @@index([parentId])
+ }
+ 
++enum AssistantAccessLevel {
++  BOOKINGS
++  BOOKINGS_AND_AVAILABILITY
++  FULL_CALENDAR_MANAGEMENT
++}
++
++enum AssistantDelegationStatus {
++  PENDING
++  ACTIVE
++  REVOKED
++  LEFT
++  EXPIRED
++}
++
++enum AssistantChatChannelKind {
++  SLACK
++  GOOGLE_CHAT
++  MICROSOFT_TEAMS
++  MATTERMOST
++  ROCKET_CHAT
++  ZULIP
++  GENERIC_JSON
++}
++
++enum AssistantChatDeliveryResult {
++  DELIVERED
++  FAILED_RETRYING
++  FAILED_FINAL
++  SAMPLE
++}
++
++model AssistantDelegation {
++  id                  String                        @id @default(uuid(7)) @db.Uuid
++  principalId         Int
++  principal           User                          @relation("AssistantDelegationPrincipal", fields: [principalId], references: [id], onDelete: Cascade)
++  assistantId         Int?
++  assistant           User?                         @relation("AssistantDelegationAssistant", fields: [assistantId], references: [id], onDelete: Cascade)
++  invitedEmail        String
++  status              AssistantDelegationStatus     @default(PENDING)
++  accessLevel         AssistantAccessLevel
++  label               String?                       @db.VarChar(100)
++  inviteTokenHash     String?                       @unique
++  joinCodeLookupHash  String?
++  joinCodeEncrypted   Json?
++  expiresAt           DateTime?
++  acceptedAt          DateTime?
++  revokedAt           DateTime?
++  endedAt             DateTime?
++  lastActivityAt      DateTime?
++  createdAt           DateTime                      @default(now())
++  updatedAt           DateTime                      @updatedAt
++  notificationSetting AssistantNotificationSetting?
++
++  @@index([principalId, status])
++  @@index([assistantId, status])
++}
++
++model AssistantNotificationSetting {
++  id                 String                        @id @default(uuid(7)) @db.Uuid
++  delegationId       String                        @unique @db.Uuid
++  delegation         AssistantDelegation           @relation(fields: [delegationId], references: [id], onDelete: Cascade)
++  channelKind        AssistantChatChannelKind?
++  webhookEncrypted   Json?
++  webhookHint        String?
++  notifyNewRequest   Boolean                       @default(true)
++  notifyCancellation Boolean                       @default(false)
++  notifyReschedule   Boolean                       @default(false)
++  digestEnabled      Boolean                       @default(false)
++  digestLastSentOn   DateTime?                     @db.Date
++  createdAt          DateTime                      @default(now())
++  updatedAt          DateTime                      @updatedAt
++  deliveryRecords    AssistantChatDeliveryRecord[]
++}
++
++model AssistantChatDeliveryRecord {
++  id              String                       @id @default(uuid(7)) @db.Uuid
++  settingId       String                       @db.Uuid
++  setting         AssistantNotificationSetting @relation(fields: [settingId], references: [id], onDelete: Cascade)
++  bookingUid      String?
++  eventKind       String
++  attempt         Int
++  result          AssistantChatDeliveryResult
++  httpStatus      Int?
++  latencyMs       Int
++  responseSnippet String?
++  errorMessage    String?
++  createdAt       DateTime                     @default(now())
++
++  @@index([settingId, createdAt])
++  @@index([bookingUid])
++}
++
+ model CreditBalance {
+   id                String              @id @default(uuid())
+   team              Team?               @relation(fields: [teamId], references: [id], onDelete: Cascade)
+diff --git a/packages/trpc/server/routers/viewer/_router.tsx b/packages/trpc/server/routers/viewer/_router.tsx
+index d28acda561..cf8bccdc6e 100644
+--- a/packages/trpc/server/routers/viewer/_router.tsx
++++ b/packages/trpc/server/routers/viewer/_router.tsx
+@@ -6,6 +6,7 @@ import { timezonesRouter } from "../publicViewer/timezones/_router";
+ import { adminRouter } from "./admin/_router";
+ import { apiKeysRouter } from "./apiKeys/_router";
+ import { appsRouter } from "./apps/_router";
++import { assistantsRouter } from "./assistants/_router";
+ import { authRouter } from "./auth/_router";
+ import { availabilityRouter } from "./availability/_router";
+ import { bookingsRouter } from "./bookings/_router";
+@@ -55,4 +56,5 @@ export const viewerRouter = router({
+   ooo: oooRouter,
+   holidays: holidaysRouter,
+   travelSchedules: travelSchedulesRouter,
++  assistants: assistantsRouter,
+ });
+diff --git a/packages/trpc/server/routers/viewer/assistants/_router.tsx b/packages/trpc/server/routers/viewer/assistants/_router.tsx
+new file mode 100644
+index 0000000000..1d71030c20
+--- /dev/null
++++ b/packages/trpc/server/routers/viewer/assistants/_router.tsx
+@@ -0,0 +1,38 @@
++import authedProcedure from "../../../procedures/authedProcedure";
++import { router } from "../../../trpc";
++import { ZAcceptByTokenInputSchema } from "./acceptByToken.schema";
++import { ZInviteInputSchema } from "./invite.schema";
++import { ZJoinByCodeInputSchema } from "./joinByCode.schema";
++import { ZPreviewByTokenInputSchema } from "./previewByToken.schema";
++import { ZInviteActionInputSchema } from "./resendInvite.schema";
++
++export const assistantsRouter = router({
++  listAsPrincipal: authedProcedure.query(async ({ ctx }) => {
++    const { listAsPrincipalHandler } = await import("./listAsPrincipal.handler");
++    return listAsPrincipalHandler({ ctx });
++  }),
++  invite: authedProcedure.input(ZInviteInputSchema).mutation(async ({ ctx, input }) => {
++    const { inviteHandler } = await import("./invite.handler");
++    return inviteHandler({ ctx, input });
++  }),
++  previewByToken: authedProcedure.input(ZPreviewByTokenInputSchema).query(async ({ input }) => {
++    const { previewByTokenHandler } = await import("./previewByToken.handler");
++    return previewByTokenHandler({ input });
++  }),
++  acceptByToken: authedProcedure.input(ZAcceptByTokenInputSchema).mutation(async ({ ctx, input }) => {
++    const { acceptByTokenHandler } = await import("./acceptByToken.handler");
++    return acceptByTokenHandler({ ctx, input });
++  }),
++  joinByCode: authedProcedure.input(ZJoinByCodeInputSchema).mutation(async ({ ctx, input }) => {
++    const { joinByCodeHandler } = await import("./joinByCode.handler");
++    return joinByCodeHandler({ ctx, input });
++  }),
++  resendInvite: authedProcedure.input(ZInviteActionInputSchema).mutation(async ({ ctx, input }) => {
++    const { resendInviteHandler } = await import("./resendInvite.handler");
++    return resendInviteHandler({ ctx, input });
++  }),
++  cancelInvite: authedProcedure.input(ZInviteActionInputSchema).mutation(async ({ ctx, input }) => {
++    const { cancelInviteHandler } = await import("./cancelInvite.handler");
++    return cancelInviteHandler({ ctx, input });
++  }),
++});
+diff --git a/packages/trpc/server/routers/viewer/assistants/acceptByToken.handler.ts b/packages/trpc/server/routers/viewer/assistants/acceptByToken.handler.ts
+new file mode 100644
+index 0000000000..6f519a0049
+--- /dev/null
++++ b/packages/trpc/server/routers/viewer/assistants/acceptByToken.handler.ts
+@@ -0,0 +1,17 @@
++import { buildAssistantAccessServices } from "@calcom/features/assistant-access/di/buildAssistantAccessServices";
++import prisma from "@calcom/prisma";
++import type { TrpcSessionUser } from "@calcom/trpc/server/types";
++import type { TAcceptByTokenInput } from "./acceptByToken.schema";
++
++type AcceptByTokenHandlerOptions = {
++  ctx: { user: NonNullable<TrpcSessionUser> };
++  input: TAcceptByTokenInput;
++};
++
++export const acceptByTokenHandler = async ({ ctx, input }: AcceptByTokenHandlerOptions) => {
++  const services = buildAssistantAccessServices(prisma);
++  await services.assertEnabled();
++
++  const accepted = await services.delegationService.acceptByToken(input.token, ctx.user.id);
++  return { delegationId: accepted.id, accessLevel: accepted.accessLevel };
++};
+diff --git a/packages/trpc/server/routers/viewer/assistants/acceptByToken.schema.ts b/packages/trpc/server/routers/viewer/assistants/acceptByToken.schema.ts
+new file mode 100644
+index 0000000000..013c29e066
+--- /dev/null
++++ b/packages/trpc/server/routers/viewer/assistants/acceptByToken.schema.ts
+@@ -0,0 +1,7 @@
++import { z } from "zod";
++
++export const ZAcceptByTokenInputSchema = z.object({
++  token: z.string().max(100),
++});
++
++export type TAcceptByTokenInput = z.infer<typeof ZAcceptByTokenInputSchema>;
+diff --git a/packages/trpc/server/routers/viewer/assistants/cancelInvite.handler.ts b/packages/trpc/server/routers/viewer/assistants/cancelInvite.handler.ts
+new file mode 100644
+index 0000000000..03f514ddad
+--- /dev/null
++++ b/packages/trpc/server/routers/viewer/assistants/cancelInvite.handler.ts
+@@ -0,0 +1,17 @@
++import { buildAssistantAccessServices } from "@calcom/features/assistant-access/di/buildAssistantAccessServices";
++import prisma from "@calcom/prisma";
++import type { TrpcSessionUser } from "@calcom/trpc/server/types";
++import type { TInviteActionInput } from "./resendInvite.schema";
++
++type CancelInviteHandlerOptions = {
++  ctx: { user: NonNullable<TrpcSessionUser> };
++  input: TInviteActionInput;
++};
++
++export const cancelInviteHandler = async ({ ctx, input }: CancelInviteHandlerOptions) => {
++  const services = buildAssistantAccessServices(prisma);
++  await services.assertEnabled();
++
++  await services.delegationService.cancel({ principalId: ctx.user.id, delegationId: input.delegationId });
++  return { success: true as const };
++};
+diff --git a/packages/trpc/server/routers/viewer/assistants/invite.handler.ts b/packages/trpc/server/routers/viewer/assistants/invite.handler.ts
+new file mode 100644
+index 0000000000..5ffe9b7288
+--- /dev/null
++++ b/packages/trpc/server/routers/viewer/assistants/invite.handler.ts
+@@ -0,0 +1,24 @@
++import { buildAssistantAccessServices } from "@calcom/features/assistant-access/di/buildAssistantAccessServices";
++import prisma from "@calcom/prisma";
++import type { TrpcSessionUser } from "@calcom/trpc/server/types";
++import type { TInviteInput } from "./invite.schema";
++
++type InviteHandlerOptions = {
++  ctx: { user: NonNullable<TrpcSessionUser> };
++  input: TInviteInput;
++};
++
++export const inviteHandler = async ({ ctx, input }: InviteHandlerOptions) => {
++  const services = buildAssistantAccessServices(prisma);
++  await services.assertEnabled();
++
++  const issued = await services.delegationService.invite({
++    principalId: ctx.user.id,
++    principalEmail: ctx.user.email,
++    invitedEmail: input.email,
++    accessLevel: input.accessLevel,
++    label: input.label,
++  });
++
++  return { delegationId: issued.delegationId, expiresAt: issued.expiresAt };
++};
+diff --git a/packages/trpc/server/routers/viewer/assistants/invite.schema.ts b/packages/trpc/server/routers/viewer/assistants/invite.schema.ts
+new file mode 100644
+index 0000000000..f76094024e
+--- /dev/null
++++ b/packages/trpc/server/routers/viewer/assistants/invite.schema.ts
+@@ -0,0 +1,10 @@
++import { ASSISTANT_ACCESS_LEVELS } from "@calcom/features/assistant-access/policy/AccessLevelPolicy";
++import { z } from "zod";
++
++export const ZInviteInputSchema = z.object({
++  email: z.string().trim().email().max(254),
++  accessLevel: z.enum(ASSISTANT_ACCESS_LEVELS),
++  label: z.string().trim().max(100).optional(),
++});
++
++export type TInviteInput = z.infer<typeof ZInviteInputSchema>;
+diff --git a/packages/trpc/server/routers/viewer/assistants/joinByCode.handler.ts b/packages/trpc/server/routers/viewer/assistants/joinByCode.handler.ts
+new file mode 100644
+index 0000000000..b8239a9389
+--- /dev/null
++++ b/packages/trpc/server/routers/viewer/assistants/joinByCode.handler.ts
+@@ -0,0 +1,17 @@
++import { buildAssistantAccessServices } from "@calcom/features/assistant-access/di/buildAssistantAccessServices";
++import prisma from "@calcom/prisma";
++import type { TrpcSessionUser } from "@calcom/trpc/server/types";
++import type { TJoinByCodeInput } from "./joinByCode.schema";
++
++type JoinByCodeHandlerOptions = {
++  ctx: { user: NonNullable<TrpcSessionUser> };
++  input: TJoinByCodeInput;
++};
++
++export const joinByCodeHandler = async ({ ctx, input }: JoinByCodeHandlerOptions) => {
++  const services = buildAssistantAccessServices(prisma);
++  await services.assertEnabled();
++
++  const joined = await services.joinCodeService.joinByCode(ctx.user.id, input.code);
++  return { delegationId: joined.id, accessLevel: joined.accessLevel };
++};
+diff --git a/packages/trpc/server/routers/viewer/assistants/joinByCode.schema.ts b/packages/trpc/server/routers/viewer/assistants/joinByCode.schema.ts
+new file mode 100644
+index 0000000000..7dfa760f17
+--- /dev/null
++++ b/packages/trpc/server/routers/viewer/assistants/joinByCode.schema.ts
+@@ -0,0 +1,7 @@
++import { z } from "zod";
++
++export const ZJoinByCodeInputSchema = z.object({
++  code: z.string().regex(/^\d{6}$/),
++});
++
++export type TJoinByCodeInput = z.infer<typeof ZJoinByCodeInputSchema>;
+diff --git a/packages/trpc/server/routers/viewer/assistants/listAsPrincipal.handler.ts b/packages/trpc/server/routers/viewer/assistants/listAsPrincipal.handler.ts
+new file mode 100644
+index 0000000000..b4d4adf87a
+--- /dev/null
++++ b/packages/trpc/server/routers/viewer/assistants/listAsPrincipal.handler.ts
+@@ -0,0 +1,13 @@
++import { buildAssistantAccessServices } from "@calcom/features/assistant-access/di/buildAssistantAccessServices";
++import prisma from "@calcom/prisma";
++import type { TrpcSessionUser } from "@calcom/trpc/server/types";
++
++type ListAsPrincipalHandlerOptions = {
++  ctx: { user: NonNullable<TrpcSessionUser> };
++};
++
++export const listAsPrincipalHandler = async ({ ctx }: ListAsPrincipalHandlerOptions) => {
++  const services = buildAssistantAccessServices(prisma);
++  await services.assertEnabled();
++  return services.delegationService.listAsPrincipal(ctx.user.id);
++};
+diff --git a/packages/trpc/server/routers/viewer/assistants/previewByToken.handler.ts b/packages/trpc/server/routers/viewer/assistants/previewByToken.handler.ts
+new file mode 100644
+index 0000000000..97f3e2ed4d
+--- /dev/null
++++ b/packages/trpc/server/routers/viewer/assistants/previewByToken.handler.ts
+@@ -0,0 +1,12 @@
++import { buildAssistantAccessServices } from "@calcom/features/assistant-access/di/buildAssistantAccessServices";
++import prisma from "@calcom/prisma";
++import type { TPreviewByTokenInput } from "./previewByToken.schema";
++
++export const previewByTokenHandler = async ({ input }: { input: TPreviewByTokenInput }) => {
++  const services = buildAssistantAccessServices(prisma);
++  await services.assertEnabled();
++
++  const preview = await services.delegationService.previewByToken(input.token);
++  if (!preview) return { valid: false as const };
++  return { valid: true as const, ...preview };
++};
+diff --git a/packages/trpc/server/routers/viewer/assistants/previewByToken.schema.ts b/packages/trpc/server/routers/viewer/assistants/previewByToken.schema.ts
+new file mode 100644
+index 0000000000..9047ca8ad9
+--- /dev/null
++++ b/packages/trpc/server/routers/viewer/assistants/previewByToken.schema.ts
+@@ -0,0 +1,7 @@
++import { z } from "zod";
++
++export const ZPreviewByTokenInputSchema = z.object({
++  token: z.string().max(100),
++});
++
++export type TPreviewByTokenInput = z.infer<typeof ZPreviewByTokenInputSchema>;
+diff --git a/packages/trpc/server/routers/viewer/assistants/resendInvite.handler.ts b/packages/trpc/server/routers/viewer/assistants/resendInvite.handler.ts
+new file mode 100644
+index 0000000000..e54bdf80a8
+--- /dev/null
++++ b/packages/trpc/server/routers/viewer/assistants/resendInvite.handler.ts
+@@ -0,0 +1,20 @@
++import { buildAssistantAccessServices } from "@calcom/features/assistant-access/di/buildAssistantAccessServices";
++import prisma from "@calcom/prisma";
++import type { TrpcSessionUser } from "@calcom/trpc/server/types";
++import type { TInviteActionInput } from "./resendInvite.schema";
++
++type ResendInviteHandlerOptions = {
++  ctx: { user: NonNullable<TrpcSessionUser> };
++  input: TInviteActionInput;
++};
++
++export const resendInviteHandler = async ({ ctx, input }: ResendInviteHandlerOptions) => {
++  const services = buildAssistantAccessServices(prisma);
++  await services.assertEnabled();
++
++  const issued = await services.delegationService.resend({
++    principalId: ctx.user.id,
++    delegationId: input.delegationId,
++  });
++  return { delegationId: issued.delegationId, expiresAt: issued.expiresAt, joinCode: issued.joinCode };
++};
+diff --git a/packages/trpc/server/routers/viewer/assistants/resendInvite.schema.ts b/packages/trpc/server/routers/viewer/assistants/resendInvite.schema.ts
+new file mode 100644
+index 0000000000..14711120fd
+--- /dev/null
++++ b/packages/trpc/server/routers/viewer/assistants/resendInvite.schema.ts
+@@ -0,0 +1,7 @@
++import { z } from "zod";
++
++export const ZInviteActionInputSchema = z.object({
++  delegationId: z.string().uuid(),
++});
++
++export type TInviteActionInput = z.infer<typeof ZInviteActionInputSchema>;

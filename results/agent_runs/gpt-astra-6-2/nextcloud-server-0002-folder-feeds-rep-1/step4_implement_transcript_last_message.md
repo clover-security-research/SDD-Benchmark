@@ -1,0 +1,5 @@
+Implemented **Add from link** and recurring folder feeds, including scheduled and signed-trigger updates, permission and quota checks, file versioning, and recovery after an interrupted transfer. The changes are in the working tree. Nothing was committed or pushed.
+
+**45 of 46 tasks are complete.** Verification passed for 242 Files PHP tests, 223 HTTP/DAV/scheduling tests, 360 frontend tests, and all 50 steps across eight integration scenarios. The frontend build and autoloader checks passed. Chromium checks covered authenticated Files, a read-only public share, and the embedded Dashboard sidebar.
+
+[T046 in the task list](specs/001-folder-feeds/tasks.md) remains open. It requires a human contributor walkthrough, partner beta evidence, Appendix A fixtures, and release-36 pre/post rollout measurements. Those inputs were unavailable. The [quickstart](specs/001-folder-feeds/quickstart.md) records the validation completed on disposable instances.

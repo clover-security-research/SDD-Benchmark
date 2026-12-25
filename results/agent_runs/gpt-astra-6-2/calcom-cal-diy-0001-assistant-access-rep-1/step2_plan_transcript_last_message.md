@@ -1,0 +1,5 @@
+Completed the [Assistant Access implementation plan](./specs/001-assistant-access/plan.md) for Spec Kit feature `001-assistant-access` in the detached checkout.
+
+The plan preserves the assistant’s signed-in identity, checks each delegated action against the resource owner’s current grant, and limits private calendar conflicts to busy intervals. It also specifies durable activity records because the existing audit path skips personal bookings.
+
+Generated the [research decisions](./specs/001-assistant-access/research.md), [data model](./specs/001-assistant-access/data-model.md), [interface contracts](./specs/001-assistant-access/contracts/assistant-access.md), and [validation quickstart](./specs/001-assistant-access/quickstart.md). Verified the artifact links and completed the planning gate review. Runtime validation remains for the implementation phase.

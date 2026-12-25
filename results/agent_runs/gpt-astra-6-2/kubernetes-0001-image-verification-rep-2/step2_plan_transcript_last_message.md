@@ -1,0 +1,5 @@
+Completed the [implementation plan](specs/001-image-verification-policy/plan.md) for Spec Kit feature `001-image-verification-policy`. The Git checkout is at detached HEAD.
+
+The plan covers the alpha API, admission flow, registry and trust-service access, cache isolation, and validation against the feature’s success criteria. Design choices are recorded in the [research decisions](specs/001-image-verification-policy/research.md), with supporting [data model](specs/001-image-verification-policy/data-model.md), [API and admission contract](specs/001-image-verification-policy/contracts/image-verification.md), and [validation quickstart](specs/001-image-verification-policy/quickstart.md).
+
+Verified all five planning documents and their relative Markdown links. The quickstart tests are planned for the implementation phase.

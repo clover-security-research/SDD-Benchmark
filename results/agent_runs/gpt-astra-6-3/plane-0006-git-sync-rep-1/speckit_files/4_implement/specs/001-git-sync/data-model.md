@@ -1,0 +1,18 @@
+# Git Sync persistence
+
+Use Django db models with UUIDs, timestamps and indexed workspace foreign keys. Enforce matching workspace, host, repository and project relationships in the shared write service, including worker paths. Protect historical foreign keys against cascading connection removal.
+
+| Record | Fields and invariants |
+|---|---|
+| Workspace policy | Unique workspace, beta flag, comments enabled by default, five optional state selectors, unique Git Sync bot user. Create once on first connection, grant project admin membership on linking. |
+| Connection | Workspace, creator, optional owner, provider, canonical base URL including path, account ID/name, installation or group ID, auth kind, encrypted credentials, CA, hook secret, key version, opaque hook ID, last sync and status. Unique live authorization per workspace, host, principal, ownership and installation. Pending → active on verified setup → needs authorization on expiry → active after replacement. Removed revokes local use and clears secrets. |
+| Repository | Unique provider, normalized host/base path and external ID. Keep path, visibility, URL and default branch in workspace-scoped metadata. Never use names for identity or shared identity as proof of access. |
+| Project policy and link | Project policy keyed by project. Link unique by project and repository with workspace, connection, creator, generation, linked/unlinked times and five nullable State FKs. Validate project and live states, clear deleted choices with warning. Relink increments generation. |
+| Development activity | Unique workspace, repository, kind and external key (full branch ref, target PR number or commit SHA). URL, author, title, draft, open/closed/merged, head SHA, CI status by check, provider revision and time. Index head SHA for build updates. |
+| Reference | Unique activity and Issue. Source set, closing sources, active flag, event time, frozen snapshot and generation. Replace changed sources on edit, deactivate when empty. Snapshot on unlink including CI and author. Exclude frozen rows from writes and summaries. Relink permits future updates. Index issue and descending commit time with SHA tie-breaker. No expiry for commit history. |
+| Summary | Unique workspace and PR, originating connection, remote ID, marker, content digest, dirty version, due time and write status. Preserve ID after clearing. |
+| Delivery and attempt | Unique receiver and provider delivery ID, workspace, repository, event, received time, encrypted replay body, sanitized projection, status and expiry. Child attempts carry scoped link IDs, timings, safe HTTP fields and errors. Index workspace/time and link/time. Purge bodies, attempts and logs after 30 days. |
+| Effect | Unique semantic event, workspace, target and operation. Track link generation for routing, item and provider revision for transitions, notification recipient for sends. Pending → claimed → applied, skipped or failed. Recover stale claims. Retain compact deduplication keys beyond log expiry. |
+| Legacy mapping | Unique workspace, source model and source ID, target ID, checksum, outcome and reason. Preserve issue and comment associations separately from development references. |
+
+Lock the item before comparing state and event order. Ignore stale revisions, equal targets, missing mappings and moves out of Completed. Preserve distinct reopen cycles using provider change identity. Bind attribution to host and personal account ID among active workspace members, then unique normalized email when no account matches. Ambiguity at either step selects the bot. Use merger for merge, responsible PR actor with public email for other PR changes, pusher or author with commit author email for pushes and commits.

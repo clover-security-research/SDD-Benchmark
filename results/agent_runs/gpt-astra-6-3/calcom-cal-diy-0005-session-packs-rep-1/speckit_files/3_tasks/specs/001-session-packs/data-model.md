@@ -1,0 +1,25 @@
+# Session Packs data model
+
+Add PostgreSQL tables via packages/prisma/schema.prisma and additive migrations. Use opaque public references, internal foreign keys and UTC timestamps. Normalize email by trimming and lowercasing before every comparison and write.
+
+| Record | Fields and constraints |
+|---|---|
+| Offer | id, seller User id, title, canonical slug unique per seller, description?, sessions integer 1–100, positive integer minor price, supported currency, installed seller payment app/account reference, validityDays null or integer 30–730, positive integer buyerLimit?, createdAt, archivedAt? |
+| Coverage | Unique (offerId, eventTypeId), reverse index by event. Require at least one public EventType on save. Resolve live visibility and names on read and spend. Hide unavailable events and suspend checkout when none remain. |
+| Purchase | id, unique reference and unique random management locator, offerId restricted on delete, buyer name and normalized email, origin online/offline, immutable title, sessions, price, currency and validity snapshots, total, used, reserved, status, createdAt, activatedAt?, expiresAt?, closedAt?. Index (offerId, buyerEmail, status), (buyerEmail, status, expiresAt) and expiry scan. |
+| Checkout | purchaseId unique, seller account, provider, unique request key scoped to seller and buyer, provider checkout id, transaction id unique within provider/account, expected amount and currency, state, deadline, nextCheckAt. No credential material. |
+| Member | purchaseId, name, normalized email unique per purchase, index email. Lock purchase to enforce five distinct non-buyer members. Remove row on revocation. |
+| Challenge | digest of unique random token, email, client binding digest, audience, deadline, verifiedAt?, consumedAt?. Consume atomically and expire proof independently. |
+| Reservation | purchaseId, request key, payload digest, occurrence key, seat ordinal, state, lease deadline, fencing version. Unique per purchase/request/occurrence/ordinal. Index state and deadline. |
+| Redemption | id, purchaseId, reservationId when initially spent, immutable booking UID and seat reference (fixed sentinel for individual), optional nullable live links, spentAt, predecessorId unique when carried, transferredAt?, returnedAt?. Unique booking UID and seat reference, unique initial reservation. Preserve history on seat deletion. |
+| Audit | append-only id, time, actor kind and id, purchase, operation key, action, booking and seat when applicable, previous and next used and total, signed delta and note for adjustments. Unique operation and action per affected unit. Index purchase and time. |
+| Outbox | unique action key, type, record reference, dueAt, lease, attempts, deliveredAt?, last error category. Index pending due rows. |
+
+## State and invariants
+
+- Lock offer before purchase, then reservation and affected uses in stable id order. Share the feature row for new operations against admin updates. Retry bounded serialization conflicts with the same keys. Replays return saved results only after authorization and payload comparison.
+- Under offer lock count pending reservations for checkout plus all activated purchases including expired and closed. Insert pending before provider I/O. Failed or abandoned becomes void after definitive failure or provider cancellation. Reconcile uncertain attempts by request key. Quarantine conflicting settlements for seller review. Offline issuance and verified pending → active set total to snapshot sessions, used and reserved to zero and expiry to activation plus validity or null. Activation and confirmation intent commit once.
+- Active is spendable only while database time is strictly before expiry or expiry is null. Closed is terminal. Derive expired and exhausted labels separately. Enforce used ≥ 0, reserved ≥ 0 and total ≥ used + reserved in SQL. Available = total − used − reserved. A signed nonzero adjustment changes total only. Require a nonblank note.
+- Reserve the full validated seat × occurrence count before series processing. Each commit rechecks eligibility and lease under lock, writes booking/seat and use, moves one reserved to used and records the result atomically. Single units can debit directly. Fence and release only unused slots on failure or abandoned lease. A stale worker cannot commit. Resume retries from recorded outcomes. Never infer returns from delivery failure.
+- A live use has neither terminal timestamp. Transfer marks it carried and inserts one live successor in the replacement transaction with unchanged counters. Return conditionally stamps a live use and decrements used once, even after closure or expiry. Retired uses cannot transition again.
+- Commit audit and delivery intents with each mutation. Key low reminders by transition audit id when committed available balance reaches one, ignoring temporary holds and reassessing on release. Include activation at one. Key expiry by purchase and expiry instant. At delivery recheck active, unexpired and remaining credits. Snapshot unused total at expiry from timestamped ledger effects before later returns or edits.

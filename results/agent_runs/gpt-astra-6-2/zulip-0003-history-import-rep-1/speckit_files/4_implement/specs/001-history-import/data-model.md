@@ -1,0 +1,26 @@
+# History import data model
+
+Use additive Django migrations. All import-owned foreign keys and source lookups must resolve in the run's realm. Index realm/list order and approved/due time. Use UTC database times throughout.
+
+| Record | Fields and constraints | Lifetime |
+| --- | --- | --- |
+| HistoryImport | Realm, starter, source enum, workspace identity, status, phase, preview revision, submission revision, approver and decision time, schedule (null = earliest), started/finished times, generation, progress and final totals, sanitized failure reason. Unique creation key per realm/starter. | Retain list, audit and results after completion. |
+| Archive access | Import, upload object or HTTPS secret reference (exclusive), immutable identity, size, source credential reference. Upload claims are single-use and realm/starter scoped. | Renew access atomically after identity check. Erase secrets and stage objects on every terminal path, including decline and cancellation. Garbage-collect abandoned uploads. |
+| Preview revision | Immutable source identity, destination snapshot of material effects, inclusion set and aggregates; per-channel source key/name, match ID, creation/merge, privacy, history access, membership delta, file IDs, message bytes/estimate and date bounds; person mapping and proposed role/status changes. | Regenerate after material changes. Use pagination for long detail lists. Approval binds exactly one revision. |
+| Source map | Unique (run, kind, source key), workspace, destination ID, verified canonical email or channel/participant key, batch checkpoint. Reject ambiguous identities and collisions before writing. | Resume mappings after worker replacement. |
+| Staged message/file | Stable source key, conversation, author, original time or file reference/owner, attempt count, next retry, temporary/final object key, outcome and sanitized failure location/status. Unique source keys per run. | Reuse committed uploads after retry. Discard transient payloads after terminal cleanup. |
+| Execution slot and checkpoint | Two preallocated slot rows, nullable unique run, lease expiry, generation. Persist stage, source cursor and committed totals with each batch. | Reclaim on expiry with generation increment. Fence DB publication of work done outside locks. |
+| Transition and notification | RealmAuditLog event with import ID, actor, approver and available counts; unique outbox item per transition and recipient. | Publish after commit. Record delivered DM transactionally for redelivery safety. |
+
+## State machine
+
+Creation enters setup. Complete intake queues previewing. Successful preview returns to setup with a ready revision and notifies the starter. Submission checks the revision, scope, owner floor and current authority. A non-owner submission enters awaiting approval; owner-starter submission enters approved. Owner decision moves awaiting approval to approved or terminal declined. Cancellation enters terminal cancelled under the permissions in the contract. Approval with a past schedule is immediately due. Claiming a due approved run moves it to running. Preview or execution errors may enter failed. Running finishes completed even with individually exhausted file downloads. Terminal states are immutable.
+
+Invalidate stale previews before the first write, clear decision fields, release capacity and return to previewing for a fresh submission. After writes begin, recheck affected rows under locks before each batch. A conflicting external edit stops further writes, records partial counts and requires operator review; committed batches survive. Recoverable worker loss retains the same logical execution. Original approvals, invalidations and decisions remain auditable.
+
+## Destination invariants
+
+- Match real delivery email case-insensitively inside the realm. Validate unique destination/source identities; group DMs require all participant mappings. Block synthetic fallback addresses. New profiles inherit available name, avatar and timezone, use unusable passwords and receive no invitation. Preserve matched preferences. Activation is the intersection of source and destination activity for a match.
+- Apply the role table in spec.md, promoting only to the higher rank. Preserve at least one active owner, including during batched writes. Apply grants before removals within a locked owner transition. Review account changes even for a user who only appears as an author.
+- Match channels by realm and case-insensitive name. Preserve matched channel metadata. Create source channels with source privacy and add current members without removing existing subscriptions. Excluding a channel removes its posts, subscriptions and unshared files from scope. Recompute distinct people, files, promotions, estimates and dates from included records; keep independent DMs in scope.
+- Translate DMs using the exact mapped participant set and existing recipient machinery. Use source thread rules and the specified unthreaded topic. Import ordinary Message, UserMessage, Reaction, RealmEmoji and Attachment relationships. Preserve existing emoji on collision. Create eligible per-user rows read, carrying supported stars and pins without mention flags. Enforce normal private-history access, destination retention and upload authorization. Preserve original author/time and omit edit history.

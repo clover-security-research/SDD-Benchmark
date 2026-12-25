@@ -1,0 +1,5 @@
+Created the [Change Events specification](./specs/001-change-events/spec.md) in `specs/001-change-events/`. All 16 [quality checklist](./specs/001-change-events/checklists/requirements.md) items passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The main decision resolves a conflict in the PRD: **deleting a source immediately rejects new deliveries with `410 Gone`**. Restoration recovers its settings, credentials and retained history. Deliveries sent during deletion require replay.
+
+The specification also records assumptions for destination authorization, raw-delivery access and enrichment credentials. For GA, Explore graph markers are opt-in, Bitbucket uses Generic, and the two-hour deploy-window maximum stays fixed. GitHub `workflow_run` support and automatic IRM incident attachment are outside GA scope.

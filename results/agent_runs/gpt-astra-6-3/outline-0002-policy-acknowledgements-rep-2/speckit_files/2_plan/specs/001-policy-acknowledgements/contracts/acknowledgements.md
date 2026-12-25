@@ -1,0 +1,30 @@
+# RPC, client and evidence contracts
+
+Use POST /api/acknowledgements.<operation> with Outline authentication, validation middleware, typed schemas and standard data, pagination and error envelopes. IDs are UUIDs. Resolve accepted document slugs once to canonical IDs. Never trust client team, actor, device metadata, counters or roles. Enforce current team, availability, policy and round at each boundary. Reject stale generations with conflict, malformed fields with validation errors and unavailable private targets with indistinguishable not-found responses. Apply rate limits and CSRF protection to mutations.
+
+| Operation | Input | Result and authority |
+|---|---|---|
+| preview, create | documentId, includeChildren, userIds, groupIds, everyone, dueDate, message, requireName. Create echoes preview fingerprint. | Editor/admin gets ordered published eligible coverage, unique count, proposed grants and actionable blockers. Re-preview changed inputs. Create returns request and round IDs. |
+| update | requestId, generation, optional replacement audience, dueDate, message | Owner gets new generation after atomic revalidation. Preserve coverage and name policy. |
+| list, info | personal cursor or requestId and chapterId | Outstanding assignments for caller only. Authorized chapter readers get requester, message, deadline, aggregate counts and own progress, confirmation date and next accessible chapter. Eligible recipient gets displayed text and versionId. |
+| confirm | requestId, roundId, chapterId, versionId, intent=true, typedName if required | Self only. Trim and reject blank required name. Return personal receipt with time, method and read-only snapshot. Changed version requires redisplay and fresh action. |
+| picker, record | requestId, roundId, chapterId, groupId. Picker adds search/cursor. Record adds versionId and either selected IDs with optional date or CSV upload. | Current manager of selected group (any managed group for Everyone). Picker returns eligible names and opaque selection IDs only, plus permitted chapter version choices. Save rechecks scope, access and dates. Return recorded count and row numbers with safe reasons. |
+| nudge, close, withdraw, restart | requestId, roundId, generation. Restart requires future dueDate. | Owner/admin receives accepted work ID or updated lifecycle. Only open requests. |
+| history, report | requestId where applicable, optional roundId, cursor, status, groupId, method | Current owners or admins. Admin workspace index supports lost roots. Separate withdrawn audit view. Report defaults to current, intersects filters before pagination, returns one member row with chapter receipts including recorder, briefing, typed name and device details. |
+| export, download | requestId and optional roundId, or exportId | Owner/admin receives queued ID. Authenticated original requester with continuing authority streams ready ZIP through guarded endpoint. No reusable storage URL. |
+
+CSV accepts UTF-8 email,date with date column optional. Bound bytes and field sizes during parsing, count all data rows before writes and reject over 2,000. Case-fold exact workspace addresses, trim whitespace, never use pattern matching. Validate YYYY-MM-DD within local round start through today. Report invalid, duplicate, already recorded and unmatched or unauthorized rows. Combine inaccessible and unknown matches into one public reason. Recheck manager and member permissions transactionally.
+
+## Email
+
+Open policy and Acknowledge lead to a responsive landing page. GET is inert. Exchange a fragment token via POST for a scoped session. Before proof show only a generic prompt. Explicit challenge sends a short-lived code to the original still-current address. Limit attempts by invitation, address and IP, consume once atomically, and bind proof to browser, person and invitation using a secure HttpOnly SameSite cookie. Never log tokens, codes or text. Use no-store and no-referrer. Revalidate binding on every read and submit. No general workspace session. Acknowledge requires one deliberate POST after proof and any name entry. Derive email method server-side. Used invitations return only their original receipt while eligible. Removed, ended and superseded links show generic unavailable.
+
+## Client and MCP
+
+Document menu opens Request acknowledgement with live preview and local today + 14 days. To confirm and chapter banners expose personal progress, next chapter and “I’ve read and understood” or date. Report beside History collapses prior rounds. Record in person supports manual and CSV paths. Settings → Features uses admin-only team update and exposes authorized workspace history separately. Send socket invalidations only to authorized user channels, then refetch scoped projections and clear stale state on denial.
+
+Register list_acknowledgements, get_acknowledgement and confirm_acknowledgement in server/mcp/tools. Mirror list/info/confirm schemas and commands with existing read/write scopes, no report fields. Require an explicit user request after presenting the chapter, version and name requirement. Never infer consent from document content. Attribute to app.
+
+## Package
+
+At job cutoff freeze roster and current chapter snapshots consistently. ZIP contains acknowledgements.csv with repeated policy title, last-updated time, round, due date, person ID, name, email, status, completion time, methods, recorders and typed names ordered by chapter. Include chapters.csv linking member, round, chapter, response time, method, recorder, briefing date, name, version ID and dated file path. Escape spreadsheet formulas. policy.pdf labels each chapter title, date and current or last preserved state. Include distinct differing versions under versions/ as dated PDFs and canonical JSON/text for every referenced version. Manifest maps IDs to files and digests. Exclude IP and browser from every entry. Publish only after archive finalization and successful private upload. Notify requester of readiness or failure with retry.

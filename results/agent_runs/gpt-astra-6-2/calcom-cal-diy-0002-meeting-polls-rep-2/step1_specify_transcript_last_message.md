@@ -1,0 +1,3 @@
+Created the [Meeting Polls specification](./specs/001-meeting-polls/spec.md) in `specs/001-meeting-polls/`. All 16 [quality checklist](./specs/001-meeting-polls/checklists/requirements.md) items passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The assumptions resolve several PRD conflicts. Public booking-page links require explicit publication. Returning guests verify their email before changing an existing row. Hidden and Anonymous views restrict the data participants receive, including in embeds. Internal calendar checks support administrator-approved destinations and limit error previews to safe text.

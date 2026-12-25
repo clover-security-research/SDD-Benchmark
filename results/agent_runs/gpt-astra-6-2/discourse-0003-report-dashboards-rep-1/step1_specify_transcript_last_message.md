@@ -1,0 +1,3 @@
+Created the [Report Dashboards specification](specs/001-report-dashboards/spec.md) in `specs/001-report-dashboards/`. All 16 items in the [requirements checklist](specs/001-report-dashboards/checklists/requirements.md) passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The specification resolves two PRD conflicts in favor of admin control over report authorship and audience. Managers can discover another group’s report, but publishing it requires an admin-approved share for the destination group. Managers can import a missing report without a per-import admin request when the destination has preauthorized its source, definition and audience. These decisions and the four open product questions are recorded under **Assumptions**.

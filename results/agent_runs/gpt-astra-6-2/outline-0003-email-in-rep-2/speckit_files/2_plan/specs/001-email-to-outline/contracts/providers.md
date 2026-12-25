@@ -1,0 +1,16 @@
+# Inbound provider contract
+
+Proposed public routes accept provider traffic only over HTTPS. Expose only the configured adapter. Rate-limit ingress, bound request bytes before parsing and redact credentials and recipient tokens from access logs. Use envelope recipients authenticated by the provider, never the display To or Cc field.
+
+| Route | Input and trust | Accepted result |
+|---|---|---|
+| POST /hooks/inbound-email/ses | SNS SubscriptionConfirmation or Notification JSON, including SNS text/plain transport. Verify the supported signature version against the exact signed fields and trusted certificate chain, then match configured topic ARN, account, partition and region. Parse the signed SES receipt payload only after verification. | Confirm a subscription using the configured regional SNS client, verified token and topic. For notices, record base64-decoded inline MIME or the approved receipt bucket/key and object identity. Preserve raw bytes. |
+| POST /hooks/inbound-email/mailgun | Stored-message notification from a configured route. Verify HMAC with the dedicated signing key, timestamp and token, in constant time. Accept retries through 24 hours, reject stale or materially future timestamps. Atomically bind the replay token to the receipt. | Retrieve stored MIME and authoritative envelope/identity metadata from the configured regional Mailgun API, or use a separately authenticated relay manifest for its approved private object store. Repeated matching events acknowledge the existing receipt. |
+
+Use exact approved HTTPS origins for certificate, service and storage operations, reject userinfo and unapproved ports or redirects, and bind storage keys to allowed buckets and prefixes. Configure test endpoints and permitted private relay endpoints explicitly per purpose. Prefer provider SDK requests built from validated identifiers. Keep AWS, Mailgun API, webhook and relay credentials separate. Authorize regional failover only within preconfigured tuples. Scope cloud roles to the configured topics and receipt prefixes.
+
+Return 2xx after verified durable capture, including recognized duplicates. Return a client/authentication error for malformed or unauthenticated requests, and a retryable server error if durable capture failed. Business outcomes are asynchronous. Preserve reported mail checks (including unavailable). A verified provider notification establishes provenance of the event. Establish mailbox identity separately using the operator’s trusted submission evidence described in [research](../research.md).
+
+For linked images, use a separate credential-free fetcher. Permit public HTTP(S) destinations and explicitly approved internal image hosts only. Recheck DNS addresses and each redirect, reject local metadata and unapproved private endpoints, constrain time, response bytes, aggregate bytes and decoded image type. Provider/storage allowlists grant no image-fetch privileges.
+
+For confirmation submission use the contribution ID as a durable idempotency key and reconcile uncertain acceptance with the configured sending service. A deployment using generic SMTP alone cannot certify exactly one confirmation across an ambiguous handoff. Include that failure mode in transport qualification.

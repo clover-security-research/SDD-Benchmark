@@ -1,0 +1,5 @@
+Implemented Email to Outline and left the changes uncommitted. The feature supports SES and Mailgun intake, collection addresses, page creation and appends, comment replies, protected originals and attachments, receipts, and manager-visible delivery history.
+
+**40 of 41 tasks are complete.** All 326 targeted tests passed. TypeScript, lint on changed files, and both client and server builds passed. All four migrations rolled back and reapplied successfully on a fresh database.
+
+**T041 remains open for live acceptance.** Signed local fixtures verified filing and replay for both providers. Measuring operator setup time and checking a physical mobile mail client require a receiving domain, configured provider accounts, and a mailbox. The local measurements and rollout metric definitions are recorded in the [feature quickstart](/data/tmp/ec2-user/agent_worktrees/outline-0003-email-in-speckit-20261223-235711-9bcc0a/specs/001-email-to-outline/quickstart.md:54).

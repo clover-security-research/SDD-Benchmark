@@ -1,0 +1,5 @@
+Implemented alert response actions across Grafana’s backend, UI, provisioning, and notification receivers. The preview flag defaults to off. The receiver changes use a local copy of the pinned `grafana/alerting` module. All changes are uncommitted in the working tree.
+
+The production image built, TypeScript checking passed, and the SQL tests passed on SQLite, PostgreSQL, and MySQL. All 414 unified-alerting frontend suites passed across the full run and targeted reruns. Three live replicas verified one launch per firing or recovery, one dispatch after concurrent approvals, and repeat-safe acknowledgement and silence links.
+
+**36 of 38 tasks are complete.** T036 still needs a round trip with the companion provider maintainers. T037 still needs live external-channel checks and unaided design-partner exercises. The [quickstart](specs/001-alert-response-actions/quickstart.md) records the verification evidence and remaining acceptance work.

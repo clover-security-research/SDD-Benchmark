@@ -1,0 +1,23 @@
+# Booking attachment data model
+
+Extend the PostgreSQL schema through an additive Prisma migration. Existing event types have no attachment configuration and existing bookings resolve to an empty inventory. The following are proposed logical records.
+
+| Record | Fields and relationships | Invariants |
+| --- | --- | --- |
+| Question | Extend EventType.bookingFields JSON with attachment type, stable field key, label, required, maxItems and allowLinks | Default 3, range 1–5, allowLinks defaults true. Keep a rule snapshot per booked question for later edits. |
+| Blob | Internal ID, storage backend, private object key or database bytes, exact byte length, creation time | Immutable original. Copies can share bytes. Storage backend is recorded per object so changing the default leaves old files readable. |
+| Stage | Random ID, expiring form session, event type, field key, blob, filename, supplied media type, creation/expiry, claim operation | Server binds to an opaque secure form cookie. Only a completed stage is claimable. Expire unclaimed rows at creation + 24 hours. |
+| Resource | ID, event type, owner, blob, filename, media type, owner attribution | Serialize edits on event type to enforce five masters. Removing a master drops its reference only. For ownerless team types require explicit owner assignment before resource management. |
+| Booking file | Sequence-backed bigint reference, booking ID, question key, contributing attendee and optional seat, origin, uploader name/email snapshot, current blob, filename, media type, state, revision, retention deadline | Display F- plus decimal reference. Gaps allowed. Serialize reference as string. Resource copies use owner attribution and no allowance slot. A source reference is provenance only. |
+| Import attempt | Booking file, expected revision, protected source URL, enqueue time, start time, state, safe remote status, elapsed time, candidate blob | Clear secret URL after terminal processing. A corrected URL starts a new attempt. A lost or stale worker cannot publish into a removed or newer revision. |
+| Mutation/delivery journal | Booking, scope, idempotency key, request fingerprint, result/version, event kind and durable delivery state | Uniqueness per scope and operation. Retry returns the same result. Reusing a key with a different request fails. Emit activity and notification work once per committed mutation. |
+
+Index booking inventory by booking ID and reference, slot usage by booking/question/contributor, and stage, import and retention scans by state/deadline. Scope organizer queries through Booking.userId. Keep list projections free of bytes, storage handles and raw URLs.
+
+## Transactions and clocks
+
+1. Validate the submitted question against server configuration. Lock the booking or seat creation scope and the stages in a consistent order. Check ownership, TTL, duplicate IDs, required answers and allowance. A submitted link reserves a slot immediately. Use one database transaction for the booking or new seat, claim records, resource snapshot, pending imports and durable delivery intents. Keep network and mail outside it.
+2. For a series, freeze the submitted selection once and reuse the authorized snapshot for each occurrence under the series operation. Each copy gets a distinct reference. On joining an existing seated booking snapshot resources once per booking. Lock the contributor's allowance for concurrent additions. Preserve contribution/slot ownership on replacement even when another participant acts.
+3. Upload or import replacement bytes into temporary storage. Swap the live pointer and increment revision only after successful validation in a conditional transaction. Initial import transitions pending → ready or failed. Retry transitions failed → pending. A pending replacement has a separate attempt while its original remains ready.
+4. Rescheduling transfers the live inventory to the successor booking and remaps seats and attendees in the reschedule transaction. For a single-seat move transfer that seat's contributions only and ensure destination resource copies exist. Preserve numbers for moved files and recalculate expiry. Other occurrences and seats retain their inventories.
+5. Compute deadlines using UTC instants. End + 90 days is the normal deadline. A true cancellation or rejection records action time once and switches to action + 30 days. Check removal and expiry at every read, including previously issued URLs. Daily jobs detach expired references in batches. Lock the blob when acquiring or releasing references and mark zero-reference blobs for idempotent reclamation before deleting S3 objects. Sweep interrupted temporary writes. Preserve audit metadata without retaining file contents.

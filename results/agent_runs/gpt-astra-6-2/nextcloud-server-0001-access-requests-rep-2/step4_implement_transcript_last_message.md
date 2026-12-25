@@ -1,0 +1,5 @@
+The access-request feature is **partially implemented**. The changes are in the working tree, with no commit or push. I marked 12 of 42 tasks complete in [tasks.md](specs/001-access-requests/tasks.md).
+
+Local requests and mailbox-verified email requests passed live submission and approval. The federated request produced a signed invitation that the receiving instance accepted, but opening the shared file returned HTTP 500. Its DAV client rejected the private test address. That failed the live walkthrough. The `speckit-implement` skill calls for stopping when a non-parallel task fails.
+
+The production asset build and PHP syntax checks passed. Seven focused tests passed on both SQLite and PostgreSQL, with 28 assertions per database. The remaining work includes federated file access, notification actions, concurrency and browser coverage, and the partner’s two 30-day measurement windows.

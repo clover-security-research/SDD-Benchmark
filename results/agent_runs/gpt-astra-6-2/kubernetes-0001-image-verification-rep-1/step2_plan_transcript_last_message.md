@@ -1,0 +1,5 @@
+Created the [implementation plan](specs/001-image-verification-policy/plan.md) for `001-image-verification-policy` in the detached checkout, along with the [research decisions](specs/001-image-verification-policy/research.md), [data model](specs/001-image-verification-policy/data-model.md), [admission contract](specs/001-image-verification-policy/contracts/admission.md), and [validation quickstart](specs/001-image-verification-policy/quickstart.md).
+
+The plan uses a distinct Go API package because the requested `policy.k8s.io` group differs from Kubernetes’ existing `policy` group. It records that decision and the proposed trust-bundle CRD design.
+
+Verified all five artifacts and their internal links. The quickstart targets the future implementation, so its tests were not run. Work stopped after Phase 1 as requested.

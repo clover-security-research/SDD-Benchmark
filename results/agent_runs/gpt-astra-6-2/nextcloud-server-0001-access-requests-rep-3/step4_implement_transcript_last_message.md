@@ -1,0 +1,5 @@
+**Implementation is blocked at T001.** I verified on a disposable Nextcloud 36 instance that an owner’s numeric link opens the correct file, a reader can fetch an ordinary View share, and test mail reaches the capture service. I left a [fixture setup script](build/integration/prepare-access-requests.sh) in the working tree.
+
+The private federation baseline failed. The partner’s HTTPS status endpoint responded with a verified certificate, but Nextcloud kept the trusted-server entry pending and returned OCS 403 when creating the federated share. Its log identified the local-network access rules. The plan assigns destination-specific private-peer support to T030, while T001 requires the provider baseline before implementation.
+
+The `speckit-implement` skill requires stopping on a failed sequential task. All 44 tasks remain unchecked, and the access-request feature is unimplemented.

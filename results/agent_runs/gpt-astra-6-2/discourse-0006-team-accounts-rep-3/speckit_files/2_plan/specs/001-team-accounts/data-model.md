@@ -1,0 +1,20 @@
+# Team accounts data model
+
+All new names below are proposed. Store tenant data in the site's existing PostgreSQL database.
+
+| Record | Fields and relationships | Invariants and reads |
+| --- | --- | --- |
+| TeamAccount | id, user_id, group_id, converted_by_id, converted_at, reverted_by_id, reverted_at, review_required (default false) | Partial unique indexes on user_id and group_id where reverted_at is null. Lock the active record for lifecycle transitions. Never reassign a historical record on reconversion. If a historical group is removed, retain history and hide attribution whenever its visibility cannot be established. |
+| TeamAccountCategory | team_account_id, category_id | Unique pair, category index for picker lookups. Empty selection hides the picker everywhere. Replacing this set is atomic. |
+| GroupUser | Existing group_id, user_id, owner | Membership gives writer access, ownership adds manager access. Manager implies writer. No mirrored role rows. |
+| TeamPostAttribution | post_id (unique), team_account_id, writer_id | Persist in the post transaction for all entry points, including switched PMs. Index team_account_id and post_id for recent activity. Post.user_id remains the team user. No synthetic writer for older content. |
+| TeamRevisionAttribution | post_revision_id (unique), team_account_id, editor_id | Insert only when PostRevisor produces a revision. Grace edits keep original writer untouched. Pre-conversion posts can acquire revision attribution independently. |
+| Team submission | Reviewable subtype with team_account_id, submitting user, submitted_at, proposed params, topic/category target, decision reviewer/time and resulting post reference | Index team/state/time. Allow one successful publication per reviewable. Retain completed decisions for metrics. Validate parameters again at approval. |
+| Delegated credential | Optional active team_account_id on UserAuthToken or UserApiKey, still owned by the personal user | At most one effective team per credential. Show active browser/mobile sessions in the team's Sessions view with the originating manager. Revoke/unbind on reversion. Switching never extends credential expiry or scopes. |
+| Notification | Existing team recipient user_id, read flag and usual notification data | Shared row and read state. Eligible teams come from live GroupUser joins. Personal unread plus distinct eligible team unread counts, with no duplicate personal rows. |
+
+**Visibility.** Scope recent posts to the viewer before paginating. Display contributor details only when the historical group's member list is visible to that viewer, including the group visibility check. Missing writer or group yields omitted attribution. Apply the same policy to revisions, serializers and recipient-specific events. Keep historical identity references separate from active delegation checks.
+
+**State transitions.** Personal → active conversion → reverted personal. Conversion and its credential retirement either both commit or both roll back. Lowering the cap leaves active conversions intact. Disabling the site setting suspends active conversions without rewriting them. A queued submission may become approved, rejected or cancelled on reversion. A second decision cannot create a second post. Switch-back, expiry, reversion and loss of ownership invalidate the effective team binding. Each new switch requires a fresh authorization check.
+
+**Reporting definitions.** Use site reporting periods and the existing report framework. Count published attributed posts by publication week. For each active or historical team in the period, count distinct known submitting writers on published team posts, group teams by that count, and divide each bucket's post total by all published posts in the period (also return numerator and denominator). Report review-enabled active teams divided by all active teams at observation time. Compute the median interval from submission to approval among approved team reviews in the period. Exclude rejected or cancelled submissions and show no value for empty denominators or samples.

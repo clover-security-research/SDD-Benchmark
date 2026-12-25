@@ -1,0 +1,5 @@
+**Partial implementation.** Six of 48 tasks are complete in [tasks.md](specs/001-container-checkpoint-restore/tasks.md). The working tree contains the disabled alpha gate, checkpoint and store API types, validation, generated clients, and `kubectl checkpoint` commands with verified downloads.
+
+I stopped at the cross-namespace restore contract. It would let a destination Pod creator access another namespace’s saved process memory without authorization from the source namespace. That path needs a source-side grant.
+
+The API server, controller manager, kubelet, and kubectl binaries built successfully. Focused API, registry, CLI, configuration, and legacy checkpoint tests passed. End-to-end capture, restore, migration, and full repository verification remain incomplete. All changes are uncommitted.

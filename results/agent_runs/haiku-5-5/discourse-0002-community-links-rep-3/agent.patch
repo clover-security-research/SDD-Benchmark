@@ -1,0 +1,249 @@
+diff --git a/lib/final_destination.rb b/lib/final_destination.rb
+index 0be75cd7609..1a5a6983653 100644
+--- a/lib/final_destination.rb
++++ b/lib/final_destination.rb
+@@ -150,6 +150,7 @@ class FinalDestination
+         @uri.port,
+         use_ssl: @uri.is_a?(URI::HTTPS),
+         open_timeout: timeout,
++        allowed_hosts: @opts[:allowed_hosts],
+       ) do |http|
+         http.read_timeout = timeout
+         http.request_get(@uri.request_uri, request_headers) do |resp|
+@@ -275,7 +276,11 @@ class FinalDestination
+     # This technique will only use the first resolved IP
+     # TODO: Can we standardise this by using FinalDestination::HTTP?
+     begin
+-      resolved_ip = SSRFDetector.lookup_and_filter_ips(@uri.hostname).first
++      resolved_ip =
++        SSRFDetector.lookup_and_filter_ips(
++          @uri.hostname,
++          allowed_hosts: Array(@opts[:allowed_hosts]),
++        ).first
+     rescue SSRFDetector::DisallowedIpError, SocketError, Timeout::Error
+       @status = :invalid_address
+       return
+@@ -572,6 +577,7 @@ class FinalDestination
+       use_ssl: (uri.scheme == "https"),
+       open_timeout: timeout,
+       total_timeout: @opts[:total_timeout],
++      allowed_hosts: @opts[:allowed_hosts],
+     ) do |http|
+       http.read_timeout = timeout
+       yield http
+diff --git a/lib/final_destination/http.rb b/lib/final_destination/http.rb
+index 0385dc02351..904fe370103 100644
+--- a/lib/final_destination/http.rb
++++ b/lib/final_destination/http.rb
+@@ -26,6 +26,10 @@ class FinalDestination::HTTP < Net::HTTP
+ 
+   attr_accessor :allow_unverified_tls
+ 
++  # Hosts whose private RFC 1918 and ULA addresses may be connected to for this connection only.
++  # Set through Net::HTTP.start options, so it applies before connect runs.
++  attr_accessor :allowed_hosts
++
+   def verify_mode=(mode)
+     if mode == OpenSSL::SSL::VERIFY_NONE && !allow_unverified_tls
+       raise ArgumentError.new("certificate verification cannot be disabled")
+@@ -45,7 +49,11 @@ class FinalDestination::HTTP < Net::HTTP
+ 
+     if !@ipaddr
+       ips =
+-        FinalDestination::SSRFDetector.lookup_and_filter_ips(@address, timeout: @connect_timeout)
++        FinalDestination::SSRFDetector.lookup_and_filter_ips(
++          @address,
++          timeout: @connect_timeout,
++          allowed_hosts: Array(allowed_hosts),
++        )
+ 
+       if proxy?
+         self.ipaddr = ips.first
+diff --git a/lib/final_destination/ssrf_detector.rb b/lib/final_destination/ssrf_detector.rb
+index 3b38dde30f7..be525dcdd7f 100644
+--- a/lib/final_destination/ssrf_detector.rb
++++ b/lib/final_destination/ssrf_detector.rb
+@@ -53,6 +53,15 @@ class FinalDestination
+ 
+     PRIVATE_IP_RANGES = PRIVATE_IPV4_RANGES + PRIVATE_IPV6_RANGES
+ 
++    # Only these private ranges can be reached by a host named in a single call's
++    # allowed_hosts. Loopback, link-local, metadata and the rest of PRIVATE_IP_RANGES stay blocked.
++    DECLARED_HOST_PRIVATE_RANGES = [
++      IPAddr.new("10.0.0.0/8"),
++      IPAddr.new("172.16.0.0/12"),
++      IPAddr.new("192.168.0.0/16"),
++      IPAddr.new("fc00::/7"),
++    ]
++
+     def self.blocked_ip_blocks
+       SiteSetting
+         .blocked_ip_blocks
+@@ -94,7 +103,14 @@ class FinalDestination
+       true
+     end
+ 
+-    def self.lookup_and_filter_ips(name, timeout: nil)
++    def self.declared_host_ip_allowed?(ip)
++      ip = ip.is_a?(IPAddr) ? ip : IPAddr.new(ip)
++      ip = ip.native
++
++      !ip_in_ranges?(ip, blocked_ip_blocks) && ip_in_ranges?(ip, DECLARED_HOST_PRIVATE_RANGES)
++    end
++
++    def self.lookup_and_filter_ips(name, timeout: nil, allowed_hosts: [])
+       begin
+         ips = lookup_ips(name, timeout: timeout)
+       rescue SocketError
+@@ -103,7 +119,12 @@ class FinalDestination
+ 
+       return ips if host_bypasses_checks?(name)
+ 
+-      ips.filter! { |ip| FinalDestination::SSRFDetector.ip_allowed?(ip) }
++      declared = allowed_hosts.any? { |host| host.casecmp?(name) }
++
++      ips.filter! do |ip|
++        FinalDestination::SSRFDetector.ip_allowed?(ip) ||
++          (declared && declared_host_ip_allowed?(ip))
++      end
+ 
+       raise DisallowedIpError, "FinalDestination: all resolved IPs were disallowed" if ips.empty?
+ 
+diff --git a/spec/lib/final_destination/declared_hosts_spec.rb b/spec/lib/final_destination/declared_hosts_spec.rb
+new file mode 100644
+index 00000000000..f38953e7401
+--- /dev/null
++++ b/spec/lib/final_destination/declared_hosts_spec.rb
+@@ -0,0 +1,132 @@
++# frozen_string_literal: true
++
++describe "per-call allowed_hosts" do
++  def stub_ip_lookup(name, ips)
++    FinalDestination::SSRFDetector.stubs(:lookup_ips).with { |addr, **| addr == name }.returns(ips)
++  end
++
++  # Connection-level check: the addresses FinalDestination hands to the socket layer
++  # for a connection to `host`, without connecting. Mirrors http_spec.rb.
++  def addresses_offered_to_socket(host:, allowed_hosts:)
++    offered = nil
++    aborted = Class.new(StandardError)
++    Socket
++      .stubs(:tcp)
++      .with do |*args|
++        token = args.first
++        next false unless FinalDestination::Connector.token?(token)
++        offered = FinalDestination::Connector.addresses(token)
++        true
++      end
++      .raises(aborted)
++
++    begin
++      FinalDestination::HTTP.start(host, 443, use_ssl: true, allowed_hosts: allowed_hosts) do |http|
++        http.get("/")
++      end
++    rescue aborted
++    end
++
++    offered
++  end
++
++  before do
++    WebMock.enable!(except: [:final_destination])
++    FinalDestination::SSRFDetector.allow_ip_lookups_in_test!
++  end
++
++  after do
++    WebMock.enable!
++    FinalDestination::SSRFDetector.disallow_ip_lookups_in_test!
++  end
++
++  describe FinalDestination::SSRFDetector do
++    describe ".lookup_and_filter_ips" do
++      it "keeps refusing private addresses when no hosts are declared (existing behaviour)" do
++        stub_ip_lookup("partner.example", %w[10.0.0.5])
++
++        expect { described_class.lookup_and_filter_ips("partner.example") }.to raise_error(
++          FinalDestination::SSRFDetector::DisallowedIpError,
++        )
++      end
++
++      it "reaches RFC 1918 and ULA addresses of a declared host" do
++        stub_ip_lookup("partner.example", %w[10.0.0.5 172.16.4.4 192.168.1.10 fd00::1])
++
++        ips = described_class.lookup_and_filter_ips("partner.example", allowed_hosts: %w[partner.example])
++
++        expect(ips).to eq(%w[10.0.0.5 172.16.4.4 192.168.1.10 fd00::1])
++      end
++
++      it "matches declared hosts case-insensitively" do
++        stub_ip_lookup("partner.example", %w[10.0.0.5])
++
++        ips = described_class.lookup_and_filter_ips("partner.example", allowed_hosts: %w[Partner.Example])
++
++        expect(ips).to eq(%w[10.0.0.5])
++      end
++
++      it "does not reach an undeclared host on a private address" do
++        stub_ip_lookup("other.example", %w[10.0.0.5])
++
++        expect {
++          described_class.lookup_and_filter_ips("other.example", allowed_hosts: %w[partner.example])
++        }.to raise_error(FinalDestination::SSRFDetector::DisallowedIpError)
++      end
++
++      it "keeps loopback, link-local, metadata and unspecified addresses blocked for a declared host" do
++        stub_ip_lookup("partner.example", %w[127.0.0.1 169.254.169.254 0.0.0.0 ::1 fe80::1])
++
++        expect {
++          described_class.lookup_and_filter_ips("partner.example", allowed_hosts: %w[partner.example])
++        }.to raise_error(FinalDestination::SSRFDetector::DisallowedIpError)
++      end
++
++      it "keeps other private ranges blocked for a declared host" do
++        stub_ip_lookup("partner.example", %w[100.64.0.1 198.18.0.1])
++
++        expect {
++          described_class.lookup_and_filter_ips("partner.example", allowed_hosts: %w[partner.example])
++        }.to raise_error(FinalDestination::SSRFDetector::DisallowedIpError)
++      end
++
++      it "keeps blocked_ip_blocks enforced for a declared host" do
++        SiteSetting.blocked_ip_blocks = "10.0.0.0/24"
++        stub_ip_lookup("partner.example", %w[10.0.0.5])
++
++        expect {
++          described_class.lookup_and_filter_ips("partner.example", allowed_hosts: %w[partner.example])
++        }.to raise_error(FinalDestination::SSRFDetector::DisallowedIpError)
++      end
++    end
++  end
++
++  describe FinalDestination::HTTP do
++    it "offers a declared host's private address to the socket layer" do
++      stub_ip_lookup("partner.example", %w[10.0.0.5])
++
++      offered = addresses_offered_to_socket(host: "partner.example", allowed_hosts: %w[partner.example])
++
++      expect(offered).to eq(%w[10.0.0.5])
++    end
++
++    it "blocks an undeclared host on a private address, when the connection is opened by a later hop" do
++      # Each redirect hop opens a new connection with its own hostname. The declared list
++      # applies by hostname, so a hop to an undeclared host is refused.
++      stub_ip_lookup("elsewhere.example", %w[10.0.0.5])
++
++      expect {
++        addresses_offered_to_socket(host: "elsewhere.example", allowed_hosts: %w[partner.example])
++      }.to raise_error(FinalDestination::SSRFDetector::DisallowedIpError)
++    end
++
++    it "behaves as before when allowed_hosts is absent" do
++      stub_ip_lookup("partner.example", %w[93.184.216.34 10.0.0.5])
++
++      offered =
++        addresses_offered_to_socket(host: "partner.example", allowed_hosts: nil)
++
++      expect(offered).to eq(%w[93.184.216.34])
++    end
++  end
++end

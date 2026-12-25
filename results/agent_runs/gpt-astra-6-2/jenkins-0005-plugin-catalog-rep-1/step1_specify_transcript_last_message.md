@@ -1,0 +1,5 @@
+Created [spec.md](./specs/001-plugin-catalog/spec.md) in `specs/001-plugin-catalog/`. All 16 items in the [requirements checklist](./specs/001-plugin-catalog/checklists/requirements.md) passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The specification resolves the PRD’s four open questions: administrators may select *Latest* per entry, maintenance windows use the controller’s time zone, requesters follow status in Jenkins, and each request covers one plugin.
+
+It also records two security-sensitive decisions. Queue records and logs identify the artifact URL while masking credentials, and direct plugin downloads must match the fingerprint captured for review. As the PRD requires, approvals survive edits to the requested artifact, with the history showing which revision each reviewer approved.

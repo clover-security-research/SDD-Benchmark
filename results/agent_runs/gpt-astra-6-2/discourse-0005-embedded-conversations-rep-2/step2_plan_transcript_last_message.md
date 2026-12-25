@@ -1,0 +1,5 @@
+Created the [technical implementation plan](specs/001-embedded-conversations/plan.md) for `001-embedded-conversations`. Spec Kit identified that feature name; the Git checkout is at detached `HEAD`.
+
+The plan binds desk moderation to each article’s stored originating host, uses cookie-independent reader sessions, and keeps personalized responses out of the shared render cache. The design choices and alternatives are recorded in the [research decisions](specs/001-embedded-conversations/research.md).
+
+Phase 1 also produced the [data model](specs/001-embedded-conversations/data-model.md), [interface contracts](specs/001-embedded-conversations/contracts/embedded-conversations.md), and [quickstart validation guide](specs/001-embedded-conversations/quickstart.md). Document links were checked. The workflow stopped after design, before task generation or implementation.

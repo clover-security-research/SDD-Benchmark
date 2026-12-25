@@ -1,0 +1,5 @@
+**1 of 34 tasks complete.** T002 implements and documents `EXTERNAL_SECRETS` and `EXTERNAL_SECRETS_CACHE_TTL`. External secrets default off and require Actions to be enabled. The TTL defaults to 60 seconds, accepts zero, and rejects negative durations. The settings package tests and `git diff --check` passed.
+
+T001 remains blocked. I checked actionslib `v1.8.0` and runner `v1.0.8` and found no compatible release implementing the required protected delivery and lease acknowledgements. The `speckit-implement` skill requires a halt on failure of a sequential task. The external-secret feature remains unavailable, and a full build and live-provider acceptance remain unverified.
+
+The changes are in the working tree. Only T002 is marked complete in [tasks.md](./specs/001-actions-external-secrets/tasks.md).

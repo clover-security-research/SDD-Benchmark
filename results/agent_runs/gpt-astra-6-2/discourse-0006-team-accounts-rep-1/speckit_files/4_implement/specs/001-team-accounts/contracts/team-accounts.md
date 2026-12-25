@@ -1,0 +1,24 @@
+# Team accounts interface contract
+
+Proposed Rails JSON extensions use existing session/CSRF and scoped API authentication. Resolve the individual from the authenticated credential. Accept team selectors only on documented operations. An integration needs an identifiable authorized user and appropriate route scope. Client-supplied writer IDs and arbitrary actor overrides are invalid.
+
+| Operation | Request and successful response |
+| --- | --- |
+| Convert | POST /admin/users/:id/team-account with category_ids and exactly one of group_id or new_group_name. Admin confirmation creates the pairing. Return 201 with team user, group, categories and review state. |
+| Revert | DELETE /admin/users/:id/team-account with new_email. Admin only. Return 204 when recovery is scheduled. |
+| Team tab | GET /groups/:name/team returns visible settings, current capabilities and paginated activity. Resolve normal group visibility first. Gate roster and attributed activity on member-list visibility and filter each post by viewer access. PUT /groups/:name/team with category_ids and/or review_required returns updated settings to a current manager or staff user. |
+| Create topic/reply | POST /posts.json accepts optional team_account_id alongside ordinary raw and title/category or topic_id. Preserve existing post creation and enqueued response shapes. A team selector targets a public-topic workflow even outside picker categories. PM creation/replies require a switched manager. |
+| Load for editing and save | GET /posts/:id.json with team_account_id requests edit data including raw. PUT /posts/:id.json with the selector and ordinary post edit payload returns the edited post. Require team ownership, current membership and team edit permission on both operations. Other raw routes retain their ordinary access checks. |
+| Review | Use existing reviewables list/detail and perform-action routes. Add only approve_post and reject_post for a team's owners within their team review scope. Staff can review. Pending response includes submission time and gated writer identity. Approve yields published post reference and decision time. Reject yields terminal outcome. Conflicting terminal action returns 409. |
+| Switch | POST /session/team-account with team_account_id binds the current manager's device credential. DELETE /session/team-account clears that binding. Return active and originating identities for menu refresh. Switching back remains possible during invalidation. Web cookies and scoped Hub credentials must support both operations. |
+| Notifications | GET /notifications/team.json lists a cursor page across the operator's teams with team identity, title, excerpt and read state. PUT /notifications/team/:id/read marks the team's row read idempotently (204). Include team unread total separately in the personal totals response so the badge sums each recipient once. |
+
+Use 403 for denied delegation, 404 for invisible resources, 409 for conflicting active pairings or exhausted conversion capacity, and 422 for invalid fields. Use existing post validation, throttling and edit-conflict responses. Recheck after page load. Never silently substitute a personal author when a requested team is ineligible.
+
+## Interactive surfaces and integrations
+
+- Admin > Users > Team account previews preserved identity, group enrollment implications (especially for a staff team), categories, credential retirement and recovery address before confirmation.
+- In eligible categories the composer offers Me and each eligible team, previews its avatar and remembers the last valid choice per operator/topic. New topics start as Me. Allow a writer to open the composer when only the team can post. Team edit affordances work for older team posts outside selected categories.
+- The group Team tab uses ordinary group membership controls for staffing. The personal notification menu includes the Team tab and combined badge. PM notification excerpts are visible to writers. Opening the PM requires ordinary private access or a manager switch.
+- The user menu switches active identity per device. A persistent application-level banner names the team and exposes Switch back across pages, including admin. Team preferences, avatar, inbox, push and staff actions use the effective account. Team Sessions identifies the manager. Web and Hub refresh current identity and invalidate prior-identity caches after switching.
+- Keep post user and avatar as the team. Conditionally include a writer object (ID, username and avatar template) and a corresponding revision editor object only for viewers allowed to see the originating group's roster. Apply identical checks to feeds, history and post-created/edited integrations. Omit individual identity when recipient visibility cannot be established. Separate private operator audit data from shared serialized payloads.

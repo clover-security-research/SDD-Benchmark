@@ -1,0 +1,5 @@
+Created the [Embedded Conversations specification](./specs/001-embedded-conversations/spec.md) in `specs/001-embedded-conversations/`. It covers five user journeys, 17 functional requirements and six measurable outcomes. All 16 [quality checklist items](./specs/001-embedded-conversations/checklists/requirements.md) passed. No clarification markers remain.
+
+The specification records four decisions that affect publisher behavior. Linking an existing forum account requires trusted identity or member confirmation. Commenter exports contain public profile and activity fields only. Desk moderation follows the host’s articles, including when desks share a category. Intranet access stays within operator-approved destinations.
+
+The PRD’s four open questions are also resolved in **Assumptions**. The specification is ready for `$speckit-plan`.

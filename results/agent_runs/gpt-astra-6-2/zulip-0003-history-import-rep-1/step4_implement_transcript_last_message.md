@@ -1,0 +1,5 @@
+Implemented history import into existing Zulip organizations for Slack, Mattermost, and Microsoft Teams. The workflow includes archive preview, owner approval, resumable execution, chronological message retrieval, and private completion reports. All 38 tasks are checked off. Changes remain uncommitted and unpushed.
+
+The 463-test backend regression run passed, along with focused backend, OpenAPI, Node, browser, migration, and type checks. The help build and internal link checks passed. Some external documentation links were unavailable, and Gitlint lacked an upstream base in this checkout.
+
+A local million-message import completed in **34 minutes 13 seconds** while the same organization accepted 909 native sends. Five previews of a synthetic **118 GB** linked Slack archive took a median **1.12 seconds** and staged no payload. Provider transport was simulated. Production rollout and post-launch measurements remain pending. [Verification details](./specs/001-history-import/quickstart.md#local-acceptance-measurements)

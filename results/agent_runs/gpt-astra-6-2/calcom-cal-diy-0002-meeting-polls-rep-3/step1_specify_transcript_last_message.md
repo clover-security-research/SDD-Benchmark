@@ -1,0 +1,3 @@
+Created [spec.md](./specs/001-meeting-polls/spec.md) in `specs/001-meeting-polls/`. All 16 items in the [requirements checklist](./specs/001-meeting-polls/checklists/requirements.md) passed. The specification has no unresolved clarification markers and is ready for `$speckit-plan`.
+
+The **Assumptions** section records decisions where the PRD left questions open or requirements conflicted. In particular, public event-card sharing is opt-in, returning voters on unfamiliar devices verify control of their email, and internal calendar feeds require an administrator-approved destination. The specification also supports Westbrook’s scheduled opening time and defines how to measure its 300 ms claim target.

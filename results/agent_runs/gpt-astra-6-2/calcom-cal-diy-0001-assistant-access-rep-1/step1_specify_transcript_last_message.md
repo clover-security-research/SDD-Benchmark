@@ -1,0 +1,5 @@
+Created the [Assistant Access specification](./specs/001-assistant-access/spec.md) in `specs/001-assistant-access/`. All 16 items in the [requirements checklist](./specs/001-assistant-access/checklists/requirements.md) passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+One decision affects the user experience. A shared chat link alone cannot identify which receptionist clicked it. The specification preserves one-click decisions when the assistant is already identifiable and requires an identity check otherwise. This keeps booking history accurate and makes revocation effective even for previously delivered links.
+
+The specification also records the v1 scope decisions. Digests run at 07:00 local time. Bulk confirmation, booking creation on behalf of a principal, and per-event-type privacy controls are deferred.

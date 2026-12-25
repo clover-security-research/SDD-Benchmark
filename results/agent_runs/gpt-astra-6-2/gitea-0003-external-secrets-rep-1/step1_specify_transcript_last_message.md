@@ -1,0 +1,3 @@
+Created and validated [spec.md](./specs/001-actions-external-secrets/spec.md) in `specs/001-actions-external-secrets/`. All 16 [quality checklist](./specs/001-actions-external-secrets/checklists/requirements.md) items passed. The specification is ready for `$speckit-plan`.
+
+The specification records the decisions made without clarification. Release 1.29 targets Vault and AWS Secrets Manager, follows the latest secret version, and makes passthrough opt-in per connection. To preserve isolation and honor rotation, cached values can be reused only within one job attempt while their validity and authorization can still be confirmed.

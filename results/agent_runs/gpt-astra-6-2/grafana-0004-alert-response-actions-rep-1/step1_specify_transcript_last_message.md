@@ -1,0 +1,5 @@
+Created the [feature specification](specs/001-alert-response-actions/spec.md) in `specs/001-alert-response-actions`. All 16 [quality checklist](specs/001-alert-response-actions/checklists/requirements.md) items passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The specification resolves the PRD’s permission conflict in favor of read-only Viewers. Manual runs require Editor-equivalent authority and access to the alert instance. It also records that approval applies to live tests, copied requests use placeholders for secure headers, and response links authorize the parameters shown at confirmation.
+
+The four open product choices are recorded as assumptions. The preset gallery is deferred to GA review, Teams uses link buttons, run on resolve defaults off, and last-run status appears on rule detail only.

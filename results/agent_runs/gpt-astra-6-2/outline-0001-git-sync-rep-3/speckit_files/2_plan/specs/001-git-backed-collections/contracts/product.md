@@ -1,0 +1,32 @@
+# Collection Git settings and status
+
+## RPC surface
+
+Use Outline's JSON POST RPC convention under `/api/`, authenticated middleware, request schemas, policy checks and existing error envelopes. Resolve collection identifiers with the request user's membership scope and use the loaded UUID throughout. Check access before contacting a repository. Rate-limit connection tests and secret reads. Management responses containing a secret require a personal authenticated settings session and `Cache-Control: no-store`.
+
+| Method | Input | Result |
+| --- | --- | --- |
+| `teams.update` | Workspace preferences including boolean `gitSync` | Existing workspace-admin policy. The server checks the effective preference during setup and transfer. An explicit false survives rollout. |
+| `gitSync.info` | collectionId | Collection read policy. Return the viewer projection below or null for an unlinked collection. |
+| `gitSync.settings` | collectionId | Collection update policy. Return editable configuration and named provider webhook secret. Indicate whether a repository credential exists. |
+| `gitSync.test` | collectionId and proposed configuration | Return `{ok, read, write, status, detail}` for completed probes. A null write result means it was not tested. Fail validation before network I/O. Display safe provider failures inline. |
+| `gitSync.create` | collectionId, provider, repositoryUrl, branch, optional folder, direction and credential | Enforce one link per collection. Verify access for the selected direction, set caller as owner and durably schedule import at confirmed head. Return settings, webhook setup details and pending progress. |
+| `gitSync.update` | collectionId, expected configuration generation, changed settings or replacement credential | Validate the resulting configuration including direction. Retain existing credential when omitted for the same origin. Require fresh credentials when switching hosts. Invalidate old work and reconcile changed targets. |
+| `gitSync.takeover` | collectionId and expected generation | Current collection manager becomes recorded owner. Fence former work, retain documents and resume outstanding changes under new ownership. |
+| `gitSync.delete` | collectionId and expected generation | Acknowledge after unlink is effective. Fence pending transfers, revoke webhook and discard stored credentials. Retain Outline documents. |
+
+Configuration accepts provider GitHub, GitLab, Gitea or Other and HTTPS clone URLs. Separate URL user information on intake. Reject conflicting credential sources, reject unsafe branch and path syntax and default folder to `docs/` and direction to Two-way. Canonical output URLs have no user information, query or fragment. A duplicate create or stale update returns a conflict requiring refresh. Use existing authentication, policy, validation and rate-limit errors consistently. Return linkage and progress through committed records even if initial scheduling needs retry. Allow unlink while disabled.
+
+## Viewer projection and UI
+
+Show “Synced with Git” on the authenticated collection and the public collection share. Open the same keyboard-accessible panel from either badge. Its server-produced projection contains provider, credential-free repository URL, branch, Open in Git URL, owner display name, webhook URL, last successful commit and time (both nullable), state, recent runs and latest sanitized failure. Present a pending state before first success and separate initial progress from steady-state sync. Each recent run exposes direction, commit, outcome, changed-file count, duration and time. For diagnostics, construct a small allowlisted record with provider, safe route label, status, bounded safe response detail and affected collection-relative path where visible. Exclude raw bodies, headers, email, userinfo, query strings, secret values and unrelated paths. Never include manager settings in public or ordinary member data, logs, analytics or client persistence. The webhook URL identifies the link and can be public.
+
+For public data extend `shares.info` after `loadPublicShare` resolves a valid collection share, deriving the collection from that share. A revoked share or a document-only share cannot be used to request arbitrary collection diagnostics. Use the ordinary collection read policy in member views. New UI belongs in the collection settings opened from `app/components/Collection/CollectionEdit.tsx`, the collection header and `app/scenes/Shared/Collection.tsx`. Add the workspace toggle in Settings → Features and mirror initial import progress in `app/scenes/Settings/Import.tsx` under the existing listing permissions. Managers see an inline test result, secret and copyable setup details. Readers see conflict notices on affected pages. Preserve ordinary share rules for the attachments rendered on those pages.
+
+## Write authority and observable behavior
+
+Use the existing collection update ability with direct and group memberships for every management method. Workspace feature administration remains restricted to workspace administrators. A contributor identified by a Git commit cannot authenticate as a workspace member. Keep the linked collection UUID, generation and delegated authority bound to worker commands. Personal sessions, keys and connected apps continue through active-user checks after offboarding. Resolve commit author separately for display and notifications, using a literal case-insensitive workspace email match, or the recorded owner plus “via Git” and the external author's name.
+
+On From Git only links expose mapped content as read-only. Enforce the restriction at document mutations, batch commands, MCP/API calls and collaboration persistence, including updates from editors connected before a direction switch. Check descendants on parent operations that move or remove mapped pages. Allow authorized comments and normal edits of unrelated documents. Only scoped inbound operations can write protected mappings. Archive removals and show live content updates through the normal collaboration and document activity channels. Echo suppression must distinguish inbound changes from subsequent local edits.
+
+Emit `gitSync.created`, `gitSync.updated` (including takeover and rotation), `gitSync.deleted` and `gitSync.run` with workspace and collection scope. Include link, commit, changed-file count and duration on runs. Preserve ordinary per-document activity and attribute each changed page independently.

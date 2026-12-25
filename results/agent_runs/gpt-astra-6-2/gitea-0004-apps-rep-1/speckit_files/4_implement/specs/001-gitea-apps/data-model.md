@@ -1,0 +1,49 @@
+# Gitea Apps data model
+
+Existing account and repository IDs remain the authoritative owners of resources. Proposed record names below describe their roles. Register XORM models with the existing database registry and introduce additive, portable schema changes through `modelmigration/`. Existing records with no app association retain their current meaning.
+
+## App, credentials and registration
+
+| Record | Fields and relationships | Invariants |
+| --- | --- | --- |
+| App | ID, owner account ID, normalized slug, name, description, homepage, avatar key, visibility, bot user ID, OAuth2 application ID, webhook ID, requested capabilities and events, revision, admin suspension time, credential generation, timestamps | Unique slug, unique bot and unique OAuth2 client. The owning account may be a person or organization. Serialize registration against the owning account while checking its quota. |
+| Bot | Persisted positive-ID user of existing type `UserTypeBot`, named `<slug>[bot]` | Exactly one per app across installations. Reserve the bot name during registration. Exclude from human seat counts, interactive login and ordinary credential provisioning. Keep the bot identity for historical authorship when access ends. |
+| Confidential OAuth2 client | Existing `models/auth.OAuth2Application`, client ID, secret verifier and exact callback URIs | Created with the app in one transaction. App-owned clients require explicit consent. Route edits and deletion through app ownership checks, including legacy OAuth2 settings/API paths. Reveal newly issued secret material only to the registering owner or conversion recipient. |
+| App signing key | ID, app ID, public key, SHA-256 fingerprint, creation time | Enforce two active keys while serializing key changes per app. Resolve fingerprint within issuer ID on every assertion. A manual download returns the private PEM once. Deleting a key ends future authentication with it. |
+| Manifest preview | Session-bound owner, normalized settings, redirect URL, staged local logo and confirmation nonce | Preview performs field, ownership and outbound-policy validation without creating a registration. Bind confirmation to the initiating session, recheck authority and quota, expire abandoned previews and remove staged images. |
+| Manifest conversion | Unique code digest, app ID, expiry, encrypted one-time bundle of client secret, webhook secret and initial PEM | Confirmation atomically creates the registration, first key and conversion record. A ten-minute expiry and atomic consume-and-clear allow only one exchange. Deliver the code only to the confirmed redirect URL. Purge expired material. Exclude credentials from logs, URLs other than the conversion code on redirect, and diagnostic views. |
+
+Keep callbacks on the OAuth2 client as a single source of truth. Store validated logos in avatar storage. Keep the app webhook signing secret recoverable only by the delivery service using instance-protected storage. A preview accepts the manifest's redirect destination separately from the OAuth2 callback list.
+
+## Installation, review and access
+
+| Record | Fields and relationships | Invariants |
+| --- | --- | --- |
+| Installation | ID, app ID, account ID, repository mode (all/selected), approved permissions/events, approved revision, suspension time, credential generation, timestamps | Unique active registration per app/account pair. A fresh installation gets a fresh ID after uninstall. Install and approval require account ownership. |
+| Selected repository | Installation ID, repository ID, unique pair with reverse lookup | At edit time every repository must belong to the installation account. Match current repository owner on every use. All mode derives membership from live ownership. Remove stale selection rows on transfer/deletion. |
+| Installation credential | ID, unique random token digest, installation ID, issue and expiry times, app and installation generations, issued permissions, revocation time | Expiry is at most one hour. Issuance requires an active app key assertion bound to this installation's app. Store no recoverable bearer token. |
+| Credential repository | Credential ID, repository ID, unique pair | Snapshot the complete bounded set in the issuance transaction, including for all mode. Resolve optional repository names under the installation account and reject unapproved names or permissions before creating any credential. Index by credential and remove rows with expired tokens. |
+| User consent | Existing OAuth2 grant linking human and app-owned client, granted scope, counter and timestamps | Decline issues no grant. Use the existing authorization code and refresh flow with app-specific access and refresh lifetimes (defaults eight hours and 30 days). Deleting the grant cuts off both forms of access. |
+| Installation request | Requesting repo admin, repository, requested app, account, creation and resolution times | Notify account owners. A request has no authorization effect. |
+
+Metadata is always read-only. Contents, issues, pull requests, commit statuses and checks (one capability), releases and packages each accept none/read/write. Organization members accepts none/read. Reject unknown keys, unknown events, and invalid levels. Match package operations to their owner and linked repository. An app credential cannot access an unlinked package because it has no repository against which to verify coverage.
+
+App edits advance the request revision. Persist requested and approved capabilities separately. Reduce approvals when an app drops a capability or event so that re-adding it requires review again. New tokens use the intersection of the request and approval. Existing tokens keep their bounded permission snapshot until expiry, subject to live revocation and coverage. Approval must name the reviewed revision and atomically update the grant. Notify installation owners of the differences on change.
+
+Every app access path checks Apps enabled, current app and installation state and credential validity. Installation credentials additionally require both stored generations to match. The reachable set is the intersection of issued repository IDs and current coverage. Check the operation's required capability before normal branch and resource rules. An installation-token actor is the app bot. A user-token actor is the human, limited by the current grant, active installation, approved capabilities and their own live resource permissions. Account-scoped reads check the installation account and organization members permission.
+
+Suspending an installation increments its generation. Global app suspension increments the app generation. Resuming clears only the corresponding suspension flag. Generation increments and issuance must serialize so old tokens cannot return to service. Uninstall removes installation grants and credentials. App deletion closes all installations, grants, keys and pending conversions, preserving historical authorship and the lifecycle delivery information necessary to report removal.
+
+## Attribution, checks and branch protection
+
+| Record | Fields and relationships | Invariants |
+| --- | --- | --- |
+| Delegated authorship | App ID and display-name snapshot associated with the existing issue, comment, release or review. For API-created commits, associate the repository ID and full Git object ID with the app and human actor | Record from the authenticated principal during successful creation. Preserve the ordinary human author field and render “via <app>”. Missing association means ordinary authorship. Preserve display after deletion. |
+| Check run | ID, app ID, installation ID, repo ID, commit SHA, name, state, conclusion, optional details URL, start/completion times | Only the creating app with write permission may update its run. Pending runs do not satisfy protection. Use the latest result for the same repository, SHA, app and check name. |
+| Required app check | Protected branch rule ID, app ID, check name | Match the exact producer and head SHA. An identically named status from another producer cannot satisfy it. Continue to evaluate existing required status contexts. Use existing branch allowlists with persisted bot IDs and verify installation coverage before adding them. |
+
+## Events and operational records
+
+- **App webhook and attempts.** Extend the existing webhook and hook-task records with an app ownership discriminator and installation, account and optional repository identity. Exclude app hooks from default/system/owner hook enumeration. Preserve event type, delivery ID, payload, outcome and attempt history. Retry and redelivery use live eligibility including subscriptions, approval and selection. Lifecycle events carry a committed snapshot of installation ID, account and relevant repository changes, so a deleted installation can still be identified. Persist the lifecycle work with the change and enqueue after commit. Disabled outbound delivery, receiver or instance takes precedence.
+- **Audit and statistics.** Extend the audit action/entity catalog. Record actor, action, app/installation/owner IDs, changed field names, timestamp and, for issuance, repository count and permission levels. Record no credential or secret values. Count registrations and active installations from live state, hourly issuances from issuance events and delivery success from completed attempts over the displayed window. Restrict aggregate installation counts to site admins.
+- **Partner outcomes.** A partner baseline records its account, machine user ID and baseline date. A match records replacement app/installation ID, retirement date and partner confirmation. Count a distinct baseline user once after confirmed deactivation. A missing baseline yields an unavailable rate. No automatic inference from bot activity.

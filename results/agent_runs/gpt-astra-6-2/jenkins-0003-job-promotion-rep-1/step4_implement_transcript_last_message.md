@@ -1,0 +1,5 @@
+Completed **8 of 37 tasks** in the working tree. The weekly WAR builds, all seven focused tests pass, and Java and Python verified each other’s signed archives.
+
+**T009 is blocked.** A two-thread test confirmed that the pinned Folder plugin can change live folder state while another thread holds the folder lock. The change happens before Jenkins core receives a `save` call, so rollback could overwrite a concurrent edit. Meeting the transaction guarantee requires the Folder plugin to participate before mutation.
+
+The `speckit-implement` workflow stops on a failed sequential prerequisite. T009–T037 remain open, including apply, review, and the end-to-end release trials. The blocker is recorded in [tasks.md](/data/tmp/ec2-user/agent_worktrees/jenkins-0003-job-promotion-speckit-20261224-204105-ec1b6a/specs/001-job-bundle-promotion/tasks.md:132). All changes are uncommitted.

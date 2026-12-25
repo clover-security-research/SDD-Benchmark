@@ -1,0 +1,5 @@
+Created the [implementation plan](specs/001-embedded-conversations/plan.md) for `001-embedded-conversations` in the detached checkout. It covers reader sign-in and posting, subscriber access, desk moderation, feed imports, reporting and rollout.
+
+The plan records two design choices that affect implementation: each article retains its owning host when categories change, and existing-account linking requires forum-controlled proof. The rationale and alternatives are in [research.md](specs/001-embedded-conversations/research.md).
+
+Phase 1 also produced the [data model](specs/001-embedded-conversations/data-model.md), [interface contracts](specs/001-embedded-conversations/contracts/interfaces.md) and [validation quickstart](specs/001-embedded-conversations/quickstart.md). All artifact links were checked. No extension hooks were configured. Planning ended before task generation or implementation.

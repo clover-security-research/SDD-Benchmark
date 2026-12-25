@@ -1,0 +1,1630 @@
+diff --git a/api_docs/unmerged.d/ZF-015eb2.md b/api_docs/unmerged.d/ZF-015eb2.md
+new file mode 100644
+index 0000000000..919b5d0d49
+--- /dev/null
++++ b/api_docs/unmerged.d/ZF-015eb2.md
+@@ -0,0 +1,7 @@
++* [`POST /users/me/subscriptions`](/api/subscribe),
++  [`PATCH /streams/{stream_id}`](/api/update-stream): Added `review_group`
++  group setting for the channel's reviewers, and `review_policy` for
++  turning on message review in a channel.
++* [`GET /events`](/api/get-events), [`GET /streams`](/api/get-streams),
++  [`GET /users/me/subscriptions`](/api/get-subscriptions): Channel objects
++  now include the `review_group` group setting.
+diff --git a/zerver/actions/streams.py b/zerver/actions/streams.py
+index 052a0c9761..bb282195c3 100644
+--- a/zerver/actions/streams.py
++++ b/zerver/actions/streams.py
+@@ -97,7 +97,7 @@ from zerver.models import (
+ from zerver.models.groups import NamedUserGroup, UserGroup
+ from zerver.models.realm_audit_logs import AuditLogEventType
+ from zerver.models.realms import get_realm_by_id
+-from zerver.models.streams import StreamTopicsPolicyEnum
++from zerver.models.streams import StreamReviewPolicyEnum, StreamTopicsPolicyEnum
+ from zerver.models.users import active_non_guest_user_ids, active_user_ids, get_system_bot
+ from zerver.tornado.django_api import send_event_on_commit
+ 
+@@ -497,6 +497,7 @@ def send_subscription_add_events(
+                 can_send_message_group=stream_dict["can_send_message_group"],
+                 can_remove_subscribers_group=stream_dict["can_remove_subscribers_group"],
+                 can_resolve_topics_group=stream_dict["can_resolve_topics_group"],
++                review_group=stream_dict["review_group"],
+                 can_subscribe_group=stream_dict["can_subscribe_group"],
+                 creator_id=stream_dict["creator_id"],
+                 date_created=stream_dict["date_created"],
+@@ -1720,6 +1721,13 @@ def do_change_stream_message_retention_days(
+ 
+ 
+ @transaction.atomic(durable=True)
++def do_change_stream_review_policy(
++    stream: Stream, review_policy: StreamReviewPolicyEnum, *, acting_user: UserProfile
++) -> None:
++    # The change is audited as a channel property change, with old and new values.
++    do_set_stream_property(stream, "review_policy", review_policy.value, acting_user)
++
++
+ def do_set_stream_property(stream: Stream, name: str, value: Any, acting_user: UserProfile) -> None:
+     old_value = getattr(stream, name)
+     if old_value == value:
+@@ -1743,6 +1751,8 @@ def do_set_stream_property(stream: Stream, name: str, value: Any, acting_user: U
+     event_value = value
+     if name == "topics_policy":
+         event_value = StreamTopicsPolicyEnum(value).name
++    elif name == "review_policy":
++        event_value = StreamReviewPolicyEnum(value).name
+ 
+     event = StreamUpdateEvent(
+         property=name,
+diff --git a/zerver/lib/event_types.py b/zerver/lib/event_types.py
+index 3d460305c6..a06ada6402 100644
+--- a/zerver/lib/event_types.py
++++ b/zerver/lib/event_types.py
+@@ -891,6 +891,7 @@ class BasicStreamFields(BaseEventModel):
+     can_move_messages_within_channel_group: int | UserGroupMembersDict
+     can_remove_subscribers_group: int | UserGroupMembersDict
+     can_resolve_topics_group: int | UserGroupMembersDict
++    review_group: int | UserGroupMembersDict
+     can_send_message_group: int | UserGroupMembersDict
+     can_subscribe_group: int | UserGroupMembersDict
+     creator_id: int | None
+@@ -965,6 +966,7 @@ class SingleSubscription(BaseEventModel):
+     can_move_messages_within_channel_group: int | UserGroupMembersDict
+     can_remove_subscribers_group: int | UserGroupMembersDict
+     can_resolve_topics_group: int | UserGroupMembersDict
++    review_group: int | UserGroupMembersDict
+     can_send_message_group: int | UserGroupMembersDict
+     can_subscribe_group: int | UserGroupMembersDict
+     creator_id: int | None
+diff --git a/zerver/lib/message_review.py b/zerver/lib/message_review.py
+new file mode 100644
+index 0000000000..bffa9f1913
+--- /dev/null
++++ b/zerver/lib/message_review.py
+@@ -0,0 +1,80 @@
++import hashlib
++import secrets
++
++from django.conf import settings
++
++from zerver.lib.user_groups import is_user_in_group
++from zerver.models import HeldMessage, Realm, Stream, UserProfile
++from zerver.models.streams import StreamReviewPolicyEnum
++
++
++def is_message_review_enabled(realm: Realm) -> bool:
++    """Rollout control for message review. Every entry point calls this.
++
++    Self-hosted servers use MESSAGE_REVIEW_SELF_HOSTED_ENABLED. Zulip
++    Cloud realms use the design-partner list until all realms are enabled.
++    """
++    if not settings.CORPORATE_ENABLED:
++        return settings.MESSAGE_REVIEW_SELF_HOSTED_ENABLED
++    if settings.MESSAGE_REVIEW_CLOUD_ALL_REALMS:
++        return True
++    return realm.id in settings.MESSAGE_REVIEW_CLOUD_REALM_IDS
++
++
++def is_message_held_by_review_policy(sender: UserProfile, stream: Stream) -> bool:
++    """Decide whether a message from sender to stream is held for review.
++
++    This runs only after the normal posting checks have passed, so review
++    never allows a message the sender could not otherwise post.
++    """
++    policy = stream.review_policy
++    if policy == StreamReviewPolicyEnum.off.value:
++        return False
++
++    # Bots are classified by their owner, so a bot cannot escape review
++    # by being owned by a trusted member.
++    subject = sender
++    if sender.is_bot and sender.bot_owner is not None:
++        subject = sender.bot_owner
++
++    if subject.is_realm_admin or subject.is_moderator:
++        return False
++    if is_user_in_group(stream.can_administer_channel_group_id, sender):
++        return False
++    if stream.skip_review_group_id is not None and is_user_in_group(
++        stream.skip_review_group_id, sender
++    ):
++        return False
++
++    if policy == StreamReviewPolicyEnum.guests.value:
++        return subject.is_guest
++    if policy == StreamReviewPolicyEnum.new_members.value:
++        return subject.is_guest or subject.is_provisional_member
++    if policy == StreamReviewPolicyEnum.everyone.value:
++        return True
++    raise AssertionError(f"Unknown review policy: {policy}")
++
++
++def can_view_held_message(user: UserProfile, held: HeldMessage) -> bool:
++    """The only rule for who may read held content.
++
++    Every new reader of HeldMessage content must call this helper.
++    """
++    if user.id == held.sender_id:
++        return True
++    if user.id in (held.claimed_by_id, held.handed_to_id):
++        return True
++    return is_user_in_group(held.stream.review_group_id, user)
++
++
++ONE_CLICK_TOKEN_BYTES = 32
++
++
++def generate_one_click_token() -> str:
++    # 32 random bytes is 256 bits, the size chosen in research.md R7.
++    return secrets.token_urlsafe(ONE_CLICK_TOKEN_BYTES)
++
++
++def hash_one_click_token(token: str) -> str:
++    # Only this hash is stored, so a database read yields no working link.
++    return hashlib.sha256(token.encode()).hexdigest()
+diff --git a/zerver/lib/streams.py b/zerver/lib/streams.py
+index fed558468c..3114de5c7f 100644
+--- a/zerver/lib/streams.py
++++ b/zerver/lib/streams.py
+@@ -106,6 +106,7 @@ class StreamDict(TypedDict, total=False):
+     can_send_message_group: UserGroup | None
+     can_remove_subscribers_group: UserGroup | None
+     can_resolve_topics_group: UserGroup | None
++    review_group: UserGroup | None
+     can_subscribe_group: UserGroup | None
+     folder: ChannelFolder | None
+ 
+@@ -392,6 +393,7 @@ def create_stream_if_needed(
+     can_send_message_group: UserGroup | None = None,
+     can_remove_subscribers_group: UserGroup | None = None,
+     can_resolve_topics_group: UserGroup | None = None,
++    review_group: UserGroup | None = None,
+     can_subscribe_group: UserGroup | None = None,
+     folder: ChannelFolder | None = None,
+     acting_user: UserProfile | None = None,
+@@ -540,6 +542,7 @@ def create_streams_if_needed(
+             can_send_message_group=stream_dict.get("can_send_message_group", None),
+             can_remove_subscribers_group=stream_dict.get("can_remove_subscribers_group", None),
+             can_resolve_topics_group=stream_dict.get("can_resolve_topics_group", None),
++            review_group=stream_dict.get("review_group", None),
+             can_subscribe_group=stream_dict.get("can_subscribe_group", None),
+             folder=stream_dict.get("folder", None),
+             acting_user=acting_user,
+@@ -1750,6 +1753,7 @@ def list_to_streams(
+                 "can_remove_subscribers_group"
+             ]
+             stream_dict["can_resolve_topics_group"] = group_settings_map["can_resolve_topics_group"]
++            stream_dict["review_group"] = group_settings_map["review_group"]
+             stream_dict["can_subscribe_group"] = group_settings_map["can_subscribe_group"]
+ 
+         # We already filtered out existing streams, so dup_streams
+@@ -1879,6 +1883,9 @@ def stream_to_dict(
+     can_resolve_topics_group = get_group_setting_value_for_register_api(
+         stream.can_resolve_topics_group_id, anonymous_group_membership
+     )
++    review_group = get_group_setting_value_for_register_api(
++        stream.review_group_id, anonymous_group_membership
++    )
+     can_subscribe_group = get_group_setting_value_for_register_api(
+         stream.can_subscribe_group_id, anonymous_group_membership
+     )
+@@ -1898,6 +1905,7 @@ def stream_to_dict(
+         can_send_message_group=can_send_message_group,
+         can_remove_subscribers_group=can_remove_subscribers_group,
+         can_resolve_topics_group=can_resolve_topics_group,
++        review_group=review_group,
+         can_subscribe_group=can_subscribe_group,
+         creator_id=stream.creator_id,
+         date_created=datetime_to_timestamp(stream.date_created),
+diff --git a/zerver/lib/subscription_info.py b/zerver/lib/subscription_info.py
+index 622afa6cdd..43ddea3e0f 100644
+--- a/zerver/lib/subscription_info.py
++++ b/zerver/lib/subscription_info.py
+@@ -94,6 +94,9 @@ def get_web_public_subs(
+         can_resolve_topics_group = get_group_setting_value_for_register_api(
+             stream.can_resolve_topics_group_id, anonymous_group_membership
+         )
++        review_group = get_group_setting_value_for_register_api(
++            stream.review_group_id, anonymous_group_membership
++        )
+         can_subscribe_group = get_group_setting_value_for_register_api(
+             stream.can_subscribe_group_id, anonymous_group_membership
+         )
+@@ -148,6 +151,7 @@ def get_web_public_subs(
+             can_send_message_group=can_send_message_group,
+             can_remove_subscribers_group=can_remove_subscribers_group,
+             can_resolve_topics_group=can_resolve_topics_group,
++            review_group=review_group,
+             can_subscribe_group=can_subscribe_group,
+             color=color,
+             creator_id=creator_id,
+@@ -244,6 +248,9 @@ def build_stream_api_dict(
+     can_resolve_topics_group = get_group_setting_value_for_register_api(
+         raw_stream_dict["can_resolve_topics_group_id"], anonymous_group_membership
+     )
++    review_group = get_group_setting_value_for_register_api(
++        raw_stream_dict["review_group_id"], anonymous_group_membership
++    )
+     can_subscribe_group = get_group_setting_value_for_register_api(
+         raw_stream_dict["can_subscribe_group_id"], anonymous_group_membership
+     )
+@@ -260,6 +267,7 @@ def build_stream_api_dict(
+         can_remove_subscribers_group=can_remove_subscribers_group,
+         can_subscribe_group=can_subscribe_group,
+         can_resolve_topics_group=can_resolve_topics_group,
++        review_group=review_group,
+         creator_id=raw_stream_dict["creator_id"],
+         date_created=datetime_to_timestamp(raw_stream_dict["date_created"]),
+         default_push_notifications=raw_stream_dict["default_push_notifications"],
+@@ -299,6 +307,7 @@ def build_stream_dict_for_sub(
+     can_send_message_group = stream_dict["can_send_message_group"]
+     can_remove_subscribers_group = stream_dict["can_remove_subscribers_group"]
+     can_resolve_topics_group = stream_dict["can_resolve_topics_group"]
++    review_group = stream_dict["review_group"]
+     can_subscribe_group = stream_dict["can_subscribe_group"]
+     creator_id = stream_dict["creator_id"]
+     date_created = stream_dict["date_created"]
+@@ -349,6 +358,7 @@ def build_stream_dict_for_sub(
+         can_send_message_group=can_send_message_group,
+         can_remove_subscribers_group=can_remove_subscribers_group,
+         can_resolve_topics_group=can_resolve_topics_group,
++        review_group=review_group,
+         can_subscribe_group=can_subscribe_group,
+         color=color,
+         creator_id=creator_id,
+@@ -443,6 +453,9 @@ def build_stream_dict_for_never_sub(
+     can_resolve_topics_group_value = get_group_setting_value_for_register_api(
+         raw_stream_dict["can_resolve_topics_group_id"], anonymous_group_membership
+     )
++    review_group_value = get_group_setting_value_for_register_api(
++        raw_stream_dict["review_group_id"], anonymous_group_membership
++    )
+     can_subscribe_group_value = get_group_setting_value_for_register_api(
+         raw_stream_dict["can_subscribe_group_id"], anonymous_group_membership
+     )
+@@ -462,6 +475,7 @@ def build_stream_dict_for_never_sub(
+         can_send_message_group=can_send_message_group_value,
+         can_remove_subscribers_group=can_remove_subscribers_group_value,
+         can_resolve_topics_group=can_resolve_topics_group_value,
++        review_group=review_group_value,
+         can_subscribe_group=can_subscribe_group_value,
+         creator_id=creator_id,
+         date_created=date_created,
+diff --git a/zerver/lib/types.py b/zerver/lib/types.py
+index 54b7a072ab..88c95d7a67 100644
+--- a/zerver/lib/types.py
++++ b/zerver/lib/types.py
+@@ -178,6 +178,7 @@ class RawStreamDict(TypedDict):
+     can_send_message_group_id: int
+     can_remove_subscribers_group_id: int
+     can_resolve_topics_group_id: int
++    review_group_id: int
+     can_subscribe_group_id: int
+     creator_id: int | None
+     date_created: datetime
+@@ -235,6 +236,7 @@ class SubscriptionStreamDict(TypedDict):
+     can_send_message_group: int | UserGroupMembersDict
+     can_remove_subscribers_group: int | UserGroupMembersDict
+     can_resolve_topics_group: int | UserGroupMembersDict
++    review_group: int | UserGroupMembersDict
+     can_subscribe_group: int | UserGroupMembersDict
+     color: str
+     creator_id: int | None
+@@ -280,6 +282,7 @@ class NeverSubscribedStreamDict(TypedDict):
+     can_send_message_group: int | UserGroupMembersDict
+     can_remove_subscribers_group: int | UserGroupMembersDict
+     can_resolve_topics_group: int | UserGroupMembersDict
++    review_group: int | UserGroupMembersDict
+     can_subscribe_group: int | UserGroupMembersDict
+     creator_id: int | None
+     date_created: int
+@@ -321,6 +324,7 @@ class DefaultStreamDict(TypedDict):
+     can_send_message_group: int | UserGroupMembersDict
+     can_remove_subscribers_group: int | UserGroupMembersDict
+     can_resolve_topics_group: int | UserGroupMembersDict
++    review_group: int | UserGroupMembersDict
+     can_subscribe_group: int | UserGroupMembersDict
+     creator_id: int | None
+     date_created: int
+diff --git a/zerver/migrations/0819_message_review.py b/zerver/migrations/0819_message_review.py
+new file mode 100644
+index 0000000000..92b4f4f180
+--- /dev/null
++++ b/zerver/migrations/0819_message_review.py
+@@ -0,0 +1,252 @@
++# Generated by Django 5.2.18 on 2026-12-25 01:05
++
++import django.db.models.deletion
++import django.utils.timezone
++from django.conf import settings
++from django.db import migrations, models
++
++
++class Migration(migrations.Migration):
++    dependencies = [
++        ("zerver", "0818_usersetting_web_right_click_opens_message_actions_menu"),
++    ]
++
++    operations = [
++        migrations.AddField(
++            model_name="realm",
++            name="review_default_classifier_address",
++            field=models.TextField(null=True),
++        ),
++        migrations.AddField(
++            model_name="stream",
++            name="classifier_address",
++            field=models.TextField(null=True),
++        ),
++        migrations.AddField(
++            model_name="stream",
++            name="review_group",
++            field=models.ForeignKey(
++                null=True,
++                on_delete=django.db.models.deletion.RESTRICT,
++                related_name="+",
++                to="zerver.usergroup",
++            ),
++        ),
++        migrations.AddField(
++            model_name="stream",
++            name="review_policy",
++            field=models.PositiveSmallIntegerField(db_default=1, default=1),
++        ),
++        migrations.AddField(
++            model_name="stream",
++            name="skip_review_group",
++            field=models.ForeignKey(
++                null=True,
++                on_delete=django.db.models.deletion.RESTRICT,
++                related_name="+",
++                to="zerver.usergroup",
++            ),
++        ),
++        migrations.CreateModel(
++            name="HeldMessage",
++            fields=[
++                (
++                    "id",
++                    models.BigAutoField(
++                        auto_created=True, primary_key=True, serialize=False, verbose_name="ID"
++                    ),
++                ),
++                ("topic_name", models.CharField(max_length=60)),
++                ("content", models.TextField()),
++                ("rendered_content", models.TextField()),
++                ("attachment_ids", models.JSONField(default=list)),
++                ("original_date_sent", models.DateTimeField()),
++                (
++                    "state",
++                    models.PositiveSmallIntegerField(
++                        choices=[
++                            (1, "pending"),
++                            (2, "approved"),
++                            (3, "rejected"),
++                            (4, "withdrawn"),
++                            (5, "expired"),
++                        ],
++                        default=1,
++                    ),
++                ),
++                ("claimed_at", models.DateTimeField(null=True)),
++                (
++                    "classifier_verdict",
++                    models.PositiveSmallIntegerField(
++                        choices=[(1, "approve"), (2, "reject"), (3, "review")], null=True
++                    ),
++                ),
++                ("classifier_reason", models.TextField(null=True)),
++                ("classifier_error", models.TextField(null=True)),
++                (
++                    "resolved_via",
++                    models.PositiveSmallIntegerField(
++                        choices=[
++                            (1, "queue"),
++                            (2, "email"),
++                            (3, "classifier"),
++                            (4, "expiry"),
++                            (5, "archive"),
++                            (6, "delete"),
++                            (7, "withdraw"),
++                        ],
++                        null=True,
++                    ),
++                ),
++                ("resolved_at", models.DateTimeField(null=True)),
++                ("resolution_reason", models.TextField(null=True)),
++                ("token_hash", models.CharField(max_length=64, null=True, unique=True)),
++                ("created_at", models.DateTimeField(default=django.utils.timezone.now)),
++                (
++                    "claimed_by",
++                    models.ForeignKey(
++                        null=True,
++                        on_delete=django.db.models.deletion.SET_NULL,
++                        related_name="+",
++                        to=settings.AUTH_USER_MODEL,
++                    ),
++                ),
++                (
++                    "delivered_message",
++                    models.ForeignKey(
++                        null=True, on_delete=django.db.models.deletion.SET_NULL, to="zerver.message"
++                    ),
++                ),
++                (
++                    "handed_to",
++                    models.ForeignKey(
++                        null=True,
++                        on_delete=django.db.models.deletion.SET_NULL,
++                        related_name="+",
++                        to=settings.AUTH_USER_MODEL,
++                    ),
++                ),
++                (
++                    "realm",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.CASCADE, to="zerver.realm"
++                    ),
++                ),
++                (
++                    "resolved_by",
++                    models.ForeignKey(
++                        null=True,
++                        on_delete=django.db.models.deletion.SET_NULL,
++                        related_name="+",
++                        to=settings.AUTH_USER_MODEL,
++                    ),
++                ),
++                (
++                    "sender",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.CASCADE,
++                        related_name="+",
++                        to=settings.AUTH_USER_MODEL,
++                    ),
++                ),
++                (
++                    "sending_client",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.CASCADE, to="zerver.client"
++                    ),
++                ),
++                (
++                    "stream",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.CASCADE, to="zerver.stream"
++                    ),
++                ),
++            ],
++        ),
++        migrations.CreateModel(
++            name="HeldMessageHistoryEntry",
++            fields=[
++                (
++                    "id",
++                    models.BigAutoField(
++                        auto_created=True, primary_key=True, serialize=False, verbose_name="ID"
++                    ),
++                ),
++                (
++                    "event_type",
++                    models.PositiveSmallIntegerField(
++                        choices=[
++                            (1, "created"),
++                            (2, "edited"),
++                            (3, "claimed"),
++                            (4, "released"),
++                            (5, "lapsed"),
++                            (6, "handed_off"),
++                            (7, "classified"),
++                            (8, "classifier_failed"),
++                            (9, "resolved"),
++                            (10, "withdrawn"),
++                            (11, "expired"),
++                            (12, "purged"),
++                        ]
++                    ),
++                ),
++                (
++                    "route",
++                    models.PositiveSmallIntegerField(
++                        choices=[(1, "queue"), (2, "email"), (3, "classifier"), (4, "system")]
++                    ),
++                ),
++                ("details", models.JSONField(default=dict)),
++                ("created_at", models.DateTimeField(default=django.utils.timezone.now)),
++                (
++                    "actor",
++                    models.ForeignKey(
++                        null=True,
++                        on_delete=django.db.models.deletion.SET_NULL,
++                        related_name="+",
++                        to=settings.AUTH_USER_MODEL,
++                    ),
++                ),
++                (
++                    "held_message",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.CASCADE, to="zerver.heldmessage"
++                    ),
++                ),
++            ],
++        ),
++        migrations.CreateModel(
++            name="HeldMessageReviewNotificationState",
++            fields=[
++                (
++                    "id",
++                    models.BigAutoField(
++                        auto_created=True, primary_key=True, serialize=False, verbose_name="ID"
++                    ),
++                ),
++                ("last_digest_sent_at", models.DateTimeField(null=True)),
++                ("last_push_sent_at", models.DateTimeField(null=True)),
++                (
++                    "user_profile",
++                    models.OneToOneField(
++                        on_delete=django.db.models.deletion.CASCADE, to=settings.AUTH_USER_MODEL
++                    ),
++                ),
++            ],
++        ),
++        migrations.AddIndex(
++            model_name="heldmessage",
++            index=models.Index(
++                fields=["realm", "stream", "state"], name="zerver_held_realm_i_e94d66_idx"
++            ),
++        ),
++        migrations.AddIndex(
++            model_name="heldmessage",
++            index=models.Index(fields=["sender", "state"], name="zerver_held_sender__e8d6f9_idx"),
++        ),
++        migrations.AddIndex(
++            model_name="heldmessage",
++            index=models.Index(fields=["state", "created_at"], name="zerver_held_state_be30bb_idx"),
++        ),
++    ]
+diff --git a/zerver/migrations/0820_set_default_value_for_stream_review_group.py b/zerver/migrations/0820_set_default_value_for_stream_review_group.py
+new file mode 100644
+index 0000000000..675dbbbd15
+--- /dev/null
++++ b/zerver/migrations/0820_set_default_value_for_stream_review_group.py
+@@ -0,0 +1,114 @@
++from django.db import migrations, transaction
++from django.db.backends.base.schema import BaseDatabaseSchemaEditor
++from django.db.migrations.state import StateApps
++
++BATCH_SIZE = 1000
++
++
++def set_default_value_for_stream_review_group(
++    apps: StateApps, schema_editor: BaseDatabaseSchemaEditor
++) -> None:
++    """Give every existing channel a review group.
++
++    The review group starts out as the channel administrators group.
++    Role-based system groups are shared as they are, since they have no
++    direct members to copy. Any other group is copied, with its direct
++    members and subgroups, into a new group owned by the channel's
++    realm. A copy keeps later changes to who administers a channel from
++    silently changing who reviews it.
++    """
++    Stream = apps.get_model("zerver", "Stream")
++    UserGroup = apps.get_model("zerver", "UserGroup")
++    NamedUserGroup = apps.get_model("zerver", "NamedUserGroup")
++    UserGroupMembership = apps.get_model("zerver", "UserGroupMembership")
++    GroupGroupMembership = apps.get_model("zerver", "GroupGroupMembership")
++
++    while True:
++        # Each batch runs in its own transaction, so the migration does
++        # not hold locks across all channels. See
++        # docs/subsystems/schema-migrations.md.
++        with transaction.atomic():
++            streams = list(
++                Stream.objects.filter(review_group=None)
++                .order_by("id")
++                .values("id", "realm_id", "can_administer_channel_group_id")[:BATCH_SIZE]
++            )
++            if not streams:
++                return
++
++            admin_group_ids = {stream["can_administer_channel_group_id"] for stream in streams}
++            system_group_ids = set(
++                NamedUserGroup.objects.filter(
++                    usergroup_ptr_id__in=admin_group_ids, is_system_group=True
++                ).values_list("usergroup_ptr_id", flat=True)
++            )
++
++            copied_stream_ids_by_admin_group: dict[int, list[int]] = {}
++            for stream in streams:
++                admin_group_id = stream["can_administer_channel_group_id"]
++                if admin_group_id in system_group_ids:
++                    Stream.objects.filter(id=stream["id"]).update(review_group_id=admin_group_id)
++                else:
++                    copied_stream_ids_by_admin_group.setdefault(admin_group_id, []).append(
++                        stream["id"]
++                    )
++
++            realm_id_by_stream_id = {stream["id"]: stream["realm_id"] for stream in streams}
++            new_group_for_stream: dict[int, UserGroup] = {}
++            for stream_ids in copied_stream_ids_by_admin_group.values():
++                for stream_id in stream_ids:
++                    new_group_for_stream[stream_id] = UserGroup(
++                        realm_id=realm_id_by_stream_id[stream_id]
++                    )
++            new_groups = list(new_group_for_stream.values())
++            UserGroup.objects.bulk_create(new_groups)
++
++            members_by_admin_group: dict[int, list[int]] = {}
++            for membership in UserGroupMembership.objects.filter(
++                user_group_id__in=copied_stream_ids_by_admin_group.keys()
++            ).values("user_group_id", "user_profile_id"):
++                members_by_admin_group.setdefault(membership["user_group_id"], []).append(
++                    membership["user_profile_id"]
++                )
++            subgroups_by_admin_group: dict[int, list[int]] = {}
++            for subgroup in GroupGroupMembership.objects.filter(
++                supergroup_id__in=copied_stream_ids_by_admin_group.keys()
++            ).values("supergroup_id", "subgroup_id"):
++                subgroups_by_admin_group.setdefault(subgroup["supergroup_id"], []).append(
++                    subgroup["subgroup_id"]
++                )
++
++            user_memberships = []
++            group_memberships = []
++            for admin_group_id, stream_ids in copied_stream_ids_by_admin_group.items():
++                for stream_id in stream_ids:
++                    new_group_id = new_group_for_stream[stream_id].id
++                    user_memberships.extend(
++                        UserGroupMembership(user_group_id=new_group_id, user_profile_id=user_id)
++                        for user_id in members_by_admin_group.get(admin_group_id, [])
++                    )
++                    group_memberships.extend(
++                        GroupGroupMembership(supergroup_id=new_group_id, subgroup_id=subgroup_id)
++                        for subgroup_id in subgroups_by_admin_group.get(admin_group_id, [])
++                    )
++            UserGroupMembership.objects.bulk_create(user_memberships)
++            GroupGroupMembership.objects.bulk_create(group_memberships)
++
++            for stream_id, new_group in new_group_for_stream.items():
++                Stream.objects.filter(id=stream_id).update(review_group_id=new_group.id)
++
++
++class Migration(migrations.Migration):
++    atomic = False
++
++    dependencies = [
++        ("zerver", "0819_message_review"),
++    ]
++
++    operations = [
++        migrations.RunPython(
++            set_default_value_for_stream_review_group,
++            reverse_code=migrations.RunPython.noop,
++            elidable=True,
++        ),
++    ]
+diff --git a/zerver/migrations/0821_alter_stream_review_group.py b/zerver/migrations/0821_alter_stream_review_group.py
+new file mode 100644
+index 0000000000..0687992d21
+--- /dev/null
++++ b/zerver/migrations/0821_alter_stream_review_group.py
+@@ -0,0 +1,20 @@
++import django.db.models.deletion
++from django.db import migrations, models
++
++
++class Migration(migrations.Migration):
++    dependencies = [
++        ("zerver", "0820_set_default_value_for_stream_review_group"),
++    ]
++
++    operations = [
++        migrations.AlterField(
++            model_name="stream",
++            name="review_group",
++            field=models.ForeignKey(
++                on_delete=django.db.models.deletion.RESTRICT,
++                related_name="+",
++                to="zerver.usergroup",
++            ),
++        ),
++    ]
+diff --git a/zerver/models/__init__.py b/zerver/models/__init__.py
+index 56ec8a7f25..3fb5ea3d4f 100644
+--- a/zerver/models/__init__.py
++++ b/zerver/models/__init__.py
+@@ -13,6 +13,12 @@ from zerver.models.groups import GroupGroupMembership as GroupGroupMembership
+ from zerver.models.groups import NamedUserGroup as NamedUserGroup
+ from zerver.models.groups import UserGroup as UserGroup
+ from zerver.models.groups import UserGroupMembership as UserGroupMembership
++from zerver.models.held_messages import HeldMessage as HeldMessage
++from zerver.models.held_messages import HeldMessageHistoryEntry as HeldMessageHistoryEntry
++from zerver.models.held_messages import (
++    HeldMessageReviewNotificationState as HeldMessageReviewNotificationState,
++)
++from zerver.models.held_messages import HeldMessageState as HeldMessageState
+ from zerver.models.linkifiers import RealmFilter as RealmFilter
+ from zerver.models.messages import AbstractAttachment as AbstractAttachment
+ from zerver.models.messages import AbstractEmoji as AbstractEmoji
+diff --git a/zerver/models/held_messages.py b/zerver/models/held_messages.py
+new file mode 100644
+index 0000000000..8d6c65473f
+--- /dev/null
++++ b/zerver/models/held_messages.py
+@@ -0,0 +1,137 @@
++from django.db import models
++from django.db.models import CASCADE, SET_NULL
++from django.utils.timezone import now as timezone_now
++
++from zerver.models.clients import Client
++from zerver.models.constants import MAX_TOPIC_NAME_LENGTH
++from zerver.models.messages import Message
++from zerver.models.realms import Realm
++from zerver.models.streams import Stream
++from zerver.models.users import UserProfile
++
++
++class HeldMessageState(models.IntegerChoices):
++    PENDING = 1, "pending"
++    APPROVED = 2, "approved"
++    REJECTED = 3, "rejected"
++    WITHDRAWN = 4, "withdrawn"
++    EXPIRED = 5, "expired"
++
++
++class HeldMessageClassifierVerdict(models.IntegerChoices):
++    APPROVE = 1, "approve"
++    REJECT = 2, "reject"
++    REVIEW = 3, "review"
++
++
++class HeldMessageResolvedVia(models.IntegerChoices):
++    QUEUE = 1, "queue"
++    EMAIL = 2, "email"
++    CLASSIFIER = 3, "classifier"
++    EXPIRY = 4, "expiry"
++    ARCHIVE = 5, "archive"
++    DELETE = 6, "delete"
++    WITHDRAW = 7, "withdraw"
++
++
++class HeldMessage(models.Model):
++    """A message held for review under a channel's review policy.
++
++    Held content is stored only here, never in Message or UserMessage,
++    until approval creates an ordinary Message. Readers of held content
++    must go through can_view_held_message in zerver/lib/message_review.py.
++    """
++
++    realm = models.ForeignKey(Realm, on_delete=CASCADE)
++    stream = models.ForeignKey(Stream, on_delete=CASCADE)
++    sender = models.ForeignKey(UserProfile, on_delete=CASCADE, related_name="+")
++    topic_name = models.CharField(max_length=MAX_TOPIC_NAME_LENGTH)
++    content = models.TextField()
++    rendered_content = models.TextField()
++    # The latest attachment IDs, checked for availability at approval.
++    attachment_ids = models.JSONField(default=list)
++    original_date_sent = models.DateTimeField()
++    sending_client = models.ForeignKey(Client, on_delete=CASCADE)
++
++    state = models.PositiveSmallIntegerField(
++        choices=HeldMessageState.choices,
++        default=HeldMessageState.PENDING,
++    )
++
++    claimed_by = models.ForeignKey(UserProfile, null=True, on_delete=SET_NULL, related_name="+")
++    claimed_at = models.DateTimeField(null=True)
++
++    classifier_verdict = models.PositiveSmallIntegerField(
++        choices=HeldMessageClassifierVerdict.choices, null=True
++    )
++    classifier_reason = models.TextField(null=True)
++    classifier_error = models.TextField(null=True)
++
++    resolved_by = models.ForeignKey(UserProfile, null=True, on_delete=SET_NULL, related_name="+")
++    resolved_via = models.PositiveSmallIntegerField(
++        choices=HeldMessageResolvedVia.choices, null=True
++    )
++    resolved_at = models.DateTimeField(null=True)
++    resolution_reason = models.TextField(null=True)
++
++    delivered_message = models.ForeignKey(Message, null=True, on_delete=SET_NULL)
++
++    handed_to = models.ForeignKey(UserProfile, null=True, on_delete=SET_NULL, related_name="+")
++
++    # SHA-256 of the one-click email token. Cleared when the token is
++    # invalidated; the raw token is never stored.
++    token_hash = models.CharField(max_length=64, unique=True, null=True)
++
++    created_at = models.DateTimeField(default=timezone_now)
++
++    class Meta:
++        indexes = [
++            models.Index(fields=["realm", "stream", "state"]),
++            models.Index(fields=["sender", "state"]),
++            models.Index(fields=["state", "created_at"]),
++        ]
++
++
++class HeldMessageHistoryEntry(models.Model):
++    """An append-only audit entry for a held message.
++
++    Entries are removed only together with their held item, by the
++    30-day purge of rejected content.
++    """
++
++    held_message = models.ForeignKey(HeldMessage, on_delete=CASCADE, db_index=True)
++
++    class EventType(models.IntegerChoices):
++        CREATED = 1, "created"
++        EDITED = 2, "edited"
++        CLAIMED = 3, "claimed"
++        RELEASED = 4, "released"
++        LAPSED = 5, "lapsed"
++        HANDED_OFF = 6, "handed_off"
++        CLASSIFIED = 7, "classified"
++        CLASSIFIER_FAILED = 8, "classifier_failed"
++        RESOLVED = 9, "resolved"
++        WITHDRAWN = 10, "withdrawn"
++        EXPIRED = 11, "expired"
++        PURGED = 12, "purged"
++
++    class Route(models.IntegerChoices):
++        QUEUE = 1, "queue"
++        EMAIL = 2, "email"
++        CLASSIFIER = 3, "classifier"
++        SYSTEM = 4, "system"
++
++    event_type = models.PositiveSmallIntegerField(choices=EventType.choices)
++    # Null for system events such as a claim lapse or an expiry.
++    actor = models.ForeignKey(UserProfile, null=True, on_delete=SET_NULL, related_name="+")
++    route = models.PositiveSmallIntegerField(choices=Route.choices)
++    details = models.JSONField(default=dict)
++    created_at = models.DateTimeField(default=timezone_now)
++
++
++class HeldMessageReviewNotificationState(models.Model):
++    """Per-reviewer throttling state for review digests and pushes."""
++
++    user_profile = models.OneToOneField(UserProfile, on_delete=CASCADE)
++    last_digest_sent_at = models.DateTimeField(null=True)
++    last_push_sent_at = models.DateTimeField(null=True)
+diff --git a/zerver/models/realms.py b/zerver/models/realms.py
+index 4d27e7916d..0113d6828b 100644
+--- a/zerver/models/realms.py
++++ b/zerver/models/realms.py
+@@ -432,6 +432,10 @@ class Realm(models.Model):
+     # some other actions.
+     waiting_period_threshold = models.PositiveIntegerField(default=0)
+ 
++    # Classifier address used by channels whose classifier_address is null.
++    # Set by organization administrators. See zerver/lib/message_review_classifier.py.
++    review_default_classifier_address = models.TextField(null=True)
++
+     DEFAULT_MESSAGE_CONTENT_DELETE_LIMIT_SECONDS = (
+         600  # if changed, also change in admin.ts, settings_org.ts
+     )
+diff --git a/zerver/models/streams.py b/zerver/models/streams.py
+index 47e56316a7..31d7f8153e 100644
+--- a/zerver/models/streams.py
++++ b/zerver/models/streams.py
+@@ -30,6 +30,13 @@ class StreamTopicsPolicyEnum(Enum):
+     empty_topic_only = 4
+ 
+ 
++class StreamReviewPolicyEnum(Enum):
++    off = 1
++    guests = 2
++    new_members = 3
++    everyone = 4
++
++
+ class Stream(models.Model):
+     MAX_NAME_LENGTH = 60
+     MAX_DESCRIPTION_LENGTH = 1024
+@@ -169,6 +176,21 @@ class Stream(models.Model):
+ 
+     topics_policy = models.PositiveSmallIntegerField(default=StreamTopicsPolicyEnum.inherit.value)
+ 
++    # Message review settings. Review is off for every channel until a
++    # channel administrator turns on a policy. See zerver/lib/message_review.py.
++    review_policy = models.PositiveSmallIntegerField(
++        default=StreamReviewPolicyEnum.off.value,
++        db_default=StreamReviewPolicyEnum.off.value,
++    )
++    review_group = models.ForeignKey(UserGroup, on_delete=models.RESTRICT, related_name="+")
++    # Created on first trust when null. See zerver/actions/message_review.py.
++    skip_review_group = models.ForeignKey(
++        UserGroup, on_delete=models.RESTRICT, related_name="+", null=True
++    )
++    # Null inherits Realm.review_default_classifier_address. An empty
++    # string turns the classifier off for this channel.
++    classifier_address = models.TextField(null=True)
++
+     stream_permission_group_settings = {
+         "can_add_subscribers_group": GroupPermissionSetting(
+             allow_nobody_group=True,
+@@ -225,6 +247,13 @@ class Stream(models.Model):
+             allow_everyone_group=True,
+             default_group_name=SystemGroups.NOBODY,
+         ),
++        # "Nobody" is accepted by the field and refused by the action
++        # layer while review_policy is not off.
++        "review_group": GroupPermissionSetting(
++            allow_nobody_group=True,
++            allow_everyone_group=False,
++            default_group_name="channel_creator",
++        ),
+     }
+ 
+     stream_permission_group_settings_requiring_content_access = [
+@@ -294,6 +323,7 @@ class Stream(models.Model):
+         "can_remove_subscribers_group_id",
+         "can_subscribe_group_id",
+         "can_resolve_topics_group_id",
++        "review_group_id",
+         "is_recently_active",
+         "topics_policy",
+     ]
+diff --git a/zerver/openapi/zulip.yaml b/zerver/openapi/zulip.yaml
+index a6107b3436..4c45d94e08 100644
+--- a/zerver/openapi/zulip.yaml
++++ b/zerver/openapi/zulip.yaml
+@@ -13435,6 +13435,8 @@ paths:
+                   $ref: "#/components/schemas/CanSubscribeGroup"
+                 can_resolve_topics_group:
+                   $ref: "#/components/schemas/CanResolveTopicsGroup"
++                review_group:
++                  $ref: "#/components/schemas/ReviewGroup"
+                 can_create_topic_group:
+                   $ref: "#/components/schemas/CanCreateTopicGroup"
+                 folder_id:
+@@ -13490,6 +13492,8 @@ paths:
+                 contentType: application/json
+               can_resolve_topics_group:
+                 contentType: application/json
++              review_group:
++                contentType: application/json
+               can_create_topic_group:
+                 contentType: application/json
+               folder_id:
+@@ -19633,6 +19637,7 @@ paths:
+                                 can_send_message_group: {}
+                                 can_subscribe_group: {}
+                                 can_resolve_topics_group: {}
++                                review_group: {}
+                                 can_create_topic_group: {}
+                                 subscriber_count: {}
+                                 stream_weekly_traffic:
+@@ -24790,6 +24795,7 @@ paths:
+                                 can_move_messages_within_channel_group: {}
+                                 can_send_message_group: {}
+                                 can_resolve_topics_group: {}
++                                review_group: {}
+                                 can_subscribe_group: {}
+                                 can_create_topic_group: {}
+                                 subscriber_count: {}
+@@ -25135,6 +25141,19 @@ paths:
+                   example: 1
+                 topics_policy:
+                   $ref: "#/components/schemas/TopicsPolicy"
++                review_policy:
++                  description: |
++                    The [review policy](/help/message-review) of the channel: which
++                    messages are held for review before they are delivered.
++
++                    **Changes**: New in Zulip 15.0 (feature level ZF-015eb2).
++                  type: string
++                  enum:
++                    - off
++                    - guests
++                    - new_members
++                    - everyone
++                  example: guests
+                 can_add_subscribers_group:
+                   allOf:
+                     - description: |
+@@ -25401,6 +25420,19 @@ paths:
+                           "old": 15,
+                         }
+                     - $ref: "#/components/schemas/GroupSettingValueUpdate"
++                review_group:
++                  allOf:
++                    - description: |
++                        The set of users who review messages held for review in this
++                        channel, expressed as an [update to a group-setting
++                        value][update-group-setting].
++
++                        [update-group-setting]: /api/group-setting-values#updating-group-setting-values
++
++                        The `role:nobody` group cannot be the reviewer group while review is turned on.
++
++                        **Changes**: New in Zulip 15.0 (feature level ZF-015eb2).
++                    - $ref: "#/components/schemas/GroupSettingValueUpdate"
+                 can_create_topic_group:
+                   allOf:
+                     - description: |
+@@ -25457,6 +25489,8 @@ paths:
+                 contentType: application/json
+               can_resolve_topics_group:
+                 contentType: application/json
++              review_group:
++                contentType: application/json
+               can_create_topic_group:
+                 contentType: application/json
+       responses:
+@@ -26037,6 +26071,8 @@ paths:
+                   $ref: "#/components/schemas/CanSubscribeGroup"
+                 can_resolve_topics_group:
+                   $ref: "#/components/schemas/CanResolveTopicsGroup"
++                review_group:
++                  $ref: "#/components/schemas/ReviewGroup"
+                 default_push_notifications:
+                   $ref: "#/components/schemas/DefaultPushNotifications"
+               required:
+@@ -26065,6 +26101,8 @@ paths:
+                 contentType: application/json
+               can_resolve_topics_group:
+                 contentType: application/json
++              review_group:
++                contentType: application/json
+               can_send_message_group:
+                 contentType: application/json
+               can_subscribe_group:
+@@ -28042,6 +28080,7 @@ components:
+             can_send_message_group: {}
+             can_subscribe_group: {}
+             can_resolve_topics_group: {}
++            review_group: {}
+             can_create_topic_group: {}
+             subscriber_count: {}
+             stream_weekly_traffic:
+@@ -28255,6 +28294,8 @@ components:
+           $ref: "#/components/schemas/CanSubscribeGroup"
+         can_resolve_topics_group:
+           $ref: "#/components/schemas/CanResolveTopicsGroup"
++        review_group:
++          $ref: "#/components/schemas/ReviewGroup"
+         can_create_topic_group:
+           $ref: "#/components/schemas/CanCreateTopicGroup"
+         subscriber_count:
+@@ -29499,6 +29540,8 @@ components:
+           $ref: "#/components/schemas/CanSubscribeGroup"
+         can_resolve_topics_group:
+           $ref: "#/components/schemas/CanResolveTopicsGroup"
++        review_group:
++          $ref: "#/components/schemas/ReviewGroup"
+         can_create_topic_group:
+           $ref: "#/components/schemas/CanCreateTopicGroup"
+         is_archived:
+@@ -31766,6 +31809,19 @@ components:
+ 
+             **Changes**: New in Zulip 10.0 (feature level 357).
+ 
++            [setting-values]: /api/group-setting-values
++    ReviewGroup:
++      allOf:
++        - $ref: "#/components/schemas/GroupSettingValue"
++        - description: |
++            A [group-setting value][setting-values] defining the set of users
++            who review messages held for review in the channel.
++
++            Reviewers can approve, reject, claim and hand off held messages.
++            The `role:nobody` group cannot be the reviewer group while review is turned on.
++
++            **Changes**: New in Zulip 15.0 (feature level ZF-015eb2).
++
+             [setting-values]: /api/group-setting-values
+     CanResolveTopicsGroup:
+       allOf:
+diff --git a/zerver/tests/test_message_review.py b/zerver/tests/test_message_review.py
+new file mode 100644
+index 0000000000..fb5b4b9a7d
+--- /dev/null
++++ b/zerver/tests/test_message_review.py
+@@ -0,0 +1,302 @@
++from datetime import timedelta
++
++import orjson
++from django.http import HttpResponse
++from django.utils.timezone import now as timezone_now
++
++from zerver.lib.message_review import (
++    can_view_held_message,
++    generate_one_click_token,
++    hash_one_click_token,
++    is_message_held_by_review_policy,
++    is_message_review_enabled,
++)
++from zerver.lib.test_classes import ZulipTestCase
++from zerver.models import (
++    HeldMessage,
++    NamedUserGroup,
++    Stream,
++    UserGroup,
++    UserGroupMembership,
++    UserProfile,
++)
++from zerver.models.groups import SystemGroups
++from zerver.models.streams import StreamReviewPolicyEnum
++
++
++class MessageReviewRolloutTest(ZulipTestCase):
++    def test_self_hosted_enabled_by_default(self) -> None:
++        realm = self.example_user("hamlet").realm
++        with self.settings(CORPORATE_ENABLED=False, MESSAGE_REVIEW_SELF_HOSTED_ENABLED=True):
++            self.assertTrue(is_message_review_enabled(realm))
++
++    def test_self_hosted_can_be_disabled(self) -> None:
++        realm = self.example_user("hamlet").realm
++        with self.settings(CORPORATE_ENABLED=False, MESSAGE_REVIEW_SELF_HOSTED_ENABLED=False):
++            self.assertFalse(is_message_review_enabled(realm))
++
++    def test_cloud_realm_only_when_listed(self) -> None:
++        realm = self.example_user("hamlet").realm
++        with self.settings(
++            CORPORATE_ENABLED=True,
++            MESSAGE_REVIEW_CLOUD_REALM_IDS=[],
++            MESSAGE_REVIEW_CLOUD_ALL_REALMS=False,
++        ):
++            self.assertFalse(is_message_review_enabled(realm))
++
++        with self.settings(
++            CORPORATE_ENABLED=True,
++            MESSAGE_REVIEW_CLOUD_REALM_IDS=[realm.id],
++            MESSAGE_REVIEW_CLOUD_ALL_REALMS=False,
++        ):
++            self.assertTrue(is_message_review_enabled(realm))
++
++    def test_cloud_realm_all_realms_at_beta(self) -> None:
++        realm = self.example_user("hamlet").realm
++        with self.settings(
++            CORPORATE_ENABLED=True,
++            MESSAGE_REVIEW_CLOUD_REALM_IDS=[],
++            MESSAGE_REVIEW_CLOUD_ALL_REALMS=True,
++        ):
++            self.assertTrue(is_message_review_enabled(realm))
++
++
++class MessageReviewPolicyTest(ZulipTestCase):
++    def setUp(self) -> None:
++        super().setUp()
++        self.realm = self.example_user("hamlet").realm
++        self.stream = self.make_stream("review-test", self.realm)
++
++    def set_policy(self, policy: StreamReviewPolicyEnum) -> None:
++        self.stream.review_policy = policy.value
++        self.stream.save(update_fields=["review_policy"])
++        self.stream.refresh_from_db()
++
++    def is_held(self, user: UserProfile) -> bool:
++        return is_message_held_by_review_policy(user, self.stream)
++
++    def test_review_off_holds_nothing(self) -> None:
++        guest = self.example_user("polonius")
++        self.assertEqual(self.stream.review_policy, StreamReviewPolicyEnum.off.value)
++        self.assertFalse(self.is_held(guest))
++
++    def test_guests_policy_holds_only_guests(self) -> None:
++        self.set_policy(StreamReviewPolicyEnum.guests)
++        self.assertTrue(self.is_held(self.example_user("polonius")))
++        self.assertFalse(self.is_held(self.example_user("hamlet")))
++
++    def test_new_members_policy_holds_guests_and_provisional_members(self) -> None:
++        self.set_policy(StreamReviewPolicyEnum.new_members)
++        self.realm.waiting_period_threshold = 10
++        self.realm.save(update_fields=["waiting_period_threshold"])
++
++        hamlet = self.example_user("hamlet")
++        hamlet.date_joined = timezone_now() - timedelta(days=30)
++        hamlet.save(update_fields=["date_joined"])
++        hamlet.refresh_from_db()
++        self.assertFalse(self.is_held(hamlet))
++
++        hamlet.date_joined = timezone_now() - timedelta(days=1)
++        hamlet.save(update_fields=["date_joined"])
++        hamlet.refresh_from_db()
++        self.assertTrue(self.is_held(hamlet))
++
++        self.assertTrue(self.is_held(self.example_user("polonius")))
++
++    def test_everyone_policy_holds_everyone_except_exempt_users(self) -> None:
++        self.set_policy(StreamReviewPolicyEnum.everyone)
++        self.assertTrue(self.is_held(self.example_user("hamlet")))
++        self.assertFalse(self.is_held(self.example_user("iago")))  # Realm administrator.
++        self.assertFalse(self.is_held(self.example_user("desdemona")))  # Realm owner.
++
++    def test_moderators_are_not_held(self) -> None:
++        self.set_policy(StreamReviewPolicyEnum.everyone)
++        moderator = self.example_user("shiva")
++        moderator.role = UserProfile.ROLE_MODERATOR
++        moderator.save(update_fields=["role"])
++        self.assertFalse(self.is_held(moderator))
++
++    def test_channel_administrators_are_not_held(self) -> None:
++        self.set_policy(StreamReviewPolicyEnum.everyone)
++        hamlet = self.example_user("hamlet")
++        self.assertTrue(self.is_held(hamlet))
++
++        admin_group = UserGroup.objects.create(realm=self.realm)
++        UserGroupMembership.objects.create(user_group=admin_group, user_profile=hamlet)
++        self.stream.can_administer_channel_group = admin_group
++        self.stream.save(update_fields=["can_administer_channel_group"])
++        self.assertFalse(self.is_held(hamlet))
++
++    def test_skip_review_group_members_are_not_held(self) -> None:
++        self.set_policy(StreamReviewPolicyEnum.everyone)
++        hamlet = self.example_user("hamlet")
++        trusted_group = UserGroup.objects.create(realm=self.realm)
++        UserGroupMembership.objects.create(user_group=trusted_group, user_profile=hamlet)
++        self.stream.skip_review_group = trusted_group
++        self.stream.save(update_fields=["skip_review_group"])
++        self.assertFalse(self.is_held(hamlet))
++
++    def test_bot_is_held_under_owner_rules(self) -> None:
++        self.set_policy(StreamReviewPolicyEnum.guests)
++        bot = self.example_user("default_bot")
++        bot.bot_owner = self.example_user("polonius")
++        bot.save(update_fields=["bot_owner"])
++        self.assertTrue(self.is_held(bot))
++
++        bot.bot_owner = self.example_user("hamlet")
++        bot.save(update_fields=["bot_owner"])
++        self.assertFalse(self.is_held(bot))
++
++
++class CanViewHeldMessageTest(ZulipTestCase):
++    def make_held_message(self, sender: UserProfile, stream: Stream) -> HeldMessage:
++        from zerver.models import Client
++
++        return HeldMessage.objects.create(
++            realm=stream.realm,
++            stream=stream,
++            sender=sender,
++            topic_name="topic",
++            content="secret",
++            rendered_content="<p>secret</p>",
++            original_date_sent=timezone_now(),
++            sending_client=Client.objects.get_or_create(name="website")[0],
++        )
++
++    def test_visibility_is_limited_to_sender_reviewers_claimer_and_handoff(self) -> None:
++        stream = self.make_stream("visibility-test", self.example_user("hamlet").realm)
++        sender = self.example_user("polonius")
++        reviewer = self.example_user("hamlet")
++        claimer = self.example_user("cordelia")
++        handoff = self.example_user("othello")
++        outsider = self.example_user("prospero")
++
++        reviewer_group = UserGroup.objects.create(realm=stream.realm)
++        UserGroupMembership.objects.create(user_group=reviewer_group, user_profile=reviewer)
++        stream.review_group = reviewer_group
++        stream.save(update_fields=["review_group"])
++        stream.refresh_from_db()
++
++        held = self.make_held_message(sender, stream)
++        held.claimed_by = claimer
++        held.handed_to = handoff
++        held.save()
++        held.refresh_from_db()
++
++        self.assertTrue(can_view_held_message(sender, held))
++        self.assertTrue(can_view_held_message(reviewer, held))
++        self.assertTrue(can_view_held_message(claimer, held))
++        self.assertTrue(can_view_held_message(handoff, held))
++        self.assertFalse(can_view_held_message(outsider, held))
++
++    def test_claim_and_handoff_do_not_widen_access_after_being_cleared(self) -> None:
++        stream = self.make_stream("visibility-clear-test", self.example_user("hamlet").realm)
++        sender = self.example_user("polonius")
++        former_claimer = self.example_user("cordelia")
++
++        held = self.make_held_message(sender, stream)
++        held.claimed_by = former_claimer
++        held.save()
++        held.claimed_by = None
++        held.save()
++        held.refresh_from_db()
++        self.assertFalse(can_view_held_message(former_claimer, held))
++
++
++class OneClickTokenTest(ZulipTestCase):
++    def test_token_has_256_bits_of_entropy_in_url_safe_form(self) -> None:
++        token = generate_one_click_token()
++        # 32 random bytes encode to 43 unpadded URL-safe base64 characters.
++        self.assertEqual(len(token), 43)
++        self.assertRegex(token, r"^[A-Za-z0-9_-]+$")
++
++    def test_tokens_are_unique(self) -> None:
++        self.assertNotEqual(generate_one_click_token(), generate_one_click_token())
++
++    def test_hash_is_deterministic_sha256_and_not_the_token(self) -> None:
++        token = generate_one_click_token()
++        digest = hash_one_click_token(token)
++        self.assertEqual(digest, hash_one_click_token(token))
++        self.assertEqual(len(digest), 64)
++        self.assertNotIn(token, digest)
++        self.assertNotEqual(digest, token)
++
++
++class ChannelReviewSettingsTest(ZulipTestCase):
++    def setUp(self) -> None:
++        super().setUp()
++        self.stream = self.make_stream("review-settings-test")
++        # Channels created without a creator default to nobody for the review
++        # group, so give this channel a reviewer group before turning review on.
++        self.stream.review_group = UserGroup.objects.create(realm=self.stream.realm)
++        self.stream.save(update_fields=["review_group"])
++        self.nobody_group = NamedUserGroup.objects.get(
++            realm=self.stream.realm, name=SystemGroups.NOBODY, is_system_group=True
++        )
++
++    def update_stream(self, user: UserProfile, **settings: object) -> HttpResponse:
++        data = {}
++        for name, value in settings.items():
++            if name == "review_policy":
++                data[name] = str(value)
++            else:
++                data[name] = orjson.dumps({"new": value}).decode()
++        return self.api_patch(user, f"/api/v1/streams/{self.stream.id}", info=data)
++
++    def refresh_stream(self) -> None:
++        self.stream.refresh_from_db()
++
++    def test_organization_administrator_can_turn_on_review(self) -> None:
++        self.login("iago")
++        result = self.update_stream(self.example_user("iago"), review_policy="guests")
++        self.assert_json_success(result)
++        self.refresh_stream()
++        self.assertEqual(self.stream.review_policy, StreamReviewPolicyEnum.guests.value)
++
++    def test_other_users_cannot_change_review_settings(self) -> None:
++        hamlet = self.example_user("hamlet")
++        result = self.update_stream(hamlet, review_policy="guests")
++        self.assert_json_error(result, "You do not have permission to administer this channel.")
++        self.refresh_stream()
++        self.assertEqual(self.stream.review_policy, StreamReviewPolicyEnum.off.value)
++
++    def test_channel_administrator_can_turn_on_review(self) -> None:
++        hamlet = self.example_user("hamlet")
++        admin_group = UserGroup.objects.create(realm=hamlet.realm)
++        UserGroupMembership.objects.create(user_group=admin_group, user_profile=hamlet)
++        self.stream.can_administer_channel_group = admin_group
++        self.stream.save(update_fields=["can_administer_channel_group"])
++
++        result = self.update_stream(hamlet, review_policy="new_members")
++        self.assert_json_success(result)
++        self.refresh_stream()
++        self.assertEqual(self.stream.review_policy, StreamReviewPolicyEnum.new_members.value)
++
++    def test_nobody_review_group_refused_while_review_is_on(self) -> None:
++        iago = self.example_user("iago")
++        result = self.update_stream(
++            iago,
++            review_policy="guests",
++            review_group=self.nobody_group.id,
++        )
++        self.assert_json_error(result, "Reviewers must be set while review is on.")
++        # Refused before any change, so the policy is not turned on either.
++        self.refresh_stream()
++        self.assertEqual(self.stream.review_policy, StreamReviewPolicyEnum.off.value)
++        self.assertNotEqual(self.stream.review_group_id, self.nobody_group.id)
++
++    def test_nobody_review_group_allowed_while_review_is_off(self) -> None:
++        iago = self.example_user("iago")
++        result = self.update_stream(iago, review_group=self.nobody_group.id)
++        self.assert_json_success(result)
++        self.refresh_stream()
++        self.assertEqual(self.stream.review_group_id, self.nobody_group.id)
++        self.assertEqual(self.stream.review_policy, StreamReviewPolicyEnum.off.value)
++
++    def test_turning_review_on_refused_when_group_is_already_nobody(self) -> None:
++        iago = self.example_user("iago")
++        self.assert_json_success(self.update_stream(iago, review_group=self.nobody_group.id))
++        result = self.update_stream(iago, review_policy="everyone")
++        self.assert_json_error(result, "Reviewers must be set while review is on.")
++        self.refresh_stream()
++        self.assertEqual(self.stream.review_policy, StreamReviewPolicyEnum.off.value)
+diff --git a/zerver/tests/test_subs.py b/zerver/tests/test_subs.py
+index 36fb81be98..665788955c 100644
+--- a/zerver/tests/test_subs.py
++++ b/zerver/tests/test_subs.py
+@@ -4764,7 +4764,7 @@ class SubscriptionAPITest(ZulipTestCase):
+         streams_to_sub = ["multi_user_stream"]
+         with (
+             self.capture_send_event_calls(expected_num_events=5) as events,
+-            self.assert_database_query_count(45),
++            self.assert_database_query_count(47),
+         ):
+             self.subscribe_via_post(
+                 self.test_user,
+@@ -5712,7 +5712,7 @@ class SubscriptionAPITest(ZulipTestCase):
+         ]
+ 
+         # Test creating a public stream when realm does not have a notification stream.
+-        with self.assert_database_query_count(45):
++        with self.assert_database_query_count(47):
+             self.subscribe_via_post(
+                 self.test_user,
+                 [new_streams[0]],
+@@ -5720,7 +5720,7 @@ class SubscriptionAPITest(ZulipTestCase):
+             )
+ 
+         # Test creating private stream.
+-        with self.assert_database_query_count(52):
++        with self.assert_database_query_count(54):
+             self.subscribe_via_post(
+                 self.test_user,
+                 [new_streams[1]],
+@@ -5732,7 +5732,7 @@ class SubscriptionAPITest(ZulipTestCase):
+         new_stream_announcements_stream = get_stream(self.streams[0], self.test_realm)
+         self.test_realm.new_stream_announcements_stream_id = new_stream_announcements_stream.id
+         self.test_realm.save()
+-        with self.assert_database_query_count(53):
++        with self.assert_database_query_count(55):
+             self.subscribe_via_post(
+                 self.test_user,
+                 [new_streams[2]],
+@@ -5956,7 +5956,7 @@ class SubscriptionAPITest(ZulipTestCase):
+         # we expect an announcement message and new channel message,
+         # but no DM notifications.
+         now = timezone_now()
+-        with self.assert_database_query_count(53):
++        with self.assert_database_query_count(55):
+             response = self.subscribe_via_post(
+                 desdemona,
+                 ["test B"],
+@@ -6045,7 +6045,7 @@ class SubscriptionAPITest(ZulipTestCase):
+         now = timezone_now()
+         with (
+             self.settings(MAX_BULK_SUBSCRIPTION_MESSAGES=5),
+-            self.assert_database_query_count(53),
++            self.assert_database_query_count(55),
+         ):
+             response = self.subscribe_via_post(
+                 desdemona,
+@@ -6097,7 +6097,7 @@ class SubscriptionAPITest(ZulipTestCase):
+         # When send_new_subscription_messages is false, confirm that the
+         # response doesn't include new_subscription_messages_sent boolean
+         # field.
+-        with self.assert_database_query_count(45):
++        with self.assert_database_query_count(47):
+             response = self.subscribe_via_post(
+                 desdemona,
+                 ["test E"],
+diff --git a/zerver/views/streams.py b/zerver/views/streams.py
+index f1833b5bac..3f7abf9379 100644
+--- a/zerver/views/streams.py
++++ b/zerver/views/streams.py
+@@ -36,6 +36,7 @@ from zerver.actions.streams import (
+     do_change_stream_group_based_setting,
+     do_change_stream_message_retention_days,
+     do_change_stream_permission,
++    do_change_stream_review_policy,
+     do_change_subscription_property,
+     do_deactivate_stream,
+     do_rename_stream,
+@@ -113,7 +114,7 @@ from zerver.lib.users import access_bot_by_id, bulk_access_users_by_email, bulk_
+ from zerver.lib.utils import assert_is_not_none
+ from zerver.models import ChannelFolder, Stream, UserGroup, UserMessage, UserProfile, UserTopic
+ from zerver.models.groups import SystemGroups
+-from zerver.models.streams import StreamTopicsPolicyEnum, Subscription
++from zerver.models.streams import StreamReviewPolicyEnum, StreamTopicsPolicyEnum, Subscription
+ from zerver.models.users import get_system_bot
+ 
+ 
+@@ -285,6 +286,22 @@ TopicsPolicy = Annotated[
+ ]
+ 
+ 
++ReviewPolicy = Annotated[
++    str | None,
++    AfterValidator(
++        lambda val: (
++            parse_enum_from_string_value(
++                val,
++                "review_policy",
++                StreamReviewPolicyEnum,
++            ).name
++            if val is not None
++            else None
++        )
++    ),
++]
++
++
+ @typed_endpoint
+ def update_stream_backend(
+     request: HttpRequest,
+@@ -299,6 +316,7 @@ def update_stream_backend(
+     can_move_messages_within_channel_group: Json[GroupSettingChangeRequest] | None = None,
+     can_remove_subscribers_group: Json[GroupSettingChangeRequest] | None = None,
+     can_resolve_topics_group: Json[GroupSettingChangeRequest] | None = None,
++    review_group: Json[GroupSettingChangeRequest] | None = None,
+     can_send_message_group: Json[GroupSettingChangeRequest] | None = None,
+     can_subscribe_group: Json[GroupSettingChangeRequest] | None = None,
+     default_push_notifications: Json[bool] | None = None,
+@@ -313,6 +331,7 @@ def update_stream_backend(
+     new_name: str | None = None,
+     stream_id: PathOnly[int],
+     topics_policy: TopicsPolicy = None,
++    review_policy: ReviewPolicy = None,
+ ) -> HttpResponse:
+     # Most settings updates only require metadata access, not content
+     # access. We will check for content access further when and where
+@@ -395,10 +414,32 @@ def update_stream_backend(
+         if not user_profile.can_create_web_public_streams():
+             raise JsonableError(_("Insufficient permission"))
+ 
++    # Reviewers are required while review is on, so refuse "nobody" for
++    # the review group before anything in this request is changed.
++    proposed_review_policy = (
++        StreamReviewPolicyEnum[review_policy].value
++        if review_policy is not None
++        else stream.review_policy
++    )
++    if proposed_review_policy != StreamReviewPolicyEnum.off.value:
++        nobody_group = get_role_based_system_groups_dict(user_profile.realm)[SystemGroups.NOBODY]
++        proposed_review_group = (
++            parse_group_setting_value(review_group.new, nobody_group)
++            if review_group is not None
++            else stream.review_group_id
++        )
++        if proposed_review_group == nobody_group.id:
++            raise JsonableError(_("Reviewers must be set while review is on."))
++
+     validated_topics_policy = validate_topics_policy(topics_policy, user_profile, stream)
+     if validated_topics_policy is not None:
+         do_set_stream_property(stream, "topics_policy", validated_topics_policy.value, user_profile)
+ 
++    if review_policy is not None:
++        do_change_stream_review_policy(
++            stream, StreamReviewPolicyEnum[review_policy], acting_user=user_profile
++        )
++
+     system_groups_name_dict = get_role_based_system_groups_dict(user_profile.realm)
+     if not proposed_history_public_to_subscribers and can_create_topic_group is None:
+         validate_can_create_topic_group_setting_for_protected_history_streams(
+@@ -687,6 +728,7 @@ def create_channel(
+     can_move_messages_within_channel_group: Json[int | UserGroupMembersData] | None = None,
+     can_remove_subscribers_group: Json[int | UserGroupMembersData] | None = None,
+     can_resolve_topics_group: Json[int | UserGroupMembersData] | None = None,
++    review_group: Json[int | UserGroupMembersData] | None = None,
+     can_send_message_group: Json[int | UserGroupMembersData] | None = None,
+     can_subscribe_group: Json[int | UserGroupMembersData] | None = None,
+     default_push_notifications: Json[bool] = False,
+@@ -773,6 +815,7 @@ def create_channel(
+         can_remove_subscribers_group=group_settings_map["can_remove_subscribers_group"],
+         can_subscribe_group=group_settings_map["can_subscribe_group"],
+         can_resolve_topics_group=group_settings_map["can_resolve_topics_group"],
++        review_group=group_settings_map["review_group"],
+         folder=folder,
+         topics_policy=topics_policy_value,
+     )
+@@ -838,6 +881,7 @@ def add_subscriptions_backend(
+     can_move_messages_within_channel_group: Json[int | UserGroupMembersData] | None = None,
+     can_remove_subscribers_group: Json[int | UserGroupMembersData] | None = None,
+     can_resolve_topics_group: Json[int | UserGroupMembersData] | None = None,
++    review_group: Json[int | UserGroupMembersData] | None = None,
+     can_send_message_group: Json[int | UserGroupMembersData] | None = None,
+     can_subscribe_group: Json[int | UserGroupMembersData] | None = None,
+     default_push_notifications: Json[bool] = False,
+diff --git a/zproject/default_settings.py b/zproject/default_settings.py
+index f91eaeb96e..6040bd8599 100644
+--- a/zproject/default_settings.py
++++ b/zproject/default_settings.py
+@@ -474,6 +474,14 @@ OPEN_REALM_CREATION = False
+ # Whether it's possible to create web-public streams on this server.
+ WEB_PUBLIC_STREAMS_ENABLED = False
+ 
++# Rollout control for channel message review. Self-hosted servers have
++# it on with no configuration. On Zulip Cloud it is on only for the
++# realm IDs in MESSAGE_REVIEW_CLOUD_REALM_IDS (design partners), and
++# for every realm once MESSAGE_REVIEW_CLOUD_ALL_REALMS is set.
++MESSAGE_REVIEW_SELF_HOSTED_ENABLED = True
++MESSAGE_REVIEW_CLOUD_REALM_IDS: list[int] = []
++MESSAGE_REVIEW_CLOUD_ALL_REALMS = False
++
+ # Setting for where the system bot users are.  Likely has no
+ # purpose now that the REALMS_HAVE_SUBDOMAINS migration is finished.
+ SYSTEM_ONLY_REALMS = {"zulip"}

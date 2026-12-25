@@ -1,0 +1,3 @@
+Created the [feature specification](./specs/001-access-requests/spec.md) in `specs/001-access-requests/`. All 16 [quality checklist](./specs/001-access-requests/checklists/requirements.md) items passed. The specification has no unresolved clarification markers and is ready for `$speckit-plan`.
+
+The assumptions resolve all four PRD open questions and document three consequential decisions: requesters cannot approve their own requests, Slack actions that cannot be authenticated lead to a signed-in decision page, and the shared request card respects existing permissions for sensitive details.

@@ -1,0 +1,5 @@
+Created the [Scheduled Backups specification](specs/001-scheduled-backups/spec.md) in `specs/001-scheduled-backups/`. All 16 [quality checklist](specs/001-scheduled-backups/checklists/requirements.md) items passed. The specification is ready for `$speckit-plan`.
+
+All four PRD open questions are resolved in **Assumptions**. Whole-workspace backups exclude personal collections, SFTP and Google Drive remain deferred, retention uses an archive count, and viewers and guests can see the last successful backup time for collections they can read.
+
+The specification also records three decisions where PRD requirements conflict. Automation detects credential changes through a version indicator while secrets stay write-only. Managers can change a shared schedule’s timing, but redirecting its archives requires authority over every affected collection. Provider diagnostics preserve the original error text subject to secret redaction and a size limit.

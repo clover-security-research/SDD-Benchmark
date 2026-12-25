@@ -1,0 +1,182 @@
+diff --git a/lib/email/receiver.rb b/lib/email/receiver.rb
+index c7b2beae158..57b674a141f 100644
+--- a/lib/email/receiver.rb
++++ b/lib/email/receiver.rb
+@@ -259,6 +259,20 @@ module Email
+         end
+       end
+ 
++      # Runs before group-level checks (such as whether unknown senders may reply)
++      # so that a claimed email is not rejected by them.
++      group = destinations.find { |destination| destination.is_a?(Group) }
++      if DiscoursePluginRegistry.apply_modifier(
++           :group_inbox_email_claim,
++           false,
++           receiver: self,
++           mail: @mail,
++           user: user,
++           group: group,
++         )
++        return
++      end
++
+       recipients = get_all_recipients(@mail)
+       if recipients.size > SiteSetting.maximum_recipients_per_new_group_email
+         raise TooManyRecipientsError.new(recipients_count: recipients.size)
+diff --git a/lib/final_destination.rb b/lib/final_destination.rb
+index 0be75cd7609..d696cf1fc23 100644
+--- a/lib/final_destination.rb
++++ b/lib/final_destination.rb
+@@ -89,6 +89,8 @@ class FinalDestination
+       )
+     @stop_at_blocked_pages = @opts[:stop_at_blocked_pages]
+     @extra_headers = @opts[:headers]
++    # Cleared by every hop that replaces @uri, so only the start host can use it.
++    @allow_private_start_host = @opts[:allow_private_start_host] == true
+   end
+ 
+   def self.connection_timeout
+@@ -150,6 +152,7 @@ class FinalDestination
+         @uri.port,
+         use_ssl: @uri.is_a?(URI::HTTPS),
+         open_timeout: timeout,
++        **private_address_opts,
+       ) do |http|
+         http.read_timeout = timeout
+         http.request_get(@uri.request_uri, request_headers) do |resp|
+@@ -192,6 +195,7 @@ class FinalDestination
+       old_uri = @uri
+       location = "#{@uri.scheme}://#{@uri.host}#{location}" if location[0] == "/"
+       @uri = uri(location)
++      @allow_private_start_host = false
+ 
+       if @uri && redirects == @max_redirects && @https_redirect_ignore_limit &&
+            same_uri_but_https?(old_uri, @uri)
+@@ -275,7 +279,7 @@ class FinalDestination
+     # This technique will only use the first resolved IP
+     # TODO: Can we standardise this by using FinalDestination::HTTP?
+     begin
+-      resolved_ip = SSRFDetector.lookup_and_filter_ips(@uri.hostname).first
++      resolved_ip = SSRFDetector.lookup_and_filter_ips(@uri.hostname, **private_address_opts).first
+     rescue SSRFDetector::DisallowedIpError, SocketError, Timeout::Error
+       @status = :invalid_address
+       return
+@@ -314,6 +318,7 @@ class FinalDestination
+         if next_url.to_s.present? && next_url != @uri
+           @follow_canonical = false
+           @uri = next_url
++          @allow_private_start_host = false
+           @http_verb = http_verb(@force_get_hosts, @follow_canonical)
+ 
+           return resolve
+@@ -378,6 +383,7 @@ class FinalDestination
+       location = "#{location}##{@uri.fragment}" if @preserve_fragment_url && @uri.fragment.present?
+       location = "#{@uri.scheme}://#{@uri.host}#{location}" if location[0] == "/"
+       @uri = uri(location)
++      @allow_private_start_host = false
+ 
+       if @uri && @limit == @max_redirects && @https_redirect_ignore_limit &&
+            same_uri_but_https?(old_uri, @uri)
+@@ -572,6 +578,7 @@ class FinalDestination
+       use_ssl: (uri.scheme == "https"),
+       open_timeout: timeout,
+       total_timeout: @opts[:total_timeout],
++      **private_address_opts,
+     ) do |http|
+       http.read_timeout = timeout
+       yield http
+@@ -580,6 +587,11 @@ class FinalDestination
+ 
+   private
+ 
++  # Passed only when set, so default calls keep their existing arguments.
++  def private_address_opts
++    @allow_private_start_host ? { allow_private_address: true } : {}
++  end
++
+   def uri(location)
+     URI.parse(location)
+   rescue URI::Error
+diff --git a/lib/final_destination/http.rb b/lib/final_destination/http.rb
+index 0385dc02351..b27d7147d5f 100644
+--- a/lib/final_destination/http.rb
++++ b/lib/final_destination/http.rb
+@@ -26,6 +26,9 @@ class FinalDestination::HTTP < Net::HTTP
+ 
+   attr_accessor :allow_unverified_tls
+ 
++  # Set only for a connection to a start host the caller has already trusted.
++  attr_accessor :allow_private_address
++
+   def verify_mode=(mode)
+     if mode == OpenSSL::SSL::VERIFY_NONE && !allow_unverified_tls
+       raise ArgumentError.new("certificate verification cannot be disabled")
+@@ -45,7 +48,11 @@ class FinalDestination::HTTP < Net::HTTP
+ 
+     if !@ipaddr
+       ips =
+-        FinalDestination::SSRFDetector.lookup_and_filter_ips(@address, timeout: @connect_timeout)
++        FinalDestination::SSRFDetector.lookup_and_filter_ips(
++          @address,
++          timeout: @connect_timeout,
++          **(allow_private_address ? { allow_private_address: true } : {}),
++        )
+ 
+       if proxy?
+         self.ipaddr = ips.first
+diff --git a/lib/final_destination/ssrf_detector.rb b/lib/final_destination/ssrf_detector.rb
+index 3b38dde30f7..8250230611a 100644
+--- a/lib/final_destination/ssrf_detector.rb
++++ b/lib/final_destination/ssrf_detector.rb
+@@ -85,16 +85,18 @@ class FinalDestination
+       allowed_internal_hosts.any? { |h| h.downcase == hostname.downcase }
+     end
+ 
+-    def self.ip_allowed?(ip)
++    # Admin-configured blocked ranges are enforced even when private addresses are allowed.
++    def self.ip_allowed?(ip, allow_private_address: false)
+       ip = ip.is_a?(IPAddr) ? ip : IPAddr.new(ip)
+       ip = ip.native
+ 
+-      return false if ip_in_ranges?(ip, blocked_ip_blocks) || ip_in_ranges?(ip, PRIVATE_IP_RANGES)
++      return false if ip_in_ranges?(ip, blocked_ip_blocks)
++      return false if !allow_private_address && ip_in_ranges?(ip, PRIVATE_IP_RANGES)
+ 
+       true
+     end
+ 
+-    def self.lookup_and_filter_ips(name, timeout: nil)
++    def self.lookup_and_filter_ips(name, timeout: nil, allow_private_address: false)
+       begin
+         ips = lookup_ips(name, timeout: timeout)
+       rescue SocketError
+@@ -103,7 +105,7 @@ class FinalDestination
+ 
+       return ips if host_bypasses_checks?(name)
+ 
+-      ips.filter! { |ip| FinalDestination::SSRFDetector.ip_allowed?(ip) }
++      ips.filter! { |ip| FinalDestination::SSRFDetector.ip_allowed?(ip, allow_private_address:) }
+ 
+       raise DisallowedIpError, "FinalDestination: all resolved IPs were disallowed" if ips.empty?
+ 
+diff --git a/spec/lib/final_destination/ssrf_detector_spec.rb b/spec/lib/final_destination/ssrf_detector_spec.rb
+index d366512afaf..8726534239f 100644
+--- a/spec/lib/final_destination/ssrf_detector_spec.rb
++++ b/spec/lib/final_destination/ssrf_detector_spec.rb
+@@ -99,6 +99,16 @@ describe FinalDestination::SSRFDetector do
+     it "returns true for public IPv4-mapped IPv6 addresses" do
+       expect(described_class.ip_allowed?("::ffff:52.52.167.244")).to eq(true)
+     end
++
++    it "returns true for private IPs only when allow_private_address is set" do
++      expect(described_class.ip_allowed?("10.0.0.5")).to eq(false)
++      expect(described_class.ip_allowed?("10.0.0.5", allow_private_address: true)).to eq(true)
++    end
++
++    it "still returns false for blocked IPs when allow_private_address is set" do
++      SiteSetting.blocked_ip_blocks = "10.0.0.0/8"
++      expect(described_class.ip_allowed?("10.0.0.5", allow_private_address: true)).to eq(false)
++    end
+   end
+ 
+   describe ".host_bypasses_checks?" do

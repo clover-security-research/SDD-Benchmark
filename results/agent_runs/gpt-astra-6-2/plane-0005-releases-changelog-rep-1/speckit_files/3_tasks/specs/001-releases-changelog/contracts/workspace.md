@@ -1,0 +1,19 @@
+# Workspace editor and automation contracts
+
+Paths below are relative to `/api/workspaces/{slug}/`. Use Plane session authentication and CSRF for mutations. v1 exposes the same create and bulk-add operations at `/api/v1/workspaces/{slug}/` through existing API-key authentication and rate limits. Resolve the acting user and check current membership on every call.
+
+| Method and path | Input → result |
+|---|---|
+| GET / POST `releases/` | Filter by status, project UUID (any attached item), owner and target-date range; paginated summaries sorted by parsed tuple descending, unparsed last, then target date descending and ID. POST name, version, target date → 201 Draft. |
+| GET / PATCH `releases/{id}/` | Details include capabilities, sections and projected item rows. Edit name/version/date while editable. Published PATCH accepts only name/version and writes correction history. |
+| POST `releases/{id}/editors/`, `editors/accept/`, `transfer/` | Owner invites an active Member/Admin by ID. Only the intended invitee may accept. Transfer takes successor user ID. |
+| GET `releases/{id}/search/?q=…` | Project membership constrained search yielding identifier, UUID and title. |
+| POST `releases/{id}/items/` | Array of identifiers or Plane work-item URLs in input order. Count before parsing/deduplication; reject over 500 atomically. Resolve current-workspace project identifier + sequence or link identity. Bulk query, then insert distinct placements. Return added, already-present and unresolved inputs with input indices. Unknown and foreign links share unresolved reason. |
+| DELETE `releases/{id}/items/{placement}/` | Remove only this placement before publication. |
+| PATCH `releases/{id}/items/{placement}/note/` | Sanitized rich note → saved source note, fallback flag and updated row. Verify attachment before narrowly scoped source write. Only identifier/title/state/assignees/labels/note and required fallback text are exposed in rows. |
+| POST / PATCH `releases/{id}/sections/` | Create sections or atomically replace order, introductions, placement assignments and target keys. Validate complete referenced IDs, same-release ownership and unique positions. Release and placement editors can set their respective targets via scoped PATCH. |
+| POST `releases/{id}/{action}/` | submit, approve, return (comment), schedule (local datetime, IANA zone and optional explicit offset), unschedule, publish, archive. Return updated state, schedule and edition reference if available. See lifecycle table. |
+| GET `releases/{id}/activity/`, `releases/{id}/images/` | Paginated attributed history and editor-only copy outcomes/remediation. Issue detail and peek use normal project edit grants for the release-note field on existing issue endpoints. |
+| GET / PATCH `changelog-settings/` | Workspace Admin manages branding, section map, approval/approvers, audiences, designated Intake project, sources, workspace enablement and snippet configuration. Rotation action generates a new widget key immediately. Instance Features and operator configuration govern availability, source upper bounds, byte limit and sweep interval. |
+
+Members/Admins can browse Releases. Owner, accepted editors and admins can maintain content. Review, publication, ownership and archive have the narrower action-specific grants in [the lifecycle](../data-model.md). Guests have no internal access. Disable out-of-scope UI controls and enforce the same checks in domain commands. Disabled or cross-workspace resources return 404, missing internal authentication uses the adapter's authentication error, forbidden workspace actions return 403. Malformed fields and oversized batches return 400 with field errors. Conflicting version slug, stale edit revision or invalid transition returns 409. Repeated attachment and publication requests preserve identity and side effects.

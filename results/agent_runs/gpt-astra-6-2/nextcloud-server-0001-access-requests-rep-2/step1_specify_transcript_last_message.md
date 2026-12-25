@@ -1,0 +1,5 @@
+Created the [feature specification](./specs/001-access-requests/spec.md) in `specs/001-access-requests/`. All 16 [quality checklist](./specs/001-access-requests/checklists/requirements.md) items passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The **Assumptions** section records five decisions that qualify the PRD: private previews require permission, domain-based grants require mailbox verification, requester status links cannot authorize decisions, out-of-office substitutes need current sharing permission, and private federation partners need administrator approval.
+
+For release 36, the spec also defers custom share expiry and approval chains, keeps request counts in notifications, and allows immediate re-request after a decline under the normal submission limits.

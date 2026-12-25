@@ -1,0 +1,5 @@
+Created the [implementation plan](./specs/001-container-checkpoint-restore/plan.md) for `001-container-checkpoint-restore` in the detached checkout, along with the [research decisions](./specs/001-container-checkpoint-restore/research.md), [data model](./specs/001-container-checkpoint-restore/data-model.md), [interface contracts](./specs/001-container-checkpoint-restore/contracts/interfaces.md), and [validation quickstart](./specs/001-container-checkpoint-restore/quickstart.md).
+
+The main implementation dependency is runtime support. This checkout’s CRI exposes capture but lacks a typed restore operation. The plan proposes explicit capability negotiation and requires a compatible runtime for end-to-end validation.
+
+Only the planning step was performed. The quickstart scenarios remain unexecuted.

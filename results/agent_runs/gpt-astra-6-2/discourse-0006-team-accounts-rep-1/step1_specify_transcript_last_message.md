@@ -1,0 +1,3 @@
+Created the [Team Accounts specification](./specs/001-team-accounts/spec.md) in `specs/001-team-accounts/`. All 16 [quality checklist](./specs/001-team-accounts/checklists/requirements.md) items passed. The specification has no unresolved clarification markers and is ready for `$speckit-plan`.
+
+The assumptions section records the decisions with the greatest impact on design partners. Writer edits publish immediately even when review is enabled. A public group roster can reveal individual writers. Writers can see private-message notification excerpts, while only switched managers can open the conversation. Configured categories control where the author picker appears, while direct posting follows the team account’s permissions.

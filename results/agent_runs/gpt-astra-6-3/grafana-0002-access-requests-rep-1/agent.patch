@@ -1,0 +1,5317 @@
+diff --git a/conf/defaults.ini b/conf/defaults.ini
+index cb85735ff06..e218a60aaad 100644
+--- a/conf/defaults.ini
++++ b/conf/defaults.ini
+@@ -2856,3 +2856,12 @@ index_path =
+ # Warning: disabling can cause data drift and is only safe with no concurrent writers (single instance, no HA, no rolling upgrades).
+ # Default: true.
+ migration_locking = true
++
++[access_requests]
++enabled = false
++max_duration = 8h
++expiry_interval = 60s
++cross_org = true
++schedule_freshness = 30s
++approved_destinations =
++slack_signing_secret =
+diff --git a/docs/sources/setup-grafana/configure-grafana/feature-toggles/index.md b/docs/sources/setup-grafana/configure-grafana/feature-toggles/index.md
+index 764615213f3..2907b4da58d 100644
+--- a/docs/sources/setup-grafana/configure-grafana/feature-toggles/index.md
++++ b/docs/sources/setup-grafana/configure-grafana/feature-toggles/index.md
+@@ -74,6 +74,7 @@ Most [generally available](https://grafana.com/docs/release-life-cycle/#general-
+ 
+ | Feature toggle name                | Description                                                                                                                    |
+ | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
++| `accessRequests`                   | Enable reviewed requests for temporary access                                                                                  |
+ | `panelTitleSearch`                 | Search for dashboards using panel title                                                                                        |
+ | `faroDatasourceSelector`           | Enable the data source selector within the Frontend Apps section of the Frontend Observability                                 |
+ | `externalServiceAccounts`          | Automatic service account and token setup for plugins                                                                          |
+diff --git a/e2e-playwright/access-requests/access-requests.spec.ts b/e2e-playwright/access-requests/access-requests.spec.ts
+new file mode 100644
+index 00000000000..a8b927cec73
+--- /dev/null
++++ b/e2e-playwright/access-requests/access-requests.spec.ts
+@@ -0,0 +1,169 @@
++import { randomUUID } from 'node:crypto';
++
++import { test, expect } from '@grafana/plugin-e2e';
++
++test.describe('Access requests', () => {
++  test.skip(process.env.GF_ACCESS_REQUESTS_ENABLED !== 'true', 'Requires the access requests test instance');
++  test.describe.configure({ mode: 'serial' });
++  const base = '/api/access-requests/orgs/1';
++  const target = { type: 'organization', uid: '1' };
++  const scope = {
++    kind: 'elevation',
++    target,
++    home: { type: 'organization', id: '1' },
++    level: 'Editor',
++    durationSeconds: 120,
++    justification: 'Restore service',
++  };
++  const headers = () => ({ 'Idempotency-Key': randomUUID() });
++  test('review, extend and revoke a temporary role in an existing session', async ({ page, browser, baseURL }) => {
++    test.setTimeout(90000);
++    const admin = page.request;
++    const login = 'review-' + randomUUID();
++    const password = randomUUID();
++    const created = await admin.post('/api/admin/users', {
++      data: { login, email: login + '@example.org', name: login, password },
++    });
++    expect(created.ok()).toBeTruthy();
++    const user = await created.json();
++    const dashboardUid = 'ar-' + randomUUID();
++    const previous = await (await admin.get(base + '/settings')).json();
++    const context = await browser.newContext({ baseURL, storageState: { cookies: [], origins: [] } });
++    try {
++      const settings = await admin.put(base + '/settings', {
++        data: { ...previous, enabled: true, elevationEnabled: true },
++      });
++      expect(settings.ok()).toBeTruthy();
++      const requester = context.request;
++      expect((await requester.post('/login', { data: { user: login, password } })).ok()).toBeTruthy();
++      const preview = await requester.post(base + '/preview', { data: { target, kind: 'elevation' } });
++      expect(await preview.json()).toMatchObject({ available: true, home: scope.home });
++      const submission = await requester.post(base + '/requests', { data: scope, headers: headers() });
++      expect(submission.status()).toBe(201);
++      const pending = await submission.json();
++      const decision = async (id: string, revision: number) =>
++        admin.post(base + '/requests/' + id + '/decisions', {
++          data: { outcome: 'approve' },
++          headers: { ...headers(), 'If-Match': String(revision) },
++        });
++      await page.goto(pending.statusUrl);
++      await page.getByRole('button', { name: 'Approve', exact: true }).click();
++      await expect(page.getByRole('status').filter({ hasText: 'active' })).toBeVisible();
++      const active = await (await requester.get(base + '/requests/' + pending.id)).json();
++      expect(active.state).toBe('active');
++      const extension = await (
++        await requester.post(base + '/grants/' + active.id + '/extensions', { data: scope, headers: headers() })
++      ).json();
++      expect((await decision(extension.id, extension.revision)).ok()).toBeTruthy();
++      const extended = await (await requester.get(base + '/requests/' + active.id)).json();
++      expect(Date.parse(extended.deadline) - Date.parse(active.deadline)).toBe(120000);
++      const revoke = await admin.post(base + '/grants/' + active.id + '/revoke', {
++        headers: headers(),
++        data: { version: extended.revision },
++      });
++      expect(await revoke.json()).toMatchObject({ state: 'revoked' });
++      await test.step('A restricted dashboard becomes editable only after review', async () => {
++        const dashboard = await admin.post('/api/dashboards/db', {
++          data: { dashboard: { uid: dashboardUid, title: dashboardUid, schemaVersion: 41 } },
++        });
++        expect(dashboard.ok()).toBeTruthy();
++        expect((await admin.patch('/api/org/users/' + user.id, { data: { role: 'None' } })).ok()).toBeTruthy();
++        const path = '/api/dashboards/uid/' + dashboardUid;
++        expect([403, 404]).toContain((await requester.get(path)).status());
++        const blocked = await context.newPage();
++        await blocked.goto('/d/' + dashboardUid + '/restricted');
++        await blocked.getByLabel('Access level').selectOption('Edit');
++        await blocked.getByLabel('Justification').fill('Restore service');
++        const submitted = blocked.waitForResponse(
++          (response) => response.url().endsWith(base + '/requests') && response.request().method() === 'POST'
++        );
++        await blocked.getByRole('button', { name: 'Request access', exact: true }).click();
++        const request = await submitted;
++        expect(request.status()).toBe(201);
++        const pending = await request.json();
++        await expect(blocked).toHaveURL(new RegExp(pending.statusUrl));
++        const approved = await decision(pending.id, pending.revision);
++        expect(approved.ok()).toBeTruthy();
++        await expect(blocked).toHaveURL(new RegExp('/d/' + dashboardUid));
++        const read = await requester.get(path);
++        expect(read.status()).toBe(200);
++        expect((await read.json()).meta.canEdit).toBe(true);
++        const latest = await (await admin.get(base + '/requests/' + pending.id)).json();
++        expect(
++          (
++            await admin.post(base + '/grants/' + pending.id + '/revoke', {
++              headers: headers(),
++              data: { version: latest.revision },
++            })
++          ).ok()
++        ).toBeTruthy();
++        expect([403, 404]).toContain((await requester.get(path)).status());
++      });
++      await test.step('A local team policy permits permanent membership until revoked', async () => {
++        const second = await browser.newContext({ baseURL, storageState: { cookies: [], origins: [] } });
++        const reviewerLogin = 'second-' + randomUUID();
++        const reviewer = await (
++          await admin.post('/api/admin/users', {
++            data: { login: reviewerLogin, email: reviewerLogin + '@example.org', name: reviewerLogin, password },
++          })
++        ).json();
++        const team = await (await admin.post('/api/teams', { data: { name: login } })).json();
++        try {
++          expect((await admin.patch('/api/org/users/' + reviewer.id, { data: { role: 'Admin' } })).ok()).toBeTruthy();
++          expect((await second.request.post('/login', { data: { user: reviewerLogin, password } })).ok()).toBeTruthy();
++          const uid = team.uid ?? (await (await admin.get('/api/teams/' + team.teamId)).json()).uid;
++          const policy = base + '/policies/team/' + uid;
++          const before = await (await admin.get(policy)).json();
++          expect(before.origin.type).toBe('organization');
++          const saved = await admin.put(policy, { data: { allowPermanent: true, quorum: 2 } });
++          expect(saved.ok()).toBeTruthy();
++          const membership = {
++            kind: 'membership',
++            target: { type: 'team', uid },
++            home: { type: 'team', id: uid },
++            level: 'Member',
++            permanent: true,
++            justification: 'Join incident response',
++          };
++          const created = await requester.post(base + '/requests', { headers: headers(), data: membership });
++          expect(created.status()).toBe(201);
++          const pending = await created.json();
++          const partial = await (await decision(pending.id, pending.revision)).json();
++          expect(partial.state).toBe('pending');
++          expect((await decision(pending.id, partial.revision)).status()).toBe(409);
++          const approved = await second.request.post(base + '/requests/' + pending.id + '/decisions', {
++            data: { outcome: 'approve' },
++            headers: { ...headers(), 'If-Match': String(partial.revision) },
++          });
++          expect(approved.ok()).toBeTruthy();
++          const members = async () => (await admin.get('/api/teams/' + team.teamId + '/members')).json();
++          expect(await members()).toEqual(expect.arrayContaining([expect.objectContaining({ userId: user.id })]));
++          const active = await approved.json();
++          expect(active.deadline).toBeFalsy();
++          expect(
++            (
++              await admin.post(base + '/grants/' + pending.id + '/revoke', {
++                headers: headers(),
++                data: { version: active.revision },
++              })
++            ).ok()
++          ).toBeTruthy();
++          expect(await members()).not.toEqual(expect.arrayContaining([expect.objectContaining({ userId: user.id })]));
++          expect(
++            (await admin.delete(policy, { headers: { 'If-Match': String((await saved.json()).revision) } })).ok()
++          ).toBeTruthy();
++        } finally {
++          await second.close();
++          await admin.delete('/api/admin/users/' + reviewer.id);
++          await admin.delete('/api/teams/' + team.teamId);
++        }
++      });
++    } finally {
++      const current = await (await admin.get(base + '/settings')).json();
++      await admin.put(base + '/settings', { data: { ...previous, revision: current.revision } });
++      await admin.delete('/api/dashboards/uid/' + dashboardUid);
++      await admin.delete('/api/admin/users/' + user.id);
++      await context.close();
++    }
++  });
++});
+diff --git a/packages/grafana-data/src/types/featureToggles.gen.ts b/packages/grafana-data/src/types/featureToggles.gen.ts
+index 10091314606..96045dc5848 100644
+--- a/packages/grafana-data/src/types/featureToggles.gen.ts
++++ b/packages/grafana-data/src/types/featureToggles.gen.ts
+@@ -18,6 +18,11 @@
+  * @public
+  */
+ export interface FeatureToggles {
++  /**
++  * Enable reviewed requests for temporary access
++  * @default false
++  */
++  accessRequests?: boolean;
+   /**
+   * Search for dashboards using panel title
+   * @default false
+diff --git a/packages/grafana-runtime/src/internal/openFeature/openfeature-types.gen.d.ts b/packages/grafana-runtime/src/internal/openFeature/openfeature-types.gen.d.ts
+index 2e728e7285f..e097e640480 100644
+--- a/packages/grafana-runtime/src/internal/openFeature/openfeature-types.gen.d.ts
++++ b/packages/grafana-runtime/src/internal/openFeature/openfeature-types.gen.d.ts
+@@ -10,6 +10,7 @@ import "@openfeature/core";
+ 
+ declare module "@openfeature/core" {
+   export type BooleanFlagKey =
++    | "accessRequests"
+     | "panelTitleSearch"
+     | "publicDashboardsEmailSharing"
+     | "canvasPanelNesting"
+diff --git a/packages/grafana-runtime/src/internal/openFeature/openfeature.gen.ts b/packages/grafana-runtime/src/internal/openFeature/openfeature.gen.ts
+index 9ffe31b628e..8636b904f75 100644
+--- a/packages/grafana-runtime/src/internal/openFeature/openfeature.gen.ts
++++ b/packages/grafana-runtime/src/internal/openFeature/openfeature.gen.ts
+@@ -14,6 +14,8 @@ import {
+ 
+ // Flag key constants for programmatic access
+ export const FlagKeys = {
++  /** Enable reviewed requests for temporary access */
++  AccessRequests: "accessRequests",
+   /** Enable configuration of alert enrichments in Grafana Cloud. */
+   AlertEnrichment: "alertEnrichment",
+   /** Enables the alert rule restore feature */
+@@ -424,6 +426,17 @@ export const FlagKeys = {
+   VizActionsAuth: "vizActionsAuth",
+ } as const;
+ 
++/**
++ * Enable reviewed requests for temporary access
++ *
++ * **Details:**
++ * - flag key: `accessRequests`
++ * - default value: `false`
++ */
++export const useFlagAccessRequests = (options?: ReactFlagEvaluationOptions): boolean => {
++  return useFlag("accessRequests", false, options).value;
++};
++
+ /**
+  * Enable configuration of alert enrichments in Grafana Cloud.
+  *
+diff --git a/pkg/api/access_requests.go b/pkg/api/access_requests.go
+new file mode 100644
+index 00000000000..4e7c1a8354f
+--- /dev/null
++++ b/pkg/api/access_requests.go
+@@ -0,0 +1,147 @@
++package api
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"io"
++	"net/http"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/grafana/grafana/pkg/api/response"
++	"github.com/grafana/grafana/pkg/api/routing"
++	"github.com/grafana/grafana/pkg/apimachinery/identity"
++	"github.com/grafana/grafana/pkg/middleware"
++	ar "github.com/grafana/grafana/pkg/services/accessrequests"
++	contextmodel "github.com/grafana/grafana/pkg/services/contexthandler/model"
++	"github.com/grafana/grafana/pkg/services/dashboards"
++	"github.com/grafana/grafana/pkg/services/featuremgmt"
++	"github.com/grafana/grafana/pkg/services/folder"
++	"github.com/grafana/grafana/pkg/services/notifications"
++	"github.com/grafana/grafana/pkg/services/user"
++	"github.com/grafana/grafana/pkg/web"
++)
++
++func (hs *HTTPServer) AccessRequests() ar.Service {
++	return ar.Service{ValidateContact: func(ctx context.Context, org int64, uid string) error {
++		_, _, _, err := hs.accessContact(ctx, org, uid)
++		return err
++	}, Actions: accessActions, Resolve: hs.resolveAccessTarget, Metrics: hs.accessRequestMetrics, Audit: hs.AccessRequestAudit, Slack: hs.sendAccessCard, Send: func(ctx context.Context, recipient int64, outcome, link string) error {
++		u, e := hs.userService.GetByID(ctx, &user.GetUserByIDQuery{ID: recipient})
++		if e != nil {
++			return e
++		}
++		if u.IsDisabled || u.Email == "" || u.IsServiceAccount {
++			return ar.Forbidden
++		}
++		return hs.NotificationService.SendEmailCommandHandlerSync(ctx, &notifications.SendEmailCommandSync{SendEmailCommand: notifications.SendEmailCommand{To: []string{u.Email}, Subject: "Grafana access request", Template: "access_request", Data: map[string]any{"Outcome": outcome, "Link": strings.TrimRight(hs.Cfg.AppURL, "/") + link}}})
++	}, DB: hs.SQLStore, Config: hs.Cfg.AccessRequests, Secret: hs.Cfg.SecretKey, Now: time.Now}
++}
++
++func decodeAccessRequest(r *http.Request, dst any) error {
++	raw, e := io.ReadAll(io.LimitReader(r.Body, 65537))
++	if e != nil || len(raw) > 65536 || !strings.HasPrefix(strings.TrimSpace(string(raw)), "{") {
++		return ar.Invalid
++	}
++	d := json.NewDecoder(strings.NewReader(string(raw)))
++	d.DisallowUnknownFields()
++	if d.Decode(dst) != nil || d.Decode(new(any)) != io.EOF {
++		return ar.Invalid
++	}
++	return nil
++}
++
++func (hs *HTTPServer) registerAccessRequests() {
++	r := hs.RouteRegister
++	r.Post("/api/access-requests/slack/actions", middleware.NoAuth(), routing.Wrap(hs.accessSlack))
++	for _, route := range []struct{ method, path, op string }{
++		{"POST", "/policies/:homeType/:homeId/test-source", "testSource"},
++		{"POST", "/preview", "preview"}, {"POST", "/requests", "create"}, {"GET", "/requests", "list"}, {"GET", "/requests/:id", "detail"}, {"POST", "/requests/:id/decisions", "decide"}, {"POST", "/grants/:id/extensions", "extend"}, {"POST", "/grants/:id/revoke", "revoke"}, {"GET", "/settings", "settings"}, {"PUT", "/settings", "saveSettings"}, {"GET", "/policies/:homeType/:homeId", "policy"}, {"PUT", "/policies/:homeType/:homeId", "savePolicy"}, {"DELETE", "/policies/:homeType/:homeId", "reset"},
++	} {
++		register := map[string]func(string, ...web.Handler){"GET": r.Get, "POST": r.Post, "PUT": r.Put, "DELETE": r.Delete}[route.method]
++		register("/api/access-requests/orgs/:orgId"+route.path, middleware.ReqSignedInNoAnonymous, routing.Wrap(func(c *contextmodel.ReqContext) response.Response {
++			if !c.IsRealUser() {
++				return response.Error(403, "Human account required", nil)
++			}
++			p := web.Params(c.Req)
++			q := c.Req.URL.Query()
++			org, e := strconv.ParseInt(p[":orgId"], 10, 64)
++			if e != nil || org < 1 {
++				return response.Error(404, "Not found", nil)
++			}
++			cmd := ar.Command{Org: org, User: c.UserID, ID: p[":id"], Operation: route.op, Key: c.Req.Header.Get("Idempotency-Key"), Home: ar.Home{Type: p[":homeType"], ID: p[":homeId"]}, View: q.Get("view"), Filter: q.Get("state"), Cursor: q.Get("cursor"), Limit: 25, Enabled: hs.Features.IsEnabled(c.Req.Context(), featuremgmt.FlagAccessRequests)}
++			if q.Has("limit") {
++				cmd.Limit, e = strconv.Atoi(q.Get("limit"))
++				if e != nil || cmd.Limit < 1 || cmd.Limit > 100 {
++					return response.Error(400, "Invalid limit", nil)
++				}
++			}
++			if route.op == "decide" || route.op == "reset" {
++				cmd.Revision, e = strconv.ParseInt(strings.Trim(c.Req.Header.Get("If-Match"), "\""), 10, 64)
++				if e != nil {
++					return response.Error(400, "Revision required", nil)
++				}
++			}
++			status := 200
++			switch route.op {
++			case "testSource":
++				cmd.Input = new(ar.SourceTest)
++			case "preview":
++				cmd.Input = new(ar.Locator)
++			case "create", "extend":
++				cmd.Input = new(ar.Submission)
++				status = 201
++			case "decide":
++				cmd.Input = new(ar.Decision)
++			case "revoke":
++				cmd.Input = new(ar.Version)
++				status = 202
++			case "saveSettings":
++				cmd.Input = new(ar.Settings)
++			case "savePolicy":
++				cmd.Input = new(ar.Policy)
++			case "reset":
++				status = 204
++			}
++			if cmd.Input != nil && decodeAccessRequest(c.Req, cmd.Input) != nil {
++				return response.Error(400, "Invalid request", nil)
++			}
++			result, e := hs.AccessRequests().Execute(c.Req.Context(), cmd)
++			if e != nil {
++				for err, code := range map[error]int{ar.Invalid: 400, ar.Missing: 404, ar.Forbidden: 403, ar.Conflict: 409} {
++					if errors.Is(e, err) {
++						return response.JSON(code, map[string]string{"code": strings.ReplaceAll(err.Error(), " ", "_"), "message": err.Error()})
++					}
++				}
++				return response.Error(503, "Access requests unavailable", nil)
++			}
++			if status == 204 {
++				return response.Empty(status)
++			}
++			return response.JSON(status, result)
++		}))
++	}
++}
++
++func (hs *HTTPServer) resolveAccessTarget(ctx context.Context, org int64, t ar.Target) (ar.Object, error) {
++	ctx, actor := identity.WithServiceIdentity(ctx, org, identity.WithServiceIdentityName("access-requests"))
++	if t.Type == "folder" {
++		f, e := hs.folderService.Get(ctx, &folder.GetFolderQuery{UID: &t.UID, OrgID: org, SignedInUser: actor})
++		if e != nil || f == nil || f.UID != t.UID || f.ID <= 0 {
++			return ar.Object{}, ar.Missing
++		}
++		return ar.Object{ID: f.ID, Title: f.Title, Parent: f.ParentUID, Description: f.Description}, nil
++	}
++	d, e := hs.DashboardService.GetDashboard(ctx, &dashboards.GetDashboardQuery{OrgID: org, UID: t.UID})
++	if e != nil || d == nil || d.UID != t.UID || d.ID <= 0 || d.IsFolder {
++		return ar.Object{}, ar.Missing
++	}
++	o := ar.Object{ID: d.ID, Title: d.Title, Parent: d.FolderUID}
++	if d.Data != nil {
++		o.Description = d.Data.Get("description").MustString()
++		o.Tags = d.Data.Get("tags").MustStringArray()
++	}
++	return o, nil
++}
+diff --git a/pkg/api/access_requests_auth.go b/pkg/api/access_requests_auth.go
+new file mode 100644
+index 00000000000..764845f33c1
+--- /dev/null
++++ b/pkg/api/access_requests_auth.go
+@@ -0,0 +1,77 @@
++package api
++
++import (
++	"context"
++	"maps"
++	"slices"
++
++	claims "github.com/grafana/authlib/types"
++
++	ac "github.com/grafana/grafana/pkg/services/accesscontrol"
++	oss "github.com/grafana/grafana/pkg/services/accesscontrol/ossaccesscontrol"
++	ar "github.com/grafana/grafana/pkg/services/accessrequests"
++	"github.com/grafana/grafana/pkg/services/authn"
++	"github.com/grafana/grafana/pkg/services/org"
++)
++
++func (hs *HTTPServer) applyAccessRequests(ctx context.Context, id *authn.Identity, _ *authn.Request) error {
++	p := id.ClientParams.FetchPermissionsParams
++	if id.Type != claims.TypeUser || !id.ClientParams.SyncPermissions || id.OrgID <= 0 || p.RestrictedActions != nil || p.K8sRestrictedActions != nil || len(p.Roles)+len(p.AllowedActions)+len(p.K8s) > 0 {
++		return nil
++	}
++	uid, e := id.GetInternalID()
++	if e != nil {
++		return nil
++	}
++	svc := hs.AccessRequests()
++	generation, e := ar.Generation(ctx, svc.DB, id.OrgID, uid)
++	if e != nil {
++		return e
++	}
++	if generation == 0 {
++		return nil
++	}
++	role, teams, e := svc.Identity(ctx, id.OrgID, uid)
++	if e != nil {
++		return e
++	}
++	id.OrgRoles = maps.Clone(id.OrgRoles)
++	if id.OrgRoles == nil {
++		id.OrgRoles = map[int64]org.RoleType{}
++	}
++	if role == "" {
++		delete(id.OrgRoles, id.OrgID)
++	} else {
++		id.OrgRoles[id.OrgID] = org.RoleType(role)
++	}
++	id.TeamIDs = teams
++	base, e := hs.accesscontrolService.GetUserPermissions(ctx, id, ac.Options{ReloadCache: true})
++	if e != nil {
++		return e
++	}
++	id.Permissions = maps.Clone(id.Permissions)
++	if id.Permissions == nil {
++		id.Permissions = map[int64]map[string][]string{}
++	}
++	id.Permissions[id.OrgID] = ac.GroupScopesByActionContext(ctx, base)
++	return nil
++}
++
++func accessActions(r ar.Request) []string {
++	var actions []string
++	switch r.Target.Type {
++	case "dashboard":
++		actions = map[string][]string{"View": oss.DashboardViewActions, "Edit": oss.DashboardEditActions, "Admin": oss.DashboardAdminActions}[r.Level]
++	case "folder":
++		actions = slices.Concat(map[string][]string{"View": oss.FolderViewActions, "Edit": oss.FolderEditActions, "Admin": oss.FolderAdminActions}[r.Level], map[string][]string{"View": oss.DashboardViewActions, "Edit": oss.DashboardEditActions, "Admin": oss.DashboardAdminActions}[r.Level])
++	case "datasource":
++		actions = []string{"datasources:read", "datasources:query"}
++		if r.Level != "Query" {
++			actions = append(actions, "datasources:write")
++		}
++		if r.Level == "Admin" {
++			actions = append(actions, "datasources:delete", "datasources.permissions:read", "datasources.permissions:write")
++		}
++	}
++	return actions
++}
+diff --git a/pkg/api/access_requests_channels_test.go b/pkg/api/access_requests_channels_test.go
+new file mode 100644
+index 00000000000..551c1b00243
+--- /dev/null
++++ b/pkg/api/access_requests_channels_test.go
+@@ -0,0 +1,23 @@
++package api
++
++import (
++	"crypto/hmac"
++	"crypto/sha256"
++	"fmt"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestAccessRequestSlackSignature(t *testing.T) {
++	now := time.Unix(1000, 0)
++	raw := []byte("payload=test")
++	mac := hmac.New(sha256.New, []byte("test"))
++	mac.Write([]byte("v0:1000:payload=test"))
++	sig := fmt.Sprintf("v0=%x", mac.Sum(nil))
++	require.True(t, signedSlack("test", "1000", sig, raw, now))
++	require.False(t, signedSlack("test", "1000", sig, raw, now.Add(301*time.Second)))
++	require.False(t, signedSlack("test", "1000", sig, []byte("payload=changed"), now))
++	require.False(t, signedSlack("", "1000", sig, raw, now))
++}
+diff --git a/pkg/api/access_requests_slack.go b/pkg/api/access_requests_slack.go
+new file mode 100644
+index 00000000000..62370801f84
+--- /dev/null
++++ b/pkg/api/access_requests_slack.go
+@@ -0,0 +1,213 @@
++package api
++
++import (
++	"bytes"
++	"context"
++	"crypto/hmac"
++	"crypto/sha256"
++	"encoding/json"
++	"fmt"
++	"io"
++	"mime"
++	"net/http"
++	"net/url"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/grafana/grafana/pkg/api/response"
++	"github.com/grafana/grafana/pkg/apimachinery/identity"
++	ar "github.com/grafana/grafana/pkg/services/accessrequests"
++	contextmodel "github.com/grafana/grafana/pkg/services/contexthandler/model"
++	"github.com/grafana/grafana/pkg/services/featuremgmt"
++)
++
++type slackResult struct {
++	OK        bool   `json:"ok"`
++	TS        string `json:"ts"`
++	Channel   string `json:"channel"`
++	Workspace string `json:"team_id"`
++	User      struct {
++		ID      string
++		Team    string `json:"team_id"`
++		Deleted bool
++		Bot     bool `json:"is_bot"`
++		Profile struct{ Email string }
++	}
++}
++
++func slackCall(ctx context.Context, endpoint, token string, body any) (slackResult, error) {
++	var result slackResult
++	raw, e := json.Marshal(body)
++	if e != nil {
++		return result, e
++	}
++	method := "POST"
++	if body == nil {
++		method = "GET"
++		raw = nil
++	}
++	req, e := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(raw))
++	if e != nil {
++		return result, e
++	}
++	req.Header.Set("Content-Type", "application/json")
++	if token != "" {
++		req.Header.Set("Authorization", "Bearer "+token)
++	}
++	client := http.Client{Timeout: 2 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return ar.Forbidden }}
++	res, e := client.Do(req)
++	if e != nil {
++		return result, ar.Missing
++	}
++	defer res.Body.Close()
++	if res.StatusCode != 200 {
++		return result, ar.Missing
++	}
++	if token == "" {
++		result.OK = true
++		return result, nil
++	}
++	if json.NewDecoder(io.LimitReader(res.Body, 131072)).Decode(&result) != nil || !result.OK {
++		return result, ar.Missing
++	}
++	return result, nil
++}
++
++func (hs *HTTPServer) accessContact(ctx context.Context, org int64, uid string) (string, string, string, error) {
++	if hs.AlertNG == nil || hs.AlertNG.AccessRequestReceivers == nil {
++		return "", "", "", ar.Missing
++	}
++	ctx, actor := identity.WithServiceIdentity(ctx, org, identity.WithServiceIdentityName("access-requests"))
++	r, e := hs.AlertNG.AccessRequestReceivers.GetReceiver(ctx, uid, true, actor)
++	if e != nil || len(r.Integrations) != 1 || string(r.Integrations[0].Config.Type()) != "slack" {
++		return "", "", "", ar.Missing
++	}
++	settings := r.Integrations[0].Settings
++	token, _ := settings["token"].(string)
++	channel, _ := settings["recipient"].(string)
++	hook, _ := settings["url"].(string)
++	if token != "" && channel != "" {
++		return token, channel, "", nil
++	}
++	if strings.HasPrefix(hook, "https://hooks.slack.com/services/") {
++		return "", channel, hook, nil
++	}
++	return "", "", "", ar.Invalid
++}
++
++func (hs *HTTPServer) sendAccessCard(ctx context.Context, org int64, c ar.Card) (ar.Card, error) {
++	token, channel, hook, e := hs.accessContact(ctx, org, c.Contact)
++	if e != nil {
++		return c, e
++	}
++	link := strings.TrimRight(hs.Cfg.AppURL, "/") + c.URL
++	text := "Grafana access request · " + c.Text + " · " + link
++	payload := map[string]any{"text": text, "channel": channel}
++	if c.Text == "review" {
++		buttons := []any{}
++		for _, outcome := range []string{"approve", "deny"} {
++			key := c.Approve
++			if outcome == "deny" {
++				key = c.Deny
++			}
++			button := map[string]any{"type": "button", "action_id": outcome, "text": map[string]string{"type": "plain_text", "text": map[string]string{"approve": "Approve", "deny": "Deny"}[outcome]}, "value": fmt.Sprintf("%d/%s/%s", org, c.Request, key)}
++			if token == "" || hs.Cfg.AccessRequests.SlackSigningSecret == "" {
++				button["url"] = link + "?confirm=" + outcome
++			}
++			buttons = append(buttons, button)
++		}
++		payload["blocks"] = []any{map[string]any{"type": "section", "text": map[string]string{"type": "plain_text", "text": text}}, map[string]any{"type": "actions", "elements": buttons}}
++	}
++	if token == "" {
++		_, e = slackCall(ctx, hook, "", payload)
++		return c, e
++	}
++	if c.Message != "" {
++		payload["ts"] = c.Message
++		payload["channel"] = c.Channel
++		payload["blocks"] = []any{}
++		if _, e := slackCall(ctx, "https://slack.com/api/chat.update", token, payload); e == nil {
++			return c, nil
++		}
++		delete(payload, "ts")
++	}
++	auth, e := slackCall(ctx, "https://slack.com/api/auth.test", token, map[string]string{})
++	if e != nil {
++		return c, e
++	}
++	result, e := slackCall(ctx, "https://slack.com/api/chat.postMessage", token, payload)
++	c.Channel = result.Channel
++	c.Message = result.TS
++	c.Workspace = auth.Workspace
++	return c, e
++}
++
++func signedSlack(secret, stamp, sig string, raw []byte, now time.Time) bool {
++	ts, e := strconv.ParseInt(stamp, 10, 64)
++	if secret == "" || e != nil || ts < now.Unix()-300 || ts > now.Unix()+300 {
++		return false
++	}
++	mac := hmac.New(sha256.New, []byte(secret))
++	fmt.Fprintf(mac, "v0:%s:", stamp)
++	mac.Write(raw)
++	return hmac.Equal([]byte(sig), []byte(fmt.Sprintf("v0=%x", mac.Sum(nil))))
++}
++
++func (hs *HTTPServer) accessSlack(c *contextmodel.ReqContext) response.Response {
++	bad := response.Error(403, "Open the request in Grafana to review", nil)
++	h := c.Req.Header
++	media, _, _ := mime.ParseMediaType(h.Get("Content-Type"))
++	if media != "application/x-www-form-urlencoded" {
++		return bad
++	}
++	raw, e := io.ReadAll(io.LimitReader(c.Req.Body, 65537))
++	if e != nil || len(raw) > 65536 || !signedSlack(hs.Cfg.AccessRequests.SlackSigningSecret, h.Get("X-Slack-Request-Timestamp"), h.Get("X-Slack-Signature"), raw, time.Now()) {
++		return bad
++	}
++	var data struct {
++		Team, Channel, User struct{ ID string }
++		Message             struct{ TS string }
++		Actions             []struct {
++			Action string `json:"action_id"`
++			Value  string
++		}
++	}
++	form, e := url.ParseQuery(string(raw))
++	if e != nil || json.Unmarshal([]byte(form.Get("payload")), &data) != nil || len(data.Actions) != 1 {
++		return bad
++	}
++	parts := strings.Split(data.Actions[0].Value, "/")
++	if len(parts) != 3 {
++		return bad
++	}
++	org, e := strconv.ParseInt(parts[0], 10, 64)
++	if e != nil || org < 1 {
++		return bad
++	}
++	action := ar.SlackAction{Workspace: data.Team.ID, Channel: data.Channel.ID, Message: data.Message.TS, Request: parts[1], Token: parts[2], Outcome: data.Actions[0].Action}
++	ctx, cancel := context.WithTimeout(c.Req.Context(), 2500*time.Millisecond)
++	defer cancel()
++	s := hs.AccessRequests()
++	card, rev, e := s.BoundCard(ctx, org, action)
++	if e != nil {
++		return bad
++	}
++	token, _, _, e := hs.accessContact(ctx, org, card.Contact)
++	if e != nil || token == "" {
++		return bad
++	}
++	info, e := slackCall(ctx, "https://slack.com/api/users.info?user="+url.QueryEscape(data.User.ID), token, nil)
++	if e != nil || info.User.ID != data.User.ID || info.User.Team != action.Workspace || info.User.Bot || info.User.Deleted {
++		return bad
++	}
++	actor, e := s.VerifiedUser(ctx, info.User.Profile.Email)
++	if e != nil {
++		return bad
++	}
++	_, e = s.Execute(ctx, ar.Command{Org: org, User: actor, ID: action.Request, Key: action.Token, Revision: rev, Operation: "decide", Slack: &action, Input: &ar.Decision{Outcome: action.Outcome}, Enabled: hs.Features.IsEnabled(ctx, featuremgmt.FlagAccessRequests)})
++	if e != nil {
++		return bad
++	}
++	return response.Success("Decision recorded")
++}
+diff --git a/pkg/api/access_requests_test.go b/pkg/api/access_requests_test.go
+new file mode 100644
+index 00000000000..3890c26a808
+--- /dev/null
++++ b/pkg/api/access_requests_test.go
+@@ -0,0 +1,17 @@
++package api
++
++import (
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	ar "github.com/grafana/grafana/pkg/services/accessrequests"
++)
++
++func TestAccessRequestStrictDecode(t *testing.T) {
++	for _, body := range []string{`{"requester":1}`, `{"target":{"uid":"a","orgId":2}}`, `{"durationSeconds":1.1}`, `{}{}`, `null`} {
++		if decodeAccessRequest(httptest.NewRequest("POST", "/", strings.NewReader(body)), new(ar.Submission)) == nil {
++			t.Errorf("accepted %s", body)
++		}
++	}
++}
+diff --git a/pkg/api/api.go b/pkg/api/api.go
+index 6f09cf0830e..3e3df036150 100644
+--- a/pkg/api/api.go
++++ b/pkg/api/api.go
+@@ -63,6 +63,7 @@ var tracer = otel.Tracer("github.com/grafana/grafana/pkg/api")
+ 
+ // registerRoutes registers all API HTTP routes.
+ func (hs *HTTPServer) registerRoutes() {
++	hs.registerAccessRequests()
+ 	reqNoAuth := middleware.NoAuth()
+ 	reqSignedIn := middleware.ReqSignedIn
+ 	reqNotSignedIn := middleware.ReqNotSignedIn
+@@ -93,6 +94,8 @@ func (hs *HTTPServer) registerRoutes() {
+ 
+ 	// authed views
+ 	r.Get("/", reqSignedIn, hs.Index)
++	r.Get("/access-requests", reqSignedInNoAnonymous, hs.Index)
++	r.Get("/access-requests/*", reqSignedInNoAnonymous, hs.Index)
+ 	r.Get("/profile/", reqSignedInNoAnonymous, hs.Index)
+ 	r.Get("/profile/password", reqSignedInNoAnonymous, hs.Index)
+ 	r.Get("/.well-known/change-password", redirectToChangePassword)
+diff --git a/pkg/api/http_server.go b/pkg/api/http_server.go
+index 762acf3b8c7..c034e00c588 100644
+--- a/pkg/api/http_server.go
++++ b/pkg/api/http_server.go
+@@ -52,6 +52,7 @@ import (
+ 	"github.com/grafana/grafana/pkg/plugins"
+ 	"github.com/grafana/grafana/pkg/plugins/pluginscdn"
+ 	"github.com/grafana/grafana/pkg/services/accesscontrol"
++	"github.com/grafana/grafana/pkg/services/accessrequests"
+ 	"github.com/grafana/grafana/pkg/services/annotations"
+ 	"github.com/grafana/grafana/pkg/services/annotations/annotationsapi"
+ 	"github.com/grafana/grafana/pkg/services/anonymous"
+@@ -122,6 +123,9 @@ import (
+ )
+ 
+ type HTTPServer struct {
++	AccessRequestAudit   accessrequests.AuditSink
++	accessRequestMetrics *accessrequests.Metrics
++
+ 	log              log.Logger
+ 	web              *web.Mux
+ 	context          context.Context
+@@ -417,7 +421,11 @@ func ProvideHTTPServer(opts ServerOptions, cfg *setting.Cfg, routeRegister routi
+ 	if hs.Listener != nil {
+ 		hs.log.Debug("Using provided listener")
+ 	}
++	hs.accessRequestMetrics = accessrequests.NewMetrics(promRegister)
+ 	hs.registerRoutes()
++	if cfg.AccessRequests.Enabled {
++		authnService.RegisterPostAuthHook(hs.applyAccessRequests, 125)
++	}
+ 
+ 	// Register access control scope resolver for annotations
+ 	hs.AccessControl.RegisterScopeAttributeResolver(AnnotationTypeScopeResolver(hs.annotationsRepo, features, dashboardService, folderService))
+diff --git a/pkg/registry/backgroundsvcs/background_services.go b/pkg/registry/backgroundsvcs/background_services.go
+index d51d1f5676b..6c4411fdb37 100644
+--- a/pkg/registry/backgroundsvcs/background_services.go
++++ b/pkg/registry/backgroundsvcs/background_services.go
+@@ -105,6 +105,7 @@ func ProvideBackgroundServiceRegistry(
+ ) *BackgroundServiceRegistry {
+ 	return NewBackgroundServiceRegistry(
+ 		httpServer,
++		httpServer.AccessRequests(),
+ 		ng,
+ 		cleanup,
+ 		live,
+diff --git a/pkg/services/accesscontrol/acimpl/service.go b/pkg/services/accesscontrol/acimpl/service.go
+index e4d0b11a5ef..0dbf2705a49 100644
+--- a/pkg/services/accesscontrol/acimpl/service.go
++++ b/pkg/services/accesscontrol/acimpl/service.go
+@@ -30,6 +30,7 @@ import (
+ 	"github.com/grafana/grafana/pkg/services/accesscontrol/permreg"
+ 	"github.com/grafana/grafana/pkg/services/accesscontrol/pluginutils"
+ 	"github.com/grafana/grafana/pkg/services/accesscontrol/seeding"
++	"github.com/grafana/grafana/pkg/services/accessrequests"
+ 	"github.com/grafana/grafana/pkg/services/apiserver/restcfg"
+ 	"github.com/grafana/grafana/pkg/services/authz/legacyclient"
+ 	"github.com/grafana/grafana/pkg/services/authz/rbac/legacypermissions"
+@@ -243,6 +244,15 @@ func (s *Service) getLocalUserPermissions(ctx context.Context, user identity.Req
+ }
+ 
+ func (s *Service) GetRBACUserPermissions(ctx context.Context, user identity.Requester, options accesscontrol.Options) ([]accesscontrol.Permission, error) {
++	if s.cfg.AccessRequests.Enabled && !options.ReloadCache {
++		if id, err := user.GetInternalID(); err == nil && id > 0 {
++			generation, e := accessrequests.Generation(ctx, s.sql, user.GetOrgID(), id)
++			if e != nil {
++				return nil, e
++			}
++			options.ReloadCache = generation > 0
++		}
++	}
+ 	var permissions []accesscontrol.Permission
+ 	var err error
+ 
+diff --git a/pkg/services/accessrequests/activation_integration_test.go b/pkg/services/accessrequests/activation_integration_test.go
+new file mode 100644
+index 00000000000..c1857255fbf
+--- /dev/null
++++ b/pkg/services/accessrequests/activation_integration_test.go
+@@ -0,0 +1,157 @@
++package accessrequests
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++
++	"github.com/grafana/grafana/pkg/infra/db"
++	"github.com/grafana/grafana/pkg/setting"
++)
++
++func TestIntegrationAccessRequest(t *testing.T) {
++	if testing.Short() {
++		t.Skip("SQL integration")
++	}
++	ctx := t.Context()
++	store := db.NewTestStore(t)
++	now := time.Now().UTC()
++	s := Service{DB: store, Config: setting.AccessRequestsSettings{Enabled: true, CrossOrg: true, MaxDuration: time.Hour}, Secret: "test", Now: func() time.Time { return now }}
++	require.NoError(t, store.WithDbSession(ctx, func(tx *db.Session) error {
++		for _, id := range []int64{1, 2} {
++			_, e := tx.Exec("INSERT INTO "+store.Quote("user")+" (id,uid,version,login,email,org_id,created,updated,is_admin,is_disabled,is_service_account) VALUES (?,?,1,?,?,42,?,?,false,false,false)", id, fmt.Sprint(id), fmt.Sprint(id), fmt.Sprint(id)+"@example.org", now, now)
++			if e != nil {
++				return e
++			}
++		}
++		_, e := tx.Exec("INSERT INTO org (id,name,created,updated,version) VALUES (?,?,?,?,1)", 42, "test", now, now)
++		if e != nil {
++			return e
++		}
++		_, e = tx.Exec("INSERT INTO org_user (org_id,user_id,role,created,updated) VALUES (?,?,?,?,?)", 42, 2, "Admin", now, now)
++		return e
++	}))
++	run := func(c Command) any {
++		c.Org = 42
++		c.Enabled = true
++		v, e := s.Execute(ctx, c)
++		require.NoError(t, e)
++		return v
++	}
++	source := &Source{Provider: "custom", URL: "https://127.0.0.1/duty", Selector: "duty[].email", Headers: map[string]string{"Authorization": "secret"}}
++	s.Config.ApprovedDestinations = []string{source.URL}
++	settings := run(Command{Operation: "saveSettings", User: 2, Input: &Settings{Enabled: true, Elevation: true, Policy: Policy{Source: source}}}).(Settings)
++	require.True(t, settings.Policy.Source.Configured)
++	require.Nil(t, settings.Policy.Source.Headers)
++	for _, test := range []*SourceTest{{Source: source}, {}} {
++		cmd := Command{Operation: "testSource", User: 2, Home: Home{"organization", "42"}, Input: test}
++		result := run(cmd).(map[string]any)
++		require.Equal(t, false, result["ok"])
++		require.NotContains(t, fmt.Sprint(result), "secret")
++		cmd.Org = 42
++		cmd.User = 1
++		_, err := s.Execute(ctx, cmd)
++		require.ErrorIs(t, err, Forbidden)
++	}
++	s.Resolve = func(_ context.Context, _ int64, target Target) (Object, error) {
++		if target.Type == "dashboard" {
++			return Object{ID: 11, Parent: "parent"}, nil
++		}
++		return Object{ID: 12}, nil
++	}
++	local := run(Command{Operation: "savePolicy", User: 2, Home: Home{"folder", "parent"}, Input: &Policy{Source: source}}).(Policy)
++	origin := Locator{Kind: "elevation", Target: Target{"organization", "42"}, Origin: "board"}
++	_, denied := s.Execute(ctx, Command{Operation: "preview", Org: 42, Enabled: true, User: 1, Input: &origin})
++	require.ErrorIs(t, denied, Forbidden)
++	settings.Delegations = map[string]Delegation{"parent": {Revision: local.Revision, Roles: []string{"Editor"}}}
++	run(Command{Operation: "saveSettings", User: 2, Input: &settings})
++	delegated := run(Command{Operation: "preview", User: 1, Input: &origin}).(Preview)
++	require.Equal(t, []string{"Editor"}, delegated.Levels)
++	require.Equal(t, Home{"folder", "parent"}, delegated.Home)
++	a := Submission{Locator: Locator{Kind: "elevation", Target: Target{"organization", "42"}}, Home: Home{"organization", "42"}, Level: "Editor", Seconds: 1800, Reason: "incident"}
++	c := Command{Operation: "create", User: 1, Input: &a, Key: "submission"}
++	preview := run(Command{Operation: "preview", User: 1, Input: &a.Locator}).(Preview)
++	require.True(t, preview.Available)
++	require.Nil(t, preview.Details)
++	require.Equal(t, a.Home, preview.Home)
++	_, err := s.Execute(ctx, Command{Org: 42, User: 1, Operation: "preview", Input: &a.Locator})
++	require.ErrorIs(t, err, Missing)
++	forged := a
++	forged.Home.ID = "43"
++	_, err = s.Execute(ctx, Command{Org: 42, Enabled: true, User: 1, Operation: "create", Key: "forged", Input: &forged})
++	require.ErrorIs(t, err, Invalid)
++	r := run(c).(Request)
++	mine := run(Command{Operation: "list", User: 1, View: "mine", Limit: 1}).(map[string]any)
++	require.Equal(t, r.ID, mine["items"].([]Detail)[0].ID)
++	require.Equal(t, r, run(c))
++	require.Equal(t, "pending", r.State)
++	_, err = s.Execute(ctx, Command{Org: 43, User: 1, Operation: "detail", ID: r.ID})
++	require.ErrorIs(t, err, Missing)
++	_, err = s.Execute(ctx, Command{Org: 42, User: 1, Operation: "saveSettings", Input: &Settings{Enabled: true}})
++	require.ErrorIs(t, err, Forbidden)
++	_, err = s.Execute(ctx, Command{Org: 42, User: 1, Operation: "decide", ID: r.ID, Revision: r.Revision, Input: &Decision{Outcome: "approve"}, Key: "self"})
++	require.ErrorIs(t, err, Forbidden)
++	calls := 0
++	s.Send = func(_ context.Context, recipient int64, outcome, link string) error {
++		calls++
++		require.Equal(t, int64(2), recipient)
++		require.Contains(t, link, "?review=")
++		return errors.New("mail unavailable")
++	}
++	require.NoError(t, s.deliver(ctx, 42))
++	require.NoError(t, s.deliver(ctx, 42))
++	require.Equal(t, 1, calls)
++	inbox := run(Command{Operation: "list", User: 2, View: "inbox", Filter: "pending", Limit: 1}).(map[string]any)
++	require.Len(t, inbox["items"], 1)
++	require.True(t, inbox["items"].([]Detail)[0].CanReview)
++
++	r = run(Command{Operation: "decide", User: 2, Input: &Decision{Outcome: "approve"}, ID: r.ID, Revision: r.Revision, Key: "approval"}).(Request)
++	require.Equal(t, "active", r.State)
++	grants, e := s.Active(ctx, 42, 1)
++	require.NoError(t, e)
++	require.Len(t, grants, 1)
++	_, err = s.Execute(ctx, Command{Org: 42, User: 1, Operation: "revoke", ID: r.ID, Key: "self-revoke", Input: &Version{Version: r.Revision}})
++	require.ErrorIs(t, err, Forbidden)
++	_, err = s.Execute(ctx, Command{Org: 42, User: 1, Operation: "extend", ID: r.ID, Key: "disabled", Input: &a})
++	require.ErrorIs(t, err, Forbidden)
++	_, err = s.Execute(ctx, Command{Org: 42, User: 2, Enabled: true, Operation: "extend", ID: r.ID, Key: "other", Input: &a})
++	require.ErrorIs(t, err, Missing)
++	bad := a
++	bad.Level = "Admin"
++	_, err = s.Execute(ctx, Command{Org: 42, Enabled: true, User: 1, Operation: "extend", Input: &bad, ID: r.ID, Key: "scope"})
++	require.ErrorIs(t, err, Conflict)
++	extend := Command{User: 1, Operation: "extend", ID: r.ID, Input: &a, Key: "extend"}
++	linked := run(extend).(Request)
++	vote := Command{User: 2, Operation: "decide", ID: linked.ID, Revision: linked.Revision, Input: &Decision{Outcome: "approve"}, Key: "extend-vote"}
++	approved := run(vote).(Request)
++	require.Equal(t, "approved", approved.State)
++	require.Equal(t, approved, run(vote))
++	current := run(Command{User: 1, Operation: "detail", ID: r.ID}).(Detail)
++	require.Equal(t, now.Add(time.Hour), *current.Deadline)
++	extend.Key = "again"
++	pending := run(extend).(Request)
++	now = now.Add(time.Hour)
++	grants, e = s.Active(ctx, 42, 1)
++	require.NoError(t, e)
++	require.Empty(t, grants)
++	require.Equal(t, "cancelled", run(Command{Operation: "detail", ID: pending.ID, User: 1}).(Detail).State)
++	require.Equal(t, "expired", run(Command{Operation: "detail", ID: r.ID, User: 1}).(Detail).State)
++	require.NoError(t, store.WithDbSession(ctx, func(tx *db.Session) error {
++		var m member
++		ok, e := tx.SQL("SELECT user_id FROM org_user WHERE org_id=? AND user_id=?", 42, 1).Get(&m)
++		require.False(t, ok)
++		return e
++	}))
++
++	c.Key = "lost-reviewer"
++	pending = run(c).(Request)
++	require.NoError(t, store.WithDbSession(ctx, func(tx *db.Session) error {
++		_, err := tx.Exec("UPDATE org_user SET role=? WHERE org_id=? AND user_id=?", "Viewer", 42, 2)
++		return err
++	}))
++	require.Equal(t, "cancelled", run(Command{Operation: "detail", User: 1, ID: pending.ID}).(Detail).State)
++}
+diff --git a/pkg/services/accessrequests/assignments.go b/pkg/services/accessrequests/assignments.go
+new file mode 100644
+index 00000000000..46b2547acf9
+--- /dev/null
++++ b/pkg/services/accessrequests/assignments.go
+@@ -0,0 +1,78 @@
++package accessrequests
++
++import (
++	"fmt"
++	"time"
++
++	"github.com/grafana/grafana/pkg/infra/db"
++)
++
++type PermissionActions func(Request) []string
++
++// A grant owns its own managed role. Permanent ACL edits, including writes of
++// the same level, therefore never need to be inferred from an effective value.
++func (st *State) permissions(tx *db.Session, org int64, now time.Time, actions PermissionActions) error {
++	for _, x := range st.Requests {
++		r := x.Request
++		if r.Kind != "resource" {
++			continue
++		}
++		if r.State != "active" {
++			if x.RoleID == 0 {
++				continue
++			}
++			if _, e := tx.Exec("DELETE FROM user_role WHERE org_id=? AND user_id=? AND role_id=?", org, r.Requester, x.RoleID); e != nil {
++				return e
++			}
++			if _, e := tx.Exec("DELETE FROM permission WHERE role_id=?", x.RoleID); e != nil {
++				return e
++			}
++			if _, e := tx.Exec("DELETE FROM role WHERE org_id=? AND id=? AND uid=?", org, x.RoleID, r.ID); e != nil {
++				return e
++			}
++			x.RoleID = 0
++			continue
++		}
++		if x.RoleID != 0 {
++			continue
++		}
++		if actions == nil {
++			return Invalid
++		}
++		rights := actions(r)
++		if len(rights) == 0 {
++			return Invalid
++		}
++		if _, e := tx.Exec("INSERT INTO role (org_id,uid,name,version,hidden,created,updated) VALUES (?,?,?,?,?,?,?)", org, r.ID, "managed:access-requests:"+r.ID, 1, true, now, now); e != nil {
++			return e
++		}
++		var role object
++		ok, e := tx.SQL("SELECT id FROM role WHERE org_id=? AND uid=?", org, r.ID).Get(&role)
++		if e != nil {
++			return e
++		}
++		if !ok {
++			return Conflict
++		}
++		x.RoleID = role.ID
++		if _, e := tx.Exec("INSERT INTO user_role (org_id,user_id,role_id,created) VALUES (?,?,?,?)", org, r.Requester, role.ID, now); e != nil {
++			return e
++		}
++		kind := r.Target.Type + "s"
++		scope := kind + ":uid:" + r.Target.UID
++		for _, action := range rights {
++			if _, e := tx.Exec("INSERT INTO permission (role_id,action,scope,kind,attribute,identifier,created,updated) VALUES (?,?,?,?,?,?,?,?)", role.ID, action, scope, kind, "uid", r.Target.UID, now, now); e != nil {
++				return e
++			}
++		}
++		var check struct{ Total int64 }
++		ok, e = tx.SQL("SELECT COUNT(*) AS total FROM permission p JOIN user_role ur ON ur.role_id=p.role_id WHERE ur.org_id=? AND ur.user_id=? AND p.role_id=? AND p.scope=?", org, r.Requester, role.ID, scope).Get(&check)
++		if e != nil {
++			return e
++		}
++		if !ok || check.Total != int64(len(rights)) {
++			return fmt.Errorf("access request permission readback failed")
++		}
++	}
++	return nil
++}
+diff --git a/pkg/services/accessrequests/assignments_integration_test.go b/pkg/services/accessrequests/assignments_integration_test.go
+new file mode 100644
+index 00000000000..a8950176be0
+--- /dev/null
++++ b/pkg/services/accessrequests/assignments_integration_test.go
+@@ -0,0 +1,85 @@
++package accessrequests
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++
++	"github.com/grafana/grafana/pkg/infra/db"
++	"github.com/grafana/grafana/pkg/setting"
++)
++
++func TestIntegrationAccessRequestAssignments(t *testing.T) {
++	if testing.Short() {
++		t.Skip("SQL integration")
++	}
++	ctx := t.Context()
++	store := db.NewTestStore(t)
++	now := time.Now().UTC().Truncate(time.Second)
++	s := Service{DB: store, Now: func() time.Time { return now }, Secret: "test", Config: setting.AccessRequestsSettings{Enabled: true, CrossOrg: true, MaxDuration: time.Hour}, Resolve: func(_ context.Context, org int64, target Target) (Object, error) {
++		return Object{ID: 50, Title: "Dashboard"}, nil
++	}, Actions: func(r Request) []string {
++		if r.Level == "Edit" {
++			return []string{"dashboards:read", "dashboards:write"}
++		}
++		return []string{"dashboards:read"}
++	}}
++	commit := func(fn func(*State)) {
++		t.Helper()
++		require.NoError(t, s.update(ctx, 42, func(tx *db.Session, st *State) (bool, error) { fn(st); return true, nil }))
++	}
++	add := func(id, level string) {
++		t.Helper()
++		commit(func(st *State) {
++			r := Request{ID: id, Requester: 45, Submission: Submission{Locator: Locator{Target: Target{"dashboard", "dash"}, Kind: "resource"}, Level: level, Seconds: 60}}
++			r.start(now)
++			r.record(now, 0, "active", "worker")
++			st.Requests = append(st.Requests, &Entry{Request: r, Object: 50})
++		})
++	}
++	check := func(n int) {
++		t.Helper()
++		require.NoError(t, store.WithDbSession(ctx, func(tx *db.Session) error {
++			var rows []object
++			e := tx.SQL("SELECT p.id FROM permission p JOIN user_role ur ON ur.role_id=p.role_id WHERE ur.org_id=? AND ur.user_id=? AND p.scope=?", 42, 45, "dashboards:uid:dash").Find(&rows)
++			require.Len(t, rows, n)
++			return e
++		}))
++	}
++	add("first", "Edit")
++	check(2)
++	now = now.Add(30 * time.Second)
++	add("second", "View")
++	check(3)
++	now = now.Add(30 * time.Second)
++	commit(func(st *State) { st.expire(now) })
++	check(1)
++	now = now.Add(30 * time.Second)
++	commit(func(st *State) { st.expire(now) })
++	check(0)
++	generation, e := Generation(ctx, store, 42, 45)
++	require.NoError(t, e)
++	require.Equal(t, int64(4), generation)
++	checkMembership := func(want bool) {
++		t.Helper()
++		require.NoError(t, store.WithDbSession(ctx, func(tx *db.Session) error {
++			var row BasicAssignment
++			found, err := tx.SQL("SELECT id FROM org_user WHERE org_id=? AND user_id=?", 42, 45).Get(&row)
++			require.Equal(t, want, found)
++			return err
++		}))
++	}
++	checkMembership(false)
++	add("third", "View")
++	checkMembership(true)
++	require.NoError(t, store.WithDbSession(ctx, func(tx *db.Session) error {
++		_, err := tx.Exec("UPDATE org_user SET role=?,updated=? WHERE org_id=? AND user_id=?", "None", now.Add(time.Second), 42, 45)
++		return err
++	}))
++	now = now.Add(time.Minute)
++	commit(func(st *State) { st.expire(now) })
++	check(0)
++	checkMembership(true)
++}
+diff --git a/pkg/services/accessrequests/audit.go b/pkg/services/accessrequests/audit.go
+new file mode 100644
+index 00000000000..a9bb9ace949
+--- /dev/null
++++ b/pkg/services/accessrequests/audit.go
+@@ -0,0 +1,31 @@
++package accessrequests
++
++import (
++	"context"
++	"time"
++)
++
++type AuditEvent struct {
++	Org      int64
++	Subject  string
++	Sequence int
++	Event    Event
++	Started  time.Time
++}
++type AuditSink interface {
++	RecordAccessRequest(context.Context, AuditEvent)
++}
++
++func (s Service) committed(ctx context.Context, events []AuditEvent) {
++	for _, a := range events {
++		if s.Audit != nil {
++			s.Audit.RecordAccessRequest(ctx, a)
++		}
++		if s.Metrics != nil {
++			switch a.Event.Outcome {
++			case "approve", "deny", "On-call schedule":
++				s.Metrics.decisions.WithLabelValues(a.Event.Channel).Observe(a.Event.At.Sub(a.Started).Seconds())
++			}
++		}
++	}
++}
+diff --git a/pkg/services/accessrequests/decisions.go b/pkg/services/accessrequests/decisions.go
+new file mode 100644
+index 00000000000..c4267a66338
+--- /dev/null
++++ b/pkg/services/accessrequests/decisions.go
+@@ -0,0 +1,84 @@
++package accessrequests
++
++import (
++	"slices"
++	"time"
++)
++
++func (r *Request) vote(now time.Time, user int64, outcome string, eligible map[int64]bool) error {
++	if user == r.Requester || !eligible[user] {
++		return Forbidden
++	}
++	if r.State != "pending" || r.hasVoted(user) {
++		return Conflict
++	}
++	switch outcome {
++	case "deny":
++		r.State = "denied"
++	case "approve":
++		r.Votes = slices.DeleteFunc(r.Votes, func(id int64) bool { return !eligible[id] })
++		r.Votes = append(r.Votes, user)
++		if len(r.Votes) >= r.Snapshot.Quorum {
++			r.start(now)
++		}
++	default:
++		return Invalid
++	}
++	r.record(now, user, outcome, "web")
++	return nil
++}
++
++func (st *State) find(id string) *Entry {
++	for _, x := range st.Requests {
++		if x.Request.ID == id {
++			return x
++		}
++	}
++	return nil
++}
++
++func (st *State) expire(now time.Time) bool {
++	changed := false
++	for _, x := range st.Requests {
++		r := &x.Request
++		if r.State == "active" && r.Deadline != nil {
++			if !now.Before(*r.Deadline) {
++				r.State = "expired"
++				r.Ended = &now
++				r.record(now, 0, r.State, "worker")
++				changed = true
++			} else if !x.Reminded && r.Deadline.Sub(now) <= 15*time.Minute {
++				x.Reminded = true
++				st.queue(r, r.Requester, now, "Extend")
++				r.record(now, 0, "Extend", "worker")
++				changed = true
++			}
++		}
++		if r.Parent != "" && (r.State == "pending" || r.State == "approved") {
++			parent := st.find(r.Parent)
++			if parent == nil || parent.Request.State != "active" {
++				if r.State == "approved" && parent != nil {
++					r.State = parent.Request.State
++				} else {
++					r.State = "cancelled"
++				}
++				r.Ended = &now
++				r.record(now, 0, r.State, "worker")
++				changed = true
++			}
++		}
++	}
++	return changed
++}
++
++func (r *Request) start(now time.Time) {
++	r.State = "active"
++	if !r.Permanent {
++		end := now.Add(time.Duration(r.Seconds) * time.Second)
++		r.Deadline = &end
++	}
++}
++
++func (r Request) hasVoted(user int64) bool {
++	return slices.ContainsFunc(r.Events, func(e Event) bool { return e.Actor == user && e.Outcome == "approve" })
++}
+diff --git a/pkg/services/accessrequests/decisions_test.go b/pkg/services/accessrequests/decisions_test.go
+new file mode 100644
+index 00000000000..f72116bc013
+--- /dev/null
++++ b/pkg/services/accessrequests/decisions_test.go
+@@ -0,0 +1,47 @@
++package accessrequests
++
++import (
++	"testing"
++	"time"
++)
++
++func TestAccessRequestVotes(t *testing.T) {
++	r := Request{State: "pending", Requester: 1, Snapshot: Preview{Quorum: 2}}
++	now := time.Now()
++	eligible := map[int64]bool{1: true, 2: true, 3: true, 4: true}
++	if r.vote(now, 1, "approve", eligible) != Forbidden {
++		t.Fatal("self vote")
++	}
++	if r.vote(now, 2, "approve", eligible) != nil || r.State != "pending" {
++		t.Fatal("partial")
++	}
++	if r.vote(now, 2, "approve", eligible) != Conflict {
++		t.Fatal("duplicate")
++	}
++	delete(eligible, 2)
++	if r.vote(now, 3, "approve", eligible) != nil || r.State != "pending" {
++		t.Fatal("stale vote")
++	}
++	if r.vote(now, 4, "deny", eligible) != nil || r.State != "denied" {
++		t.Fatal("denial")
++	}
++	if r.vote(now, 2, "approve", eligible) == nil {
++		t.Fatal("terminal")
++	}
++}
++
++func TestAccessRequestValidation(t *testing.T) {
++	p := Policy{Max: 60}
++	if p.normalize(90, false) != nil || p.Default != 60 || p.Quorum != 1 {
++		t.Fatal(p)
++	}
++	v := Preview{Levels: []string{"View"}, Max: 60}
++	s := Submission{Level: "View", Reason: "needed", Seconds: 60}
++	if s.validate(v) != nil {
++		t.Fatal(s)
++	}
++	s.Home.ID = "forged"
++	if s.validate(v) == nil {
++		t.Fatal(s)
++	}
++}
+diff --git a/pkg/services/accessrequests/generation.go b/pkg/services/accessrequests/generation.go
+new file mode 100644
+index 00000000000..a1760d94b26
+--- /dev/null
++++ b/pkg/services/accessrequests/generation.go
+@@ -0,0 +1,53 @@
++package accessrequests
++
++import (
++	"context"
++	"fmt"
++
++	"github.com/grafana/grafana/pkg/infra/db"
++)
++
++func generationKey(org, user int64) string { return fmt.Sprintf("%d/%d", org, user) }
++func bump(tx *db.Session, org, user int64) error {
++	key := generationKey(org, user)
++	res, e := tx.Exec("UPDATE access_request_generation SET generation=generation+1 WHERE subject=?", key)
++	if e != nil {
++		return e
++	}
++	n, e := res.RowsAffected()
++	if e != nil {
++		return e
++	}
++	if n == 0 {
++		_, e = tx.Exec("INSERT INTO access_request_generation (subject,generation) VALUES (?,1)", key)
++	}
++	return e
++}
++
++func Generation(ctx context.Context, store db.DB, org, user int64) (int64, error) {
++	var row struct{ Generation int64 }
++	e := store.WithDbSession(ctx, func(tx *db.Session) error {
++		_, e := tx.SQL("SELECT generation FROM access_request_generation WHERE subject=?", generationKey(org, user)).Get(&row)
++		return e
++	})
++	return row.Generation, e
++}
++
++func (s Service) Identity(ctx context.Context, org, user int64) (string, []int64, error) {
++	var m member
++	var teams []struct {
++		TeamID int64 `xorm:"team_id"`
++	}
++	e := s.DB.WithDbSession(ctx, func(tx *db.Session) error {
++		ok, e := tx.SQL("SELECT role FROM org_user WHERE org_id=? AND user_id=?", org, user).Get(&m)
++		if e != nil || !ok {
++			return e
++		}
++		return tx.SQL("SELECT team_id FROM team_member WHERE org_id=? AND user_id=?", org, user).Find(&teams)
++	})
++	ids := make([]int64, 0, len(teams))
++	for _, t := range teams {
++		ids = append(ids, t.TeamID)
++	}
++	return m.Role, ids, e
++}
+diff --git a/pkg/services/accessrequests/lifecycle_test.go b/pkg/services/accessrequests/lifecycle_test.go
+new file mode 100644
+index 00000000000..b61c095b8fd
+--- /dev/null
++++ b/pkg/services/accessrequests/lifecycle_test.go
+@@ -0,0 +1,77 @@
++package accessrequests
++
++import (
++	"testing"
++	"testing/synctest"
++	"time"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestAccessRequestReminder(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		r := Request{ID: "original", Submission: Submission{Seconds: 1800}}
++		r.start(time.Now())
++		st := State{Requests: []*Entry{{Request: r}, {Request: Request{State: "pending", Parent: r.ID}}, {Request: Request{State: "active", Submission: Submission{Permanent: true}}}}}
++		require.False(t, st.expire(time.Now()))
++		time.Sleep(15 * time.Minute)
++		require.True(t, st.expire(time.Now()))
++		require.False(t, st.expire(time.Now()))
++		require.Len(t, st.Jobs, 1)
++		require.Equal(t, "Extend", st.Jobs[0].Outcome)
++		time.Sleep(15 * time.Minute)
++		require.True(t, st.expire(time.Now()))
++		require.Equal(t, "expired", st.Requests[0].Request.State)
++		require.Equal(t, "cancelled", st.Requests[1].Request.State)
++		require.Equal(t, "active", st.Requests[2].Request.State)
++	})
++}
++
++func TestAccessRequestBinding(t *testing.T) {
++	now := time.Now()
++	c := Card{Workspace: "w", Channel: "c", Message: "m", Approve: "a", Deny: "d", Request: "r", Expires: now.Add(time.Minute)}
++	a := SlackAction{Workspace: "w", Channel: "c", Message: "m", Token: "a", Outcome: "approve", Request: "r"}
++	require.True(t, c.matches(a, now))
++	require.False(t, c.matches(a, c.Expires))
++	a.Outcome = "deny"
++	require.False(t, c.matches(a, now))
++	a.Token = "d"
++	a.Channel = "other"
++	require.False(t, c.matches(a, now))
++	var st State
++	st.queue(&Request{ID: "r"}, 1, now, "review")
++	token := st.Jobs[0].ID
++	require.True(t, st.email(token, "r", 1, now))
++	require.False(t, st.email(token, "r", 2, now))
++	require.False(t, st.email(token, "other", 1, now))
++	require.False(t, st.email(token, "r", 1, now.Add(24*time.Hour)))
++}
++
++func TestAccessRequestEmailContext(t *testing.T) {
++	now := time.Now()
++	st := State{}
++	r := Request{ID: "one", URL: "/one"}
++	st.queue(&r, 4, now, "review")
++	job := st.Jobs[0]
++	require.True(t, st.email(job.ID, r.ID, 4, now))
++	require.False(t, st.email(job.ID, r.ID, 5, now))
++	require.False(t, st.email(job.ID, "two", 4, now))
++	require.False(t, st.email(job.ID, r.ID, 4, job.Expires))
++}
++
++func TestAccessRequestLinkedExpiry(t *testing.T) {
++	now := time.Now()
++	st := State{Requests: []*Entry{
++		{Request: Request{ID: "parent", State: "active", Deadline: &now}},
++		{Request: Request{Parent: "parent", State: "approved"}},
++		{Request: Request{Parent: "parent", State: "pending"}},
++	}}
++	require.True(t, st.expire(now))
++	require.Equal(t, "expired", st.Requests[1].Request.State)
++	require.Equal(t, "cancelled", st.Requests[2].Request.State)
++	require.False(t, st.expire(now.Add(time.Hour)))
++	for _, entry := range st.Requests {
++		require.Len(t, entry.Request.Events, 1)
++		require.Equal(t, now, *entry.Request.Ended)
++	}
++}
+diff --git a/pkg/services/accessrequests/metrics.go b/pkg/services/accessrequests/metrics.go
+new file mode 100644
+index 00000000000..119c1468710
+--- /dev/null
++++ b/pkg/services/accessrequests/metrics.go
+@@ -0,0 +1,49 @@
++package accessrequests
++
++import (
++	"github.com/prometheus/client_golang/prometheus"
++	"github.com/prometheus/client_golang/prometheus/promauto"
++)
++
++type Metrics struct {
++	current   *prometheus.GaugeVec
++	active    prometheus.Gauge
++	decisions *prometheus.HistogramVec
++	failures  *prometheus.CounterVec
++}
++
++func NewMetrics(reg prometheus.Registerer) *Metrics {
++	f := promauto.With(reg)
++	return &Metrics{
++		current:   f.NewGaugeVec(prometheus.GaugeOpts{Name: "grafana_access_requests_current", Help: "Current requests across organizations. Aggregate replicas with max."}, []string{"kind", "state"}),
++		active:    f.NewGauge(prometheus.GaugeOpts{Name: "grafana_access_requests_active_grants", Help: "Active grants across organizations. Aggregate replicas with max."}),
++		decisions: f.NewHistogramVec(prometheus.HistogramOpts{Name: "grafana_access_requests_decision_seconds", Help: "Time from submission to a decision.", Buckets: []float64{1, 5, 15, 30, 60, 300, 900, 3600, 86400}}, []string{"channel"}),
++		failures:  f.NewCounterVec(prometheus.CounterOpts{Name: "grafana_access_requests_schedule_errors_total", Help: "Failed schedule lookups."}, []string{"source"}),
++	}
++}
++
++type counts map[[2]string]int
++
++func (c counts) add(st *State) {
++	for _, x := range st.Requests {
++		r := x.Request
++		c[[2]string{r.Kind, r.State}]++
++	}
++}
++
++func (m *Metrics) publish(c counts) {
++	if m == nil {
++		return
++	}
++	var active int
++	for _, kind := range []string{"resource", "membership", "elevation"} {
++		for _, state := range []string{"pending", "denied", "approved", "active", "expired", "revoked", "cancelled"} {
++			n := c[[2]string{kind, state}]
++			m.current.WithLabelValues(kind, state).Set(float64(n))
++			if state == "active" {
++				active += n
++			}
++		}
++	}
++	m.active.Set(float64(active))
++}
+diff --git a/pkg/services/accessrequests/models.go b/pkg/services/accessrequests/models.go
+new file mode 100644
+index 00000000000..a9bd8c38106
+--- /dev/null
++++ b/pkg/services/accessrequests/models.go
+@@ -0,0 +1,135 @@
++package accessrequests
++
++import (
++	"errors"
++	"slices"
++	"strings"
++	"time"
++)
++
++var Invalid = errors.New("invalid request")
++var Forbidden = errors.New("access denied")
++var Missing = errors.New("not found")
++var Conflict = errors.New("revision conflict")
++
++type Target struct {
++	Type string `json:"type"`
++	UID  string `json:"uid"`
++}
++type Home struct {
++	Type string `json:"type"`
++	ID   string `json:"id"`
++}
++type Locator struct {
++	Target Target `json:"target"`
++	Kind   string `json:"kind"`
++	Origin string `json:"originDashboardUid,omitempty"`
++}
++type Submission struct {
++	Locator
++	Home      Home   `json:"home"`
++	Level     string `json:"level"`
++	Seconds   int64  `json:"durationSeconds"`
++	Permanent bool   `json:"permanent"`
++	Reason    string `json:"justification"`
++}
++type Policy struct {
++	Source    *Source  `json:"source,omitempty"`
++	Users     []int64  `json:"users"`
++	Teams     []int64  `json:"teams"`
++	Kinds     []string `json:"kinds"`
++	Quorum    int      `json:"quorum"`
++	Max       int64    `json:"maxSeconds"`
++	Default   int64    `json:"defaultSeconds"`
++	Permanent bool     `json:"allowPermanent"`
++	Revision  int64    `json:"revision"`
++	Slack     string   `json:"slackContactPoint,omitempty"`
++}
++type Settings struct {
++	Delegations map[string]Delegation `json:"delegations,omitempty"`
++	Enabled     bool                  `json:"enabled"`
++	Elevation   bool                  `json:"elevationEnabled"`
++	Policy      Policy                `json:"policy"`
++	Revision    int64                 `json:"revision"`
++}
++type Preview struct {
++	Details     *Snapshot `json:"details,omitempty"`
++	ReviewerIDs []int64   `json:"reviewerIds,omitempty"`
++	Home        Home      `json:"home"`
++	Title       string    `json:"title"`
++	Levels      []string  `json:"levels"`
++	Default     int64     `json:"defaultSeconds"`
++	Max         int64     `json:"maxSeconds"`
++	Permanent   bool      `json:"allowPermanent"`
++	Available   bool      `json:"available"`
++	Quorum      int       `json:"quorum"`
++}
++type Event struct {
++	Actor   int64     `json:"actor"`
++	At      time.Time `json:"at"`
++	Outcome string    `json:"outcome"`
++	Channel string    `json:"channel"`
++}
++type Request struct {
++	Submission
++	ID        string     `json:"id"`
++	Requester int64      `json:"requester"`
++	Snapshot  Preview    `json:"snapshot"`
++	State     string     `json:"state"`
++	Revision  int64      `json:"revision"`
++	Events    []Event    `json:"events"`
++	Votes     []int64    `json:"votes"`
++	Deadline  *time.Time `json:"deadline,omitempty"`
++	Ended     *time.Time `json:"endedAt,omitempty"`
++	Parent    string     `json:"parentId,omitempty"`
++	URL       string     `json:"statusUrl"`
++}
++
++func (r *Request) record(now time.Time, actor int64, outcome, channel string) {
++	r.Events = append(r.Events, Event{actor, now, outcome, channel})
++	r.Revision++
++}
++
++func (p *Policy) normalize(cap int64, team bool) error {
++	if p.Quorum == 0 {
++		p.Quorum = 1
++	}
++	if p.Max == 0 {
++		p.Max = cap
++	}
++	if p.Default == 0 {
++		p.Default = min(3600, p.Max)
++	}
++	if p.Quorum < 1 || p.Quorum > 2 || p.Default <= 0 || p.Default > p.Max || p.Max > cap || p.Permanent && !team {
++		return Invalid
++	}
++	for _, k := range p.Kinds {
++		if !slices.Contains([]string{"membership", "resource", "elevation"}, k) {
++			return Invalid
++		}
++	}
++	return nil
++}
++
++func (s Submission) validate(p Preview) error {
++	if s.Home != p.Home || !slices.Contains(p.Levels, s.Level) || strings.TrimSpace(s.Reason) == "" || len(s.Reason) > 4096 {
++		return Invalid
++	}
++	if s.Permanent {
++		if !p.Permanent || s.Seconds != 0 || s.Level != "Member" {
++			return Invalid
++		}
++	} else if s.Seconds < 1 || s.Seconds > p.Max {
++		return Invalid
++	}
++	return nil
++}
++
++type Delegation struct {
++	Revision  int64    `json:"revision"`
++	Roles     []string `json:"roles"`
++	Automatic bool     `json:"automatic"`
++}
++type SourceTest struct {
++	Source *Source `json:"source,omitempty"`
++}
+diff --git a/pkg/services/accessrequests/notifications.go b/pkg/services/accessrequests/notifications.go
+new file mode 100644
+index 00000000000..33173e9a2b7
+--- /dev/null
++++ b/pkg/services/accessrequests/notifications.go
+@@ -0,0 +1,104 @@
++package accessrequests
++
++import (
++	"context"
++	"time"
++
++	"github.com/google/uuid"
++
++	"github.com/grafana/grafana/pkg/infra/db"
++)
++
++type Delivery struct {
++	Deadline                   *time.Time
++	Card                       *Card
++	ID, Request, Outcome, Link string
++	Recipient                  int64
++	Expires, Next              time.Time
++	Attempts                   int
++	Sent                       bool
++}
++type Sender func(context.Context, int64, string, string) error
++
++func (st *State) queue(r *Request, to int64, now time.Time, what string) {
++	d := Delivery{Deadline: r.Deadline, ID: uuid.NewString(), Request: r.ID, Recipient: to, Outcome: what, Link: r.URL, Expires: now.Add(24 * time.Hour)}
++	if what == "review" {
++		d.Link += "?review=" + d.ID
++	}
++	st.Jobs = append(st.Jobs, d)
++}
++
++func (st *State) email(id, request string, user int64, now time.Time) bool {
++	for _, d := range st.Jobs {
++		if d.ID == id && d.Outcome == "review" && d.Request == request && d.Recipient == user && now.Before(d.Expires) {
++			return true
++		}
++	}
++	return false
++}
++
++func (s Service) deliver(ctx context.Context, org int64) error {
++	if s.Send == nil {
++		return nil
++	}
++	var batch []Delivery
++	e := s.update(ctx, org, func(tx *db.Session, st *State) (bool, error) {
++		batch = nil
++		now := s.Now().UTC()
++		for i := range st.Jobs {
++			d := &st.Jobs[i]
++			if d.Sent || now.Before(d.Next) || !now.Before(d.Expires) {
++				continue
++			}
++			r := st.find(d.Request)
++			if r == nil || d.Outcome == "review" && r.Request.State != "pending" || d.Outcome == "Extend" && (!r.Reminded || r.Request.State != "active" || d.Deadline == nil || r.Request.Deadline == nil || !d.Deadline.Equal(*r.Request.Deadline)) {
++				continue
++			}
++			d.Attempts++
++			d.Next = now.Add(time.Minute << min(d.Attempts, 6))
++			batch = append(batch, *d)
++			if len(batch) == 10 {
++				break
++			}
++		}
++		return len(batch) > 0, nil
++	})
++	if e != nil {
++		return e
++	}
++	for _, job := range batch {
++		sendCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
++		var e error
++		var sent Card
++		if job.Card != nil {
++			if s.Slack == nil {
++				cancel()
++				continue
++			}
++			sent, e = s.Slack(sendCtx, org, *job.Card)
++		} else {
++			e = s.Send(sendCtx, job.Recipient, job.Outcome, job.Link)
++		}
++		cancel()
++		if e != nil {
++			continue
++		}
++		if e = s.update(ctx, org, func(tx *db.Session, st *State) (bool, error) {
++			for i := range st.Jobs {
++				if st.Jobs[i].ID == job.ID {
++					st.Jobs[i].Sent = true
++					if job.Card != nil && job.Outcome == "review" {
++						if x := st.find(job.Request); x != nil {
++							x.Card = sent
++						}
++					}
++					return true, nil
++				}
++			}
++			return false, nil
++		}); e != nil {
++			return e
++		}
++	}
++	return nil
++}
+diff --git a/pkg/services/accessrequests/policy.go b/pkg/services/accessrequests/policy.go
+new file mode 100644
+index 00000000000..61a8f9ecace
+--- /dev/null
++++ b/pkg/services/accessrequests/policy.go
+@@ -0,0 +1,217 @@
++package accessrequests
++
++import (
++	"regexp"
++	"slices"
++	"strconv"
++
++	"github.com/grafana/grafana/pkg/infra/db"
++)
++
++var uidPattern = regexp.MustCompile("^[a-zA-Z0-9_-]{1,128}$")
++
++type object = Object
++type Object struct {
++	Description string
++	Tags        []string `xorm:"-"`
++	ID          int64    `xorm:"id"`
++	Title       string
++	Parent      string
++}
++
++func (h Home) key() string { return h.Type + "/" + h.ID }
++func (st *State) lookup(tx *db.Session, org int64, t Target) (object, error) {
++	var o object
++	if !uidPattern.MatchString(t.UID) {
++		return o, Invalid
++	}
++	if st.resolve != nil && (t.Type == "dashboard" || t.Type == "folder") {
++		return st.resolve(t)
++	}
++	var q string
++	switch t.Type {
++	case "dashboard":
++		q = "SELECT id,title,folder_uid AS parent FROM dashboard WHERE org_id=? AND uid=? AND is_folder=false AND deleted IS NULL"
++	case "folder":
++		q = "SELECT id,title,parent_uid AS parent FROM folder WHERE org_id=? AND uid=?"
++	case "datasource":
++		q = "SELECT id,name AS title FROM data_source WHERE org_id=? AND uid=?"
++	case "team":
++		q = "SELECT id,name AS title FROM team WHERE org_id=? AND uid=?"
++	case "organization":
++		if t.UID != strconv.FormatInt(org, 10) {
++			return o, Missing
++		}
++		q = "SELECT id,name AS title FROM org WHERE id=? AND id=?"
++		ok, e := tx.SQL(q, org, org).Get(&o)
++		if e != nil {
++			return o, e
++		}
++		if !ok {
++			return o, Missing
++		}
++		return o, nil
++	default:
++		return o, Invalid
++	}
++	ok, e := tx.SQL(q, org, t.UID).Get(&o)
++	if e != nil {
++		return o, e
++	}
++	if !ok {
++		return o, Missing
++	}
++	return o, nil
++}
++
++func (st *State) effective(tx *db.Session, org int64, h Home) (Policy, Home, error) {
++	for depth := 0; depth < 64; depth++ {
++		if p, ok := st.Policies[h.key()]; ok {
++			return p, h, nil
++		}
++		if h.Type != "folder" {
++			break
++		}
++		o, e := st.lookup(tx, org, Target{"folder", h.ID})
++		if e != nil {
++			return Policy{}, Home{}, e
++		}
++		if o.Parent == "" {
++			break
++		}
++		h.ID = o.Parent
++	}
++	return st.Settings.Policy, Home{"organization", strconv.FormatInt(org, 10)}, nil
++}
++
++func (st *State) preview(tx *db.Session, org int64, l Locator) (Preview, int64, Policy, error) {
++	var v Preview
++	var p Policy
++	o, e := st.lookup(tx, org, l.Target)
++	if e != nil {
++		return v, 0, p, e
++	}
++	v.Title = o.Title
++	v.Home = Home{l.Target.Type, l.Target.UID}
++	kind := "resource"
++	switch l.Target.Type {
++	case "dashboard", "folder":
++		v.Levels = []string{"View", "Edit", "Admin"}
++	case "datasource":
++		v.Levels = []string{"Query", "Edit", "Admin"}
++	case "team":
++		kind = "membership"
++		v.Levels = []string{"Member"}
++	case "organization":
++		kind = "elevation"
++		if !st.Settings.Elevation {
++			return v, 0, p, Forbidden
++		}
++		v.Levels = []string{"Editor", "Admin"}
++	}
++	if l.Kind != kind || l.Origin != "" && kind != "elevation" {
++		return v, 0, p, Invalid
++	}
++	if l.Origin != "" {
++		d, e := st.lookup(tx, org, Target{"dashboard", l.Origin})
++		if e != nil {
++			return v, 0, p, e
++		}
++		o.Parent = d.Parent
++	}
++	if l.Target.Type == "dashboard" || l.Origin != "" {
++		v.Home = Home{"organization", strconv.FormatInt(org, 10)}
++		if o.Parent != "" {
++			v.Home = Home{"folder", o.Parent}
++		}
++	}
++	p, origin, e := st.effective(tx, org, v.Home)
++	if e != nil {
++		return v, 0, p, e
++	}
++	if len(p.Kinds) > 0 && !slices.Contains(p.Kinds, kind) {
++		return v, 0, p, Forbidden
++	}
++	if kind == "elevation" && origin.Type == "folder" {
++		delegation := st.Settings.Delegations[origin.ID]
++		if delegation.Revision != p.Revision {
++			return v, 0, p, Forbidden
++		}
++		v.Levels = slices.DeleteFunc(v.Levels, func(role string) bool { return !slices.Contains(delegation.Roles, role) })
++		if len(v.Levels) == 0 {
++			return v, 0, p, Forbidden
++		}
++		if !delegation.Automatic {
++			p.Source = nil
++		}
++	}
++	v.Max = p.Max
++	v.Default = p.Default
++	v.Quorum = p.Quorum
++	v.Permanent = origin.Type == "team" && p.Permanent
++	return v, o.ID, p, nil
++}
++
++type member struct {
++	UserID int64 `xorm:"user_id"`
++	Role   string
++}
++
++func (st *State) reviewers(tx *db.Session, org, requester int64, p Policy, people []member, home Home) (map[int64]bool, error) {
++	out := map[int64]bool{}
++	fallback := map[int64]bool{}
++	if len(p.Users)+len(p.Teams) == 0 {
++		var e error
++		fallback, e = st.homeAdmins(tx, org, home)
++		if e != nil && e != Missing {
++			return nil, e
++		}
++	}
++	for _, m := range people {
++		if m.UserID != requester && (m.Role == "Admin" || fallback[m.UserID] || slices.Contains(p.Users, m.UserID)) {
++			out[m.UserID] = true
++		}
++	}
++	for _, team := range p.Teams {
++		var rows []member
++		if e := tx.SQL("SELECT user_id FROM team_member WHERE org_id=? AND team_id=?", org, team).Find(&rows); e != nil {
++			return nil, e
++		}
++		for _, row := range rows {
++			if row.UserID != requester && slices.ContainsFunc(people, func(m member) bool { return m.UserID == row.UserID }) {
++				out[row.UserID] = true
++			}
++		}
++	}
++	return out, nil
++}
++
++func (st *State) homeAdmins(tx *db.Session, org int64, h Home) (map[int64]bool, error) {
++	out := map[int64]bool{}
++	if h.Type == "organization" {
++		return out, nil
++	}
++	if !slices.Contains([]string{"folder", "team", "datasource"}, h.Type) {
++		return out, Invalid
++	}
++	o, e := st.lookup(tx, org, Target{h.Type, h.ID})
++	if e != nil {
++		return out, e
++	}
++	action := h.Type + "s.permissions:write"
++	scope := h.Type + "s:uid:" + h.ID
++	idScope := h.Type + "s:id:" + strconv.FormatInt(o.ID, 10)
++	var rows []member
++	e = tx.SQL(`SELECT ur.user_id FROM user_role ur JOIN permission p ON p.role_id=ur.role_id
++WHERE ur.org_id=? AND p.action=? AND p.scope IN (?,?)
++UNION SELECT tm.user_id FROM team_role tr JOIN permission p ON p.role_id=tr.role_id
++JOIN team_member tm ON tm.team_id=tr.team_id AND tm.org_id=tr.org_id
++WHERE tr.org_id=? AND p.action=? AND p.scope IN (?,?)`, org, action, scope, idScope, org, action, scope, idScope).Find(&rows)
++	if e != nil {
++		return nil, e
++	}
++	for _, m := range rows {
++		out[m.UserID] = true
++	}
++	return out, nil
++}
+diff --git a/pkg/services/accessrequests/reconcile.go b/pkg/services/accessrequests/reconcile.go
+new file mode 100644
+index 00000000000..fd8ac965d7b
+--- /dev/null
++++ b/pkg/services/accessrequests/reconcile.go
+@@ -0,0 +1,84 @@
++package accessrequests
++
++import (
++	"reflect"
++	"slices"
++	"time"
++
++	"github.com/grafana/grafana/pkg/infra/db"
++)
++
++func (s Service) people(tx *db.Session, org int64) ([]member, error) {
++	var people []member
++	e := tx.SQL("SELECT ou.user_id,ou.role FROM org_user ou JOIN "+s.DB.Quote("user")+" u ON u.id=ou.user_id WHERE ou.org_id=? AND u.is_disabled=false AND u.is_service_account=false", org).Find(&people)
++	return people, e
++}
++
++func (s Service) reconcile(tx *db.Session, st *State, org int64, now time.Time) (bool, error) {
++	changed := st.expire(now)
++	var reviewers []member
++	for _, x := range st.Requests {
++		r := &x.Request
++		if r.State == "pending" || r.State == "active" {
++			var person object
++			ok, err := tx.SQL("SELECT id FROM "+s.DB.Quote("user")+" WHERE id=? AND is_disabled=false AND is_service_account=false", r.Requester).Get(&person)
++			if err != nil {
++				return false, err
++			}
++			if !ok {
++				if r.State == "active" {
++					r.State = "revoked"
++					r.Ended = &now
++				} else {
++					r.State = "cancelled"
++				}
++				r.record(now, 0, r.State, "worker")
++				changed = true
++				continue
++			}
++		}
++		if r.State != "pending" {
++			continue
++		}
++		v, obj, p, e := st.preview(tx, org, r.Locator)
++		if e != nil && e != Missing && e != Forbidden {
++			return false, e
++		}
++		if e == nil && r.Origin != "" {
++			origin, err := st.lookup(tx, org, Target{"dashboard", r.Origin})
++			if err != nil && err != Missing {
++				return false, err
++			}
++			if err == Missing || origin.ID != x.OriginID {
++				e = Missing
++			}
++		}
++		if e == nil {
++			if reviewers == nil {
++				var err error
++				reviewers, err = s.people(tx, org)
++				if err != nil {
++					return false, err
++				}
++			}
++			eligible, err := st.reviewers(tx, org, r.Requester, p, reviewers, v.Home)
++			if err != nil {
++				return false, err
++			}
++			if len(eligible) < p.Quorum {
++				r.State = "cancelled"
++				r.record(now, 0, "Insufficient reviewers", "worker")
++				st.queue(r, r.Requester, now, "cancelled")
++				changed = true
++				continue
++			}
++		}
++		if e != nil || obj != x.Object || v.Home != r.Home || !slices.Contains(v.Levels, r.Level) || !reflect.DeepEqual(p, x.Routing) {
++			r.State = "cancelled"
++			r.record(now, 0, "Routing changed", "worker")
++			st.queue(r, r.Requester, now, "cancelled")
++			changed = true
++		}
++	}
++	return changed, nil
++}
+diff --git a/pkg/services/accessrequests/roles.go b/pkg/services/accessrequests/roles.go
+new file mode 100644
+index 00000000000..dbc60602f81
+--- /dev/null
++++ b/pkg/services/accessrequests/roles.go
+@@ -0,0 +1,92 @@
++package accessrequests
++
++import (
++	"time"
++
++	"github.com/grafana/grafana/pkg/infra/db"
++)
++
++type BasicAssignment struct {
++	ID       int64 `xorm:"id"`
++	Role     string
++	Updated  time.Time
++	Baseline string `xorm:"-"`
++}
++
++func strongest(a, b string) string {
++	rank := map[string]int{"None": 0, "Viewer": 1, "Editor": 2, "Admin": 3}
++	if rank[a] >= rank[b] {
++		return a
++	}
++	return b
++}
++
++func (st *State) roles(tx *db.Session, org int64, now time.Time) error {
++	if st.Roles == nil {
++		st.Roles = map[int64]BasicAssignment{}
++	}
++	wanted := map[int64]string{}
++	for user := range st.Roles {
++		wanted[user] = ""
++	}
++	for _, x := range st.Requests {
++		r := x.Request
++		if r.State == "active" && r.Kind == "elevation" {
++			wanted[r.Requester] = strongest(wanted[r.Requester], r.Level)
++		}
++	}
++	for user, level := range wanted {
++		// Lock before reading the baseline. SQLite stores ORM timestamps and
++		// bound time.Time values in different textual formats.
++		if _, err := tx.Exec("UPDATE org_user SET role=role WHERE org_id=? AND user_id=?", org, user); err != nil {
++			return err
++		}
++		var current BasicAssignment
++		get := func() (bool, error) {
++			return tx.SQL("SELECT id,role,updated FROM org_user WHERE org_id=? AND user_id=?", org, user).Get(&current)
++		}
++		ok, e := get()
++		if e != nil {
++			return e
++		}
++		if !ok {
++			delete(st.Roles, user)
++			continue
++		}
++		old, found := st.Roles[user]
++		baseline := current.Role
++		if found && current.ID == old.ID && current.Role == old.Role && current.Updated.Equal(old.Updated) {
++			baseline = old.Baseline
++		} else if found {
++			delete(st.Memberships, user)
++		}
++		desired := strongest(baseline, level)
++		if current.Role != desired {
++			res, e := tx.Exec("UPDATE org_user SET role=?,updated=? WHERE org_id=? AND user_id=? AND id=? AND role=?", desired, now, org, user, current.ID, current.Role)
++			if e != nil {
++				return e
++			}
++			if n, e := res.RowsAffected(); e != nil || n != 1 {
++				return Conflict
++			}
++			current = BasicAssignment{}
++			ok, e = get()
++			if e != nil {
++				return e
++			}
++			if !ok || current.Role != desired {
++				return Conflict
++			}
++		}
++		if st.Memberships[user] == current.ID {
++			st.MembershipUpdated[user] = current.Updated
++		}
++		if level == "" {
++			delete(st.Roles, user)
++		} else {
++			current.Baseline = baseline
++			st.Roles[user] = current
++		}
++	}
++	return nil
++}
+diff --git a/pkg/services/accessrequests/schedule.go b/pkg/services/accessrequests/schedule.go
+new file mode 100644
+index 00000000000..2cd1338b1a1
+--- /dev/null
++++ b/pkg/services/accessrequests/schedule.go
+@@ -0,0 +1,125 @@
++package accessrequests
++
++import (
++	"context"
++	"net/mail"
++	"strings"
++
++	"github.com/grafana/grafana/pkg/infra/db"
++)
++
++func (a Source) path() string {
++	switch a.Provider {
++	case "pagerduty":
++		return "oncalls[].user.email"
++	case "irm":
++		return "results[].email"
++	case "opsgenie-us", "opsgenie-eu":
++		return "data.onCallParticipants[].name"
++	case "custom":
++		parts := strings.Split(a.Selector, ".")
++		if len(parts) > 8 {
++			return ""
++		}
++		for _, p := range parts {
++			if !uidPattern.MatchString(strings.TrimSuffix(p, "[]")) {
++				return ""
++			}
++		}
++		return a.Selector
++	}
++	return ""
++}
++
++func (a Source) selectEmails(data any) ([]string, error) {
++	path := a.path()
++	if path == "" {
++		return nil, Invalid
++	}
++	values := []any{data}
++	for _, part := range strings.Split(path, ".") {
++		var next []any
++		for _, v := range values {
++			obj, ok := v.(map[string]any)
++			if !ok {
++				return nil, Invalid
++			}
++			val := obj[strings.TrimSuffix(part, "[]")]
++			if strings.HasSuffix(part, "[]") {
++				list, ok := val.([]any)
++				if !ok {
++					return nil, Invalid
++				}
++				next = append(next, list...)
++			} else {
++				next = append(next, val)
++			}
++			if len(next) > 100 {
++				return nil, Invalid
++			}
++		}
++		values = next
++	}
++	emails := []string{}
++	for _, v := range values {
++		text, ok := v.(string)
++		if !ok {
++			return nil, Invalid
++		}
++		addr, e := mail.ParseAddress(text)
++		if e != nil || addr.Address != text {
++			return nil, Invalid
++		}
++		emails = append(emails, strings.ToLower(text))
++	}
++	return emails, nil
++}
++
++func mask(v any) any { return maskDepth(v, 0) }
++func maskDepth(v any, depth int) any {
++	if depth >= 8 {
++		return "***"
++	}
++	switch x := v.(type) {
++	case map[string]any:
++		out := map[string]any{}
++		for k, item := range x {
++			if len(out) >= 20 {
++				break
++			}
++			if uidPattern.MatchString(k) {
++				out[k] = maskDepth(item, depth+1)
++			}
++		}
++		return out
++	case []any:
++		out := []any{}
++		for _, item := range x[:min(len(x), 2)] {
++			out = append(out, maskDepth(item, depth+1))
++		}
++		return out
++	default:
++		return "***"
++	}
++}
++
++func (s Service) onCall(ctx context.Context, tx *db.Session, st *State, h Home, p Policy, user int64) bool {
++	a := p.Source
++	if a == nil {
++		return false
++	}
++	emails, e := s.scheduled(ctx, st, h, p)
++	if e != nil && s.Metrics != nil && a.path() != "" {
++		s.Metrics.failures.WithLabelValues(a.Provider).Inc()
++	}
++	if e != nil {
++		return false
++	}
++	for _, email := range emails {
++		var matches []object
++		if e = tx.SQL("SELECT id FROM "+s.DB.Quote("user")+" WHERE lower(email)=? AND email_verified=true AND is_disabled=false AND is_service_account=false", email).Find(&matches); e == nil && len(matches) == 1 && matches[0].ID == user {
++			return true
++		}
++	}
++	return false
++}
+diff --git a/pkg/services/accessrequests/schedule_cache.go b/pkg/services/accessrequests/schedule_cache.go
+new file mode 100644
+index 00000000000..e48ae4422b1
+--- /dev/null
++++ b/pkg/services/accessrequests/schedule_cache.go
+@@ -0,0 +1,103 @@
++package accessrequests
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/json"
++	"fmt"
++	"time"
++)
++
++// Results live in the encrypted organization state. The source fingerprint also
++// covers credentials so a rotation cannot reuse a previous identity result.
++type ScheduleResult struct {
++	Emails []string
++	Until  time.Time
++}
++
++func scheduleKey(h Home, p Policy) string {
++	raw, _ := json.Marshal(p.Source)
++	return fmt.Sprintf("%s/%d/%x", h.key(), p.Revision, sha256.Sum256(raw))
++}
++
++func freshness(data any, now, until time.Time) (time.Time, bool) {
++	switch value := data.(type) {
++	case map[string]any:
++		for _, key := range []string{"start", "startTime", "start_time", "end", "endTime", "end_time", "expiresAt", "asOf", "generatedAt"} {
++			raw, ok := value[key]
++			if !ok || raw == nil {
++				continue
++			}
++			text, ok := raw.(string)
++			if !ok {
++				return until, false
++			}
++			at, err := time.Parse(time.RFC3339, text)
++			if err != nil {
++				return until, false
++			}
++			switch key {
++			case "start", "startTime", "start_time":
++				if at.After(now) {
++					return until, false
++				}
++			case "asOf", "generatedAt":
++				if at.After(now) || now.Sub(at) >= until.Sub(now) {
++					return until, false
++				}
++				until = at.Add(until.Sub(now))
++			default:
++				if !at.After(now) {
++					return until, false
++				}
++				if at.Before(until) {
++					until = at
++				}
++			}
++		}
++		for _, key := range []string{"oncalls", "results", "data", "onCallParticipants", "duty"} {
++			if v, ok := value[key]; ok {
++				var valid bool
++				until, valid = freshness(v, now, until)
++				if !valid {
++					return until, false
++				}
++			}
++		}
++	case []any:
++		for _, v := range value {
++			var valid bool
++			until, valid = freshness(v, now, until)
++			if !valid {
++				return until, false
++			}
++		}
++	}
++	return until, true
++}
++
++func (s Service) scheduled(ctx context.Context, st *State, h Home, p Policy) ([]string, error) {
++	now := s.Now().UTC()
++	key := scheduleKey(h, p)
++	if cached, ok := st.Schedule[key]; ok && now.Before(cached.Until) {
++		return cached.Emails, nil
++	}
++	data, emails, e := s.fetch(ctx, *p.Source)
++	if e != nil {
++		return nil, e
++	}
++	until, ok := freshness(data, now, now.Add(s.Config.ScheduleFreshness))
++	if !ok || !s.Now().Before(until) {
++		return nil, Invalid
++	}
++	if st.Schedule == nil {
++		st.Schedule = map[string]ScheduleResult{}
++	}
++	for k, result := range st.Schedule {
++		if !now.Before(result.Until) {
++			delete(st.Schedule, k)
++		}
++	}
++	st.Schedule[key] = ScheduleResult{emails, until}
++	return emails, nil
++}
+diff --git a/pkg/services/accessrequests/schedule_test.go b/pkg/services/accessrequests/schedule_test.go
+new file mode 100644
+index 00000000000..30891eb8bcf
+--- /dev/null
++++ b/pkg/services/accessrequests/schedule_test.go
+@@ -0,0 +1,68 @@
++package accessrequests
++
++import (
++	"encoding/json"
++	"strings"
++	"testing"
++	"time"
++)
++
++func TestAccessRequestSchedule(t *testing.T) {
++	for provider, payload := range map[string]string{"pagerduty": `{"oncalls":[{"user":{"email":"a@example.org"}}]}`, "irm": `{"results":[{"email":"a@example.org"}]}`, "opsgenie-us": `{"data":{"onCallParticipants":[{"name":"a@example.org"}]}}`, "opsgenie-eu": `{"data":{"onCallParticipants":[{"name":"a@example.org"}]}}`, "custom": `{"duty":[{"address":"a@example.org"}]}`} {
++		s := Source{Provider: provider}
++		if provider == "custom" {
++			s.Selector = "duty[].address"
++		}
++		var data any
++		if e := json.Unmarshal([]byte(payload), &data); e != nil {
++			t.Fatal(e)
++		}
++		values, e := s.selectEmails(data)
++		if e != nil || len(values) != 1 || values[0] != "a@example.org" {
++			t.Fatal(provider, values, e)
++		}
++		masked, _ := json.Marshal(mask(data))
++		if strings.Contains(string(masked), "example.org") {
++			t.Fatal("unmasked")
++		}
++	}
++	for _, ip := range []string{"127.0.0.1", "169.254.169.254", "10.0.0.1", "::1", "100.64.1.1", "::ffff:192.168.1.1"} {
++		if publicIP(ip) {
++			t.Fatal(ip)
++		}
++	}
++}
++
++func TestAccessRequestScheduleIsolation(t *testing.T) {
++	now := time.Now().UTC().Truncate(time.Second)
++	a := Source{Provider: "custom", URL: "https://rota.example.org/duty", Selector: "duty[].email", Headers: map[string]string{"Authorization": "secret"}}
++	allowed := []string{a.URL}
++	if a.validate(allowed) != nil {
++		t.Fatal("approved endpoint rejected")
++	}
++	for _, url := range []string{"http://rota.example.org/duty", "https://rota.example.org/private", "https://rota.example.org.evil/duty"} {
++		b := a
++		b.URL = url
++		if b.validate(allowed) == nil {
++			t.Fatal(url)
++		}
++	}
++	p := Policy{Source: &a, Revision: 1}
++	h := Home{"folder", "one"}
++	key := scheduleKey(h, p)
++	p.Revision++
++	if key == scheduleKey(h, p) || key == scheduleKey(Home{"folder", "two"}, p) {
++		t.Fatal("cache identity collision")
++	}
++	raw, e := json.Marshal(p.public())
++	if e != nil || strings.Contains(string(raw), "secret") || !strings.Contains(string(raw), "configured") {
++		t.Fatal(string(raw))
++	}
++	until, ok := freshness(map[string]any{"end": now.Add(time.Second).Format(time.RFC3339)}, now, now.Add(time.Minute))
++	if !ok || !until.Equal(now.Add(time.Second)) {
++		t.Fatal(until)
++	}
++	if _, ok := freshness(map[string]any{"asOf": now.Add(-time.Minute).Format(time.RFC3339)}, now, now.Add(time.Second)); ok {
++		t.Fatal("accepted stale data")
++	}
++}
+diff --git a/pkg/services/accessrequests/service.go b/pkg/services/accessrequests/service.go
+new file mode 100644
+index 00000000000..eb391ae7fc2
+--- /dev/null
++++ b/pkg/services/accessrequests/service.go
+@@ -0,0 +1,412 @@
++package accessrequests
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/json"
++	"fmt"
++	"maps"
++	"slices"
++	"time"
++
++	"github.com/google/uuid"
++
++	"github.com/grafana/grafana/pkg/infra/db"
++)
++
++type Command struct {
++	Slack                                    *SlackAction
++	Org, User, Revision                      int64
++	Operation, ID, Key, Filter, View, Cursor string
++	Limit                                    int
++	Enabled                                  bool
++	Home                                     Home
++	Input                                    any
++}
++type Decision struct {
++	Context string `json:"emailContext,omitempty"`
++	Outcome string `json:"outcome"`
++}
++type Version struct {
++	Version int64 `json:"version"`
++}
++type Detail struct {
++	Destinations []Destination `json:"destinations,omitempty"`
++	Request
++	CanReview bool `json:"canReview"`
++	CanRevoke bool `json:"canRevoke"`
++}
++
++func (s Service) Execute(ctx context.Context, c Command) (any, error) {
++	var result any
++	e := s.update(ctx, c.Org, func(tx *db.Session, st *State) (bool, error) {
++		now := s.Now().UTC()
++		changed, e := s.reconcile(tx, st, c.Org, now)
++		if e != nil {
++			return false, e
++		}
++		people, e := s.people(tx, c.Org)
++		if e != nil {
++			return false, e
++		}
++		admin, memberOf := false, false
++		for _, m := range people {
++			if m.UserID == c.User {
++				admin = m.Role == "Admin"
++				memberOf = true
++			}
++		}
++		cap := int64(s.Config.MaxDuration / time.Second)
++		if e := st.Settings.Policy.normalize(cap, false); e != nil {
++			return false, e
++		}
++		intake := c.Enabled && s.Config.Enabled && st.Settings.Enabled && (memberOf || s.Config.CrossOrg)
++		switch c.Operation {
++		case "settings", "saveSettings", "policy", "savePolicy", "reset", "testSource":
++			if !admin {
++				if c.Operation == "settings" || c.Operation == "saveSettings" || !memberOf {
++					return false, Forbidden
++				}
++				admins, e := st.homeAdmins(tx, c.Org, c.Home)
++				if e != nil {
++					return false, e
++				}
++				if !admins[c.User] {
++					return false, Forbidden
++				}
++			}
++			if c.Operation == "testSource" {
++				var old Policy
++				if c.Home.Type == "organization" && c.Home.ID == fmt.Sprint(c.Org) {
++					old = st.Settings.Policy
++				} else {
++					old = st.Policies[c.Home.key()]
++				}
++				draft := Policy{Source: c.Input.(*SourceTest).Source}
++				if draft.Source == nil {
++					draft = old
++				}
++				if draft.Source == nil || draft.prepare(old, s.Config.ApprovedDestinations) != nil {
++					return false, Invalid
++				}
++				data, emails, e := s.fetch(ctx, *draft.Source)
++				result = map[string]any{"ok": e == nil, "sample": mask(data), "matches": len(emails)}
++				return changed, nil
++			}
++			if c.Operation == "settings" {
++				result = st.Settings.public()
++				return changed, nil
++			}
++			validate := func(p *Policy, team bool) error {
++				if e := p.normalize(cap, team); e != nil {
++					return e
++				}
++				if p.Slack != "" && (s.ValidateContact == nil || s.ValidateContact(ctx, c.Org, p.Slack) != nil) {
++					return Invalid
++				}
++				for _, id := range p.Users {
++					if !slices.ContainsFunc(people, func(m member) bool { return m.UserID == id }) {
++						return Invalid
++					}
++				}
++				for _, id := range p.Teams {
++					var o object
++					ok, e := tx.SQL("SELECT id FROM team WHERE org_id=? AND id=?", c.Org, id).Get(&o)
++					if e != nil {
++						return e
++					}
++					if !ok {
++						return Invalid
++					}
++				}
++				return nil
++			}
++			if c.Operation == "saveSettings" {
++				a := *c.Input.(*Settings)
++				if a.Revision != st.Settings.Revision {
++					return false, Conflict
++				}
++				if e := validate(&a.Policy, false); e != nil {
++					return false, e
++				}
++				if e := a.Policy.prepare(st.Settings.Policy, s.Config.ApprovedDestinations); e != nil {
++					return false, e
++				}
++				for id, grant := range a.Delegations {
++					local, ok := st.Policies["folder/"+id]
++					if !ok || local.Revision != grant.Revision {
++						return false, Invalid
++					}
++				}
++				a.Revision++
++				a.Policy.Revision = a.Revision
++				st.Settings = a
++				result = a.public()
++			} else {
++				if !slices.Contains([]string{"folder", "team", "datasource"}, c.Home.Type) {
++					return false, Invalid
++				}
++				if _, e := st.lookup(tx, c.Org, Target{c.Home.Type, c.Home.ID}); e != nil {
++					return false, e
++				}
++				key := c.Home.key()
++				local := st.Policies[key]
++				if c.Operation == "policy" {
++					p, h, e := st.effective(tx, c.Org, c.Home)
++					result = map[string]any{"local": local.public(), "effective": p.public(), "origin": h}
++					return changed, e
++				}
++				if c.Operation == "reset" {
++					if c.Revision != local.Revision {
++						return false, Conflict
++					}
++					delete(st.Policies, key)
++				} else {
++					p := *c.Input.(*Policy)
++					if p.Revision != local.Revision {
++						return false, Conflict
++					}
++					if e := validate(&p, c.Home.Type == "team"); e != nil {
++						return false, e
++					}
++					if e := p.prepare(local, s.Config.ApprovedDestinations); e != nil {
++						return false, e
++					}
++					p.Revision = int64(len(st.History)) + 1
++					st.Policies[key] = p
++					result = p.public()
++				}
++			}
++			st.Schedule = nil
++			st.History = append(st.History, Event{c.User, now, c.Operation + " " + c.Home.key(), "web"})
++			return true, nil
++		case "list", "detail":
++			items := []Detail{}
++			next := ""
++			skip := c.Cursor != ""
++			for i := len(st.Requests) - 1; i >= 0; i-- {
++				x := st.Requests[i]
++				r := x.Request
++				if c.Operation == "detail" && r.ID != c.ID {
++					continue
++				}
++				eligible, e := st.reviewers(tx, c.Org, r.Requester, x.Routing, people, r.Home)
++				if e != nil {
++					return false, e
++				}
++				review := eligible[c.User]
++				if !admin && !review && r.Requester != c.User {
++					continue
++				}
++				if admin {
++					r.Snapshot.Details = &x.Private
++				}
++				d := Detail{st.destinations(r, c.User, admin), r, review && r.State == "pending" && !r.hasVoted(c.User), review && r.State == "active" && r.Parent == ""}
++				if c.Operation == "detail" {
++					result = d
++					return changed, nil
++				}
++				if c.View == "inbox" && !review && !admin || c.View != "inbox" && r.Requester != c.User || c.Filter != "" && c.Filter != r.State {
++					continue
++				}
++				if skip {
++					skip = r.ID != c.Cursor
++					continue
++				}
++				if len(items) == c.Limit {
++					next = items[len(items)-1].ID
++					break
++				}
++				items = append(items, d)
++			}
++			if c.Operation == "detail" {
++				return false, Missing
++			}
++			result = map[string]any{"items": items, "nextCursor": next}
++			return changed, nil
++		case "preview":
++			if !intake {
++				return false, Missing
++			}
++			v, obj, p, e := st.preview(tx, c.Org, *c.Input.(*Locator))
++			if e != nil {
++				return false, e
++			}
++			eligible, e := st.reviewers(tx, c.Org, c.User, p, people, v.Home)
++			v.Available = len(eligible) >= p.Quorum || p.Source != nil
++			v.ReviewerIDs = slices.Sorted(maps.Keys(eligible))
++			if admin {
++				details, err := s.snapshot(st, tx, c.Org, *c.Input.(*Locator), obj, v, p)
++				if err != nil {
++					return false, err
++				}
++				v.Details = &details
++			}
++			result = v
++			return changed, e
++		}
++		if c.Key == "" || len(c.Key) > 200 {
++			return false, Invalid
++		}
++		key := fmt.Sprintf("%d/%s", c.User, c.Key)
++		raw, e := json.Marshal([]any{c.Operation, c.ID, c.Input, c.Revision})
++		if e != nil {
++			return false, e
++		}
++		digest := fmt.Sprintf("%x", sha256.Sum256(raw))
++		if receipt, ok := st.Receipts[key]; ok {
++			if c.Slack != nil {
++				return false, Conflict
++			}
++			if receipt.Digest != digest {
++				return false, Conflict
++			}
++			result = receipt.Result
++			return changed, nil
++		}
++		var r *Request
++		switch c.Operation {
++		case "create", "extend":
++			if !intake {
++				return false, Forbidden
++			}
++			a := *c.Input.(*Submission)
++			v, obj, p, e := st.preview(tx, c.Org, a.Locator)
++			if e != nil {
++				return false, e
++			}
++			if e = a.validate(v); e != nil {
++				return false, e
++			}
++			eligible, e := st.reviewers(tx, c.Org, c.User, p, people, v.Home)
++			if e != nil {
++				return false, e
++			}
++			v.Available = len(eligible) >= p.Quorum || p.Source != nil
++
++			v.ReviewerIDs = slices.Sorted(maps.Keys(eligible))
++			details, err := s.snapshot(st, tx, c.Org, a.Locator, obj, v, p)
++			if err != nil {
++				return false, err
++			}
++			id := uuid.NewString()
++			x := &Entry{Private: details, Object: obj, Routing: p, Request: Request{Submission: a, ID: id, Requester: c.User, Snapshot: v, State: "pending", URL: fmt.Sprintf("/access-requests/%d/requests/%s", c.Org, id)}}
++			r = &x.Request
++			if c.Operation == "extend" {
++				parent := st.find(c.ID)
++				if parent == nil || parent.Request.Requester != c.User {
++					return false, Missing
++				}
++				old := parent.Request
++				if old.State != "active" || old.Parent != "" || old.Permanent || a.Permanent || old.Locator != a.Locator || old.Home != a.Home || old.Level != a.Level || parent.Object != obj {
++					return false, Conflict
++				}
++				r.Parent = c.ID
++			}
++			if a.Origin != "" {
++				d, err := st.lookup(tx, c.Org, Target{"dashboard", a.Origin})
++				if err != nil {
++					return false, err
++				}
++				x.OriginID = d.ID
++			}
++			r.record(now, c.User, "submitted", "web")
++			st.Requests = append(st.Requests, x)
++			if s.onCall(ctx, tx, st, v.Home, p, c.User) {
++				now = s.Now().UTC()
++				r.start(now)
++				r.record(now, 0, "On-call schedule", "automatic")
++				st.queue(r, c.User, now, "On-call schedule")
++			} else if len(eligible) < p.Quorum {
++				r.State = "cancelled"
++				r.record(now, 0, "Insufficient reviewers", "worker")
++			} else {
++				st.card(x, now, "review")
++				for user := range eligible {
++					st.queue(r, user, now, "review")
++				}
++			}
++		case "decide", "revoke":
++			x := st.find(c.ID)
++			if x == nil {
++				return false, Missing
++			}
++			r = &x.Request
++			eligible, e := st.reviewers(tx, c.Org, r.Requester, x.Routing, people, r.Home)
++			if e != nil {
++				return false, e
++			}
++			if !eligible[c.User] {
++				return false, Forbidden
++			}
++			if c.Operation == "revoke" {
++				if r.Revision != c.Input.(*Version).Version || r.State != "active" || r.Parent != "" {
++					return false, Conflict
++				}
++				r.State = "revoked"
++				r.Ended = &now
++				r.record(now, c.User, "revoked", "web")
++				st.expire(now)
++				break
++			}
++			if c.Revision != r.Revision {
++				return false, Conflict
++			}
++			v, obj, p, e := st.preview(tx, c.Org, r.Locator)
++			if !s.Config.CrossOrg && !slices.ContainsFunc(people, func(m member) bool { return m.UserID == r.Requester }) || !c.Enabled || !s.Config.Enabled || !st.Settings.Enabled || e == Missing || e == Forbidden || e == nil && (!slices.Contains(v.Levels, r.Level) || obj != x.Object || v.Home != r.Home || p.Revision != x.Routing.Revision) {
++				r.State = "cancelled"
++				r.record(now, 0, "cancelled", "worker")
++				break
++			}
++			if e != nil {
++				return false, e
++			}
++			decision := c.Input.(*Decision)
++			if decision.Context != "" && !st.email(decision.Context, r.ID, c.User, now) {
++				return false, Forbidden
++			}
++			if e = r.vote(now, c.User, c.Input.(*Decision).Outcome, eligible); e != nil {
++				return false, e
++			}
++			if c.Slack != nil {
++				if !x.Card.matches(*c.Slack, now) || c.Slack.Outcome != decision.Outcome {
++					return false, Forbidden
++				}
++				r.Events[len(r.Events)-1].Channel = "slack"
++				if decision.Outcome == "approve" {
++					x.Card.Approve = ""
++				} else {
++					x.Card.Deny = ""
++				}
++			}
++			if decision.Context != "" {
++				r.Events[len(r.Events)-1].Channel = "email"
++			}
++			st.card(x, now, fmt.Sprintf("%s · %s · reviewer %d · %d seconds", decision.Outcome, r.State, c.User, r.Seconds))
++			st.queue(r, r.Requester, now, decision.Outcome+" · "+r.State)
++		default:
++			return false, Invalid
++		}
++		if r.State == "active" && r.Parent != "" {
++			parent := st.find(r.Parent)
++			if parent == nil || parent.Request.State != "active" || parent.Request.Deadline == nil || !now.Before(*parent.Request.Deadline) {
++				return false, Conflict
++			}
++			end := parent.Request.Deadline.Add(time.Duration(r.Seconds) * time.Second)
++			parent.Request.Deadline = &end
++			parent.Reminded = false
++			last := r.Events[len(r.Events)-1]
++			parent.Request.record(now, last.Actor, "extended", last.Channel)
++			r.State = "approved"
++			r.Deadline = &end
++		}
++		if r.State == "active" {
++			r.record(now, 0, "active", "worker")
++			st.expire(now)
++		}
++		st.Receipts[key] = Receipt{digest, *r}
++		result = *r
++		return true, nil
++	})
++	return result, e
++}
+diff --git a/pkg/services/accessrequests/slack.go b/pkg/services/accessrequests/slack.go
+new file mode 100644
+index 00000000000..d5f98d2746b
+--- /dev/null
++++ b/pkg/services/accessrequests/slack.go
+@@ -0,0 +1,62 @@
++package accessrequests
++
++import (
++	"context"
++	"time"
++
++	"github.com/google/uuid"
++
++	"github.com/grafana/grafana/pkg/infra/db"
++)
++
++type Card struct {
++	Contact, Workspace, Channel, Message, Approve, Deny, URL, Request, Text string
++	Expires                                                                 time.Time
++}
++type SlackSender func(context.Context, int64, Card) (Card, error)
++type SlackAction struct{ Workspace, Channel, Message, Token, Outcome, Request string }
++
++func (st *State) card(x *Entry, now time.Time, text string) {
++	if x.Routing.Slack == "" {
++		return
++	}
++	card := x.Card
++	if card.Contact == "" {
++		card = Card{Contact: x.Routing.Slack, URL: x.Request.URL, Request: x.Request.ID, Expires: now.Add(24 * time.Hour), Approve: uuid.NewString(), Deny: uuid.NewString()}
++	}
++	card.Text = text
++	st.Jobs = append(st.Jobs, Delivery{ID: uuid.NewString(), Request: x.Request.ID, Outcome: text, Card: &card, Expires: card.Expires})
++}
++
++func (c Card) matches(a SlackAction, now time.Time) bool {
++	if c.Workspace == "" || c.Message == "" || c.Channel == "" || a.Token == "" || !now.Before(c.Expires) || c.Request != a.Request || c.Workspace != a.Workspace || c.Channel != a.Channel || c.Message != a.Message {
++		return false
++	}
++	return a.Outcome == "approve" && a.Token == c.Approve || a.Outcome == "deny" && a.Token == c.Deny
++}
++
++func (s Service) BoundCard(ctx context.Context, org int64, a SlackAction) (Card, int64, error) {
++	var card Card
++	var revision int64
++	e := s.update(ctx, org, func(tx *db.Session, st *State) (bool, error) {
++		x := st.find(a.Request)
++		if x == nil || x.Request.State != "pending" || !x.Card.matches(a, s.Now()) {
++			return false, Forbidden
++		}
++		card = x.Card
++		revision = x.Request.Revision
++		return false, nil
++	})
++	return card, revision, e
++}
++
++func (s Service) VerifiedUser(ctx context.Context, email string) (int64, error) {
++	var rows []object
++	e := s.DB.WithDbSession(ctx, func(tx *db.Session) error {
++		return tx.SQL("SELECT id FROM "+s.DB.Quote("user")+" WHERE lower(email)=lower(?) AND email_verified=true AND is_disabled=false AND is_service_account=false", email).Find(&rows)
++	})
++	if e != nil || email == "" || len(rows) != 1 {
++		return 0, Forbidden
++	}
++	return rows[0].ID, nil
++}
+diff --git a/pkg/services/accessrequests/source.go b/pkg/services/accessrequests/source.go
+new file mode 100644
+index 00000000000..d82b2fef2a8
+--- /dev/null
++++ b/pkg/services/accessrequests/source.go
+@@ -0,0 +1,133 @@
++package accessrequests
++
++import (
++	"context"
++	"crypto/tls"
++	"encoding/json"
++	"io"
++	"net"
++	"net/http"
++	"net/netip"
++	"net/url"
++	"regexp"
++	"slices"
++	"strings"
++	"time"
++)
++
++type Source struct {
++	Provider   string            `json:"provider"`
++	URL        string            `json:"url"`
++	Selector   string            `json:"selector,omitempty"`
++	Headers    map[string]string `json:"headers,omitempty"`
++	Configured bool              `json:"configured"`
++}
++
++func (p Policy) public() Policy {
++	if p.Source != nil {
++		s := *p.Source
++		s.Configured = len(s.Headers) > 0
++		s.Headers = nil
++		p.Source = &s
++	}
++	return p
++}
++
++func (s Settings) public() Settings { s.Policy = s.Policy.public(); return s }
++func (p *Policy) prepare(old Policy, allowed []string) error {
++	if p.Source == nil {
++		return nil
++	}
++	a := p.Source
++	if a.Headers == nil && old.Source != nil && a.URL == old.Source.URL && a.Provider == old.Source.Provider {
++		a.Headers = old.Source.Headers
++	}
++	return a.validate(allowed)
++}
++
++var headerName = regexp.MustCompile("^[a-zA-Z0-9-]{1,64}$")
++
++func (a Source) validate(allowed []string) error {
++	u, e := url.Parse(a.URL)
++	if e != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" || !slices.Contains(allowed, a.URL) || len(a.Headers) > 10 || a.path() == "" {
++		return Invalid
++	}
++	for k, v := range a.Headers {
++		if !headerName.MatchString(k) || len(v) > 4096 || strings.ContainsAny(v, "\r\n") || slices.Contains([]string{"host", "connection", "content-length", "transfer-encoding", "proxy-authorization", "upgrade"}, strings.ToLower(k)) {
++			return Invalid
++		}
++	}
++	return nil
++}
++
++func publicIP(value string) bool {
++	ip, e := netip.ParseAddr(value)
++	if e != nil {
++		return false
++	}
++	ip = ip.Unmap()
++	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
++		return false
++	}
++	for _, block := range []string{"0.0.0.0/8", "100.64.0.0/10", "192.0.0.0/24", "198.18.0.0/15", "240.0.0.0/4", "64:ff9b::/96", "2002::/16", "2001::/32"} {
++		if netip.MustParsePrefix(block).Contains(ip) {
++			return false
++		}
++	}
++	return true
++}
++
++func dialPublic(ctx context.Context, network, address string) (net.Conn, error) {
++	host, port, e := net.SplitHostPort(address)
++	if e != nil {
++		return nil, e
++	}
++	ips, e := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
++	if e != nil {
++		return nil, e
++	}
++	for _, ip := range ips {
++		if !publicIP(ip.String()) {
++			return nil, Forbidden
++		}
++	}
++	for _, ip := range ips {
++		conn, e := (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
++		if e == nil {
++			return conn, nil
++		}
++	}
++	return nil, Missing
++}
++
++func (s Service) fetch(ctx context.Context, a Source) (any, []string, error) {
++	if e := a.validate(s.Config.ApprovedDestinations); e != nil {
++		return nil, nil, e
++	}
++	client := http.Client{Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return Forbidden }, Transport: &http.Transport{DialContext: dialPublic, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}, DisableKeepAlives: true, MaxResponseHeaderBytes: 16384}}
++	req, e := http.NewRequestWithContext(ctx, "GET", a.URL, nil)
++	if e != nil {
++		return nil, nil, Invalid
++	}
++	for k, v := range a.Headers {
++		req.Header.Set(k, v)
++	}
++	resp, e := client.Do(req)
++	if e != nil {
++		return nil, nil, Missing
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode != 200 {
++		return nil, nil, Missing
++	}
++	raw, e := io.ReadAll(io.LimitReader(resp.Body, 262145))
++	if e != nil || len(raw) > 262144 {
++		return nil, nil, Invalid
++	}
++	var data any
++	if json.Unmarshal(raw, &data) != nil {
++		return nil, nil, Invalid
++	}
++	emails, e := a.selectEmails(data)
++	return data, emails, e
++}
+diff --git a/pkg/services/accessrequests/store.go b/pkg/services/accessrequests/store.go
+new file mode 100644
+index 00000000000..46073a26052
+--- /dev/null
++++ b/pkg/services/accessrequests/store.go
+@@ -0,0 +1,166 @@
++package accessrequests
++
++import (
++	"context"
++	"crypto/aes"
++	"crypto/cipher"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/json"
++	"strconv"
++	"time"
++
++	"github.com/grafana/grafana/pkg/infra/db"
++	"github.com/grafana/grafana/pkg/setting"
++)
++
++type Service struct {
++	Actions         PermissionActions
++	Resolve         func(context.Context, int64, Target) (Object, error)
++	Audit           AuditSink
++	Metrics         *Metrics
++	ValidateContact func(context.Context, int64, string) error
++	Slack           SlackSender
++	Send            Sender
++	DB              db.DB
++	Config          setting.AccessRequestsSettings
++	Secret          string
++	Now             func() time.Time
++}
++type Entry struct {
++	Applied  bool
++	RoleID   int64
++	OriginID int64
++	Private  Snapshot
++	Card     Card
++	Request  Request
++	Object   int64
++	Routing  Policy
++	Reminded bool
++}
++type Receipt struct {
++	Digest string
++	Result Request
++}
++type State struct {
++	Schedule          map[string]ScheduleResult
++	Roles             map[int64]BasicAssignment
++	resolve           func(Target) (Object, error)
++	Teams             map[string]TeamAssignment
++	Jobs              []Delivery
++	Memberships       map[int64]int64
++	MembershipUpdated map[int64]time.Time
++	Settings          Settings
++	Policies          map[string]Policy
++	Requests          []*Entry
++	Receipts          map[string]Receipt
++	History           []Event
++}
++type row struct {
++	Revision int64
++	Payload  string
++}
++
++func (s Service) update(ctx context.Context, org int64, fn func(*db.Session, *State) (bool, error)) error {
++	var events []AuditEvent
++	err := s.DB.WithTransactionalDbSession(ctx, func(tx *db.Session) error {
++		var data row
++		found, e := tx.SQL("SELECT revision,payload FROM access_request_state WHERE org_id=?", org).Get(&data)
++		if e != nil {
++			return e
++		}
++		state := State{Policies: map[string]Policy{}, Receipts: map[string]Receipt{}}
++		key := sha256.Sum256([]byte("access-requests:" + s.Secret))
++		block, e := aes.NewCipher(key[:])
++		if e != nil {
++			return e
++		}
++		box, e := cipher.NewGCMWithRandomNonce(block)
++		if e != nil {
++			return e
++		}
++		aad := func(rev int64) []byte { return []byte(strconv.FormatInt(org, 10) + "/" + strconv.FormatInt(rev, 10)) }
++		if found {
++			raw, e := base64.StdEncoding.DecodeString(data.Payload)
++			if e != nil {
++				return e
++			}
++			plain, e := box.Open(nil, nil, raw, aad(data.Revision))
++			if e != nil {
++				return e
++			}
++			if e = json.Unmarshal(plain, &state); e != nil {
++				return e
++			}
++		}
++		if s.Resolve != nil {
++			cache := map[Target]Object{}
++			state.resolve = func(t Target) (Object, error) {
++				if item, ok := cache[t]; ok {
++					return item, nil
++				}
++				item, err := s.Resolve(ctx, org, t)
++				if err == nil {
++					cache[t] = item
++				}
++				return item, err
++			}
++		}
++		events = nil
++		history := len(state.History)
++		positions := make(map[string]int, len(state.Requests))
++		for _, x := range state.Requests {
++			positions[x.Request.ID] = len(x.Request.Events)
++		}
++		write, e := fn(tx, &state)
++		if e != nil || !write {
++			return e
++		}
++		if e := state.memberships(tx, org, s.Now().UTC()); e != nil {
++			return e
++		}
++		if err := state.permissions(tx, org, s.Now().UTC(), s.Actions); err != nil {
++			return err
++		}
++		for i := history; i < len(state.History); i++ {
++			events = append(events, AuditEvent{Org: org, Subject: "policy", Sequence: i + 1, Event: state.History[i]})
++		}
++		for _, x := range state.Requests {
++			r := x.Request
++			for i := positions[r.ID]; i < len(r.Events); i++ {
++				switch r.Events[i].Outcome {
++				case "active", "expired", "revoked":
++					if err := bump(tx, org, r.Requester); err != nil {
++						return err
++					}
++				}
++				events = append(events, AuditEvent{org, r.ID, i + 1, r.Events[i], r.Events[0].At})
++			}
++		}
++		plain, e := json.Marshal(state)
++		if e != nil {
++			return e
++		}
++		payload := base64.StdEncoding.EncodeToString(box.Seal(nil, nil, plain, aad(data.Revision+1)))
++		if !found {
++			_, e = tx.Exec("INSERT INTO access_request_state (org_id,revision,payload) VALUES (?,?,?)", org, 1, payload)
++			return e
++		}
++		res, e := tx.Exec("UPDATE access_request_state SET payload=?,revision=revision+1 WHERE org_id=? AND revision=?", payload, org, data.Revision)
++		if e != nil {
++			return e
++		}
++		n, e := res.RowsAffected()
++		if e != nil {
++			return e
++		}
++		if n != 1 {
++			return Conflict
++		}
++		return nil
++	})
++	if err == nil {
++		s.committed(ctx, events)
++	}
++	return err
++}
+diff --git a/pkg/services/accessrequests/targets.go b/pkg/services/accessrequests/targets.go
+new file mode 100644
+index 00000000000..af6abcc479d
+--- /dev/null
++++ b/pkg/services/accessrequests/targets.go
+@@ -0,0 +1,135 @@
++package accessrequests
++
++import (
++	"encoding/json"
++	"net/url"
++	"slices"
++
++	"github.com/grafana/grafana/pkg/infra/db"
++)
++
++type Contact struct {
++	Name  string `json:"name"`
++	Login string `json:"login"`
++	Email string `json:"email"`
++}
++type Snapshot struct {
++	Description  string    `json:"description,omitempty"`
++	Tags         []string  `json:"tags,omitempty"`
++	Path         []string  `json:"path,omitempty"`
++	Dashboards   []string  `json:"dashboards,omitempty"`
++	Count        *int      `json:"dashboardCount,omitempty"`
++	SourceType   string    `json:"sourceType,omitempty" xorm:"source_type"`
++	Address      string    `json:"address,omitempty"`
++	Database     string    `json:"database,omitempty" xorm:"db_name"`
++	Username     string    `json:"username,omitempty"`
++	Admins       []Contact `json:"admins,omitempty"`
++	ContactPoint string    `json:"contactPoint,omitempty"`
++}
++type Destination struct {
++	Channel   string `json:"channel"`
++	Status    string `json:"status"`
++	Recipient int64  `json:"recipient,omitempty"`
++}
++
++func (st *State) destinations(r Request, viewer int64, admin bool) []Destination {
++	var result []Destination
++	for _, d := range st.Jobs {
++		if d.Request != r.ID {
++			continue
++		}
++		item := Destination{Channel: "email", Status: "queued"}
++		if d.Card != nil {
++			item.Channel = "slack"
++		}
++		if d.Sent {
++			item.Status = "sent"
++		} else if d.Attempts > 0 {
++			item.Status = "retrying"
++		}
++		if admin || d.Recipient == viewer {
++			item.Recipient = d.Recipient
++		}
++		result = append(result, item)
++	}
++	return result
++}
++
++func (s Service) snapshot(st *State, tx *db.Session, org int64, l Locator, id int64, v Preview, p Policy) (Snapshot, error) {
++	out := Snapshot{ContactPoint: p.Slack}
++	h := v.Home
++	for h.Type == "folder" && len(out.Path) < 64 {
++		o, e := st.lookup(tx, org, Target{"folder", h.ID})
++		if e != nil {
++			return out, e
++		}
++		out.Path = append(out.Path, o.Title)
++		if o.Parent == "" {
++			break
++		}
++		h.ID = o.Parent
++	}
++	slices.Reverse(out.Path)
++	switch l.Target.Type {
++	case "dashboard":
++		if st.resolve != nil {
++			item, e := st.resolve(l.Target)
++			if e != nil {
++				return out, e
++			}
++			out.Description = item.Description
++			out.Tags = item.Tags
++			break
++		}
++		var obj struct{ Data string }
++		ok, e := tx.SQL("SELECT data FROM dashboard WHERE org_id=? AND id=?", org, id).Get(&obj)
++		if e != nil || !ok {
++			return out, e
++		}
++		var metadata struct {
++			Description string
++			Tags        []string
++		}
++		if json.Unmarshal([]byte(obj.Data), &metadata) == nil {
++			out.Description = metadata.Description
++			out.Tags = metadata.Tags
++		}
++	case "folder":
++		var row struct{ Description string }
++		_, e := tx.SQL("SELECT description FROM folder WHERE org_id=? AND id=?", org, id).Get(&row)
++		if e != nil {
++			return out, e
++		}
++		out.Description = row.Description
++		if st.resolve != nil {
++			item, e := st.resolve(l.Target)
++			if e != nil {
++				return out, e
++			}
++			out.Description = item.Description
++		}
++		var children []object
++		if e := tx.SQL("SELECT title FROM dashboard WHERE org_id=? AND folder_uid=? AND deleted IS NULL AND is_folder=false ORDER BY title", org, l.Target.UID).Find(&children); e != nil {
++			return out, e
++		}
++		n := len(children)
++		out.Count = &n
++		for _, child := range children {
++			out.Dashboards = append(out.Dashboards, child.Title)
++		}
++	case "datasource":
++		var data struct{ Kind, Address, DbName, Username string }
++		_, e := tx.SQL("SELECT type AS kind,url AS address,"+s.DB.Quote("database")+" AS db_name,"+s.DB.Quote("user")+" AS username FROM data_source WHERE org_id=? AND id=?", org, id).Get(&data)
++		if e != nil {
++			return out, e
++		}
++		out.SourceType = data.Kind
++		out.Database = data.DbName
++		out.Username = data.Username
++		if u, e := url.Parse(data.Address); e == nil && u.Host != "" {
++			out.Address = u.Scheme + "://" + u.Host
++		}
++	}
++	e := tx.SQL("SELECT u.name,u.login,u.email FROM "+s.DB.Quote("user")+" u JOIN org_user ou ON ou.user_id=u.id WHERE ou.org_id=? AND ou.role=? AND u.is_disabled=false", org, "Admin").Find(&out.Admins)
++	return out, e
++}
+diff --git a/pkg/services/accessrequests/team.go b/pkg/services/accessrequests/team.go
+new file mode 100644
+index 00000000000..8fb15cc9cf0
+--- /dev/null
++++ b/pkg/services/accessrequests/team.go
+@@ -0,0 +1,58 @@
++package accessrequests
++
++import (
++	"fmt"
++	"time"
++
++	"github.com/google/uuid"
++
++	"github.com/grafana/grafana/pkg/infra/db"
++)
++
++type TeamAssignment struct {
++	Team, User int64
++	UID        string
++}
++
++func (st *State) teams(tx *db.Session, org int64, now time.Time) error {
++	if st.Teams == nil {
++		st.Teams = map[string]TeamAssignment{}
++	}
++	needed := map[string]bool{}
++	for _, x := range st.Requests {
++		r := x.Request
++		if r.State != "active" || r.Target.Type != "team" {
++			continue
++		}
++		key := fmt.Sprintf("%d/%d", r.Requester, x.Object)
++		needed[key] = true
++		if _, ok := st.Teams[key]; ok {
++			continue
++		}
++		var existing object
++		ok, e := tx.SQL("SELECT id FROM team_member WHERE org_id=? AND team_id=? AND user_id=?", org, x.Object, r.Requester).Get(&existing)
++		if e != nil {
++			return e
++		}
++		if ok {
++			continue
++		}
++		a := TeamAssignment{x.Object, r.Requester, uuid.NewString()}
++		_, e = tx.Exec("INSERT INTO team_member (uid,org_id,team_id,user_id,external,permission,created,updated) VALUES (?,?,?,?,?,?,?,?)", a.UID, org, a.Team, a.User, false, 0, now, now)
++		if e != nil {
++			return e
++		}
++		st.Teams[key] = a
++	}
++	for key, a := range st.Teams {
++		if needed[key] {
++			continue
++		}
++		_, e := tx.Exec("DELETE FROM team_member WHERE org_id=? AND team_id=? AND user_id=? AND uid=? AND external=false AND permission=0 AND updated=created", org, a.Team, a.User, a.UID)
++		if e != nil {
++			return e
++		}
++		delete(st.Teams, key)
++	}
++	return nil
++}
+diff --git a/pkg/services/accessrequests/team_integration_test.go b/pkg/services/accessrequests/team_integration_test.go
+new file mode 100644
+index 00000000000..a8e39c7ec0a
+--- /dev/null
++++ b/pkg/services/accessrequests/team_integration_test.go
+@@ -0,0 +1,105 @@
++package accessrequests
++
++import (
++	"context"
++	"fmt"
++	"testing"
++	"time"
++
++	"github.com/prometheus/client_golang/prometheus"
++	"github.com/stretchr/testify/require"
++
++	"github.com/grafana/grafana/pkg/infra/db"
++	"github.com/grafana/grafana/pkg/setting"
++)
++
++type auditLog []AuditEvent
++
++func (a *auditLog) RecordAccessRequest(_ context.Context, e AuditEvent) { *a = append(*a, e) }
++func TestIntegrationAccessRequestTeam(t *testing.T) {
++	if testing.Short() {
++		t.Skip("SQL integration")
++	}
++	store := db.NewTestStore(t)
++	ctx := t.Context()
++	now := time.Now().UTC()
++	var audit auditLog
++	reg := prometheus.NewRegistry()
++	s := Service{DB: store, Metrics: NewMetrics(reg), Audit: &audit, Config: setting.AccessRequestsSettings{Enabled: true, CrossOrg: true, MaxDuration: time.Hour}, Secret: "test", Now: func() time.Time { return now }}
++	require.NoError(t, store.WithDbSession(ctx, func(tx *db.Session) error {
++		for _, id := range []int64{3, 4, 5} {
++			_, e := tx.Exec("INSERT INTO "+store.Quote("user")+" (id,uid,version,login,email,org_id,created,updated,is_admin,is_disabled,is_service_account) VALUES (?,?,1,?,?,42,?,?,false,false,false)", id, fmt.Sprint(id), fmt.Sprint(id), fmt.Sprint(id)+"@example.org", now, now)
++			if e != nil {
++				return e
++			}
++		}
++		_, e := tx.Exec("INSERT INTO team (id,uid,name,org_id,created,updated) VALUES (?,?,?,?,?,?)", 9, "responders", "Responders", 42, now, now)
++		if e != nil {
++			return e
++		}
++		_, e = tx.Exec("INSERT INTO org_user (org_id,user_id,role,created,updated) VALUES (?,?,?,?,?)", 42, 4, "Admin", now, now)
++		return e
++	}))
++	run := func(c Command, expected error) any {
++		t.Helper()
++		c.Org = 42
++		c.Enabled = true
++		v, e := s.Execute(ctx, c)
++		require.ErrorIs(t, e, expected)
++		return v
++	}
++	settings := run(Command{Operation: "saveSettings", User: 4, Input: &Settings{Enabled: true}}, nil).(Settings)
++	home := Home{"team", "responders"}
++	a := Submission{Locator: Locator{Kind: "membership", Target: Target{"team", home.ID}}, Home: home, Level: "Member", Permanent: true, Reason: "support"}
++	create := Command{Operation: "create", User: 3, Input: &a, Key: "new"}
++	run(create, Invalid)
++	getPolicy := Command{Operation: "policy", User: 4, Home: home}
++	require.Equal(t, Home{"organization", "42"}, run(getPolicy, nil).(map[string]any)["origin"])
++	for _, p := range []Policy{{Users: []int64{999}}, {Teams: []int64{999}}, {Slack: "unknown"}} {
++		run(Command{Operation: "savePolicy", User: 4, Home: home, Input: &p}, Invalid)
++	}
++	policy := Command{Operation: "savePolicy", User: 4, Home: home, Input: &Policy{Permanent: true}}
++	p := run(policy, nil).(Policy)
++	run(policy, Conflict)
++	require.Equal(t, home, run(getPolicy, nil).(map[string]any)["origin"])
++	r := run(create, nil).(Request)
++	require.Nil(t, r.Snapshot.Details)
++	run(Command{Operation: "detail", User: 5, ID: r.ID}, Missing)
++	a.Reason = "changed"
++	run(create, Conflict)
++	r = run(Command{Operation: "decide", User: 4, ID: r.ID, Revision: r.Revision, Input: &Decision{Outcome: "approve"}, Key: "yes"}, nil).(Request)
++	require.Nil(t, r.Deadline)
++	check := func(want bool) {
++		t.Helper()
++		require.NoError(t, store.WithDbSession(ctx, func(tx *db.Session) error {
++			var m member
++			ok, e := tx.SQL("SELECT user_id FROM team_member WHERE org_id=? AND user_id=? AND team_id=?", 42, 3, 9).Get(&m)
++			require.Equal(t, want, ok)
++			return e
++		}))
++	}
++	check(true)
++	settings.Enabled = false
++	run(Command{Operation: "saveSettings", User: 4, Input: &settings}, nil)
++	now = now.Add(48 * time.Hour)
++	require.Equal(t, "active", run(Command{Operation: "detail", User: 3, ID: r.ID}, nil).(Detail).State)
++	revoke := Command{Operation: "revoke", User: 4, ID: r.ID, Input: &Version{Version: r.Revision - 1}, Key: "end"}
++	run(revoke, Conflict)
++	revoke.Input = &Version{Version: r.Revision}
++	ended := run(revoke, nil).(Request)
++	require.Equal(t, "revoked", ended.State)
++	check(false)
++	run(Command{Operation: "reset", User: 4, Home: home, Revision: p.Revision}, nil)
++	require.Equal(t, Home{"organization", "42"}, run(getPolicy, nil).(map[string]any)["origin"])
++	var events []Event
++	for _, a := range audit {
++		if a.Subject == r.ID {
++			events = append(events, a.Event)
++		}
++	}
++	require.Equal(t, ended.Events, events)
++	s.Metrics.publish(counts{{"membership", "revoked"}: 1})
++	metrics, e := reg.Gather()
++	require.NoError(t, e)
++	require.NotEmpty(t, metrics)
++}
+diff --git a/pkg/services/accessrequests/worker.go b/pkg/services/accessrequests/worker.go
+new file mode 100644
+index 00000000000..0be389d27e1
+--- /dev/null
++++ b/pkg/services/accessrequests/worker.go
+@@ -0,0 +1,172 @@
++package accessrequests
++
++import (
++	"context"
++	"errors"
++	"time"
++
++	"github.com/grafana/grafana/pkg/infra/db"
++	"github.com/grafana/grafana/pkg/infra/log"
++)
++
++func (st *State) memberships(tx *db.Session, org int64, now time.Time) error {
++	if st.Memberships == nil {
++		st.Memberships = map[int64]int64{}
++	}
++	if st.MembershipUpdated == nil {
++		st.MembershipUpdated = map[int64]time.Time{}
++	}
++	// A separate membership write transfers ownership even if the role remains None.
++	for user, id := range st.Memberships {
++		var current BasicAssignment
++		found, err := tx.SQL("SELECT updated FROM org_user WHERE id=? AND org_id=? AND user_id=?", id, org, user).Get(&current)
++		if err != nil {
++			return err
++		}
++		if !found || !current.Updated.Equal(st.MembershipUpdated[user]) {
++			delete(st.Memberships, user)
++			delete(st.MembershipUpdated, user)
++		}
++	}
++	needed := map[int64]bool{}
++	for _, x := range st.Requests {
++		r := x.Request
++		if r.State != "active" {
++			continue
++		}
++		needed[r.Requester] = true
++		if st.Memberships[r.Requester] != 0 || x.Applied {
++			continue
++		}
++		var existing BasicAssignment
++		ok, e := tx.SQL("SELECT id,updated FROM org_user WHERE org_id=? AND user_id=?", org, r.Requester).Get(&existing)
++		if e != nil {
++			return e
++		}
++		x.Applied = true
++		if ok {
++			continue
++		}
++		if _, e = tx.Exec("INSERT INTO org_user (org_id,user_id,role,created,updated) VALUES (?,?,?,?,?)", org, r.Requester, "None", now, now); e != nil {
++			return e
++		}
++		ok, e = tx.SQL("SELECT id,updated FROM org_user WHERE org_id=? AND user_id=?", org, r.Requester).Get(&existing)
++		if e != nil {
++			return e
++		}
++		if !ok {
++			return Conflict
++		}
++		st.Memberships[r.Requester] = existing.ID
++		st.MembershipUpdated[r.Requester] = existing.Updated
++	}
++	if err := st.roles(tx, org, now); err != nil {
++		return err
++	}
++	if err := st.teams(tx, org, now); err != nil {
++		return err
++	}
++	for user, id := range st.Memberships {
++		if !needed[user] {
++			if _, e := tx.Exec("DELETE FROM org_user WHERE id=? AND org_id=? AND user_id=? AND role=? AND NOT EXISTS (SELECT 1 FROM team_member WHERE org_id=? AND user_id=?)", id, org, user, "None", org, user); e != nil {
++				return e
++			}
++			delete(st.Memberships, user)
++			delete(st.MembershipUpdated, user)
++		}
++	}
++	return nil
++}
++
++func (s Service) Run(ctx context.Context) error {
++	interval := s.Config.ExpiryInterval / 2
++	if interval <= 0 {
++		interval = 30 * time.Second
++	}
++	tick := time.NewTicker(min(interval, 5*time.Second))
++	defer tick.Stop()
++	logger := log.New("accessrequests")
++	deliveries := make(chan int64, 50)
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		for {
++			select {
++			case <-ctx.Done():
++				return
++			case org := <-deliveries:
++				if err := s.deliver(ctx, org); err != nil && !errors.Is(err, Conflict) {
++					logger.Error("Cannot deliver access notifications", "orgId", org, "error", err)
++				}
++			}
++		}
++	}()
++	defer func() { <-done }()
++	for {
++		snapshot := counts{}
++		complete := true
++		var cursor int64
++		for ctx.Err() == nil {
++			var rows []object
++			e := s.DB.WithDbSession(ctx, func(tx *db.Session) error {
++				return tx.SQL("SELECT org_id AS id FROM access_request_state WHERE org_id>? ORDER BY org_id LIMIT 50", cursor).Find(&rows)
++			})
++			if e != nil {
++				complete = false
++				logger.Error("Cannot scan access requests", "error", e)
++				break
++			}
++			for _, row := range rows {
++				cursor = row.ID
++				e = s.update(ctx, cursor, func(tx *db.Session, st *State) (bool, error) {
++					changed, err := s.reconcile(tx, st, cursor, s.Now().UTC())
++					snapshot.add(st)
++					return changed, err
++				})
++				if e != nil {
++					complete = false
++				}
++				if e == nil {
++					select {
++					case deliveries <- cursor:
++					default:
++					}
++				}
++				if e != nil && !errors.Is(e, Conflict) {
++					logger.Error("Cannot reconcile access requests", "orgId", cursor, "error", e)
++				}
++			}
++			if len(rows) < 50 {
++				break
++			}
++		}
++		if complete && ctx.Err() == nil {
++			s.Metrics.publish(snapshot)
++		}
++		select {
++		case <-ctx.Done():
++			return nil
++		case <-tick.C:
++		}
++	}
++}
++
++func (s Service) Active(ctx context.Context, org, user int64) ([]Entry, error) {
++	var active []Entry
++	e := s.update(ctx, org, func(tx *db.Session, st *State) (bool, error) {
++		now := s.Now().UTC()
++		for _, x := range st.Requests {
++			r := x.Request
++			if r.Requester != user || r.State != "active" || r.Deadline != nil && !now.Before(*r.Deadline) {
++				continue
++			}
++			o, e := st.lookup(tx, org, r.Target)
++			if e != nil || o.ID != x.Object {
++				continue
++			}
++			active = append(active, *x)
++		}
++		return false, nil
++	})
++	return active, e
++}
+diff --git a/pkg/services/authz/rbac_settings.go b/pkg/services/authz/rbac_settings.go
+index 24f1736d541..95fac3814f0 100644
+--- a/pkg/services/authz/rbac_settings.go
++++ b/pkg/services/authz/rbac_settings.go
+@@ -47,6 +47,10 @@ func readAuthzClientSettings(cfg *setting.Cfg) (*authzClientSettings, error) {
+ 	s := &authzClientSettings{}
+ 	// Cache duration applies to the server cache in proc, so it's relevant for both modes.
+ 	s.cacheTTL = authzSection.Key("cache_ttl").MustDuration(30 * time.Second)
++	if cfg.AccessRequests.Enabled {
++		// Temporary grants and revocations must be visible on the next authorization check.
++		s.cacheTTL = 0
++	}
+ 
+ 	s.mode = mode
+ 	if s.mode == clientModeInproc {
+diff --git a/pkg/services/authz/rbac_settings_test.go b/pkg/services/authz/rbac_settings_test.go
+index 98d4a0c9db8..6a6c26fbb92 100644
+--- a/pkg/services/authz/rbac_settings_test.go
++++ b/pkg/services/authz/rbac_settings_test.go
+@@ -38,3 +38,17 @@ func TestReadEmbeddedRBACServerSettingsForcePermissionRoleActionIndex(t *testing
+ 		})
+ 	}
+ }
++
++func TestAccessRequestCacheTTL(t *testing.T) {
++	cfg := setting.NewCfg()
++	parsed, err := ini.Load([]byte("[authorization]\ncache_ttl=1m\n"))
++	require.NoError(t, err)
++	cfg.Raw = parsed
++	settings, err := readAuthzClientSettings(cfg)
++	require.NoError(t, err)
++	require.NotZero(t, settings.cacheTTL)
++	cfg.AccessRequests.Enabled = true
++	settings, err = readAuthzClientSettings(cfg)
++	require.NoError(t, err)
++	require.Zero(t, settings.cacheTTL)
++}
+diff --git a/pkg/services/featuremgmt/registry.go b/pkg/services/featuremgmt/registry.go
+index b9821810aec..765183e815c 100644
+--- a/pkg/services/featuremgmt/registry.go
++++ b/pkg/services/featuremgmt/registry.go
+@@ -17,6 +17,7 @@ import (
+ var (
+ 	// Register each toggle here
+ 	standardFeatureFlags = []FeatureFlag{
++		{Name: "accessRequests", Description: "Enable reviewed requests for temporary access", Stage: FeatureStagePublicPreview, Owner: grafanaSearchAndStorageSquad, Expression: "false", Generate: Generate{LegacyGo: true, LegacyFrontend: true, React: true}},
+ 		{
+ 			Name:        "panelTitleSearch",
+ 			Description: "Search for dashboards using panel title",
+diff --git a/pkg/services/featuremgmt/toggles_gen.csv b/pkg/services/featuremgmt/toggles_gen.csv
+index 72c86bf0793..094368862a6 100644
+--- a/pkg/services/featuremgmt/toggles_gen.csv
++++ b/pkg/services/featuremgmt/toggles_gen.csv
+@@ -1,4 +1,5 @@
+ Created,Name,Stage,Owner,requiresDevMode,RequiresRestart,FrontendOnly
++2026-12-24,accessRequests,preview,@grafana/grafana-search-and-storage,false,false,false
+ 2022-02-15,panelTitleSearch,preview,@grafana/grafana-search-and-storage,false,false,false
+ 2023-01-03,publicDashboardsEmailSharing,preview,@grafana/grafana-operator-experience-squad,false,false,false
+ 2023-06-19,lokiExperimentalStreaming,experimental,@grafana/data-sources-plugins,false,false,false
+diff --git a/pkg/services/featuremgmt/toggles_gen.go b/pkg/services/featuremgmt/toggles_gen.go
+index 60228cf0937..c1b9c7397fe 100644
+--- a/pkg/services/featuremgmt/toggles_gen.go
++++ b/pkg/services/featuremgmt/toggles_gen.go
+@@ -7,6 +7,10 @@
+ package featuremgmt
+ 
+ const (
++	// FlagAccessRequests
++	// Enable reviewed requests for temporary access
++	FlagAccessRequests = "accessRequests"
++
+ 	// FlagPanelTitleSearch
+ 	// Search for dashboards using panel title
+ 	FlagPanelTitleSearch = "panelTitleSearch"
+diff --git a/pkg/services/featuremgmt/toggles_gen.json b/pkg/services/featuremgmt/toggles_gen.json
+index e894b295ac7..c78e28a68b4 100644
+--- a/pkg/services/featuremgmt/toggles_gen.json
++++ b/pkg/services/featuremgmt/toggles_gen.json
+@@ -3,6 +3,19 @@
+   "apiVersion": "featuretoggle.grafana.app/v0alpha1",
+   "metadata": {},
+   "items": [
++    {
++      "metadata": {
++        "name": "accessRequests",
++        "resourceVersion": "1798144577083",
++        "creationTimestamp": "2026-12-24T20:36:17Z"
++      },
++      "spec": {
++        "description": "Enable reviewed requests for temporary access",
++        "stage": "preview",
++        "codeowner": "@grafana/grafana-search-and-storage",
++        "expression": "false"
++      }
++    },
+     {
+       "metadata": {
+         "name": "alertEnrichment",
+diff --git a/pkg/services/navtree/navtreeimpl/admin.go b/pkg/services/navtree/navtreeimpl/admin.go
+index f38e404e719..a188dca4c6c 100644
+--- a/pkg/services/navtree/navtreeimpl/admin.go
++++ b/pkg/services/navtree/navtreeimpl/admin.go
+@@ -1,6 +1,8 @@
+ package navtreeimpl
+ 
+ import (
++	"strconv"
++
+ 	"github.com/grafana/grafana/pkg/apimachinery/identity"
+ 	"github.com/grafana/grafana/pkg/login/social"
+ 	ac "github.com/grafana/grafana/pkg/services/accesscontrol"
+@@ -148,6 +150,9 @@ func (s *ServiceImpl) getAdminNode(c *contextmodel.ReqContext) (*navtree.NavLink
+ 		})
+ 	}
+ 
++	if s.cfg.AccessRequests.Enabled && s.features.IsEnabled(ctx, featuremgmt.FlagAccessRequests) && c.HasRole(identity.RoleAdmin) {
++		accessNodeLinks = append(accessNodeLinks, &navtree.NavLink{Text: "Access requests", Id: "access-requests", Url: s.cfg.AppSubURL + "/access-requests/" + strconv.FormatInt(c.GetOrgID(), 10) + "/settings", Icon: "shield"})
++	}
+ 	usersNode := &navtree.NavLink{
+ 		Text:     "Users and access",
+ 		SubTitle: "Configure access for individual users, teams, and service accounts",
+diff --git a/pkg/services/navtree/navtreeimpl/navtree.go b/pkg/services/navtree/navtreeimpl/navtree.go
+index 31df7eb295c..4669a8dc8ea 100644
+--- a/pkg/services/navtree/navtreeimpl/navtree.go
++++ b/pkg/services/navtree/navtreeimpl/navtree.go
+@@ -3,6 +3,7 @@ package navtreeimpl
+ import (
+ 	"github.com/open-feature/go-sdk/openfeature"
+ 	"go.opentelemetry.io/otel"
++	"strconv"
+ 
+ 	"github.com/grafana/grafana/pkg/api/dtos"
+ 	"github.com/grafana/grafana/pkg/infra/kvstore"
+@@ -289,6 +290,9 @@ func (s *ServiceImpl) getProfileNode(c *contextmodel.ReqContext) *navtree.NavLin
+ 		Text: "Notification history", Id: "profile/notifications", Url: s.cfg.AppSubURL + "/profile/notifications", Icon: "bell",
+ 	})
+ 
++	if s.cfg.AccessRequests.Enabled && s.features.IsEnabled(c.Req.Context(), featuremgmt.FlagAccessRequests) {
++		children = append(children, &navtree.NavLink{Text: "Access requests", Id: "profile/access-requests", Url: s.cfg.AppSubURL + "/access-requests/" + strconv.FormatInt(c.GetOrgID(), 10) + "/mine", Icon: "shield"})
++	}
+ 	if s.cfg.AddChangePasswordLink() {
+ 		children = append(children, &navtree.NavLink{
+ 			Text: "Change password", Id: "profile/password", Url: s.cfg.AppSubURL + "/profile/password",
+diff --git a/pkg/services/ngalert/ngalert.go b/pkg/services/ngalert/ngalert.go
+index 32fad7c3215..09ad180a1af 100644
+--- a/pkg/services/ngalert/ngalert.go
++++ b/pkg/services/ngalert/ngalert.go
+@@ -169,6 +169,8 @@ func ProvideService(
+ 
+ // AlertNG is the service for evaluating the condition of an alert definition.
+ type AlertNG struct {
++	AccessRequestReceivers *notifier.ReceiverService
++
+ 	Cfg                   *setting.Cfg
+ 	FeatureToggles        featuremgmt.FeatureToggles
+ 	DataSourceCache       datasources.CacheService
+@@ -527,6 +529,7 @@ func (ng *AlertNG) init() error {
+ 		emailValidator,
+ 		ng.MultiOrgAlertmanager,
+ 	)
++	ng.AccessRequestReceivers = receiverService
+ 	receiverTestService := notifier.NewReceiverTestingService(
+ 		receiverService,
+ 		ng.MultiOrgAlertmanager,
+diff --git a/pkg/services/sqlstore/migrations/access_requests.go b/pkg/services/sqlstore/migrations/access_requests.go
+new file mode 100644
+index 00000000000..8d3bbb4b300
+--- /dev/null
++++ b/pkg/services/sqlstore/migrations/access_requests.go
+@@ -0,0 +1,16 @@
++package migrations
++
++import . "github.com/grafana/grafana/pkg/services/sqlstore/migrator"
++
++func addAccessRequests(m *Migrator) {
++	m.AddMigration("create access request state", NewAddTableMigration(Table{Name: "access_request_state", Columns: []*Column{
++		{Name: "org_id", Type: DB_BigInt, IsPrimaryKey: true},
++		{Name: "revision", Type: DB_BigInt},
++		{Name: "payload", Type: DB_LongText},
++	}}))
++
++	m.AddMigration("create access request generations", NewAddTableMigration(Table{Name: "access_request_generation", Columns: []*Column{
++		{Name: "subject", Type: DB_NVarchar, Length: 64, IsPrimaryKey: true},
++		{Name: "generation", Type: DB_BigInt},
++	}}))
++}
+diff --git a/pkg/services/sqlstore/migrations/migrations.go b/pkg/services/sqlstore/migrations/migrations.go
+index 8b7de41c8c1..208221c21d5 100644
+--- a/pkg/services/sqlstore/migrations/migrations.go
++++ b/pkg/services/sqlstore/migrations/migrations.go
+@@ -195,4 +195,5 @@ func (oss *OSSMigrations) AddMigration(mg *Migrator) {
+ 	ualert.ExpandAlertRuleMissingSeriesEvalsToResolve(mg)
+ 
+ 	accesscontrol.AddReceiverUIDPermissionsMigration(mg)
++	addAccessRequests(mg)
+ }
+diff --git a/pkg/services/sqlstore/migrations/testdata/migration_ids.txt b/pkg/services/sqlstore/migrations/testdata/migration_ids.txt
+index b463e7206ed..c6dddcd3f83 100644
+--- a/pkg/services/sqlstore/migrations/testdata/migration_ids.txt
++++ b/pkg/services/sqlstore/migrations/testdata/migration_ids.txt
+@@ -744,3 +744,5 @@
+ "alter alert_rule missing_series_evals_to_resolve column to bigint"
+ "alter alert_rule_version missing_series_evals_to_resolve column to bigint"
+ "copy receiver permissions to the uids of receivers"
++"create access request state"
++"create access request generations"
+diff --git a/pkg/setting/access_requests.go b/pkg/setting/access_requests.go
+new file mode 100644
+index 00000000000..fbc21feb101
+--- /dev/null
++++ b/pkg/setting/access_requests.go
+@@ -0,0 +1,47 @@
++package setting
++
++import (
++	"fmt"
++	"gopkg.in/ini.v1"
++	"net/url"
++	"strings"
++	"time"
++)
++
++type AccessRequestsSettings struct {
++	SlackSigningSecret                             string
++	Enabled, CrossOrg                              bool
++	MaxDuration, ExpiryInterval, ScheduleFreshness time.Duration
++	ApprovedDestinations                           []string
++}
++
++func (c *Cfg) readAccessRequests(f *ini.File) error {
++	s := f.Section("access_requests")
++	a := &c.AccessRequests
++	a.SlackSigningSecret = s.Key("slack_signing_secret").String()
++	for key, p := range map[string]*bool{"enabled": &a.Enabled, "cross_org": &a.CrossOrg} {
++		*p = key == "cross_org"
++		if s.HasKey(key) {
++			v, e := s.Key(key).Bool()
++			if e != nil {
++				return fmt.Errorf("invalid access_requests.%s", key)
++			}
++			*p = v
++		}
++	}
++	for key, p := range map[string]*time.Duration{"max_duration": &a.MaxDuration, "expiry_interval": &a.ExpiryInterval, "schedule_freshness": &a.ScheduleFreshness} {
++		v, e := time.ParseDuration(s.Key(key).MustString(map[string]string{"max_duration": "8h", "expiry_interval": "60s", "schedule_freshness": "30s"}[key]))
++		if e != nil || v < time.Second || v > 24*time.Hour {
++			return fmt.Errorf("invalid access_requests.%s", key)
++		}
++		*p = v
++	}
++	for _, d := range strings.FieldsFunc(s.Key("approved_destinations").String(), func(r rune) bool { return r == ',' || r == ' ' }) {
++		u, e := url.Parse(d)
++		if e != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
++			return fmt.Errorf("invalid schedule destination")
++		}
++		a.ApprovedDestinations = append(a.ApprovedDestinations, d)
++	}
++	return nil
++}
+diff --git a/pkg/setting/setting.go b/pkg/setting/setting.go
+index a33001dbbb0..efc46725384 100644
+--- a/pkg/setting/setting.go
++++ b/pkg/setting/setting.go
+@@ -132,9 +132,10 @@ var (
+ // Deprecated: Direct access to Cfg will be disallowed in a future release.
+ // Use the ConfigProvider interface (see pkg/configprovider/configprovider.go) instead.
+ type Cfg struct {
+-	Target []string
+-	Raw    *ini.File
+-	Logger log.Logger
++	AccessRequests AccessRequestsSettings
++	Target         []string
++	Raw            *ini.File
++	Logger         log.Logger
+ 
+ 	withoutGlobals bool
+ 
+@@ -1650,6 +1651,9 @@ func (cfg *Cfg) parseINIFile(iniFile *ini.File) error {
+ 	provisioning := valueAsString(iniFile.Section("paths"), "provisioning", "")
+ 	cfg.ProvisioningPath = makeAbsolute(provisioning, cfg.HomePath)
+ 
++	if err := cfg.readAccessRequests(iniFile); err != nil {
++		return err
++	}
+ 	if err := cfg.readServerSettings(iniFile); err != nil {
+ 		return err
+ 	}
+diff --git a/playwright.config.ts b/playwright.config.ts
+index 94a42815e37..9b67812a129 100644
+--- a/playwright.config.ts
++++ b/playwright.config.ts
+@@ -148,6 +148,10 @@ export default defineConfig<PluginOptions>({
+       name: 'notebooks',
+       testDir: path.join(testDirRoot, '/notebooks-suite'),
+     }),
++    withAuth({
++      name: 'access-requests',
++      testDir: path.join(testDirRoot, '/access-requests'),
++    }),
+     withAuth({
+       name: 'diagnostics',
+       testDir: path.join(testDirRoot, '/diagnostics-suite'),
+diff --git a/public/app/features/accessRequests/BlockedResource.tsx b/public/app/features/accessRequests/BlockedResource.tsx
+new file mode 100644
+index 00000000000..fed04ceeb28
+--- /dev/null
++++ b/public/app/features/accessRequests/BlockedResource.tsx
+@@ -0,0 +1,24 @@
++import { type ReactNode } from 'react';
++
++import { useFlagAccessRequests } from '@grafana/runtime/internal';
++import { contextSrv } from 'app/core/services/context_srv';
++
++import { RequestForm } from './RequestPage';
++import { api } from './api';
++
++export function BlockedResource({ type, uid, children }: { type: string; uid?: string; children?: ReactNode }) {
++  if (!useFlagAccessRequests() || !uid || !contextSrv.isSignedIn) {
++    return <>{children}</>;
++  }
++  return (
++    <Check type={type} uid={uid}>
++      {children}
++    </Check>
++  );
++}
++function Check({ type, uid, children }: { type: string; uid: string; children?: ReactNode }) {
++  const org = contextSrv.user.orgId;
++  const locator = { target: { type, uid }, kind: type === 'team' ? 'membership' : 'resource' };
++  const { currentData } = api.useAccessPreviewQuery({ org, locator });
++  return currentData ? <RequestForm key={uid} org={org} locator={locator} preview={currentData} /> : <>{children}</>;
++}
+diff --git a/public/app/features/accessRequests/Elevation.tsx b/public/app/features/accessRequests/Elevation.tsx
+new file mode 100644
+index 00000000000..dfb0334151a
+--- /dev/null
++++ b/public/app/features/accessRequests/Elevation.tsx
+@@ -0,0 +1,23 @@
++import { t } from '@grafana/i18n';
++import { config } from '@grafana/runtime';
++import { useFlagAccessRequests } from '@grafana/runtime/internal';
++import { contextSrv } from 'app/core/services/context_srv';
++
++export function Elevation({ uid }: { uid?: string }) {
++  if (!useFlagAccessRequests() || !uid) {
++    return null;
++  }
++  return (
++    <a
++      href={
++        config.appSubUrl +
++        '/access-requests/' +
++        contextSrv.user.orgId +
++        '/elevation?dashboard=' +
++        encodeURIComponent(uid)
++      }
++    >
++      {t('access-requests.elevate', 'Request a role')}
++    </a>
++  );
++}
+diff --git a/public/app/features/accessRequests/Inbox.tsx b/public/app/features/accessRequests/Inbox.tsx
+new file mode 100644
+index 00000000000..558a97259d4
+--- /dev/null
++++ b/public/app/features/accessRequests/Inbox.tsx
+@@ -0,0 +1,45 @@
++import { useState } from 'react';
++
++import { t } from '@grafana/i18n';
++import { Button, TextLink } from '@grafana/ui';
++
++import { api } from './api';
++
++export function Inbox({ org, view }: { org: number; view: string }) {
++  const [state, setState] = useState('');
++  const [cursor, setCursor] = useState('');
++  const { currentData, isError } = api.useAccessListQuery({ org, view, state, cursor }, { pollingInterval: 5000 });
++  return (
++    <>
++      <label>
++        {t('access-requests.filter', 'Filter by state')}{' '}
++        <select
++          value={state}
++          onChange={(e) => {
++            setState(e.target.value);
++            setCursor('');
++          }}
++        >
++          <option value="">{t('access-requests.all', 'All')}</option>
++          {['pending', 'active', 'denied', 'revoked', 'expired', 'cancelled', 'approved'].map((x) => (
++            <option key={x}>{x}</option>
++          ))}
++        </select>
++      </label>
++      {isError && <p role="alert">{t('access-requests.list-error', 'Unable to load requests')}</p>}
++      <ul>
++        {currentData?.items.map((r) => (
++          <li key={r.id}>
++            <TextLink href={r.statusUrl}>
++              {r.snapshot.title} · {r.level} · {r.state} · {r.votes?.length ?? 0}/{r.snapshot.quorum}
++            </TextLink>
++          </li>
++        ))}
++      </ul>
++      {cursor && <Button onClick={() => setCursor('')}>{t('access-requests.first', 'First page')}</Button>}
++      {currentData?.nextCursor && (
++        <Button onClick={() => setCursor(currentData.nextCursor)}>{t('access-requests.next', 'Next page')}</Button>
++      )}
++    </>
++  );
++}
+diff --git a/public/app/features/accessRequests/PolicyTab.tsx b/public/app/features/accessRequests/PolicyTab.tsx
+new file mode 100644
+index 00000000000..f831280c872
+--- /dev/null
++++ b/public/app/features/accessRequests/PolicyTab.tsx
+@@ -0,0 +1,68 @@
++import { useState } from 'react';
++
++import { generateUUID } from '@grafana/data';
++import { t } from '@grafana/i18n';
++import { useFlagAccessRequests } from '@grafana/runtime/internal';
++import { Button } from '@grafana/ui';
++import { contextSrv } from 'app/core/services/context_srv';
++
++import { PolicyFields } from './SettingsPage';
++import { api, type Policy } from './api';
++
++export function PolicyTab({ type, uid }: { type: string; uid: string }) {
++  if (!useFlagAccessRequests() || !uid) {
++    return null;
++  }
++  return <PolicyView type={type} uid={uid} />;
++}
++function PolicyView({ type, uid }: { type: string; uid: string }) {
++  const org = contextSrv.user.orgId;
++  const path = '/policies/' + type + '/' + encodeURIComponent(uid);
++  const { currentData } = api.useAccessPolicyQuery({ org, path });
++  if (!currentData) {
++    return null;
++  }
++  const { local, effective, origin } = currentData;
++  return (
++    <details>
++      <summary>{t('access-requests.policy', 'Access request policy')}</summary>
++      <p>
++        {t('access-requests.origin', 'Inherited or local policy from {{home}}', {
++          home: origin.type + '/' + origin.id,
++        })}
++      </p>
++      <Editor
++        key={path + local.revision}
++        path={path}
++        org={org}
++        team={type === 'team'}
++        initial={{ ...effective, revision: local.revision, source: local.source }}
++      />
++    </details>
++  );
++}
++function Editor({ org, path, team, initial }: { org: number; path: string; team: boolean; initial: Policy }) {
++  const [p, set] = useState(initial);
++  const [save, status] = api.useChangeAccessMutation();
++  return (
++    <div>
++      <PolicyFields org={org} path={path} policy={p} team={team} onChange={set} />
++      <Button
++        type="button"
++        disabled={status.isLoading}
++        onClick={() => save({ org, path, body: p, key: generateUUID(), method: 'PUT' })}
++      >
++        {t('access-requests.save-policy', 'Save policy')}
++      </Button>
++      {p.revision > 0 && (
++        <Button
++          type="button"
++          onClick={() => save({ org, path, body: {}, key: generateUUID(), method: 'DELETE', revision: p.revision })}
++        >
++          {t('access-requests.reset', 'Reset to inherited policy')}
++        </Button>
++      )}
++      {status.isError && <p role="alert">{t('access-requests.policy-error', 'Policy could not be updated')}</p>}
++    </div>
++  );
++}
+diff --git a/public/app/features/accessRequests/RequestPage.test.tsx b/public/app/features/accessRequests/RequestPage.test.tsx
+new file mode 100644
+index 00000000000..bbaeca04851
+--- /dev/null
++++ b/public/app/features/accessRequests/RequestPage.test.tsx
+@@ -0,0 +1,28 @@
++import { render, screen } from 'test/test-utils';
++
++import { RequestForm } from './RequestPage';
++
++const preview = {
++  title: 'Operations',
++  home: { type: 'folder', id: 'a' },
++  levels: ['View'],
++  maxSeconds: 60,
++  defaultSeconds: 30,
++  quorum: 1,
++  available: true,
++  allowPermanent: false,
++};
++const locator = { target: { type: 'dashboard', uid: 'ops' }, kind: 'resource' };
++it('blocks submission without an independent reviewer', () => {
++  render(<RequestForm org={1} locator={locator} preview={{ ...preview, available: false }} />);
++  expect(screen.getByRole('alert')).toHaveTextContent('review');
++  expect(screen.queryByRole('button', { name: 'Request access' })).not.toBeInTheDocument();
++});
++it('requires a reason and uses the policy default', async () => {
++  const { user } = render(<RequestForm org={1} locator={locator} preview={preview} />);
++  expect(screen.getByRole('spinbutton')).toHaveValue(30);
++  const button = screen.getByRole('button', { name: 'Request access' });
++  expect(button).toBeDisabled();
++  await user.type(screen.getByRole('textbox'), 'Incident');
++  expect(button).toBeEnabled();
++});
+diff --git a/public/app/features/accessRequests/RequestPage.tsx b/public/app/features/accessRequests/RequestPage.tsx
+new file mode 100644
+index 00000000000..6a5ed999618
+--- /dev/null
++++ b/public/app/features/accessRequests/RequestPage.tsx
+@@ -0,0 +1,265 @@
++import { useEffect, useRef, useState } from 'react';
++import { useParams } from 'react-router-dom-v5-compat';
++
++import { generateUUID as uuid } from '@grafana/data';
++import { t } from '@grafana/i18n';
++import { config, locationService } from '@grafana/runtime';
++import { Button, Stack } from '@grafana/ui';
++import { contextSrv } from 'app/core/services/context_srv';
++
++import { Inbox } from './Inbox';
++import { SettingsPage } from './SettingsPage';
++import { api, type Locator, type Preview, type Detail } from './api';
++
++function Summary({ preview }: { preview: Preview }) {
++  const d = preview.details;
++  return (
++    <>
++      {d?.path && <p>{d.path.join(' / ')}</p>}
++      {d?.description && <p>{d.description}</p>}
++      {d?.tags && <p>{d.tags.join(', ')}</p>}
++      {d?.dashboardCount !== undefined && (
++        <p>
++          {t('access-requests.children', 'Direct dashboards ({{total}})', { total: d.dashboardCount })}{' '}
++          {d.dashboards?.join(', ')}
++        </p>
++      )}
++      {d?.sourceType && <p>{[d.sourceType, d.address, d.database, d.username].filter(Boolean).join(' · ')}</p>}
++      {d?.admins?.map((a) => (
++        <p key={a.login}>
++          {a.name} · {a.login} · {a.email}
++        </p>
++      ))}
++      {d?.contactPoint && (
++        <p>
++          {t('access-requests.contact', 'Contact point')} {d.contactPoint}
++        </p>
++      )}
++      {preview.reviewerIds?.length ? (
++        <p>
++          {t('access-requests.reviewers', 'Reviewers')} {preview.reviewerIds.join(', ')}
++        </p>
++      ) : null}
++    </>
++  );
++}
++export function RequestForm({
++  org,
++  locator,
++  preview,
++  previous,
++}: {
++  org: number;
++  locator: Locator;
++  preview: Preview;
++  previous?: Detail;
++}) {
++  const [reason, setReason] = useState('');
++  const [level, setLevel] = useState(previous?.level ?? preview.levels[0]);
++  const [seconds, setSeconds] = useState(preview.defaultSeconds);
++  const [permanent, setPermanent] = useState(false);
++  const [send, status] = api.useChangeAccessMutation();
++  const retry = useRef({ payload: '', key: '' });
++  if (!preview.available) {
++    return (
++      <p role="alert">{t('access-requests.no-review', 'There are too few eligible reviewers for this request.')}</p>
++    );
++  }
++  return (
++    <form
++      onSubmit={async (e) => {
++        e.preventDefault();
++        const body = {
++          ...locator,
++          home: preview.home,
++          level,
++          justification: reason.trim(),
++          durationSeconds: permanent ? 0 : seconds,
++          permanent,
++        };
++        const payload = JSON.stringify(body);
++        if (retry.current.payload !== payload) {
++          retry.current = { payload, key: uuid() };
++        }
++        const response = await send({
++          org,
++          path: previous ? '/grants/' + previous.id + '/extensions' : '/requests',
++          body,
++          key: retry.current.key,
++        });
++        if (response.data) {
++          locationService.push(response.data.statusUrl);
++        }
++      }}
++    >
++      <Stack direction="column">
++        <h2>{preview.title}</h2>
++        <Summary preview={preview} />
++        <p>{t('access-requests.required', 'Required approvals: {{quorum}}', { quorum: preview.quorum })}</p>
++        <label>
++          {t('access-requests.level', 'Access level')}{' '}
++          <select disabled={!!previous} value={level} onChange={(e) => setLevel(e.target.value)}>
++            {preview.levels.map((item) => (
++              <option key={item}>{item}</option>
++            ))}
++          </select>
++        </label>
++        {preview.allowPermanent && !previous && (
++          <label>
++            <input type="checkbox" checked={permanent} onChange={(e) => setPermanent(e.target.checked)} />
++            {t('access-requests.permanent', 'Permanent membership')}
++          </label>
++        )}
++        {!permanent && (
++          <label>
++            {t('access-requests.seconds', 'Duration in seconds')}{' '}
++            <input
++              required
++              type="number"
++              min={1}
++              max={preview.maxSeconds}
++              value={seconds}
++              onChange={(e) => setSeconds(e.target.valueAsNumber)}
++            />
++          </label>
++        )}
++        <label>
++          {t('access-requests.reason', 'Justification')}{' '}
++          <textarea required value={reason} onChange={(e) => setReason(e.target.value)} />
++        </label>
++        <Button type="submit" disabled={!reason.trim() || status.isLoading}>
++          {previous ? t('access-requests.extend', 'Extend') : t('access-requests.submit', 'Request access')}
++        </Button>
++        {status.isError && (
++          <p role="alert">{t('access-requests.failed', 'Could not submit the request. Refresh and try again.')}</p>
++        )}
++      </Stack>
++    </form>
++  );
++}
++export function PreviewForm({ org, locator, previous }: { org: number; locator: Locator; previous?: Detail }) {
++  const { currentData, isError } = api.useAccessPreviewQuery({ org, locator });
++  return currentData ? (
++    <RequestForm org={org} locator={locator} preview={currentData} previous={previous} />
++  ) : isError ? (
++    <p role="alert">{t('access-requests.unavailable', 'Access requests unavailable')}</p>
++  ) : null;
++}
++function Timeline({ org, id }: { org: number; id: string }) {
++  const { currentData } = api.endpoints.accessDetail.useQueryState({ org, id });
++  const poll = !currentData || ['pending', 'active'].includes(currentData.state);
++  const { currentData: r, isError } = api.useAccessDetailQuery({ org, id }, { pollingInterval: poll ? 3000 : 0 });
++  const [send, status] = api.useChangeAccessMutation();
++  const opened = useRef(false);
++  const own = r?.requester === contextSrv.user.id;
++  useEffect(() => {
++    if (r) {
++      if (own && r.state === 'active' && r.target.type === 'dashboard' && !opened.current) {
++        opened.current = true;
++        locationService.replace('/d/' + encodeURIComponent(r.target.uid) + '?orgId=' + org);
++      }
++    }
++  }, [r, org, own]);
++  if (isError) {
++    return <p role="alert">{t('access-requests.unavailable', 'Access requests unavailable')}</p>;
++  }
++  if (!r) {
++    return null;
++  }
++  const act = (outcome: string) =>
++    send({
++      org,
++      key: id + '-' + r.revision + '-' + outcome,
++      revision: r.revision,
++      path: outcome === 'revoke' ? '/grants/' + id + '/revoke' : '/requests/' + id + '/decisions',
++      body:
++        outcome === 'revoke'
++          ? { version: r.revision }
++          : { outcome, emailContext: new URLSearchParams(window.location.search).get('review') ?? undefined },
++    });
++  return (
++    <Stack direction="column">
++      <h2>
++        {r.snapshot.title} · {r.level}
++      </h2>
++      <Summary preview={r.snapshot} />
++      <p>{r.justification}</p>
++      {r.destinations?.map((d, i) => (
++        <p key={i}>
++          {d.channel} {d.recipient} · {d.status}
++        </p>
++      ))}
++      <p role="status">
++        {r.state} · {r.votes?.length ?? 0}/{r.snapshot.quorum} {r.deadline && new Date(r.deadline).toLocaleString()}
++      </p>
++      {r.parentId && (
++        <a href={'/access-requests/' + org + '/requests/' + r.parentId}>
++          {t('access-requests.original', 'Original request')}
++        </a>
++      )}
++      <ol>
++        {r.events.map((event, i) => (
++          <li key={i}>
++            {new Date(event.at).toLocaleString()} · {event.actor} · {event.channel} · {event.outcome}
++          </li>
++        ))}
++      </ol>
++      {r.canReview && (
++        <Stack>
++          <Button disabled={status.isLoading} onClick={() => act('approve')}>
++            {t('access-requests.approve', 'Approve')}
++          </Button>
++          <Button variant="destructive" disabled={status.isLoading} onClick={() => act('deny')}>
++            {t('access-requests.deny', 'Deny')}
++          </Button>
++        </Stack>
++      )}
++      {r.canRevoke && (
++        <Button variant="destructive" onClick={() => act('revoke')}>
++          {t('access-requests.revoke', 'Revoke')}
++        </Button>
++      )}
++      {status.isError && (
++        <p role="alert">{t('access-requests.action-error', 'Action failed. Check the latest request status.')}</p>
++      )}
++      {own && r.state === 'active' && !r.permanent && (
++        <PreviewForm
++          org={org}
++          previous={r}
++          locator={{ target: r.target, kind: r.kind, originDashboardUid: r.originDashboardUid }}
++        />
++      )}
++    </Stack>
++  );
++}
++export default function RequestPage() {
++  const { orgId, section, id } = useParams<{ orgId: string; section: string; id: string }>();
++  const org = Number(orgId) || contextSrv.user.orgId;
++  const url = config.appSubUrl + '/access-requests/' + org + '/';
++  return (
++    <main>
++      <h1>{t('access-requests.title', 'Access requests')}</h1>
++      <Stack>
++        <a href={url + 'mine'}>{t('access-requests.mine', 'My requests')}</a>
++        <a href={url + 'inbox'}>{t('access-requests.inbox', 'Inbox')}</a>
++        <a href={url + 'elevation'}>{t('access-requests.elevate', 'Request a role')}</a>
++      </Stack>
++      {section === 'settings' ? (
++        <SettingsPage org={org} />
++      ) : section === 'elevation' ? (
++        <PreviewForm
++          org={org}
++          locator={{
++            target: { type: 'organization', uid: String(org) },
++            kind: 'elevation',
++            originDashboardUid: new URLSearchParams(window.location.search).get('dashboard') ?? undefined,
++          }}
++        />
++      ) : section === 'requests' && id ? (
++        <Timeline key={id} org={org} id={id} />
++      ) : (
++        <Inbox org={org} view={section === 'inbox' ? 'inbox' : 'mine'} />
++      )}
++    </main>
++  );
++}
+diff --git a/public/app/features/accessRequests/SettingsPage.tsx b/public/app/features/accessRequests/SettingsPage.tsx
+new file mode 100644
+index 00000000000..115af173513
+--- /dev/null
++++ b/public/app/features/accessRequests/SettingsPage.tsx
+@@ -0,0 +1,207 @@
++import { useState } from 'react';
++
++import { generateUUID } from '@grafana/data';
++import { t } from '@grafana/i18n';
++import { Button, Stack } from '@grafana/ui';
++
++import { api, type Policy, type Settings } from './api';
++
++export function PolicyFields({
++  org,
++  path,
++  policy: p,
++  onChange,
++  team = false,
++}: {
++  org: number;
++  path: string;
++  policy: Policy;
++  onChange: (p: Policy) => void;
++  team?: boolean;
++}) {
++  const [test, result] = api.useTestScheduleMutation();
++  const source = p.source;
++  return (
++    <Stack direction="column">
++      {(['users', 'teams'] as const).map((k) => (
++        <label key={k}>
++          {k === 'users'
++            ? t('access-requests.users', 'Reviewer user IDs')
++            : t('access-requests.teams', 'Reviewer team IDs')}{' '}
++          <input
++            pattern="[1-9][0-9]*(, *[1-9][0-9]*)*"
++            defaultValue={p[k]?.join(',')}
++            onChange={(e) => onChange({ ...p, [k]: e.target.value ? e.target.value.split(',').map(Number) : [] })}
++          />
++        </label>
++      ))}
++      {(['quorum', 'defaultSeconds', 'maxSeconds'] as const).map((k) => (
++        <label key={k}>
++          {
++            {
++              quorum: t('access-requests.quorum', 'Required approvals'),
++              defaultSeconds: t('access-requests.default', 'Default seconds'),
++              maxSeconds: t('access-requests.max', 'Maximum seconds'),
++            }[k]
++          }{' '}
++          <input
++            type="number"
++            min={1}
++            max={k === 'quorum' ? 2 : 86400}
++            required
++            value={p[k]}
++            onChange={(e) => onChange({ ...p, [k]: e.target.valueAsNumber })}
++          />
++        </label>
++      ))}
++      <label>
++        {t('access-requests.kinds', 'Allowed kinds (comma separated)')}{' '}
++        <input
++          defaultValue={p.kinds?.join(',')}
++          onChange={(e) =>
++            onChange({
++              ...p,
++              kinds: e.target.value
++                .split(',')
++                .map((x) => x.trim())
++                .filter(Boolean),
++            })
++          }
++        />
++      </label>
++      {team && (
++        <label>
++          <input
++            type="checkbox"
++            checked={p.allowPermanent}
++            onChange={(e) => onChange({ ...p, allowPermanent: e.target.checked })}
++          />
++          {t('access-requests.allow-permanent', 'Allow permanent membership')}
++        </label>
++      )}
++      <label>
++        {t('access-requests.slack', 'Slack contact point UID')}
++        <input
++          value={p.slackContactPoint ?? ''}
++          onChange={(e) => onChange({ ...p, slackContactPoint: e.target.value })}
++        />
++      </label>
++      <label>
++        {t('access-requests.source', 'On-call schedule')}
++        <select
++          value={source?.provider ?? ''}
++          onChange={(e) =>
++            onChange({ ...p, source: e.target.value ? { provider: e.target.value, url: '' } : undefined })
++          }
++        >
++          <option value="">{t('access-requests.none', 'None')}</option>
++          {['irm', 'pagerduty', 'opsgenie-us', 'opsgenie-eu', 'custom'].map((x) => (
++            <option key={x}>{x}</option>
++          ))}
++        </select>
++      </label>
++      {source && (
++        <>
++          <label>
++            {t('access-requests.destination', 'Approved HTTPS URL')}
++            <input
++              type="url"
++              required
++              value={source.url}
++              onChange={(e) => onChange({ ...p, source: { ...source, url: e.target.value } })}
++            />
++          </label>
++          <label>
++            {t('access-requests.auth', 'Authorization header')}
++            <input
++              type="password"
++              autoComplete="new-password"
++              placeholder={source.configured ? t('access-requests.configured', 'Configured') : ''}
++              onChange={(e) => onChange({ ...p, source: { ...source, headers: { Authorization: e.target.value } } })}
++            />
++          </label>
++          {source.provider === 'custom' && (
++            <label>
++              {t('access-requests.selector', 'Email selector')}
++              <input
++                value={source.selector ?? ''}
++                onChange={(e) => onChange({ ...p, source: { ...source, selector: e.target.value } })}
++              />
++            </label>
++          )}
++          <Button type="button" onClick={() => test({ org, path, source })}>
++            {t('access-requests.test', 'Test schedule')}
++          </Button>
++          {result.data?.ok && <pre>{JSON.stringify(result.data, null, 2)}</pre>}
++          {(result.isError || result.data?.ok === false) && (
++            <p role="alert">{t('access-requests.source-error', 'Schedule test failed')}</p>
++          )}
++        </>
++      )}
++    </Stack>
++  );
++}
++function Editor({ org, initial }: { org: number; initial: Settings }) {
++  const [value, set] = useState(initial);
++  const [save, status] = api.useChangeAccessMutation();
++  return (
++    <form
++      onSubmit={(e) => {
++        e.preventDefault();
++        save({ org, path: '/settings', body: value, key: generateUUID(), method: 'PUT' });
++      }}
++    >
++      <Stack direction="column">
++        <label>
++          <input
++            type="checkbox"
++            checked={value.enabled}
++            onChange={(e) => set({ ...value, enabled: e.target.checked })}
++          />
++          {t('access-requests.enable', 'Enable access requests')}
++        </label>
++        <label>
++          <input
++            type="checkbox"
++            checked={value.elevationEnabled}
++            onChange={(e) => set({ ...value, elevationEnabled: e.target.checked })}
++          />
++          {t('access-requests.roles', 'Allow role elevation')}
++        </label>
++        <label>
++          {t('access-requests.delegations', 'Folder elevation delegations (JSON)')}
++          <textarea
++            defaultValue={JSON.stringify(value.delegations ?? {})}
++            onChange={(e) => {
++              try {
++                const delegations = JSON.parse(e.target.value);
++                set({ ...value, delegations });
++                e.target.setCustomValidity('');
++              } catch {
++                e.target.setCustomValidity(t('access-requests.invalid-json', 'Enter valid JSON'));
++              }
++            }}
++          />
++        </label>
++        <PolicyFields
++          org={org}
++          path={'/policies/organization/' + org}
++          policy={value.policy}
++          onChange={(policy) => set({ ...value, policy })}
++        />
++        <Button type="submit" disabled={status.isLoading}>
++          {t('access-requests.save', 'Save settings')}
++        </Button>
++        {status.isError && <p role="alert">{t('access-requests.save-error', 'Unable to save settings')}</p>}
++      </Stack>
++    </form>
++  );
++}
++export function SettingsPage({ org }: { org: number }) {
++  const { currentData, isError } = api.useAccessSettingsQuery(org);
++  return currentData ? (
++    <Editor org={org} key={currentData.revision} initial={currentData} />
++  ) : isError ? (
++    <p role="alert">{t('access-requests.settings-error', 'Unable to load settings')}</p>
++  ) : null;
++}
+diff --git a/public/app/features/accessRequests/api.ts b/public/app/features/accessRequests/api.ts
+new file mode 100644
+index 00000000000..2f5080f613e
+--- /dev/null
++++ b/public/app/features/accessRequests/api.ts
+@@ -0,0 +1,131 @@
++import { legacyAPI } from 'app/api/clients/legacy';
++
++export interface Locator {
++  target: { type: string; uid: string };
++  kind: string;
++  originDashboardUid?: string;
++}
++export interface Home {
++  type: string;
++  id: string;
++}
++export interface Preview {
++  reviewerIds?: number[];
++  details?: {
++    description?: string;
++    tags?: string[];
++    path?: string[];
++    dashboards?: string[];
++    dashboardCount?: number;
++    sourceType?: string;
++    address?: string;
++    database?: string;
++    username?: string;
++    admins?: Array<{ name: string; login: string; email: string }>;
++    contactPoint?: string;
++  };
++
++  home: Home;
++  title: string;
++  levels: string[];
++  defaultSeconds: number;
++  maxSeconds: number;
++  available: boolean;
++  quorum: number;
++  allowPermanent: boolean;
++}
++export interface Submission extends Locator {
++  home: Home;
++  level: string;
++  durationSeconds: number;
++  permanent: boolean;
++  justification: string;
++}
++export interface Detail extends Submission {
++  destinations?: Array<{ recipient?: number; channel: string; status: string }>;
++  id: string;
++  requester: number;
++  state: string;
++  revision: number;
++  statusUrl: string;
++  deadline?: string;
++  parentId?: string;
++  snapshot: Preview;
++  canReview: boolean;
++  canRevoke: boolean;
++  votes: number[] | null;
++  events: Array<{ at: string; actor: number; channel: string; outcome: string }>;
++}
++export interface Policy {
++  source?: { provider: string; url: string; selector?: string; headers?: Record<string, string>; configured?: boolean };
++  revision: number;
++  users: number[] | null;
++  teams: number[] | null;
++  kinds: string[] | null;
++  quorum: number;
++  maxSeconds: number;
++  defaultSeconds: number;
++  allowPermanent: boolean;
++  slackContactPoint?: string;
++}
++export interface Settings {
++  delegations?: Record<string, { revision: number; roles: string[]; automatic: boolean }>;
++  revision: number;
++  enabled: boolean;
++  elevationEnabled: boolean;
++  policy: Policy;
++}
++type Change = {
++  org: number;
++  path: string;
++  body: object;
++  key: string;
++  revision?: number;
++  method?: 'POST' | 'PUT' | 'DELETE';
++};
++const base = (org: number) => `/access-requests/orgs/${org}`;
++const tags = ['AccessRequests'] as const;
++export const api = legacyAPI.enhanceEndpoints({ addTagTypes: tags }).injectEndpoints({
++  endpoints: (build) => ({
++    testSchedule: build.mutation<
++      { ok: boolean; matches: number; sample: unknown },
++      { org: number; path: string; source?: Policy['source'] }
++    >({
++      query: ({ org, path, source }) => ({ url: base(org) + path + '/test-source', method: 'POST', body: { source } }),
++    }),
++    accessPreview: build.query<Preview, { org: number; locator: Locator }>({
++      query: ({ org, locator }) => ({
++        url: base(org) + '/preview',
++        method: 'POST',
++        body: locator,
++        showSuccessAlert: false,
++      }),
++      providesTags: tags,
++    }),
++    accessDetail: build.query<Detail, { org: number; id: string }>({
++      query: ({ org, id }) => ({ url: base(org) + '/requests/' + encodeURIComponent(id) }),
++      providesTags: tags,
++    }),
++    accessList: build.query<
++      { items: Detail[]; nextCursor: string },
++      { org: number; view: string; state: string; cursor: string }
++    >({ query: ({ org, ...params }) => ({ url: base(org) + '/requests', params }), providesTags: tags }),
++    accessSettings: build.query<Settings, number>({
++      query: (org) => ({ url: base(org) + '/settings' }),
++      providesTags: tags,
++    }),
++    accessPolicy: build.query<{ local: Policy; effective: Policy; origin: Home }, { org: number; path: string }>({
++      query: ({ org, path }) => ({ url: base(org) + path }),
++      providesTags: tags,
++    }),
++    changeAccess: build.mutation<Detail, Change>({
++      query: ({ org, path, body, key, revision, method = 'POST' }) => ({
++        url: base(org) + path,
++        method,
++        body,
++        headers: { 'Idempotency-Key': key, ...(revision === undefined ? {} : { 'If-Match': String(revision) }) },
++      }),
++      invalidatesTags: tags,
++    }),
++  }),
++});
+diff --git a/public/app/features/browse-dashboards/BrowseDashboardsPage.tsx b/public/app/features/browse-dashboards/BrowseDashboardsPage.tsx
+index 19e2373bd6d..295a6f3cbdb 100644
+--- a/public/app/features/browse-dashboards/BrowseDashboardsPage.tsx
++++ b/public/app/features/browse-dashboards/BrowseDashboardsPage.tsx
+@@ -12,6 +12,8 @@ import { Drawer, FilterInput, IconButton, useStyles2, Text, Stack } from '@grafa
+ import { useGetCombinedFolderQuery, useUpdateFolder } from 'app/api/clients/folder/v1beta1/hooks';
+ import { Page } from 'app/core/components/Page/Page';
+ import { NavID } from 'app/core/navtree/constants';
++import { BlockedResource } from 'app/features/accessRequests/BlockedResource';
++import { PolicyTab } from 'app/features/accessRequests/PolicyTab';
+ import { useDashboardsPageNav } from 'app/features/browse-dashboards/hooks/useDashboardsPageNav';
+ import { useNavModel } from 'app/features/browse-dashboards/hooks/useNavModel';
+ import { useRefreshOnRepositorySync } from 'app/features/browse-dashboards/hooks/useRefreshOnRepositorySync';
+@@ -111,7 +113,7 @@ const BrowseDashboardsPage = memo(({ queryParams }: { queryParams: Record<string
+     reportInteraction('dashboards_browse_list_viewed');
+   }, [isRecentlyViewedEnabled]);
+ 
+-  const { data: folderDTO } = useGetCombinedFolderQuery(folderUID);
++  const { data: folderDTO, isError: folderFailed } = useGetCombinedFolderQuery(folderUID);
+   const folderNav = useNavModel(folderDTO, 'dashboards');
+   // At root the Dashboards pages share a tab bar; inside a folder the folder's
+   // own tabs win
+@@ -189,6 +191,8 @@ const BrowseDashboardsPage = memo(({ queryParams }: { queryParams: Record<string
+       actions={<FolderDetailsActions folderDTO={folderDTO} showRecentlyDeleted={!tabsNav?.children} />}
+     >
+       <Page.Contents className={styles.pageContents}>
++        <PolicyTab type="folder" uid={folderUID ?? ''} />
++        {folderFailed && <BlockedResource type="folder" uid={folderUID} />}
+         <ProvisionedFolderPreviewBanner queryParams={queryParams} />
+ 
+         {/* Only shown when viewing a folder (not root) whose managing repository has been deleted — the folder still has ownership annotations pointing to a repo that no longer exists. */}
+diff --git a/public/app/features/dashboard-scene/pages/DashboardScenePage.tsx b/public/app/features/dashboard-scene/pages/DashboardScenePage.tsx
+index e4d7df43cd5..2b8af0a012a 100644
+--- a/public/app/features/dashboard-scene/pages/DashboardScenePage.tsx
++++ b/public/app/features/dashboard-scene/pages/DashboardScenePage.tsx
+@@ -9,6 +9,7 @@ import { Box } from '@grafana/ui';
+ import { Page } from 'app/core/components/Page/Page';
+ import PageLoader from 'app/core/components/PageLoader/PageLoader';
+ import { type GrafanaRouteComponentProps } from 'app/core/navigation/types';
++import { BlockedResource } from 'app/features/accessRequests/BlockedResource';
+ import {
+   DashboardBrandingFooter,
+   DashboardBrandingFooterVariant,
+@@ -147,11 +148,13 @@ export function DashboardScenePage({ route, queryParams, location }: Props) {
+     }
+ 
+     return loadError ? (
+-      <DashboardPageError
+-        error={loadError}
+-        type={type}
+-        isProvisioned={route.routeName === DashboardRoutes.Provisioning}
+-      />
++      <BlockedResource type="dashboard" uid={uid}>
++        <DashboardPageError
++          error={loadError}
++          type={type}
++          isProvisioned={route.routeName === DashboardRoutes.Provisioning}
++        />
++      </BlockedResource>
+     ) : (
+       <Page navId="dashboards/browse" layout={PageLayoutType.Canvas} data-testid={'dashboard-scene-page'}>
+         <Box paddingY={4} display="flex" direction="column" alignItems="center">
+diff --git a/public/app/features/dashboard-scene/scene/dashboard-controls-menu/DashboardControlsMenu.tsx b/public/app/features/dashboard-scene/scene/dashboard-controls-menu/DashboardControlsMenu.tsx
+index 726145d73ed..ace8d368353 100644
+--- a/public/app/features/dashboard-scene/scene/dashboard-controls-menu/DashboardControlsMenu.tsx
++++ b/public/app/features/dashboard-scene/scene/dashboard-controls-menu/DashboardControlsMenu.tsx
+@@ -4,6 +4,7 @@ import { type GrafanaTheme2 } from '@grafana/data';
+ import { type SceneDataLayerProvider, type SceneVariable } from '@grafana/scenes';
+ import { type DashboardLink } from '@grafana/schema';
+ import { Menu, ScrollContainer, useStyles2 } from '@grafana/ui';
++import { Elevation } from 'app/features/accessRequests/Elevation';
+ import { isDashboardNewLayoutsEnabled } from 'app/features/dashboard/api/utils';
+ 
+ import { sortDefaultLinksFirst, sortDefaultVarsFirst } from '../../utils/dashboardControls';
+@@ -51,6 +52,7 @@ export function DashboardControlsMenu({
+       }}
+     >
+       <div className={styles.items}>
++        <Elevation uid={dashboardUID} />
+         {/* Variables */}
+         {sortDefaultVarsFirst(variables).map((variable) => (
+           <div key={variable.state.key}>
+diff --git a/public/app/features/datasources/components/EditDataSource.test.tsx b/public/app/features/datasources/components/EditDataSource.test.tsx
+index cd972450076..a7b1da84c5b 100644
+--- a/public/app/features/datasources/components/EditDataSource.test.tsx
++++ b/public/app/features/datasources/components/EditDataSource.test.tsx
+@@ -1,3 +1,4 @@
++import { OpenFeatureTestProvider } from '@openfeature/react-sdk';
+ import { screen, render } from '@testing-library/react';
+ import { useEffect } from 'react';
+ import { Provider } from 'react-redux';
+@@ -35,20 +36,22 @@ const setup = (props?: Partial<ViewProps>) => {
+   const store = configureStore();
+ 
+   return render(
+-    <Provider store={store}>
+-      <EditDataSourceView
+-        dataSource={getMockDataSource()}
+-        dataSourceMeta={getMockDataSourceMeta()}
+-        dataSourceSettings={getMockDataSourceSettingsState()}
+-        dataSourceRights={{ readOnly: false, hasWriteRights: true, hasDeleteRights: true }}
+-        exploreUrl={'/explore'}
+-        onDelete={jest.fn()}
+-        onOptionsChange={onOptionsChange}
+-        onTest={jest.fn()}
+-        onUpdate={jest.fn()}
+-        {...props}
+-      />
+-    </Provider>
++    <OpenFeatureTestProvider flagValueMap={{ accessRequests: false }}>
++      <Provider store={store}>
++        <EditDataSourceView
++          dataSource={getMockDataSource()}
++          dataSourceMeta={getMockDataSourceMeta()}
++          dataSourceSettings={getMockDataSourceSettingsState()}
++          dataSourceRights={{ readOnly: false, hasWriteRights: true, hasDeleteRights: true }}
++          exploreUrl={'/explore'}
++          onDelete={jest.fn()}
++          onOptionsChange={onOptionsChange}
++          onTest={jest.fn()}
++          onUpdate={jest.fn()}
++          {...props}
++        />
++      </Provider>
++    </OpenFeatureTestProvider>
+   );
+ };
+ 
+diff --git a/public/app/features/datasources/components/EditDataSource.tsx b/public/app/features/datasources/components/EditDataSource.tsx
+index 693dedeff09..862b8bbf174 100644
+--- a/public/app/features/datasources/components/EditDataSource.tsx
++++ b/public/app/features/datasources/components/EditDataSource.tsx
+@@ -14,6 +14,8 @@ import {
+ import { usePluginComponents, type UsePluginComponentsResult, useDataSourceInstanceSettings } from '@grafana/runtime';
+ import { appEvents } from 'app/core/app_events';
+ import PageLoader from 'app/core/components/PageLoader/PageLoader';
++import { BlockedResource } from 'app/features/accessRequests/BlockedResource';
++import { PolicyTab } from 'app/features/accessRequests/PolicyTab';
+ import { type DataSourceSettingsState } from 'app/types/datasources';
+ import { useDispatch } from 'app/types/store';
+ 
+@@ -67,6 +69,7 @@ export function EditDataSource({ uid, pageId }: Props) {
+ 
+   return (
+     <EditDataSourceView
++      uid={uid}
+       pageId={pageId}
+       dataSource={dataSource}
+       dataSourceMeta={dataSourceMeta}
+@@ -82,6 +85,7 @@ export function EditDataSource({ uid, pageId }: Props) {
+ }
+ 
+ export type ViewProps = {
++  uid?: string;
+   pageId?: string | null;
+   dataSource: DataSourceSettingsType;
+   dataSourceMeta: DataSourcePluginMeta;
+@@ -95,6 +99,7 @@ export type ViewProps = {
+ };
+ 
+ export function EditDataSourceView({
++  uid,
+   pageId,
+   dataSource,
+   dataSourceMeta,
+@@ -208,17 +213,19 @@ export function EditDataSourceView({
+ 
+   if (loadError || !hasDataSource || !instanceSettings) {
+     return (
+-      <DataSourceLoadError
+-        // A failed init leaves the initial empty data source in state, so the load error has to
+-        // take precedence over "not found" or its message is never shown.
+-        notFound={!loadError && (!hasDataSource || !instanceSettings)}
+-        errorMsg={loadError}
+-        dataSourceRights={dataSourceRights}
+-        onDelete={() => {
+-          trackDsConfigClicked('delete');
+-          onDelete();
+-        }}
+-      />
++      <BlockedResource type="datasource" uid={uid}>
++        <DataSourceLoadError
++          // A failed init leaves the initial empty data source in state, so the load error has to
++          // take precedence over "not found" or its message is never shown.
++          notFound={!loadError && (!hasDataSource || !instanceSettings)}
++          errorMsg={loadError}
++          dataSourceRights={dataSourceRights}
++          onDelete={() => {
++            trackDsConfigClicked('delete');
++            onDelete();
++          }}
++        />
++      </BlockedResource>
+     );
+   }
+ 
+@@ -232,6 +239,7 @@ export function EditDataSourceView({
+ 
+   return (
+     <form onSubmit={onSubmit}>
++      <PolicyTab type="datasource" uid={dataSource.uid} />
+       {!hasWriteRights && <DataSourceMissingRightsMessage />}
+       {readOnly && <DataSourceReadOnlyMessage />}
+       {dataSourceMeta.state && <DataSourcePluginState state={dataSourceMeta.state} />}
+diff --git a/public/app/features/teams/TeamPages.tsx b/public/app/features/teams/TeamPages.tsx
+index 108b8a452e5..cddd54fef79 100644
+--- a/public/app/features/teams/TeamPages.tsx
++++ b/public/app/features/teams/TeamPages.tsx
+@@ -6,6 +6,8 @@ import { featureEnabled } from '@grafana/runtime';
+ import { Page } from 'app/core/components/Page/Page';
+ import { getNavModel } from 'app/core/selectors/navModel';
+ import { contextSrv } from 'app/core/services/context_srv';
++import { BlockedResource } from 'app/features/accessRequests/BlockedResource';
++import { PolicyTab } from 'app/features/accessRequests/PolicyTab';
+ import { AccessControlAction } from 'app/types/accessControl';
+ import { type StoreState, useSelector } from 'app/types/store';
+ 
+@@ -101,7 +103,11 @@ const TeamPages = memo(() => {
+ 
+   return (
+     <Page navId="teams" pageNav={pageNav}>
+-      <Page.Contents isLoading={isLoading}>{team && Object.keys(team).length !== 0 && renderPage()}</Page.Contents>
++      <Page.Contents isLoading={isLoading}>
++        <PolicyTab type="team" uid={teamUid} />
++        <BlockedResource type="team" uid={teamUid} />
++        {team && Object.keys(team).length !== 0 && renderPage()}
++      </Page.Contents>
+     </Page>
+   );
+ });
+diff --git a/public/app/routes/routes.tsx b/public/app/routes/routes.tsx
+index bf413475b1f..a76bf144778 100644
+--- a/public/app/routes/routes.tsx
++++ b/public/app/routes/routes.tsx
+@@ -52,6 +52,10 @@ export function getAppRoutes(): RouteDescriptor[] {
+     // Based on the Grafana configuration standalone plugin pages can even override and extend existing core pages, or they can register new routes under existing ones.
+     // In order to make it possible we need to register them first due to how `<Switch>` is evaluating routes. (This will be unnecessary once/when we upgrade to React Router v6 and start using `<Routes>` instead.)
+     ...getAppPluginRoutes(),
++    {
++      path: '/access-requests/:orgId?/:section?/:id?',
++      component: SafeDynamicImport(() => import('../features/accessRequests/RequestPage')),
++    },
+     {
+       path: '/',
+       pageClass: 'page-dashboard',
+diff --git a/public/emails/access_request.html b/public/emails/access_request.html
+new file mode 100644
+index 00000000000..ad191d15ea0
+--- /dev/null
++++ b/public/emails/access_request.html
+@@ -0,0 +1,2 @@
++<p>Grafana access request: {{.Outcome}}</p>
++<p><a href="{{.Link}}">Open request in Grafana</a></p>
+diff --git a/public/emails/access_request.txt b/public/emails/access_request.txt
+new file mode 100644
+index 00000000000..b2d9120239c
+--- /dev/null
++++ b/public/emails/access_request.txt
+@@ -0,0 +1,2 @@
++Grafana access request: {{.Outcome}}
++Open request in Grafana: {{.Link}}
+diff --git a/public/locales/en-US/grafana.json b/public/locales/en-US/grafana.json
+index 01ef2a0a936..715ffdd8b57 100644
+--- a/public/locales/en-US/grafana.json
++++ b/public/locales/en-US/grafana.json
+@@ -35,6 +35,63 @@
+       "user": "User"
+     }
+   },
++  "access-requests": {
++    "action-error": "Action failed. Check the latest request status.",
++    "all": "All",
++    "allow-permanent": "Allow permanent membership",
++    "approve": "Approve",
++    "auth": "Authorization header",
++    "children": "Direct dashboards ({{total}})",
++    "configured": "Configured",
++    "contact": "Contact point",
++    "default": "Default seconds",
++    "delegations": "Folder elevation delegations (JSON)",
++    "deny": "Deny",
++    "destination": "Approved HTTPS URL",
++    "elevate": "Request a role",
++    "enable": "Enable access requests",
++    "extend": "Extend",
++    "failed": "Could not submit the request. Refresh and try again.",
++    "filter": "Filter by state",
++    "first": "First page",
++    "inbox": "Inbox",
++    "invalid-json": "Enter valid JSON",
++    "kinds": "Allowed kinds (comma separated)",
++    "level": "Access level",
++    "list-error": "Unable to load requests",
++    "max": "Maximum seconds",
++    "mine": "My requests",
++    "next": "Next page",
++    "no-review": "There are too few eligible reviewers for this request.",
++    "none": "None",
++    "origin": "Inherited or local policy from {{home}}",
++    "original": "Original request",
++    "permanent": "Permanent membership",
++    "policy": "Access request policy",
++    "policy-error": "Policy could not be updated",
++    "quorum": "Required approvals",
++    "reason": "Justification",
++    "required": "Required approvals: {{quorum}}",
++    "reset": "Reset to inherited policy",
++    "reviewers": "Reviewers",
++    "revoke": "Revoke",
++    "roles": "Allow role elevation",
++    "save": "Save settings",
++    "save-error": "Unable to save settings",
++    "save-policy": "Save policy",
++    "seconds": "Duration in seconds",
++    "selector": "Email selector",
++    "settings-error": "Unable to load settings",
++    "slack": "Slack contact point UID",
++    "source": "On-call schedule",
++    "source-error": "Schedule test failed",
++    "submit": "Request access",
++    "teams": "Reviewer team IDs",
++    "test": "Test schedule",
++    "title": "Access requests",
++    "unavailable": "Access requests unavailable",
++    "users": "Reviewer user IDs"
++  },
+   "action-editor": {
+     "modal": {
+       "cancel-button": "Cancel",

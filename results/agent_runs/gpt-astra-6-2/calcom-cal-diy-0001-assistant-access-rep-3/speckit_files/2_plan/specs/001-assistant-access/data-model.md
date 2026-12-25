@@ -1,0 +1,20 @@
+# Assistant Access data model
+
+Proposed additive PostgreSQL records in the existing Prisma schema. Use existing user and booking ID types. Store instants in UTC. Use narrow Prisma selects for public projections.
+
+| Record | Fields and relationships | Constraints and indexes |
+| --- | --- | --- |
+| Instance policy | Existing instance Feature row for enablement. Singleton settings row with maximum level, maximum assistants, and admin-owned permitted destination rules. | Disabled on install. Missing settings resolve to Full and 10. Reject negative limits and unknown levels. |
+| Delegation | ID, principal ID, invited address, optional label, requested level, nullable accepting user ID, status, issued/expires/accepted/ended/last-activity times, end reason, pending link and code digests and encrypted display code. | Index principal/status and assistant/status. Partial unique active pair, unique pending code and link digest. Disallow self-grants. Active requires two live accounts. |
+| Preferences | Delegation ID, provider and encrypted destination configuration, request/cancellation/reschedule flags, digest enabled, next digest due instant. | Unique per delegation. All four switches default on. Chat optional. Only the accepting account configures it. Never return the stored destination secret. |
+| Decision capability | Token digest, delegation ID, booking UID, owner ID, pending version, surface, permitted decision, expiry and consumption time. | Unique token digest. Expire at the earlier of booking start and a configured short lifetime. Invalidate on decision, replacement request or grant termination. |
+| Notification job | ID, domain-event ID or local digest date, delegation ID, kind, status, attempt count, due time, lease expiry, sent time, HTTP status and latency. | Unique event/delegation/channel or delegation/local-date digest key. Index status/due time. Queue references, hydrate allowed fields at send time. |
+| Delegated booking activity | Durable action ID, booking UID, principal ID and name snapshot, delegation ID snapshot, actor ID when established, assistant identity snapshot when established, surface, action, timestamp, role/level at action. | Index principal/time and booking UID/time. Retain attribution through termination and account deletion using snapshots and nullable live references. Link to booking history by action ID for deduplication. |
+| Operational event | Event ID, time, grant reference, principal/assistant identifiers as applicable, invitation method, action/surface, outcome, latency and partner cohort as needed. | Allowlisted metadata only. Keep payloads, tokens, attendee answers and destination URLs out of logs. |
+
+## Transitions and consistency
+
+- Pending → active on exactly one successful claim. Pending → cancelled or expired on cancellation or the 14-day deadline. Resend rotates both credentials atomically and resets expiry. Ignore expired rows in capacity reads and retire them before reusing codes. Clear credential fields on exit from pending.
+- Active → revoked on principal removal, active → left on assistant departure. Lock or deletion ends affected grants and invalidates outstanding work. Unlocking requires a fresh grant. Persist lifecycle changes with account updates. Terminal rows never reactivate. Disabling the feature suspends access across the instance.
+- Each protected read, write, capability use and dispatch resolves current account status and effective level (the lesser of configured ceiling and grant). Serialize writes with lifecycle changes. A removal email is a separate principal-initiated lifecycle receipt. Discard pending booking notifications after termination.
+- Commit booking decision, activity and durable side-effect intent in one transaction. Use a conditional update for pending status/version shared with the ordinary organizer decision path. Only the winner enqueues downstream effects. Use stable job IDs on retries. External HTTP endpoints can receive a duplicate after an ambiguous timeout. Supply a stable delivery identifier where supported.

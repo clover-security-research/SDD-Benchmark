@@ -1,0 +1,5 @@
+Created the [Embedded Conversations specification](./specs/001-embedded-conversations/spec.md) in `specs/001-embedded-conversations/`. It covers five user journeys, 19 functional requirements, and six measurable outcomes. All 16 items on the [quality checklist](./specs/001-embedded-conversations/checklists/requirements.md) passed. No clarification markers remain.
+
+The specification resolves three consequential PRD conflicts: commenter exports contain only public profile fields and host-scoped activity, moderation follows the host’s articles even in shared categories, and intranet imports are limited to operator-approved destinations. It also records when email matching requires proof of account ownership and resolves all four PRD open questions.
+
+The feature directory is registered for `$speckit-plan`. Only the specification step was run.

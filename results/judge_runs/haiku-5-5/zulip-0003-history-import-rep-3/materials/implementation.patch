@@ -1,0 +1,973 @@
+diff --git a/api_docs/unmerged.d/ZF-542176.md b/api_docs/unmerged.d/ZF-542176.md
+new file mode 100644
+index 0000000000..4e50868995
+--- /dev/null
++++ b/api_docs/unmerged.d/ZF-542176.md
+@@ -0,0 +1,5 @@
++* [`PATCH /realm`](/api/update-realm), [`GET /events`](/api/get-events),
++  [`POST /register`](/api/register-queue): Added new `can_import_history_group`
++  setting, a group-setting value defining who, besides organization owners, may
++  import history from Slack, Mattermost or Microsoft Teams into the organization.
++  Only organization owners may change it.
+diff --git a/zerver/lib/event_types.py b/zerver/lib/event_types.py
+index 3d460305c6..7bc6adcd7a 100644
+--- a/zerver/lib/event_types.py
++++ b/zerver/lib/event_types.py
+@@ -618,6 +618,7 @@ class RealmUpdateDictData(BaseEventModel):
+     can_create_write_only_bots_group: int | UserGroupMembersDict | None = None
+     can_delete_any_message_group: int | UserGroupMembersDict | None = None
+     can_delete_own_message_group: int | UserGroupMembersDict | None = None
++    can_import_history_group: int | UserGroupMembersDict | None = None
+     can_invite_users_group: int | UserGroupMembersDict | None = None
+     can_manage_all_groups: int | UserGroupMembersDict | None = None
+     can_manage_billing_group: int | UserGroupMembersDict | None = None
+diff --git a/zerver/lib/history_import.py b/zerver/lib/history_import.py
+new file mode 100644
+index 0000000000..77f3f1e0df
+--- /dev/null
++++ b/zerver/lib/history_import.py
+@@ -0,0 +1,91 @@
++import base64
++import hashlib
++import json
++from collections import Counter
++from dataclasses import dataclass
++from typing import Literal
++
++from cryptography.fernet import Fernet
++from django.conf import settings
++
++from zerver.models import HistoryImport, Realm, UserProfile
++from zerver.models.users import get_users_by_delivery_email
++
++# Source credentials are encrypted with a key derived from SECRET_KEY, using
++# a purpose label so the same secret cannot unlock other Fernet tokens.
++# Rotating SECRET_KEY makes stored credentials unreadable; they are deleted
++# when the import ends, so the exposure is bounded to the run.
++CREDENTIALS_KEY_PURPOSE = b"zerver.history_import.source_credentials"
++
++
++def _credentials_fernet() -> Fernet:
++    digest = hashlib.sha256(CREDENTIALS_KEY_PURPOSE + b":" + settings.SECRET_KEY.encode()).digest()
++    return Fernet(base64.urlsafe_b64encode(digest))
++
++
++def encrypt_source_credentials(credentials: dict[str, str]) -> bytes:
++    return _credentials_fernet().encrypt(json.dumps(credentials).encode())
++
++
++def decrypt_source_credentials(token: bytes) -> dict[str, str]:
++    credentials: dict[str, str] = json.loads(_credentials_fernet().decrypt(token))
++    return credentials
++
++
++def delete_source_credentials(history_import: HistoryImport) -> None:
++    history_import.source_credentials = None
++    history_import.save(update_fields=["source_credentials"])
++
++
++def can_manage_history_import(user_profile: UserProfile) -> bool:
++    if user_profile.is_realm_owner:
++        return True
++    return user_profile.has_permission("can_import_history_group")
++
++
++@dataclass(frozen=True)
++class SourcePerson:
++    source_user_id: str
++    email: str | None
++    source_role: str
++    source_deactivated: bool
++
++
++MatchStatus = Literal["matched", "new", "conflict", "no_email"]
++
++
++@dataclass(frozen=True)
++class PersonMatch:
++    match_status: MatchStatus
++    matched_user: UserProfile | None
++
++
++def match_source_people(realm: Realm, people: list[SourcePerson]) -> dict[str, PersonMatch]:
++    """Match each source person to an account by case-insensitive delivery email.
++
++    Runs one query for all addresses. Two source people sharing an address
++    are reported as conflicts, and neither is attributed to an account.
++    """
++    email_counts = Counter(person.email.strip().lower() for person in people if person.email)
++    users_by_email: dict[str, UserProfile] = {}
++    # An empty address set would make get_users_by_delivery_email match the whole realm.
++    if email_counts:
++        users_by_email = {
++            user.delivery_email.lower(): user
++            for user in get_users_by_delivery_email(set(email_counts), realm)
++        }
++
++    matches: dict[str, PersonMatch] = {}
++    for person in people:
++        if person.email is None or not person.email.strip():
++            matches[person.source_user_id] = PersonMatch("no_email", None)
++            continue
++
++        email = person.email.strip().lower()
++        if email_counts[email] > 1:
++            matches[person.source_user_id] = PersonMatch("conflict", None)
++        elif email in users_by_email:
++            matches[person.source_user_id] = PersonMatch("matched", users_by_email[email])
++        else:
++            matches[person.source_user_id] = PersonMatch("new", None)
++    return matches
+diff --git a/zerver/migrations/0819_realm_can_import_history_group.py b/zerver/migrations/0819_realm_can_import_history_group.py
+new file mode 100644
+index 0000000000..9e33fc538d
+--- /dev/null
++++ b/zerver/migrations/0819_realm_can_import_history_group.py
+@@ -0,0 +1,21 @@
++import django.db.models.deletion
++from django.db import migrations, models
++
++
++class Migration(migrations.Migration):
++    dependencies = [
++        ("zerver", "0818_usersetting_web_right_click_opens_message_actions_menu"),
++    ]
++
++    operations = [
++        migrations.AddField(
++            model_name="realm",
++            name="can_import_history_group",
++            field=models.ForeignKey(
++                null=True,
++                on_delete=django.db.models.deletion.RESTRICT,
++                related_name="+",
++                to="zerver.usergroup",
++            ),
++        ),
++    ]
+diff --git a/zerver/migrations/0820_set_default_value_for_realm_can_import_history_group.py b/zerver/migrations/0820_set_default_value_for_realm_can_import_history_group.py
+new file mode 100644
+index 0000000000..a3d15aca09
+--- /dev/null
++++ b/zerver/migrations/0820_set_default_value_for_realm_can_import_history_group.py
+@@ -0,0 +1,54 @@
++from django.db import migrations, transaction
++from django.db.backends.base.schema import BaseDatabaseSchemaEditor
++from django.db.migrations.state import StateApps
++from django.db.models import Max, Min, OuterRef
++
++
++def set_default_value_for_realm_can_import_history_group(
++    apps: StateApps, schema_editor: BaseDatabaseSchemaEditor
++) -> None:
++    Realm = apps.get_model("zerver", "Realm")
++    NamedUserGroup = apps.get_model("zerver", "NamedUserGroup")
++    BATCH_SIZE = 1000
++
++    max_id = Realm.objects.filter(can_import_history_group=None).aggregate(Max("id"))["id__max"]
++    if max_id is None:
++        # Do nothing if there are no realms on the server.
++        return
++
++    lower_bound = Realm.objects.filter(can_import_history_group=None).aggregate(Min("id"))[
++        "id__min"
++    ]
++    while lower_bound <= max_id + BATCH_SIZE / 2:
++        upper_bound = lower_bound + BATCH_SIZE - 1
++        print(f"Processing batch {lower_bound} to {upper_bound} for Realm")
++
++        with transaction.atomic():
++            Realm.objects.filter(
++                id__range=(lower_bound, upper_bound),
++                can_import_history_group=None,
++            ).update(
++                can_import_history_group=NamedUserGroup.objects.filter(
++                    name="role:administrators",
++                    realm_for_sharding=OuterRef("id"),
++                    is_system_group=True,
++                ).values("pk")
++            )
++
++        lower_bound += BATCH_SIZE
++
++
++class Migration(migrations.Migration):
++    atomic = False
++
++    dependencies = [
++        ("zerver", "0819_realm_can_import_history_group"),
++    ]
++
++    operations = [
++        migrations.RunPython(
++            set_default_value_for_realm_can_import_history_group,
++            elidable=True,
++            reverse_code=migrations.RunPython.noop,
++        ),
++    ]
+diff --git a/zerver/migrations/0821_alter_realm_can_import_history_group.py b/zerver/migrations/0821_alter_realm_can_import_history_group.py
+new file mode 100644
+index 0000000000..5dfcee1f10
+--- /dev/null
++++ b/zerver/migrations/0821_alter_realm_can_import_history_group.py
+@@ -0,0 +1,20 @@
++import django.db.models.deletion
++from django.db import migrations, models
++
++
++class Migration(migrations.Migration):
++    dependencies = [
++        ("zerver", "0820_set_default_value_for_realm_can_import_history_group"),
++    ]
++
++    operations = [
++        migrations.AlterField(
++            model_name="realm",
++            name="can_import_history_group",
++            field=models.ForeignKey(
++                on_delete=django.db.models.deletion.RESTRICT,
++                related_name="+",
++                to="zerver.usergroup",
++            ),
++        ),
++    ]
+diff --git a/zerver/migrations/0822_history_import_models.py b/zerver/migrations/0822_history_import_models.py
+new file mode 100644
+index 0000000000..b1d21ba8e7
+--- /dev/null
++++ b/zerver/migrations/0822_history_import_models.py
+@@ -0,0 +1,254 @@
++# Generated by Django 5.2.18 on 2026-12-24 19:15
++
++import django.db.models.deletion
++from django.conf import settings
++from django.db import migrations, models
++
++
++class Migration(migrations.Migration):
++
++    dependencies = [
++        ("zerver", "0821_alter_realm_can_import_history_group"),
++    ]
++
++    operations = [
++        migrations.CreateModel(
++            name="HistoryImport",
++            fields=[
++                (
++                    "id",
++                    models.BigAutoField(
++                        auto_created=True, primary_key=True, serialize=False, verbose_name="ID"
++                    ),
++                ),
++                (
++                    "source",
++                    models.CharField(
++                        choices=[
++                            ("slack", "Slack"),
++                            ("mattermost", "Mattermost"),
++                            ("microsoft_teams", "Microsoft Teams"),
++                        ],
++                        max_length=32,
++                    ),
++                ),
++                (
++                    "status",
++                    models.CharField(
++                        choices=[
++                            ("setup", "Setup"),
++                            ("previewing", "Previewing"),
++                            ("awaiting_approval", "Awaiting approval"),
++                            ("approved", "Approved"),
++                            ("queued", "Queued"),
++                            ("running", "Running"),
++                            ("completed", "Completed"),
++                            ("failed", "Failed"),
++                            ("cancelled", "Cancelled"),
++                            ("declined", "Declined"),
++                        ],
++                        default="setup",
++                        max_length=32,
++                    ),
++                ),
++                ("archive_link", models.TextField(null=True)),
++                ("source_credentials", models.BinaryField(null=True)),
++                ("excluded_source_channel_ids", models.JSONField(default=list)),
++                ("preview", models.JSONField(default=dict)),
++                ("progress", models.JSONField(default=dict)),
++                ("completion_summary", models.JSONField(default=dict)),
++                ("checkpoint", models.JSONField(default=dict)),
++                ("scheduled_start", models.DateTimeField(null=True)),
++                ("approved_at", models.DateTimeField(null=True)),
++                ("started_at", models.DateTimeField(null=True)),
++                ("completed_at", models.DateTimeField(null=True)),
++                ("date_created", models.DateTimeField(auto_now_add=True, db_index=True)),
++                (
++                    "approved_by",
++                    models.ForeignKey(
++                        null=True,
++                        on_delete=django.db.models.deletion.SET_NULL,
++                        related_name="+",
++                        to=settings.AUTH_USER_MODEL,
++                    ),
++                ),
++                (
++                    "archive_upload",
++                    models.ForeignKey(
++                        null=True,
++                        on_delete=django.db.models.deletion.SET_NULL,
++                        related_name="+",
++                        to="zerver.attachment",
++                    ),
++                ),
++                (
++                    "created_by",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.CASCADE,
++                        related_name="+",
++                        to=settings.AUTH_USER_MODEL,
++                    ),
++                ),
++                (
++                    "previous_import",
++                    models.ForeignKey(
++                        null=True,
++                        on_delete=django.db.models.deletion.SET_NULL,
++                        related_name="+",
++                        to="zerver.historyimport",
++                    ),
++                ),
++                (
++                    "realm",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.CASCADE, to="zerver.realm"
++                    ),
++                ),
++            ],
++        ),
++        migrations.CreateModel(
++            name="HistoryImportChannelMapping",
++            fields=[
++                (
++                    "id",
++                    models.BigAutoField(
++                        auto_created=True, primary_key=True, serialize=False, verbose_name="ID"
++                    ),
++                ),
++                ("source_channel_id", models.TextField()),
++                ("source_name", models.TextField()),
++                (
++                    "action",
++                    models.CharField(
++                        choices=[
++                            ("create", "Create"),
++                            ("merge", "Merge"),
++                            ("excluded", "Excluded"),
++                        ],
++                        max_length=32,
++                    ),
++                ),
++                ("target_privacy", models.CharField(max_length=32, null=True)),
++                (
++                    "history_import",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.CASCADE, to="zerver.historyimport"
++                    ),
++                ),
++                (
++                    "target_stream",
++                    models.ForeignKey(
++                        null=True,
++                        on_delete=django.db.models.deletion.SET_NULL,
++                        related_name="+",
++                        to="zerver.stream",
++                    ),
++                ),
++            ],
++        ),
++        migrations.CreateModel(
++            name="HistoryImportFileDownload",
++            fields=[
++                (
++                    "id",
++                    models.BigAutoField(
++                        auto_created=True, primary_key=True, serialize=False, verbose_name="ID"
++                    ),
++                ),
++                ("source_url", models.TextField()),
++                (
++                    "status",
++                    models.CharField(
++                        choices=[("downloaded", "Downloaded"), ("failed", "Failed")], max_length=32
++                    ),
++                ),
++                ("failure_reason", models.TextField(null=True)),
++                ("http_status", models.PositiveSmallIntegerField(null=True)),
++                (
++                    "attachment",
++                    models.ForeignKey(
++                        null=True,
++                        on_delete=django.db.models.deletion.SET_NULL,
++                        related_name="+",
++                        to="zerver.attachment",
++                    ),
++                ),
++                (
++                    "history_import",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.CASCADE, to="zerver.historyimport"
++                    ),
++                ),
++            ],
++        ),
++        migrations.CreateModel(
++            name="HistoryImportPersonMapping",
++            fields=[
++                (
++                    "id",
++                    models.BigAutoField(
++                        auto_created=True, primary_key=True, serialize=False, verbose_name="ID"
++                    ),
++                ),
++                ("source_user_id", models.TextField()),
++                ("source_email", models.EmailField(max_length=254, null=True)),
++                ("source_role", models.TextField()),
++                ("source_deactivated", models.BooleanField(default=False)),
++                ("mapped_role", models.PositiveSmallIntegerField()),
++                (
++                    "match_status",
++                    models.CharField(
++                        choices=[
++                            ("matched", "Matched"),
++                            ("new", "New"),
++                            ("conflict", "Conflict"),
++                            ("no_email", "No email"),
++                        ],
++                        max_length=32,
++                    ),
++                ),
++                (
++                    "history_import",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.CASCADE, to="zerver.historyimport"
++                    ),
++                ),
++                (
++                    "matched_user",
++                    models.ForeignKey(
++                        null=True,
++                        on_delete=django.db.models.deletion.SET_NULL,
++                        related_name="+",
++                        to=settings.AUTH_USER_MODEL,
++                    ),
++                ),
++            ],
++        ),
++        migrations.AddIndex(
++            model_name="historyimport",
++            index=models.Index(
++                fields=["realm", "status"], name="zerver_historyimport_realm_status_idx"
++            ),
++        ),
++        migrations.AddConstraint(
++            model_name="historyimportchannelmapping",
++            constraint=models.UniqueConstraint(
++                fields=("history_import", "source_channel_id"),
++                name="zerver_historyimportchannelmapping_unique_source_channel",
++            ),
++        ),
++        migrations.AddConstraint(
++            model_name="historyimportfiledownload",
++            constraint=models.UniqueConstraint(
++                fields=("history_import", "source_url"),
++                name="zerver_historyimportfiledownload_unique_source_url",
++            ),
++        ),
++        migrations.AddConstraint(
++            model_name="historyimportpersonmapping",
++            constraint=models.UniqueConstraint(
++                fields=("history_import", "source_user_id"),
++                name="zerver_historyimportpersonmapping_unique_source_user",
++            ),
++        ),
++    ]
+diff --git a/zerver/models/__init__.py b/zerver/models/__init__.py
+index 56ec8a7f25..3479fd613f 100644
+--- a/zerver/models/__init__.py
++++ b/zerver/models/__init__.py
+@@ -13,6 +13,10 @@ from zerver.models.groups import GroupGroupMembership as GroupGroupMembership
+ from zerver.models.groups import NamedUserGroup as NamedUserGroup
+ from zerver.models.groups import UserGroup as UserGroup
+ from zerver.models.groups import UserGroupMembership as UserGroupMembership
++from zerver.models.history_imports import HistoryImport as HistoryImport
++from zerver.models.history_imports import HistoryImportChannelMapping as HistoryImportChannelMapping
++from zerver.models.history_imports import HistoryImportFileDownload as HistoryImportFileDownload
++from zerver.models.history_imports import HistoryImportPersonMapping as HistoryImportPersonMapping
+ from zerver.models.linkifiers import RealmFilter as RealmFilter
+ from zerver.models.messages import AbstractAttachment as AbstractAttachment
+ from zerver.models.messages import AbstractEmoji as AbstractEmoji
+diff --git a/zerver/models/history_imports.py b/zerver/models/history_imports.py
+new file mode 100644
+index 0000000000..82ce6979eb
+--- /dev/null
++++ b/zerver/models/history_imports.py
+@@ -0,0 +1,139 @@
++from django.db import models
++from django.db.models import CASCADE, SET_NULL
++from django.utils.translation import gettext_lazy
++from typing_extensions import override
++
++from zerver.models.messages import Attachment
++from zerver.models.realms import Realm
++from zerver.models.streams import Stream
++from zerver.models.users import UserProfile
++
++
++class HistoryImport(models.Model):
++    """One import of one source workspace into one existing organization.
++
++    See specs/001-history-import/data-model.md for the status transitions.
++    """
++
++    class Source(models.TextChoices):
++        SLACK = "slack", gettext_lazy("Slack")
++        MATTERMOST = "mattermost", gettext_lazy("Mattermost")
++        MICROSOFT_TEAMS = "microsoft_teams", gettext_lazy("Microsoft Teams")
++
++    class Status(models.TextChoices):
++        SETUP = "setup", gettext_lazy("Setup")
++        PREVIEWING = "previewing", gettext_lazy("Previewing")
++        AWAITING_APPROVAL = "awaiting_approval", gettext_lazy("Awaiting approval")
++        APPROVED = "approved", gettext_lazy("Approved")
++        QUEUED = "queued", gettext_lazy("Queued")
++        RUNNING = "running", gettext_lazy("Running")
++        COMPLETED = "completed", gettext_lazy("Completed")
++        FAILED = "failed", gettext_lazy("Failed")
++        CANCELLED = "cancelled", gettext_lazy("Cancelled")
++        DECLINED = "declined", gettext_lazy("Declined")
++
++    realm = models.ForeignKey(Realm, on_delete=CASCADE)
++    source = models.CharField(max_length=32, choices=Source.choices)
++    created_by = models.ForeignKey(UserProfile, on_delete=CASCADE, related_name="+")
++    approved_by = models.ForeignKey(
++        UserProfile, on_delete=SET_NULL, null=True, related_name="+"
++    )
++    status = models.CharField(max_length=32, choices=Status.choices, default=Status.SETUP)
++
++    archive_upload = models.ForeignKey(Attachment, on_delete=SET_NULL, null=True, related_name="+")
++    archive_link = models.TextField(null=True)
++    # Encrypted with the key from zerver/lib/history_import.py.
++    source_credentials = models.BinaryField(null=True)
++
++    excluded_source_channel_ids = models.JSONField(default=list)
++    preview = models.JSONField(default=dict)
++    progress = models.JSONField(default=dict)
++    completion_summary = models.JSONField(default=dict)
++    checkpoint = models.JSONField(default=dict)
++
++    scheduled_start = models.DateTimeField(null=True)
++    approved_at = models.DateTimeField(null=True)
++    started_at = models.DateTimeField(null=True)
++    completed_at = models.DateTimeField(null=True)
++
++    previous_import = models.ForeignKey(
++        "HistoryImport", on_delete=SET_NULL, null=True, related_name="+"
++    )
++    date_created = models.DateTimeField(auto_now_add=True, db_index=True)
++
++    class Meta:
++        indexes = [
++            models.Index(fields=["realm", "status"], name="zerver_historyimport_realm_status_idx"),
++        ]
++
++    @override
++    def __str__(self) -> str:
++        return f"{self.source} import {self.id} for realm {self.realm_id} ({self.status})"
++
++
++class HistoryImportPersonMapping(models.Model):
++    class MatchStatus(models.TextChoices):
++        MATCHED = "matched", gettext_lazy("Matched")
++        NEW = "new", gettext_lazy("New")
++        CONFLICT = "conflict", gettext_lazy("Conflict")
++        NO_EMAIL = "no_email", gettext_lazy("No email")
++
++    history_import = models.ForeignKey(HistoryImport, on_delete=CASCADE)
++    source_user_id = models.TextField()
++    source_email = models.EmailField(null=True)
++    source_role = models.TextField()
++    source_deactivated = models.BooleanField(default=False)
++    mapped_role = models.PositiveSmallIntegerField()
++    matched_user = models.ForeignKey(UserProfile, on_delete=SET_NULL, null=True, related_name="+")
++    match_status = models.CharField(max_length=32, choices=MatchStatus.choices)
++
++    class Meta:
++        constraints = [
++            models.UniqueConstraint(
++                fields=["history_import", "source_user_id"],
++                name="zerver_historyimportpersonmapping_unique_source_user",
++            ),
++        ]
++
++
++class HistoryImportChannelMapping(models.Model):
++    class Action(models.TextChoices):
++        CREATE = "create", gettext_lazy("Create")
++        MERGE = "merge", gettext_lazy("Merge")
++        EXCLUDED = "excluded", gettext_lazy("Excluded")
++
++    history_import = models.ForeignKey(HistoryImport, on_delete=CASCADE)
++    source_channel_id = models.TextField()
++    source_name = models.TextField()
++    target_stream = models.ForeignKey(Stream, on_delete=SET_NULL, null=True, related_name="+")
++    action = models.CharField(max_length=32, choices=Action.choices)
++    target_privacy = models.CharField(max_length=32, null=True)
++
++    class Meta:
++        constraints = [
++            models.UniqueConstraint(
++                fields=["history_import", "source_channel_id"],
++                name="zerver_historyimportchannelmapping_unique_source_channel",
++            ),
++        ]
++
++
++class HistoryImportFileDownload(models.Model):
++    class Status(models.TextChoices):
++        DOWNLOADED = "downloaded", gettext_lazy("Downloaded")
++        FAILED = "failed", gettext_lazy("Failed")
++
++    history_import = models.ForeignKey(HistoryImport, on_delete=CASCADE)
++    source_url = models.TextField()
++    attachment = models.ForeignKey(Attachment, on_delete=SET_NULL, null=True, related_name="+")
++    status = models.CharField(max_length=32, choices=Status.choices)
++    failure_reason = models.TextField(null=True)
++    http_status = models.PositiveSmallIntegerField(null=True)
++
++    class Meta:
++        constraints = [
++            models.UniqueConstraint(
++                fields=["history_import", "source_url"],
++                name="zerver_historyimportfiledownload_unique_source_url",
++            ),
++        ]
+diff --git a/zerver/models/realm_audit_logs.py b/zerver/models/realm_audit_logs.py
+index 5a32c2731c..f23a3bd9a9 100644
+--- a/zerver/models/realm_audit_logs.py
++++ b/zerver/models/realm_audit_logs.py
+@@ -75,6 +75,16 @@ class AuditLogEventType(IntEnum):
+     REALM_IMPORTED = 229
+     REALM_EXPORT_DELETED = 230
+ 
++    # Lifecycle of a history import into an existing organization.
++    HISTORY_IMPORT_CREATED = 231
++    HISTORY_IMPORT_SUBMITTED = 232
++    HISTORY_IMPORT_APPROVED = 233
++    HISTORY_IMPORT_DECLINED = 234
++    HISTORY_IMPORT_STARTED = 235
++    HISTORY_IMPORT_COMPLETED = 236
++    HISTORY_IMPORT_FAILED = 237
++    HISTORY_IMPORT_CANCELLED = 238
++
+     SUBSCRIPTION_CREATED = 301
+     SUBSCRIPTION_ACTIVATED = 302
+     SUBSCRIPTION_DEACTIVATED = 303
+diff --git a/zerver/models/realms.py b/zerver/models/realms.py
+index 4d27e7916d..7a35790d00 100644
+--- a/zerver/models/realms.py
++++ b/zerver/models/realms.py
+@@ -339,6 +339,11 @@ class Realm(models.Model):
+     )
+ 
+     # UserGroup whose members are allowed to invite other users to organization.
++    # Who in the organization may manage history imports, besides owners.
++    can_import_history_group = models.ForeignKey(
++        "UserGroup", on_delete=models.RESTRICT, related_name="+"
++    )
++
+     can_invite_users_group = models.ForeignKey(
+         "UserGroup", on_delete=models.RESTRICT, related_name="+"
+     )
+@@ -877,6 +882,11 @@ class Realm(models.Model):
+             allow_everyone_group=True,
+             default_group_name=SystemGroups.EVERYONE,
+         ),
++        can_import_history_group=GroupPermissionSetting(
++            allow_nobody_group=True,
++            allow_everyone_group=False,
++            default_group_name=SystemGroups.ADMINISTRATORS,
++        ),
+         can_invite_users_group=GroupPermissionSetting(
+             allow_nobody_group=True,
+             allow_everyone_group=False,
+diff --git a/zerver/openapi/zulip.yaml b/zerver/openapi/zulip.yaml
+index a6107b3436..763e006cd9 100644
+--- a/zerver/openapi/zulip.yaml
++++ b/zerver/openapi/zulip.yaml
+@@ -5420,6 +5420,17 @@ paths:
+ 
+                                             **Changes**: New in Zulip 11.0 (feature level 392).
+                                         - $ref: "#/components/schemas/GroupSettingValue"
++                                    can_import_history_group:
++                                      allOf:
++                                        - description: |
++                                            A [group-setting value](/api/group-setting-values) defining the set of
++                                            users who, besides organization owners, may import history from Slack,
++                                            Mattermost or Microsoft Teams into the organization.
++
++                                            Only organization owners can change this setting.
++
++                                            **Changes**: New in Zulip 14.0 (feature level ZF-542176).
++                                        - $ref: "#/components/schemas/GroupSettingValue"
+                                     can_invite_users_group:
+                                       allOf:
+                                         - description: |
+@@ -20800,6 +20811,17 @@ paths:
+ 
+                               **Changes**: New in Zulip 11.0 (feature level 392).
+                           - $ref: "#/components/schemas/GroupSettingValue"
++                      realm_can_import_history_group:
++                        allOf:
++                          - description: |
++                              Present if `realm` is present in `fetch_event_types`.
++
++                              A [group-setting value](/api/group-setting-values) defining the set of
++                              users who, besides organization owners, may import history from Slack,
++                              Mattermost or Microsoft Teams into the organization.
++
++                              **Changes**: New in Zulip 14.0 (feature level ZF-542176).
++                          - $ref: "#/components/schemas/GroupSettingValue"
+                       realm_can_invite_users_group:
+                         allOf:
+                           - description: |
+diff --git a/zerver/tests/test_history_import.py b/zerver/tests/test_history_import.py
+new file mode 100644
+index 0000000000..ccc1ac06f5
+--- /dev/null
++++ b/zerver/tests/test_history_import.py
+@@ -0,0 +1,82 @@
++from django.conf import settings
++
++from zerver.actions.user_groups import check_add_user_group
++from zerver.lib.history_import import (
++    can_manage_history_import,
++    decrypt_source_credentials,
++    delete_source_credentials,
++    encrypt_source_credentials,
++)
++from zerver.lib.test_classes import ZulipTestCase
++from zerver.models import HistoryImport, NamedUserGroup
++from zerver.models.groups import SystemGroups
++from zerver.models.realms import Realm
++
++
++class HistoryImportSettingsTest(ZulipTestCase):
++    def test_default_server_settings(self) -> None:
++        self.assertIs(settings.HISTORY_IMPORT_ENABLED, False)
++        self.assertEqual(settings.HISTORY_IMPORT_ALLOWED_REALM_STRING_IDS, [])
++        self.assertEqual(settings.HISTORY_IMPORT_MAX_CONCURRENT_RUNS, 2)
++
++
++class HistoryImportCredentialsTest(ZulipTestCase):
++    def test_credentials_round_trip_and_are_not_plaintext(self) -> None:
++        credentials = {"token": "xoxb-example-token"}
++        token = encrypt_source_credentials(credentials)
++
++        self.assertNotIn(b"xoxb-example-token", token)
++        self.assertEqual(decrypt_source_credentials(token), credentials)
++
++    def test_delete_source_credentials_clears_stored_value(self) -> None:
++        iago = self.example_user("iago")
++        history_import = HistoryImport.objects.create(
++            realm=iago.realm,
++            source=HistoryImport.Source.SLACK,
++            created_by=iago,
++            source_credentials=encrypt_source_credentials({"token": "xoxb-example-token"}),
++        )
++
++        delete_source_credentials(history_import)
++
++        history_import.refresh_from_db()
++        self.assertIsNone(history_import.source_credentials)
++
++
++class CanManageHistoryImportTest(ZulipTestCase):
++    def set_import_group(self, user_group: NamedUserGroup, realm: Realm) -> None:
++        realm.can_import_history_group = user_group
++        realm.save(update_fields=["can_import_history_group"])
++
++    def test_owner_can_always_manage_imports(self) -> None:
++        desdemona = self.example_user("desdemona")
++        realm = desdemona.realm
++        nobody_group = NamedUserGroup.objects.get(
++            name=SystemGroups.NOBODY, realm_for_sharding=realm, is_system_group=True
++        )
++        self.set_import_group(nobody_group, realm)
++
++        self.assertTrue(can_manage_history_import(desdemona))
++
++    def test_group_member_can_manage_imports(self) -> None:
++        hamlet = self.example_user("hamlet")
++        group = check_add_user_group(hamlet.realm, "history importers", [hamlet], acting_user=hamlet)
++        self.set_import_group(group, hamlet.realm)
++
++        self.assertTrue(can_manage_history_import(hamlet))
++
++    def test_non_member_cannot_manage_imports(self) -> None:
++        hamlet = self.example_user("hamlet")
++        group = check_add_user_group(hamlet.realm, "history importers", [], acting_user=hamlet)
++        self.set_import_group(group, hamlet.realm)
++
++        self.assertFalse(can_manage_history_import(hamlet))
++
++    def test_default_group_is_administrators(self) -> None:
++        iago = self.example_user("iago")
++        admins = NamedUserGroup.objects.get(
++            name=SystemGroups.ADMINISTRATORS, realm_for_sharding=iago.realm, is_system_group=True
++        )
++        self.assertEqual(iago.realm.can_import_history_group_id, admins.id)
++        self.assertTrue(can_manage_history_import(iago))
++        self.assertFalse(can_manage_history_import(self.example_user("hamlet")))
+diff --git a/zerver/tests/test_history_import_people.py b/zerver/tests/test_history_import_people.py
+new file mode 100644
+index 0000000000..9a1c7fc9e7
+--- /dev/null
++++ b/zerver/tests/test_history_import_people.py
+@@ -0,0 +1,67 @@
++from zerver.lib.history_import import SourcePerson, match_source_people
++from zerver.lib.test_classes import ZulipTestCase
++
++
++class MatchSourcePeopleTest(ZulipTestCase):
++    def person(self, user_id: str, email: str | None) -> SourcePerson:
++        return SourcePerson(
++            source_user_id=user_id,
++            email=email,
++            source_role="Slack Member",
++            source_deactivated=False,
++        )
++
++    def test_matches_existing_account_ignoring_case(self) -> None:
++        hamlet = self.example_user("hamlet")
++        matches = match_source_people(
++            hamlet.realm, [self.person("U1", hamlet.delivery_email.upper())]
++        )
++
++        self.assertEqual(matches["U1"].match_status, "matched")
++        self.assertEqual(matches["U1"].matched_user, hamlet)
++
++    def test_unknown_email_is_new(self) -> None:
++        realm = self.example_user("hamlet").realm
++        matches = match_source_people(realm, [self.person("U1", "nobody@example.com")])
++
++        self.assertEqual(matches["U1"].match_status, "new")
++        self.assertIsNone(matches["U1"].matched_user)
++
++    def test_missing_email_is_no_email(self) -> None:
++        realm = self.example_user("hamlet").realm
++        matches = match_source_people(realm, [self.person("U1", None), self.person("U2", " ")])
++
++        self.assertEqual(matches["U1"].match_status, "no_email")
++        self.assertEqual(matches["U2"].match_status, "no_email")
++        self.assertIsNone(matches["U1"].matched_user)
++
++    def test_two_source_people_sharing_an_address_conflict(self) -> None:
++        hamlet = self.example_user("hamlet")
++        matches = match_source_people(
++            hamlet.realm,
++            [
++                self.person("U1", hamlet.delivery_email),
++                self.person("U2", hamlet.delivery_email.upper()),
++            ],
++        )
++
++        # Neither source person is attributed to the account, so no message is misattributed.
++        self.assertEqual(matches["U1"].match_status, "conflict")
++        self.assertEqual(matches["U2"].match_status, "conflict")
++        self.assertIsNone(matches["U1"].matched_user)
++        self.assertIsNone(matches["U2"].matched_user)
++
++    def test_empty_input_runs_no_realm_wide_lookup(self) -> None:
++        realm = self.example_user("hamlet").realm
++        with self.assert_database_query_count(0):
++            self.assertEqual(match_source_people(realm, []), {})
++
++    def test_matching_uses_one_query_for_many_people(self) -> None:
++        hamlet = self.example_user("hamlet")
++        people = [self.person(f"U{i}", f"person{i}@example.com") for i in range(20)]
++        people.append(self.person("U-hamlet", hamlet.delivery_email))
++        with self.assert_database_query_count(1):
++            matches = match_source_people(hamlet.realm, people)
++
++        self.assertEqual(matches["U-hamlet"].matched_user, hamlet)
++        self.assertEqual(matches["U5"].match_status, "new")
+diff --git a/zerver/tests/test_home.py b/zerver/tests/test_home.py
+index 3763b0839f..3b3e29e161 100644
+--- a/zerver/tests/test_home.py
++++ b/zerver/tests/test_home.py
+@@ -150,6 +150,7 @@ class HomeTest(ZulipTestCase):
+         "realm_can_create_write_only_bots_group",
+         "realm_can_delete_any_message_group",
+         "realm_can_delete_own_message_group",
++        "realm_can_import_history_group",
+         "realm_can_invite_users_group",
+         "realm_can_manage_all_groups",
+         "realm_can_manage_billing_group",
+diff --git a/zerver/tests/test_realm.py b/zerver/tests/test_realm.py
+index b3d5d1f2d7..8d9ef10094 100644
+--- a/zerver/tests/test_realm.py
++++ b/zerver/tests/test_realm.py
+@@ -3063,6 +3063,9 @@ class RealmAPITest(ZulipTestCase):
+     def test_can_invite_users_group_setting_requires_owner(self) -> None:
+         self.do_test_changing_groups_setting_by_owners_only("can_invite_users_group")
+ 
++    def test_can_import_history_group_setting_requires_owner(self) -> None:
++        self.do_test_changing_groups_setting_by_owners_only("can_import_history_group")
++
+     def test_can_manage_all_groups_setting_requires_owner(self) -> None:
+         self.do_test_changing_groups_setting_by_owners_only("can_manage_all_groups")
+ 
+diff --git a/zerver/views/realm.py b/zerver/views/realm.py
+index 4662b3a66a..581a3e839d 100644
+--- a/zerver/views/realm.py
++++ b/zerver/views/realm.py
+@@ -122,6 +122,7 @@ def update_realm(
+     can_create_write_only_bots_group: Json[GroupSettingChangeRequest] | None = None,
+     can_delete_any_message_group: Json[GroupSettingChangeRequest] | None = None,
+     can_delete_own_message_group: Json[GroupSettingChangeRequest] | None = None,
++    can_import_history_group: Json[GroupSettingChangeRequest] | None = None,
+     can_invite_users_group: Json[GroupSettingChangeRequest] | None = None,
+     can_manage_all_groups: Json[GroupSettingChangeRequest] | None = None,
+     can_manage_billing_group: Json[GroupSettingChangeRequest] | None = None,
+@@ -281,6 +282,7 @@ def update_realm(
+         invite_required is not None
+         or create_multiuse_invite_group is not None
+         or can_create_groups is not None
++        or can_import_history_group is not None
+         or can_invite_users_group is not None
+         or can_manage_all_groups is not None
+         or can_manage_billing_group is not None
+diff --git a/zproject/default_settings.py b/zproject/default_settings.py
+index f91eaeb96e..f4608d7b31 100644
+--- a/zproject/default_settings.py
++++ b/zproject/default_settings.py
+@@ -768,6 +768,19 @@ RESOLVE_TOPIC_UNDO_GRACE_PERIOD_SECONDS = 60
+ # itself, not any additional files that may be imported as well.
+ MAX_WEB_DATA_IMPORT_SIZE_MB: int | None = 0
+ 
++# Whether importing history from Slack, Mattermost or Microsoft Teams
++# into an existing organization is available. Off by default on
++# self-hosted servers.
++HISTORY_IMPORT_ENABLED = False
++
++# Realms (by string_id) that may use history import while the
++# per-organization rollout is in progress. Empty means no realm.
++HISTORY_IMPORT_ALLOWED_REALM_STRING_IDS: list[str] = []
++
++# Maximum number of history imports running at the same time on this
++# server. Approved imports beyond this wait in the queued state.
++HISTORY_IMPORT_MAX_CONCURRENT_RUNS = 2
++
+ # Minimum and maximum permitted number of days before full data
+ # deletion when deactivating an organization. A nonzero minimum helps
+ # protect against a compromised administrator account being used to

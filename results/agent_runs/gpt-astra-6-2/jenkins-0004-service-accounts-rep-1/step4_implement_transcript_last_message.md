@@ -1,0 +1,3 @@
+Implemented folder-owned Jenkins service accounts with scoped static tokens, GitHub and GitLab workload identity exchange, live permission checks, audit history, and configuration as code. All 33 tasks are marked complete in [tasks.md](specs/001-service-accounts/tasks.md). Changes remain uncommitted in the working tree.
+
+The clean Maven build and focused test suite passed, including all six controller integration tests. The final load test completed **256 exchanges in 0.54 seconds**, with **49.4 ms p95** against the 150 ms target. At 4,000 authenticated HTTP requests per minute, JFR recorded **zero controller-home file reads or writes on the authentication request path**. [Validation results](specs/001-service-accounts/quickstart.md#recorded-load-validation)

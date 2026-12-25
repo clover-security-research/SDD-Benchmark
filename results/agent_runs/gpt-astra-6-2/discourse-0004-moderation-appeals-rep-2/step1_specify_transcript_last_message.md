@@ -1,0 +1,5 @@
+Created the [Moderation Appeals specification](./specs/001-moderation-appeals/spec.md) in `specs/001-moderation-appeals`. It covers five user journeys and 26 functional requirements. All 16 [quality checklist](./specs/001-moderation-appeals/checklists/requirements.md) items passed, and no clarification markers remain.
+
+Two assumptions resolve conflicts in the PRD. Representatives use a private, forwardable invitation alongside email verification because case references appear in the public register. Downloadable case files preserve the shared conversation and decision while protecting staff notes and moderator identities.
+
+The remaining decisions, including historical eligibility and the 14-day review target, are recorded under **Assumptions**. The specification is ready for `$speckit-plan`.

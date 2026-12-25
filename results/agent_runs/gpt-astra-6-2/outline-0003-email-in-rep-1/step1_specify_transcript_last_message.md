@@ -1,0 +1,3 @@
+Created the [Email to Outline specification](./specs/001-email-to-outline/spec.md) in `specs/001-email-to-outline/`. All 16 items in the [quality checklist](./specs/001-email-to-outline/checklists/requirements.md) passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The spec resolves the PRD’s main privacy conflict by allowing email appends to read-only pages the sender can already read in the same workspace. Original messages inherit page access. It also records the decisions to reopen resolved threads, preserve subject prefixes, send confirmations for every successful filing or append, and defer mailing-list archives and collection templates.

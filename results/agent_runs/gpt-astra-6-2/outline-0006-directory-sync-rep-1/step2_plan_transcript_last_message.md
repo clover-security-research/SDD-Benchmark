@@ -1,0 +1,5 @@
+Created the [Directory Sync implementation plan](./specs/001-directory-sync/plan.md) for Spec Kit feature `001-directory-sync` in the detached checkout. The plan covers SCIM provisioning, cross-workspace suspension, the 14-day credential handover, delegated administration, diagnostics and rollout.
+
+Supporting artifacts include [research decisions and assumptions](./specs/001-directory-sync/research.md), the [data model](./specs/001-directory-sync/data-model.md), the [SCIM contract](./specs/001-directory-sync/contracts/scim.md), the [management contract](./specs/001-directory-sync/contracts/management.md) and the [validation quickstart](./specs/001-directory-sync/quickstart.md).
+
+One consequential design decision is that a change which would suspend a workspace’s last active admin fails atomically across all affected workspaces. Local document links were verified. Runtime and provider validation remain for implementation.

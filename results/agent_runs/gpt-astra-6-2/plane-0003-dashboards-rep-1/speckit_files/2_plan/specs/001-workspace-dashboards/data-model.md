@@ -1,0 +1,28 @@
+# Data model: Workspace dashboards
+
+Use Plane UUIDs, timestamps, workspace-scoped foreign keys and existing live-row conventions. All cross-record references must belong to the same workspace. Derive active identities and project visibility from Plane membership tables.
+
+| Entity | Fields and relationships | Invariants and lookup paths |
+| --- | --- | --- |
+| Dashboard | Workspace, owner, name, description, icon/emoji, audience, default filters, revision, last opened | Nonblank name, private on create. Index workspace and last opened for listing and warm-up. Increment revision on definition, owner or layout changes. |
+| Dashboard grant | Dashboard, workspace member, editor/viewer | One live grant per dashboard/member. Editor eligibility requires current admin/member role. Re-evaluate roles on use. |
+| Widget | Dashboard, kind, title, x/y/w/h, selected projects, measure, grouping, filters, table columns/order or external configuration, revision | Integer grid coordinates with nonnegative origin, positive dimensions and x+w ≤ 12. Validate whole layout for overlap. Lock dashboard to enforce maximum 24 across concurrent writes. |
+| External connection | One external widget, approved URL, optional header name, sealed value and destination binding, JSON selector, unit, interval, due time, revision | One header, 5/15/60 minutes, safe header names and no control characters. Store only an indicator of credential presence in editable DTOs. Index due time. |
+| External attempt/sample | Connection revision, attempted time, status, redacted excerpt, error category, last good number/time and numeric sample history | Successful finite number appends a sample. Failure changes only attempt state. Drop obsolete worker writes after reconfiguration. Keep a bounded chronological history for the sparkline (latest 288 readings). |
+| Digest | Dashboard, subject, local time, IANA timezone, frequency, weekdays or month day, next due UTC, last send | Validate schedule-specific fields, month day 1–31. Lock dashboard for five-digest limit. Index next due. |
+| Subscription | Digest, member reference or normalized external address, subscription state, token digest | Exactly one target kind, unique logical recipient per digest. Lock digest when enforcing 20 external addresses. Persist opt-out across send retries. |
+| Digest run and delivery | Digest, trigger, occurrence/manual request key, owner/scope/definition at render, private snapshot reference, timestamps, recipient count. Delivery links run and destination with status | Unique schedule occurrence or manual key and unique normalized mailbox per run. Limit snapshot access to delivery workers. Release transient render files after delivery/reconciliation. |
+| Publication guard | Dashboard, workspace, current owner, definition revision, active anchor, publication epoch, issued setting epochs, enabled | Unique active opaque anchor. Keep guard synchronized transactionally with dashboard changes. Tokens bind audience, dashboard, epoch and expiration ≤365 days. |
+| Workspace dashboard settings | Workspace, local publication switch and generation, internal host/CIDR permissions, digest display name | One row per workspace with default local publication on and empty internal permissions. Use configured mail identity if name is unset. Instance switches default on. Rollout eligibility is a separate workspace gate. |
+
+## Configuration and evaluation
+
+Use a discriminated configuration schema. Plane widgets select at least one owner-selectable project when configured. Pickers expose only supported measure/dimension combinations. Counts use distinct matching work items, points use Plane's estimate measure, and cycle progress uses the existing cycle completion calculation over accessible matching work. Apply defaults or the viewer's session range, then intersect widget restrictions on date, priority, label and assignee. Obtain auxiliary labels from the scoped relation. Tables select permitted columns, filter open states for oldest-open ordering and use creation time plus UUID as a stable tie-break. Empty results serialize as zero, an empty series or an empty table.
+
+## State transitions
+
+- Create atomically assigns the creator. Duplicate creates a private new dashboard and new widget/connection identities in one transaction. Copy sealed credentials with the same destination binding and all selected projects. Initialize readings independently. Omit grants, subscribers, schedules and publication. Owner capability on a guest's copy follows ownership while project results still follow current membership.
+- Transfer validates the destination role and updates owner, revision and publication guard together. Re-evaluate picker options and all subsequent owner snapshots. Preserve stored selections to support independent editing.
+- Lock the definition while applying a revision-checked update. Commit a whole grid or reject it. Share changes take effect at commit. Delete makes all child resources inaccessible and cancels pending work on the next worker check.
+- Publish binds a fresh anchor to current settings generations. Rotate replaces the anchor and epoch. Disable invalidates page, embeds and widget assets. Switching a publication setting off advances its generation, so switching it back on requires fresh publication. Expired embeds can be reissued by an authorized editor or owner.
+- Claim a due digest, advance its next due and create its run together. Persist delivery states pending, submitted, suppressed or failed. Unsubscribe is idempotent. Recheck the gate, active dashboard and subscription before submission. Record manual/scheduled trigger and successful recipient count once per run.

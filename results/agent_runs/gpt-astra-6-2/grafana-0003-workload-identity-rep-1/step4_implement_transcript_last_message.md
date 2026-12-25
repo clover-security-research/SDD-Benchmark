@@ -1,0 +1,5 @@
+Completed T001–T004 of 36 and marked them in [tasks.md](specs/001-workload-identity/tasks.md). The working tree contains the feature toggle, settings, SQL schema, permission migration, and org-scoped policy store. Targeted Go tests passed for configuration, migrations, permission mapping, and policy storage.
+
+I stopped before implementing token issuance. US1 allows an org Editor who manages a service account to configure an expression that issues org Admin credentials. The specification defines no admin-approved ceiling on that result. This would bypass [Grafana’s existing role-assignment check](pkg/services/serviceaccounts/api/api.go#L205).
+
+An org-admin-approved maximum role per service account would preserve the PR/Viewer and main/Admin workflow while keeping the delegation boundary explicit. T005–T036 remain open. No changes were committed or pushed.

@@ -1,0 +1,5 @@
+Implemented organization and repository rulesets for push and merge enforcement, secret scanning, bypass approvals, external checks, and Insights. All changes are in the working tree, uncommitted.
+
+**40 of 41 tasks are complete.** The build, backend suite, all eight integration shards, lint, and Swagger validation passed. Browser tests finished with 222 passed and 6 skipped after rerunning two Firefox tests. Migration checks passed on SQLite, PostgreSQL, MySQL, and SQL Server.
+
+**T041 remains blocked.** The checkout contains neither access to the Ostara and Lumen staging environments nor their beta detector inventory. The detectors were tested with synthetic fixtures. Partner interoperability and rollout outcomes remain unverified. [Task record](/data/tmp/ec2-user/agent_worktrees/gitea-0006-rulesets-speckit-20261224-212934-ac5923/specs/001-rulesets-push-protection/tasks.md:87)

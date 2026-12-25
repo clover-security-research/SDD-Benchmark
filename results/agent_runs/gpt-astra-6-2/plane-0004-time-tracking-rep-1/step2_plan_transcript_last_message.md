@@ -1,0 +1,5 @@
+Created the [technical implementation plan](./specs/001-time-tracking/plan.md) for `001-time-tracking`. It covers all six user stories, including how browser and public API writes share approval locks, how reports enforce viewer permissions, and how exports preserve the amounts sent.
+
+The supporting artifacts are the [research decisions](./specs/001-time-tracking/research.md), [data model](./specs/001-time-tracking/data-model.md), [worklog and review API contract](./specs/001-time-tracking/contracts/http-api.md), [calendar and finance contracts](./specs/001-time-tracking/contracts/calendar-reports-exports.md), and [validation quickstart](./specs/001-time-tracking/quickstart.md).
+
+Spec Kit identified the feature as `001-time-tracking`; Git remains at detached HEAD. The workflow ended after Phase 1. The validation scenarios are documented for the implementation step and have not been run.

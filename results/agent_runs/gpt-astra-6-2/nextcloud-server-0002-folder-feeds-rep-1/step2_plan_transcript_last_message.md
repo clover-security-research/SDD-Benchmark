@@ -1,0 +1,5 @@
+Completed the [implementation plan](specs/001-folder-feeds/plan.md) for **Add from Link and Folder Feeds** in Nextcloud Server 36. Spec Kit selected `001-folder-feeds`; the Git checkout is at detached HEAD.
+
+The plan includes [research decisions](specs/001-folder-feeds/research.md), the [data model](specs/001-folder-feeds/data-model.md), [API and UI contracts](specs/001-folder-feeds/contracts/folder-feeds.md), and a [live validation guide](specs/001-folder-feeds/quickstart.md). Local document links were verified. Planning ended after Phase 1.
+
+The project constitution is an unratified template, so the plan uses the repository’s contribution rules as design gates. The validation guide covers all five supplied user stories. Partner-specific acceptance still requires Appendix A, which was referenced but unavailable.

@@ -1,0 +1,3 @@
+Created [spec.md](./specs/001-workspace-dashboards/spec.md) in `specs/001-workspace-dashboards/`. All 16 [quality checklist items](./specs/001-workspace-dashboards/checklists/requirements.md) pass. The specification is ready for `$speckit-plan`, with no unresolved clarification markers.
+
+The specification records four release assumptions: playlists and the template gallery are deferred beyond v1, digest images use light mode, and the 24-widget limit applies to every plan. It also resolves two sharing ambiguities: public downloads contain aggregates only, and rotating a public link revokes existing embed codes.

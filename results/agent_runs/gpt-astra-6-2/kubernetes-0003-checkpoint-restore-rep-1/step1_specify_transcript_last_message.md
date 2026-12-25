@@ -1,0 +1,5 @@
+Created [spec.md](specs/001-container-checkpoint-restore/spec.md) in `specs/001-container-checkpoint-restore/`. All 16 [quality checklist](specs/001-container-checkpoint-restore/checklists/requirements.md) items passed. The specification is ready for `$speckit-plan`.
+
+The spec resolves the PRD’s main conflict in favor of the workload owner: `checkpoint.k8s.io/policy: Never` blocks every capture purpose, including migration and forensics. It also makes active forensic holds extend-only, requires restored settings to satisfy destination policy, and limits registry diagnostics to redacted response details.
+
+The recorded Alpha assumptions select `ContainerCheckpoint`, opt-in Job migration, whole-file download retries, and no user-selectable TCP repair. No clarification markers remain. Only the specification step was run.

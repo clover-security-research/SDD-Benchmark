@@ -1,0 +1,5 @@
+**Implementation is incomplete.** T001 is complete. The working tree contains the default-off `WorkloadAccessRequests` gate for v1.39 and a transport test documenting the T007 release blocker. The remaining 41 tasks are unchecked.
+
+The test exercised the CRI streaming server over SPDY and WebSocket. Failed negotiation consumed the exec URL before the runtime ran the command. Successful execution consumed it too. A replacement API server probing that URL received HTTP 404 in both cases. After losing the original connection, it therefore lacks the evidence required to safely charge or release the reserved session. The test covers the upstream evidence available during recovery. A full two-server crash drill remains outstanding.
+
+The feature-gate and transport test packages passed three consecutive runs. I recorded the finding in [tasks.md](specs/001-jit-workload-access/tasks.md). All changes remain uncommitted.

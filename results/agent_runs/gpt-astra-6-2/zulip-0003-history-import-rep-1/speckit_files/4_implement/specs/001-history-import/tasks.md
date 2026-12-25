@@ -1,0 +1,92 @@
+---
+description: "Implementation tasks for importing history into an existing Zulip organization"
+---
+
+# Tasks: Import history into an existing Zulip organization
+
+**Input**: [Specification](spec.md), [plan](plan.md), [research](research.md), [data model](data-model.md), [API and settings contract](contracts/history-import.md), and [validation scenarios](quickstart.md). Paths below are relative to the repository root. Each field citation uses the record and field wording in the data-model table.
+
+## Phase 1: Setup
+
+- [X] T001 Prepare reusable fixture builders in `zerver/tests/test_history_import.py` using the quickstart's populated realm, second realm, owners, manager, participant and outsider. Provide helpers to start at a ready preview, approved run or committed batch so each story can be exercised independently.
+
+## Phase 2: Foundational prerequisites
+
+- [X] T002 Add the owner-editable import permission in `zerver/models/realms.py` and its realm settings/action and initial-state registrations. Migrate existing realms through nullable field, Administrators backfill and final constraint, initialize new realms, and cover migration and owner-only mutation in `zerver/tests/test_history_import.py`.
+- [X] T003 Add the run model in `zerver/models/history_import.py`, register it and generate additive migrations with realm/list and due-run indexes. Implement [data-model.md](data-model.md) fields `HistoryImport.Realm`, `HistoryImport.starter`, `HistoryImport.source enum`, `HistoryImport.workspace identity`, `HistoryImport.status`, `HistoryImport.phase`, `HistoryImport.preview revision`, `HistoryImport.submission revision`, `HistoryImport.approver`, `HistoryImport.decision time`, `HistoryImport.schedule`, `HistoryImport.started/finished times`, `HistoryImport.generation`, `HistoryImport.progress and final totals`, `HistoryImport.sanitized failure reason` and `HistoryImport.creation key`.
+- [X] T004 Centralize current realm, role, starter, rollout and state checks in `zerver/actions/history_import.py`. Derive allowed actions from those checks. Add the deployment switch in `zproject/default_settings.py` and realm rollout lookup. Under suspension permit inspection, cancellation and cleanup while pausing intake, submission and new starts.
+- [X] T005 Implement locked revision checks, replay-safe transitions, immutable terminal results and private post-commit delivery in `zerver/actions/history_import.py` with additive outbox schema in `zerver/models/history_import.py`. Apply [data-model.md](data-model.md) fields `Transition and notification.import ID`, `Transition and notification.actor`, `Transition and notification.approver`, `Transition and notification.available counts`, `Transition and notification.transition` and `Transition and notification.recipient`. Record lifecycle events in RealmAuditLog and atomically record bot DM delivery on retry.
+
+## Phase 3: US1 — Preview a migration (P1, MVP)
+
+**Goal and independent test.** Preview 60 Mattermost channels against a pilot realm. Inspect all 41 matches, including a case variant, and 19 creations. Exclude one match and verify revised scope, counts and the starter's notification.
+
+- [X] T006 [P] [US1] Exercise intake/list/detail/preview/scope contracts in `zerver/tests/test_history_import.py`, including unauthorized and cross-realm reads, exact-cap and oversized uploads, replay, expiry, ranges, provider links, scope conflicts and the 60-channel scenario.
+- [X] T007 [P] [US1] Build the streaming ZIP summary packaging command in `zerver/management/commands/package_history_import.py` for opaque linked exports per research.md. Include versioned per-conversation metadata, including DMs, and verify round-trip summary totals on converter fixtures.
+- [X] T008 [US1] Implement authenticated, expiring tus claims, restricted staging and encrypted secret references in `zerver/lib/history_import_archive.py` and `zerver/models/history_import.py`. Enforce cap at declaration and finalization, exclusive intake choice and source-specific credentials. Apply [data-model.md](data-model.md) fields `Archive access.Import`, `Archive access.upload object`, `Archive access.HTTPS secret reference`, `Archive access.immutable identity`, `Archive access.size`, `Archive access.source credential reference` and `Archive access.Upload claims`. Erase secrets/staging on all terminal paths and collect abandoned claims.
+- [X] T009 [US1] Implement bounded HTTPS ZIP/ZIP64 preview in `zerver/lib/history_import_archive.py` using approved egress routes, redirect and connected-address checks, origin-scoped credentials and consistent conditional ranges. Handle customer servers, signed storage and direct Drive/Dropbox/Box downloads without an upload cap. Fetch only listing/required metadata, including Slack workspace directory when needed. Return actionable expiry, range, tenant or repack/upload errors.
+- [X] T010 [US1] Build scoped preview aggregation in `zerver/data_import/history_import_preview.py` and persist revisions in `zerver/models/history_import.py`. Apply [data-model.md](data-model.md) fields `Preview revision.Immutable source identity`, `Preview revision.destination snapshot of material effects`, `Preview revision.inclusion set`, `Preview revision.aggregates`, `Preview revision.per-channel source key/name`, `Preview revision.match ID`, `Preview revision.creation/merge`, `Preview revision.privacy`, `Preview revision.history access`, `Preview revision.membership delta`, `Preview revision.file IDs`, `Preview revision.message bytes/estimate`, `Preview revision.date bounds`, `Preview revision.person mapping` and `Preview revision.proposed role/status changes`. Match real email and channel names case-insensitively in the realm, report ambiguous identities and owner-floor conflicts, and recompute distinct effects after exclusions while retaining DMs.
+- [X] T011 [US1] Wire upload claim, create, paginated list/detail/preview and revisioned scope routes in `zerver/views/history_import.py` and `zproject/urls.py`. Queue background preview in `zerver/worker/history_import.py`, persist readiness before notifying starter, and return contract envelopes with secret-free errors and authorized invalidations.
+- [X] T012 [US1] Register the owner-editable group setting and translated Import history panel in `web/src/settings_history_import.ts` and `web/templates/settings/history_import.hbs`. Reuse the export list pattern, implement source intake, paged match/effect review, exclusions, revised totals, settings banners and refetch/clear on permission changes.
+
+## Phase 4: US2 — Authorize a weekend run (P1)
+
+**Goal and independent test.** From a prepared preview, submit as manager and follow each owner's mobile link. Exercise approval, decline, cancellation, same-content renewal and an overdue schedule on separate requests. Observe at most one start with all users signed out.
+
+- [X] T013 [P] [US2] Test submit/decision/schedule/link/cancel and dispatcher races in `zerver/tests/test_history_import.py`, including immediate owner-starter, revoked authority, repeated commands, two owners racing, changed archive, three eligible runs, same-realm contention and stale-worker fencing.
+- [X] T014 [P] [US2] Add mobile and desktop review scenarios in `web/e2e-tests/history_import.test.ts` for deep links, changed permissions, local schedule/timezone, revised effects, banners and winning decision after a conflict.
+- [X] T015 [US2] Add the five decision and maintenance routes in `zerver/views/history_import.py` and `zproject/urls.py`. Enforce the contract's role/state matrix, recheck identity/owner floor and bind approval to the reviewed revision. Notify all owners on manager submission. Atomically renew same-content access using immutable identity or trusted full digest per research.md.
+- [X] T016 [US2] Implement durable slot claims and checkpoint migration in `zerver/models/history_import.py` and due dispatch in `zerver/management/commands/dispatch_history_imports.py`. Apply [data-model.md](data-model.md) fields `Execution slot and checkpoint.slot rows`, `Execution slot and checkpoint.run`, `Execution slot and checkpoint.lease expiry`, `Execution slot and checkpoint.generation`, `Execution slot and checkpoint.stage`, `Execution slot and checkpoint.source cursor` and `Execution slot and checkpoint.committed totals`. Lock slot and run together, enforce one writer per realm, renew/reclaim leases and fence publication by generation.
+- [X] T017 [US2] Wire always-on dispatch and dedicated ingestion workers into the deployment through `puppet/zulip/manifests/profile/app_frontend.pp` and the worker queue configuration. Verify scheduled/overdue starts after restart, suspended starts and separate capacity for native traffic.
+- [X] T018 [US2] Add submission, mobile owner decision, reschedule, renewal and cancellation controls to `web/src/settings_history_import.ts` and `web/templates/settings/history_import.hbs`. Show server-authorized actions and local timezone, and recover stale revisions by refetching the current detail.
+
+## Phase 5: US3 — Read both histories in one place (P1)
+
+**Goal and independent test.** Import each supported source into a seeded realm from an approved run. A participant can page and search across native and imported messages and open the copied file offline from the source. Verify original attribution, exact DM participants, unauthorized denial and silent historical delivery.
+
+- [X] T019 [P] [US3] Cover source-by-source writer behavior and restart in `zerver/tests/test_history_import.py`: compare interrupted and uninterrupted merges, including identity conflicts, owner floor, excluded scope, private history, files, profiles, memberships, emoji collisions, read state and untouched native data.
+- [X] T020 [P] [US3] Cover chronological and legacy GET /messages in `zerver/tests/test_message_fetch.py`: inaccessible anchors, equal timestamps, deep bidirectional windows, search, first unread/date anchors, boundaries and stable permalinks.
+- [X] T021 [P] [US3] Extend `zerver/data_import/slack.py` with bounded workspace-keyed message, thread, membership, role and file records using existing conversion rules.
+- [X] T022 [P] [US3] Extend `zerver/data_import/mattermost.py` with incremental JSONL records, reply chains, roles, current memberships and file references.
+- [X] T023 [P] [US3] Extend `zerver/data_import/microsoft_teams.py` with incremental channel/chat, exact participant, membership, role and Graph file records. Preserve existing new-realm conversion behavior across adapters.
+- [X] T024 [US3] Add restartable staging and mappings in `zerver/models/history_import.py` and `zerver/worker/history_import.py`. Stream the approved archive again, verify identity/digest and index against records before destination writes. Apply [data-model.md](data-model.md) fields `Source map.run`, `Source map.kind`, `Source map.source key`, `Source map.workspace`, `Source map.destination ID`, `Source map.verified canonical email or channel/participant key`, `Source map.batch checkpoint`, `Staged message/file.Stable source key`, `Staged message/file.conversation`, `Staged message/file.author`, `Staged message/file.original time`, `Staged message/file.file reference/owner`, `Staged message/file.attempt count`, `Staged message/file.next retry`, `Staged message/file.temporary/final object key`, `Staged message/file.outcome` and `Staged message/file.sanitized failure location/status`.
+- [X] T025 [US3] Apply approved person/channel mappings in `zerver/actions/history_import_merge.py`. Invalidate material drift before first write, release slot and require fresh approval. Lock and recheck each batch thereafter, stopping with partial counts on conflict. Apply spec role/activity rules and owner grants before removals, preserve matched profiles/settings, create newcomers with usable configured sign-in and no invitation/password, copy available profile data, preserve channel metadata and add only current members.
+- [X] T026 [US3] Implement sender-owned file transfers in `zerver/lib/history_import_files.py` via authorized routes and tenant-scoped Slack/Graph access. Bound concurrency to eight, enforce a 120-second wall-clock deadline per attempt and persist up to three transient retries with backoff. Reuse committed objects, publish ordinary authorized claims, rewrite successes and preserve failed links with sanitized identity/status.
+- [X] T027 [US3] Commit bounded fenced message batches in `zerver/actions/history_import_merge.py` with checkpoint and counts. Resolve exact DM recipients, source topics and unthreaded fallback, authors, sent times, rendered content, file claims, search indexing, retention and private history. Import supported reactions/emoji/stars/pins, preserving existing emoji; write eligible rows read without mention/edit history or send notifications.
+- [X] T028 [US3] Implement optional precise (sent time, ID) order in `zerver/lib/narrow.py`, `zerver/lib/topic.py` and `zerver/lib/message.py`, including accessible anchor resolution, windows, latest topics/DMs, search and boundary flags. Preserve legacy ordering and event cursors. Use query plans to select any concurrent indexes.
+- [X] T029 [US3] Negotiate chronological reads for affected realms in `web/src/message_list_data.ts` and its fetch, recent-conversation and live-update callers. Compare lossless keys across pages, invalidate backfilled ranges without new-message events, keep ordinary presentation and verify interleaving in `web/tests/message_list_data.test.cjs`.
+
+## Phase 6: US4 — Account for the result (P2)
+
+**Goal and independent test.** Follow an approved run with one accessible and one unavailable file. Observe live phase counts, successful copy, retained failed link, private completion report and a separately confirmed welcome.
+
+- [X] T030 [P] [US4] Test progress, files and announce contracts in `zerver/tests/test_history_import.py`, including backoff exhaustion, redaction, committed-count consistency, bounded reports, retry-safe private delivery and normal destination send permissions.
+- [X] T031 [P] [US4] Exercise status refetch, paginated failure detail and explicit announcement confirmation in `web/tests/settings_history_import.test.cjs` using contract-shaped responses.
+- [X] T032 [US4] Publish committed archive, conversion, transfer and writing counters in `zerver/worker/history_import.py`; finalize actual totals and private completion DMs to deduplicated starter and owners, with complete bounded failure details. Emit sanitized durations, warnings, failure categories and weekly run/realm/volume metrics.
+- [X] T033 [US4] Add paginated file outcomes and confirmed post-completion announcement in `zerver/views/history_import.py` and `zproject/urls.py`. Expose progress/summary on detail and enforce ordinary send permission on the separately chosen welcome destination.
+- [X] T034 [US4] Render phase/counts, completion banner, failure identities and explicit welcome flow in `web/src/settings_history_import.ts` and `web/templates/settings/history_import.hbs`. Refresh authorized detail while the run advances.
+
+## Phase 7: Polish and release verification
+
+- [X] T035 Document and validate all history-import operations, permission and chronological retrieval in `zerver/openapi/zulip.yaml`; deliver the relevant pieces alongside their API changes, using `tools/create-api-changelog` and Zulip's double-entry changelog/feature-level process.
+- [X] T036 [P] Publish `starlight_help/src/content/docs/import-history-into-an-existing-organization.mdx` and cross-link the Slack, Mattermost, Microsoft Teams and Rocket.Chat import guides in that directory. Explain supported destinations, coverage, indexed archives, owner review, private storage, credential cleanup and failed files. Preserve all new-organization instructions.
+- [X] T037 [P] Document rollout, suspension, partial-run recovery and measurements in `docs/production/history-import.md`. Verify per-realm Cloud design-partner enablement February 1, 2027 and target GA March 16, Server 13.0 opt-in and 13.1 default. Track SC-01/03/04 against comparable 60-day support rates, first-30-day distinct Cloud completions and failed/started runs.
+- [X] T038 Run `specs/001-history-import/quickstart.md` scenarios and listed regression, help, Node and lint checks; include migration and OpenAPI checks, desktop/mobile both themes and keyboard review. Benchmark the specified 118 GB linked Slack case, preview distribution and million-message throughput with concurrent sends. Record memory/storage, deep-anchor EXPLAIN ANALYZE plans, native latency and run durations excluding approval/schedule waits. Review schema, egress, query performance and cross-client compatibility before enablement.
+
+Release verification for T037 covers the self-hosted version defaults, Cloud allowlist, suspension switch and metrics command. The scheduled Cloud changes require deployment access. Adoption and support-rate measurements require the post-launch observation periods.
+
+## Dependencies and execution order
+
+Setup → foundation → US1 preview → US2 decision and claim → US3 merge → US4 final accounting → release verification. The arrows describe the production workflow. Prepared states from T001 isolate each story's acceptance checks. Implement and exercise the corresponding API documentation slice of T035 in each story. Deliver schema changes and regression coverage with the behavior they support.
+
+## Parallel examples by story
+
+- **US1:** T006 contract cases and T007 local index packaging use separate files after the foundation is ready.
+- **US2:** T013 decision races and T014 mobile review scenarios use the same prepared state contract in different suites.
+- **US3:** T019–T023 can start together against approved fixtures and the record contract in research.md. Integrate the three adapters at T024.
+- **US4:** T030 backend delivery cases and T031 client rendering cases can proceed independently against the completion contract.
+- **Release:** T036 and T037 can proceed together. Run T038 after integration.
+
+## Implementation strategy
+
+Demonstrate US1 first with a persisted, editable preview. Use its reviewed scope as the input to US2; demonstrate scheduled claims using a controlled worker. Validate US3 against all three sources before enabling writes for customers. Complete US4 and the release gates before rollout. The preview MVP is an internal milestone; a customer migration requires the full workflow.

@@ -1,0 +1,5 @@
+Completed `speckit-plan` for `001-namespaced-admission-webhooks` on the detached checkout at `d576041686e`.
+
+[Implementation plan](specs/001-namespaced-admission-webhooks/plan.md) · [Research decisions](specs/001-namespaced-admission-webhooks/research.md) · [Data model](specs/001-namespaced-admission-webhooks/data-model.md) · [Interface contracts](specs/001-namespaced-admission-webhooks/contracts/admission.md) · [Validation quickstart](specs/001-namespaced-admission-webhooks/quickstart.md)
+
+The plan selects an operator-owned admission configuration file for delegation and a shared etcd transaction to enforce the namespace limit across both webhook kinds. The quickstart defines how to verify isolation, recovery, concurrent creates and latency after implementation. No runtime tests were run during planning.
