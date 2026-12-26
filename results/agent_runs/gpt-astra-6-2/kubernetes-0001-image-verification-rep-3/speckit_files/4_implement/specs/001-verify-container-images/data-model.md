@@ -1,0 +1,21 @@
+# Image verification data model
+
+| Entity | Identity and fields | Relationships and lifetime |
+|---|---|---|
+| Policy | Cluster name, UID, resourceVersion, image globs, Pod constraints, trust union, optional parameter kind, predicate requirements, actions, failure policy | One policy activates through zero or more bindings. Compile matchers and CEL per revision. Discard old compiled state after informer updates. |
+| Binding | Namespace, name, UID, resourceVersion, policy name, optional Pod constraints and named parameter reference | Effective scope is the intersection of namespace, binding and policy. No cluster-wide binding. Resolve each applicable binding independently. |
+| Parameter | API group/version/kind, scope, name, UID, resourceVersion, validated public keys or identity/root selection | Resolve namespaced material in the binding namespace and cluster material by name. Delete/recreate changes UID. Published schemas and validation are in the [API contract](contracts/api.md). |
+| Effective trust | Trust mode, authorized keys or issuer/SAN pairs, selected trusted root, transparency keys and allowed service profiles | Construct an immutable snapshot from operator configuration, policy revision and parameter state. Rebuild after a relevant input changes. |
+| Image occurrence | Container class and name, submitted reference, canonical reference, optional resolved digest | Derive from the incoming Pod, including all init and ephemeral containers. Preserve the original value for audit. Several occurrences may share verification work. |
+| Evidence access context | Namespace, registry/repository, ordered applicable credential source identities and revisions, ServiceAccount and instance configuration generations, endpoint restrictions | Resolve Pod secrets first, then ServiceAccount secrets, then instance credentials. Include anonymous access explicitly. Keep secret bytes out of audit records, metrics and cache keys. |
+| Evidence | Resolved manifest digest, signature or signed statement, signer material, predicate type and predicate, required chain/log proofs | Validate signature, subject digest and applicable proofs using established verification libraries. Require one qualifying signature and a qualifying signed attestation per requirement. |
+| Cached result | Digest, normalized repository, policy UID/revision, binding and parameter identities/revisions, effective trust and access fingerprints, outcome, reason and expiry | Per-process bounded TTL cache. Store only definitive verified/violation results. Rotation, new policy versions, access changes and expiry cause misses. Digest-pinned hits perform no external evidence reads. |
+| Request decision | Per-binding findings with submitted references, assessed digests, policy, outcome, disposition and sanitized reason | Aggregate all bindings, deny if any requires denial, deduplicate identical warnings, annotate this request on hits as well as misses. Audit remains a per-request record. |
+
+## State transitions
+
+1. On applicable Pod create/update, snapshot namespace and synced policy/binding inputs. An authorized namespace exemption yields an audited exempt disposition. A request with no matching binding/image yields audited unmatched.
+2. For each applicable binding, resolve delegation. A missing parameter skips that binding on Allow or produces an actionable violation on Deny. When the named policy has not been created or has been deleted, its binding is inactive. Distinguish an unsynchronized lookup from a confirmed absence.
+3. Use a supplied digest directly. Otherwise resolve the tag anew under the request budget. Use a request-local result for repeated occurrences of the same repository/tag and access context. After resolution, probe the decision cache.
+4. On a miss, fetch evidence against the resolved digest. A verified signature plus all required attestations yields verified. A completed search lacking a qualifying item yields violation. Incomplete evidence retrieval or timeout yields indeterminate. Evaluate independent bindings even if another admits or fails open.
+5. Apply policy actions to violations and failure policy to indeterminate findings. Emit aggregate audit/warnings and record metrics. Keep the submitted Pod unchanged. The guarantee ends at admission for mutable tags.

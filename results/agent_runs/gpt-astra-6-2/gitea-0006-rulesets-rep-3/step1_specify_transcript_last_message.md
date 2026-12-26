@@ -1,0 +1,5 @@
+Created and validated the [feature specification](./specs/001-rulesets-push-protection/spec.md) in `specs/001-rulesets-push-protection/`. All 16 items in the [quality checklist](./specs/001-rulesets-push-protection/checklists/requirements.md) passed. The specification has no unresolved clarification markers and is ready for `$speckit-plan`.
+
+The spec resolves the PRD’s main conflict in favor of the organization policy floor: repository admins cannot downgrade an inherited Active ruleset to Evaluate. It also records the assumptions that shared findings mask credentials, internal checks follow instance outbound policy, and audit records distinguish the verified signer from the declared commit author.
+
+For 1.27, the spec selects 40 built-in secret patterns, keeps Evaluate-only violations in Insights, and defers CSV export and branch-protection conversion.

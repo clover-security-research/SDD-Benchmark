@@ -1,0 +1,5 @@
+Implemented Grafana access requests for dashboards, folders, data sources, teams and organization roles. The changes are in the working tree, uncommitted and unpushed.
+
+**47 of 49 tasks are complete.** T021 remains open for licensed Grafana capability verification. T048 remains open for acceptance testing with an installed Slack app. This environment had neither a licensed deployment nor Slack workspace credentials. [Task list](specs/001-access-requests/tasks.md)
+
+The OSS backend and frontend built successfully. Focused Go tests passed on SQLite, PostgreSQL and MySQL, along with TypeScript checks, six React tests and three Playwright checks. Live tests verified scoped data source permissions, authenticated email approval, cross-organization onboarding, expiry after worker failover with intake disabled, and rollback to the pre-feature binary after grants drained. [Validation record](specs/001-access-requests/quickstart.md)

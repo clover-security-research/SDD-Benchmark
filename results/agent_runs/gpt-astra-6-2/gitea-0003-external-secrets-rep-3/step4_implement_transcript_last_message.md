@@ -1,0 +1,5 @@
+**16 of 38 tasks are complete.** The working tree contains owner-managed backend connections and grants, Vault and AWS read adapters, workflow reference parsing, approval records, and claim handling that prevents delivery to incompatible runners.
+
+I stopped at T022’s qualification gate. A real runner v1.0.8 sent no external-secret capability in its authenticated declaration, and actionslib v1.8.0 has no lease-expiry acknowledgment. Runner delivery, rotation and lease management, direct-token access, and both live provider pilots remain incomplete.
+
+`make build`, Go and template lint, Swagger validation, SQLite migrations, and the focused unit and integration tests passed. The [task list](./specs/001-actions-external-secrets/tasks.md) records the qualification result and outstanding work. All changes are uncommitted and local.

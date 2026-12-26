@@ -1,0 +1,5 @@
+Completed the [implementation plan](specs/001-container-checkpoint-restore/plan.md) for `001-container-checkpoint-restore`. The checkout is detached at `d576041686e`.
+
+The plan also includes [research decisions](specs/001-container-checkpoint-restore/research.md), a [data model](specs/001-container-checkpoint-restore/data-model.md), [interface contracts](specs/001-container-checkpoint-restore/contracts/interfaces.md), and a [validation quickstart](specs/001-container-checkpoint-restore/quickstart.md). All local document links resolve.
+
+The main implementation dependency is per-container restore. The checkout supports container capture and whole-Pod restore, so the plan proposes an explicit CRI operation for restoring one container into its destination Pod sandbox. Runtime compatibility and the 14-second readiness target remain implementation-time validation items.

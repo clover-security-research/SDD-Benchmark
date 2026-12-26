@@ -1,0 +1,4706 @@
+diff --git a/.gitignore b/.gitignore
+index 42ef657d4..bf8a77ff2 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -117,3 +117,4 @@ packages/i18n/src/types/keys.generated.ts
+ 
+ # Local security notes (not for version control)
+ /security/
++.pnpm-store/
+diff --git a/apps/api/migrations_lockfile.txt b/apps/api/migrations_lockfile.txt
+index 0b09b9e28..047a8fd85 100644
+--- a/apps/api/migrations_lockfile.txt
++++ b/apps/api/migrations_lockfile.txt
+@@ -4,6 +4,6 @@
+ # A merge conflict here means another PR added a migration to the same app first:
+ # merge preview, delete your migration, and run makemigrations again.
+ 
+-db: 0125_reset_project_deploy_board_identity
++db: 0126_workspace_vault
+ 
+ license: 0006_instance_is_current_version_deprecated
+diff --git a/apps/api/plane/app/serializers/vault.py b/apps/api/plane/app/serializers/vault.py
+new file mode 100644
+index 000000000..b6c4cc73d
+--- /dev/null
++++ b/apps/api/plane/app/serializers/vault.py
+@@ -0,0 +1,23 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++from django.utils.timezone import now
++
++
++def describe(job):
++    archive = getattr(job, "archive", None)
++    return dict(
++        id=job.id,
++        kind=job.kind,
++        status=job.status,
++        stage=job.stage,
++        created_at=job.created_at,
++        snapshot_time=job.snapshot_time,
++        expiry=archive and archive.expiry,
++        available=bool(archive and archive.expiry > now() and archive.removal_state == "available"),
++        removal=archive and archive.removal_state,
++        delivery=archive and archive.delivery_set.values_list("status", flat=True).first(),
++        error=job.safe_error or None,
++        retry_at=job.retry_time,
++    )
+diff --git a/apps/api/plane/app/urls/__init__.py b/apps/api/plane/app/urls/__init__.py
+index 3fa850b6a..799f81d27 100644
+--- a/apps/api/plane/app/urls/__init__.py
++++ b/apps/api/plane/app/urls/__init__.py
+@@ -2,6 +2,7 @@
+ # SPDX-License-Identifier: AGPL-3.0-only
+ # See the LICENSE file for details.
+ 
++from .vault import urlpatterns as vault_urls
+ from .analytic import urlpatterns as analytic_urls
+ from .api import urlpatterns as api_urls
+ from .asset import urlpatterns as asset_urls
+@@ -24,6 +25,7 @@ from .timezone import urlpatterns as timezone_urls
+ from .exporter import urlpatterns as exporter_urls
+ 
+ urlpatterns = [
++    *vault_urls,
+     *analytic_urls,
+     *asset_urls,
+     *cycle_urls,
+diff --git a/apps/api/plane/app/urls/vault.py b/apps/api/plane/app/urls/vault.py
+new file mode 100644
+index 000000000..0e2624635
+--- /dev/null
++++ b/apps/api/plane/app/urls/vault.py
+@@ -0,0 +1,38 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++from django.urls import path
++from plane.app.views.vault.exports import VaultView
++
++
++def route(pattern, action, *methods):
++    view = type("VaultEndpoint", (VaultView,), {method: VaultView.run for method in methods})
++    return path(pattern, view.as_view(action=action))
++
++
++base = "workspaces/<str:slug>/vault/"
++urlpatterns = [
++    route("vault/limits/", "limits", "get"),
++    route(base + "exports/", "exports", "post"),
++    route(base + "jobs/", "jobs", "get"),
++    route(base + "jobs/<uuid:pk>/", "jobs", "get"),
++    route(base + "jobs/<uuid:pk>/links/", "links", "post"),
++    route(base + "jobs/<uuid:pk>/download/", "download", "get"),
++]
++for resource in ("schedules", "destinations"):
++    urlpatterns.extend(
++        [
++            route(base + resource + "/", resource, "get", "post"),
++            route(base + resource + "/<uuid:pk>/", resource, "patch"),
++        ]
++    )
++for prefix in ("vault/clones/", base + "restores/"):
++    urlpatterns.extend(
++        [
++            route(prefix, "restore", "post"),
++            route(prefix + "<uuid:pk>/", "status", "get"),
++            route(prefix + "<uuid:pk>/review/", "review", "get"),
++            route(prefix + "<uuid:pk>/approve/", "approve", "post"),
++        ]
++    )
+diff --git a/apps/api/plane/app/views/vault/backups.py b/apps/api/plane/app/views/vault/backups.py
+new file mode 100644
+index 000000000..34224785c
+--- /dev/null
++++ b/apps/api/plane/app/views/vault/backups.py
+@@ -0,0 +1,96 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++import re
++from datetime import timedelta, UTC
++from celery.schedules import crontab
++from django.db import transaction
++from django.utils.timezone import now
++from rest_framework.response import Response
++from plane.db.models.vault import Destination, Schedule
++from plane.utils.vault.policy import adapter, Refused
++from plane.utils.vault.transport import endpoint
++
++
++def next_run(rule, after):
++    fields = rule.split()
++    if len(fields) != 5 or not all(
++        re.fullmatch(r"(?:\*|\d+(?:-\d+)?)(?:/[1-9]\d*)?(?:,(?:\d+(?:-\d+)?))*", v) for v in fields
++    ):
++        raise ValueError
++    minute, hour, day, month, weekday = fields
++    try:
++        cron = crontab(minute, hour, weekday, day, month)
++    except Exception as exc:
++        raise ValueError from exc
++    date = after.astimezone(UTC).replace(second=0, microsecond=0)
++    for _ in range(366 * 9):
++        if (
++            date.month in cron.month_of_year
++            and date.day in cron.day_of_month
++            and date.isoweekday() % 7 in cron.day_of_week
++        ):
++            for h in sorted(cron.hour):
++                for m in sorted(cron.minute):
++                    match = date.replace(hour=h, minute=m)
++                    if match > after:
++                        return match
++        date += timedelta(days=1)
++    raise ValueError
++
++
++@transaction.atomic
++def settings_view(request, scope, pk, action):
++    schedules = action == "schedules"
++    model = Schedule if schedules else Destination
++    rows = model.objects.filter(workspace=scope)
++    fields = (
++        ("cron", "retention_days", "paused", "destination_id", "next_run_at")
++        if schedules
++        else ("provider", "bucket", "origin")
++    )
++    if request.method == "GET":
++        return Response(list(rows.values("id", *fields)))
++    item = rows.select_for_update().filter(pk=pk).first() if pk else model(workspace=scope)
++    if not item:
++        raise Refused("missing", 404)
++    data = request.data
++    if pk:
++        item.revision += 1
++    if schedules:
++        item.owner = request.user.pk
++        item.cron = data.get("cron", item.cron)
++        item.retention_days = data.get("retention_days", item.retention_days)
++        item.paused = data.get("paused", item.paused)
++        if (
++            type(item.retention_days) is not int
++            or not 1 <= item.retention_days <= 36500
++            or type(item.paused) is not bool
++        ):
++            raise ValueError
++        if "destination_id" in data:
++            dest = data["destination_id"]
++            item.destination = Destination.objects.filter(workspace=scope, pk=dest).first() if dest else None
++            if dest and not item.destination:
++                raise ValueError
++        item.next_run_at = next_run(item.cron, now())
++    else:
++        item.provider = data.get("provider", item.provider)
++        item.bucket = data.get("bucket", item.bucket)
++        url = data.get("endpoint", item.origin)
++        parsed = endpoint(url)
++        if (
++            parsed.query
++            or item.provider not in ("s3", "gcs", "s3-compatible", "https")
++            or (item.provider != "https" and not re.fullmatch("[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", item.bucket))
++        ):
++            raise ValueError
++        if not data.get("credentials"):
++            raise ValueError
++        item.origin = url
++        item.secret_reference = adapter().store_credentials(
++            scope, item.id, item.revision, item.provider, url, item.bucket, data["credentials"]
++        )
++    item.save()
++    return Response(rows.values("id", *fields).get(pk=item.pk))
+diff --git a/apps/api/plane/app/views/vault/clones.py b/apps/api/plane/app/views/vault/clones.py
+new file mode 100644
+index 000000000..b210028dd
+--- /dev/null
++++ b/apps/api/plane/app/views/vault/clones.py
+@@ -0,0 +1,116 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++import uuid
++import hashlib
++from django.conf import settings
++from django.core.exceptions import ValidationError
++from django.db import transaction, connection
++from django.db.models import Q
++from django.utils.timezone import now
++from rest_framework.response import Response
++from plane.db.models import Workspace
++from plane.db.models.vault import VaultJob, Outbox
++from plane.app.serializers.vault import describe
++from plane.utils.vault.archive import encode
++from plane.utils.vault.policy import adapter, authorize, Refused
++from plane.utils.vault.quota import reserve
++from plane.utils.vault.intake import release
++from plane.utils.vault.transport import endpoint
++
++
++def authority(service, actor, scope, clone):
++    if clone:
++        if "clones" not in settings.VAULT_SCOPES or not service.can_create(actor):
++            raise Refused()
++    else:
++        authorize(scope, actor, "migration")
++
++
++def available(name, slug):
++    try:
++        Workspace._meta.get_field("slug").clean(slug, None)
++    except ValidationError as error:
++        raise ValueError from error
++    if not name.strip() or len(name) > 80:
++        raise ValueError
++    if Workspace._base_manager.filter(Q(slug__iexact=slug) | Q(name__iexact=name)).exists():
++        raise Refused("occupied", 409)
++
++
++@transaction.atomic
++def restore(request, scope, pk, action):
++    service = adapter()
++    actor = request.user.pk
++    clone = scope is None
++    authority(service, actor, scope, clone)
++    kind = "clone" if clone else "migration"
++    jobs = VaultJob.objects.select_for_update().filter(kind=kind, actor=actor)
++    if not clone:
++        jobs = jobs.filter(scope=scope)
++    if pk:
++        job = jobs.filter(pk=pk).first()
++        if not job:
++            raise Refused("missing", 404)
++        if action == "status":
++            return Response(describe(job))
++        if job.stage != "review" or job.status != "running" or job.lease_deadline <= now():
++            raise Refused("stale", 409)
++        release(service, job)
++        proposal = service.read_review(job.options["review"])
++        if action == "review":
++            return Response(proposal)
++        if request.data != proposal or not service.review_current(job.scope, actor, proposal):
++            raise Refused("stale", 409)
++        job.options["approved"] = proposal["digest"]
++        job.stage = "publishing"
++        job.save()
++        job.restoremapping_set.update(review_actor=actor, approved_digest=proposal["digest"])
++        Outbox.objects.create(effect_key=str(job.pk), recipient="publish")
++        return Response(describe(job), status=202)
++    data = request.data
++    file = request.FILES.get("file")
++    url = data.get("source_url")
++    if bool(file) == bool(url) or len(request.FILES.getlist("file")) > 1:
++        raise ValueError
++    if file and file.size > settings.VAULT_LIMITS["bytes"]:
++        raise ValueError
++    if url:
++        endpoint(url)
++    key = request.headers.get("Idempotency-Key", str(uuid.uuid4()))
++    if not key or len(key) > 128:
++        raise ValueError
++    if file:
++        fingerprint = hashlib.file_digest(file.file, "sha256").hexdigest()
++        file.seek(0)
++    else:
++        fingerprint = url
++    digest = hashlib.sha256(encode([data.get("name"), data.get("slug"), data["release"], fingerprint])).hexdigest()
++    with connection.cursor() as cursor:
++        cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", [str(actor)])
++    old = (jobs if clone else VaultJob.objects.filter(scope=scope, actor=actor)).filter(request_key=key).first()
++    if old:
++        if old.payload_digest != digest:
++            raise Refused("changed_request", 409)
++        return Response(describe(old), status=202)
++    if clone:
++        available(data["name"], data["slug"])
++        scope = service.reservation(data["release"], actor, data["name"], data["slug"])
++        if not scope:
++            raise Refused()
++    source, expected = service.resolve_release(data["release"], scope, actor)
++    opts = dict(source=source, digest=expected, release=data["release"], remote=bool(url))
++    job = VaultJob(scope=scope, actor=actor, kind=kind, request_key=key, payload_digest=digest, options=opts)
++    release(service, job)
++    if clone:
++        opts["destination"] = service.reserve_name(scope, data["name"], data["slug"])
++    if clone and VaultJob.objects.filter(scope=scope, kind="clone", status__in=["queued", "running"]).exists():
++        raise Refused("occupied", 409)
++    job.save()
++    if url:
++        reserve(job, settings.VAULT_LIMITS["seconds"])
++    opts["input"] = service.stage_input(job.id, file, url, settings.VAULT_LIMITS)
++    job.save()
++    Outbox.objects.create(effect_key=str(job.pk), recipient="restore")
++    return Response(describe(job), status=202)
+diff --git a/apps/api/plane/app/views/vault/download.py b/apps/api/plane/app/views/vault/download.py
+new file mode 100644
+index 000000000..debe62c96
+--- /dev/null
++++ b/apps/api/plane/app/views/vault/download.py
+@@ -0,0 +1,82 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++import re
++from datetime import timedelta
++from hashlib import sha256
++from django.db import transaction
++from django.http import StreamingHttpResponse
++from django.utils.crypto import salted_hmac
++from django.utils.timezone import now
++from rest_framework.response import Response
++from plane.db.models.vault import Archive, DownloadGrant
++from plane.utils.vault.policy import adapter, authorize, Refused
++
++
++def bounds(value, size):
++    match = re.fullmatch(r"bytes=([0-9]*)-([0-9]*)", value)
++    if not match or not any(match.groups()):
++        raise ValueError
++    left, right = match.groups()
++    start = int(left) if left else max(0, size - int(right))
++    end = min(size - 1, int(right)) if left and right else size - 1
++    if not 0 <= start <= end < size:
++        raise ValueError
++    return start, end
++
++
++def token(grant):
++    return salted_hmac("vault.download", str(grant.id), algorithm="sha256").hexdigest()
++
++
++@transaction.atomic
++def access(request, scope, pk, issue):
++    user = request.user.pk
++    incarnation, epoch = authorize(scope, user, "download")
++    archive = (
++        Archive.objects.select_for_update()
++        .filter(job_id=pk, source_workspace=scope, job__status="completed", removal_state="available")
++        .first()
++    )
++    time = now()
++    if not archive or archive.expiry <= time:
++        raise Refused("missing", 404)
++    grants = DownloadGrant.objects.filter(job_id=pk, user=user)
++    grant = grants.filter(expiry__gt=time, membership_incarnation=incarnation, policy_epoch=epoch).first()
++    if issue:
++        if not grant:
++            grants.delete()
++            grant = DownloadGrant(
++                job_id=pk,
++                user=user,
++                membership_incarnation=incarnation,
++                policy_epoch=epoch,
++                issued=time,
++                expiry=min(time + timedelta(minutes=10), archive.expiry),
++            )
++            grant.lookup_digest = sha256(token(grant).encode()).hexdigest()
++            grant.save()
++        return Response(
++            dict(url=request.path.removesuffix("links/") + "download/?grant=" + token(grant), expiry=grant.expiry)
++        )
++    if not grant or grant.lookup_digest != sha256(request.GET.get("grant", "").encode()).hexdigest():
++        raise Refused("missing", 404)
++    size = archive.byte_count
++    partial = "Range" in request.headers
++    try:
++        start, end = bounds(request.headers["Range"], size) if partial else (0, size - 1)
++    except ValueError:
++        return Response(status=416, headers={"Content-Range": f"bytes */{size}"})
++    response = StreamingHttpResponse(
++        adapter().read(archive.object_version, start, end),
++        status=206 if partial else 200,
++        content_type="application/octet-stream",
++    )
++    response["Content-Length"] = end - start + 1
++    response["Content-Disposition"] = f'attachment; filename="{pk}.plane"'
++    response["Accept-Ranges"] = "bytes"
++    response["ETag"] = f'"{archive.digest}"'
++    if partial:
++        response["Content-Range"] = f"bytes {start}-{end}/{size}"
++    return response
+diff --git a/apps/api/plane/app/views/vault/exports.py b/apps/api/plane/app/views/vault/exports.py
+new file mode 100644
+index 000000000..723355c7f
+--- /dev/null
++++ b/apps/api/plane/app/views/vault/exports.py
+@@ -0,0 +1,103 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++from uuid import uuid4
++from django.conf import settings
++from rest_framework.views import APIView
++from rest_framework.response import Response
++from rest_framework.permissions import AllowAny
++from plane.db.models import Workspace
++from plane.db.models.vault import VaultJob, DownloadGrant
++from plane.utils.vault.audit import decision
++from django.core.exceptions import ValidationError
++from plane.utils.vault.policy import authorize, Refused, adapter
++from plane.utils.vault.jobs import enqueue
++from plane.app.serializers.vault import describe
++from .download import access
++
++
++class VaultView(APIView):
++    permission_classes = [AllowAny]
++    action = None
++
++    def finalize_response(self, *args, **kwargs):
++        result = super().finalize_response(*args, **kwargs)
++        result["Cache-Control"] = "private, no-store"
++        result["Referrer-Policy"] = "no-referrer"
++        return result
++
++    def run(self, request, slug=None, pk=None):
++        actor = request.user.pk
++        scope = None
++        try:
++            if not request.user.is_authenticated:
++                raise Refused("unauthenticated", 401)
++            if self.action == "limits":
++                service = adapter()
++                if request.GET.get("clone") and (
++                    "clones" not in settings.VAULT_SCOPES or not service.can_create(actor)
++                ):
++                    raise Refused()
++                return Response(settings.VAULT_LIMITS)
++            scope = (
++                Workspace.objects.filter(slug=slug, deleted_at=None).values_list("pk", flat=True).first()
++                if slug
++                else None
++            )
++            if slug and not scope:
++                raise Refused("missing", 404)
++            if self.action in ("restore", "status", "review", "approve"):
++                from .clones import restore
++
++                result = restore(request, scope, pk, self.action)
++            elif self.action in ("links", "download"):
++                result = access(request, scope, pk, self.action == "links")
++            elif self.action in ("schedules", "destinations"):
++                from .backups import settings_view
++
++                authorize(scope, actor, "backup")
++                result = settings_view(request, scope, pk, self.action)
++            elif self.action == "exports":
++                authorize(scope, actor, "export")
++                key = request.headers.get("Idempotency-Key", str(uuid4()))
++                if request.data or not 0 < len(key) <= 128:
++                    raise ValueError
++                result = Response(describe(enqueue(scope, actor, "export", key, {})), status=202)
++            else:
++                authorize(scope, actor, "download")
++                jobs = (
++                    VaultJob.objects.filter(scope=scope, kind__in=["export", "backup"])
++                    .select_related("archive")
++                    .order_by("-created_at", "id")
++                )
++                if pk:
++                    job = jobs.filter(pk=pk).first()
++                    if not job:
++                        raise Refused("missing", 404)
++                    return Response(describe(job))
++                offset = (int(request.GET.get("page", 1)) - 1) * 25
++                if not 0 <= offset <= 10**9:
++                    raise ValueError
++                return Response(dict(results=[describe(j) for j in jobs[offset : offset + 25]], count=jobs.count()))
++        except Refused as error:
++            if actor and scope and self.action in ("links", "download") and error.status in (403, 404):
++                if (
++                    error.data["code"] != "missing"
++                    or not Workspace.objects.filter(
++                        pk=scope,
++                        workspace_member__member_id=actor,
++                        workspace_member__is_active=True,
++                        workspace_member__deleted_at=None,
++                    ).exists()
++                ):
++                    DownloadGrant.objects.filter(job__scope=scope, user=actor).delete()
++            result = Response(error.data, status=error.status)
++        except (ValueError, TypeError, KeyError, ValidationError, AttributeError):
++            result = Response(dict(code="invalid", retryable=False), status=400)
++        if result.status_code == 429:
++            result["Retry-After"] = result.data["retry_after"]
++        if not pk and result.status_code == 202:
++            pk = result.data["id"]
++        decision(actor, scope, pk, self.action, result.status_code, slug)
++        return result
+diff --git a/apps/api/plane/bgtasks/vault/delivery.py b/apps/api/plane/bgtasks/vault/delivery.py
+new file mode 100644
+index 000000000..2b178d97f
+--- /dev/null
++++ b/apps/api/plane/bgtasks/vault/delivery.py
+@@ -0,0 +1,64 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++from tempfile import TemporaryFile
++from hashlib import sha256
++from celery import shared_task
++from django.conf import settings
++from django.db import transaction
++from django.utils.timezone import now
++from plane.db.models.vault import Delivery, AuditEvent
++from plane.utils.vault.policy import adapter, authorize
++from plane.utils.vault.transport import transfer, endpoint
++
++
++@shared_task
++def deliver():
++    pending = Delivery.objects.filter(status="pending", archive__expiry__gt=now())
++    for pk in pending.values_list("pk", flat=True)[:50]:
++        with transaction.atomic():
++            item = pending.select_for_update(skip_locked=True).filter(pk=pk).first()
++            if not item:
++                continue
++            archive = item.archive
++            try:
++                service = adapter()
++                authorize(archive.source_workspace, archive.job.actor, "backup")
++                key = f"{archive.job_id}.plane"
++                destination = service.destination_version(archive.source_workspace, item.destination_revision)
++                receipt = service.receipt(destination, key, archive.digest, transfer)
++                if not receipt:
++                    url, headers = service.sign_put(destination, key, archive.digest, archive.byte_count, transfer)
++                    if endpoint(url).netloc != endpoint(destination.origin).netloc:
++                        raise ValueError
++                    if destination.provider in ("s3", "s3-compatible"):
++                        headers["If-None-Match"] = "*"
++                    if destination.provider == "gcs" and "ifGenerationMatch=0" not in endpoint(url).query.split("&"):
++                        raise ValueError
++                    with TemporaryFile() as src, TemporaryFile() as response:
++                        digest = sha256()
++                        for block in service.chunks(archive.object_version):
++                            if src.tell() + len(block) > archive.byte_count:
++                                raise ValueError
++                            digest.update(block)
++                            src.write(block)
++                        if src.tell() != archive.byte_count or digest.hexdigest() != archive.digest:
++                            raise ValueError
++                        src.seek(0)
++                        result = transfer(url, settings.VAULT_LIMITS, response, src, headers)
++                        receipt = service.verify_receipt(destination, key, archive.digest, result)
++                if not receipt:
++                    raise ValueError
++                item.receipt = receipt
++                item.status = "sent"
++                item.safe_error = ""
++            except Exception:
++                item.retries += 1
++                item.safe_error = "delivery_failed"
++                if item.retries >= 5:
++                    item.status = "failed"
++            item.save()
++            AuditEvent.objects.create(
++                workspace=archive.source_workspace, job=archive.job_id, action="delivery", outcome=item.status
++            )
+diff --git a/apps/api/plane/bgtasks/vault/reconcile.py b/apps/api/plane/bgtasks/vault/reconcile.py
+new file mode 100644
+index 000000000..5fd487220
+--- /dev/null
++++ b/apps/api/plane/bgtasks/vault/reconcile.py
+@@ -0,0 +1,61 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++from datetime import timedelta
++from celery import shared_task
++from django.db import transaction
++from django.utils.timezone import now
++from plane.db.models.vault import VaultJob, Outbox, FetchStart
++from plane.utils.vault.policy import adapter
++from .snapshot import snapshot
++from .restore import restore
++
++
++@shared_task
++def reconcile():
++    time = now()
++    VaultJob.objects.filter(status="running", lease_deadline__lte=time).update(
++        status="failed", safe_error="lease_expired", retry_time=time, lease_deadline=None
++    )
++    FetchStart.objects.filter(active_lease__lte=time).update(active_lease=None)
++    # If a broker accepted a message but lost it before claim, redispatch
++    # using the original job ID. Claiming is serialized by the job lock.
++    abandoned = VaultJob.objects.filter(status="queued", created_at__lt=time - timedelta(minutes=5))
++    for job in abandoned.only("id").iterator():
++        Outbox.objects.filter(effect_key=str(job.id), recipient__in=["snapshot", "restore"]).update(
++            dispatch_state="pending"
++        )
++    for job in (
++        VaultJob.objects.filter(status__in=("completed", "failed"))
++        .exclude(options__has_key="collected")
++        .order_by("created_at")[:100]
++    ):
++        try:
++            adapter(maintenance=True).collect_staging(job.id, job.status)
++        except Exception:
++            continue
++        job.options["collected"] = True
++        job.save(update_fields=["options"])
++    for pk in (
++        Outbox.objects.filter(dispatch_state="pending").order_by("created_at").values_list("pk", flat=True).iterator()
++    ):
++        try:
++            with transaction.atomic():
++                item = (
++                    Outbox.objects.select_for_update(skip_locked=True).filter(pk=pk, dispatch_state="pending").first()
++                )
++                if not item:
++                    continue
++                if item.recipient == "snapshot":
++                    receipt = snapshot.delay(item.effect_key).id
++                elif item.recipient in ("restore", "publish"):
++                    receipt = restore.delay(item.effect_key, item.recipient == "publish").id
++                else:
++                    receipt = adapter(maintenance=True).dispatch(item.recipient, str(item.pk), item.payload)
++                if receipt:
++                    item.receipt = receipt
++                    item.dispatch_state = "sent"
++                    item.save()
++        except Exception:
++            continue
+diff --git a/apps/api/plane/bgtasks/vault/restore.py b/apps/api/plane/bgtasks/vault/restore.py
+new file mode 100644
+index 000000000..f983300ef
+--- /dev/null
++++ b/apps/api/plane/bgtasks/vault/restore.py
+@@ -0,0 +1,113 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++import json
++from datetime import timedelta
++from tempfile import TemporaryFile
++from zipfile import ZipFile
++from celery import shared_task
++from django.db import transaction
++from django.utils.timezone import now
++from plane.app.views.vault.clones import authority
++from plane.db.models.vault import VaultJob, FetchStart, AuditEvent
++from plane.utils.vault.archive import unique
++from plane.utils.vault.graph import GROUPS
++from plane.utils.vault.intake import intake
++from plane.utils.vault.jobs import claim, live, renew
++from plane.utils.vault.policy import adapter
++from plane.utils.vault.mapping import allocate, validate
++from plane.utils.vault.conversions import upgrade
++from plane.utils.vault.publish import publish
++from plane.utils.vault.review import review
++from plane.utils.vault.quarantine import canonical
++
++
++def read_groups(z, manifest):
++    paths = {f"groups/{name}.jsonl" for name in GROUPS + ["Grants"]}
++    if paths | {f"assets/{pk}" for pk in manifest["assets"]} != set(manifest["members"]):
++        raise ValueError
++    groups = {}
++    for name in GROUPS + ["Grants"]:
++        with z.open(f"groups/{name}.jsonl") as f:
++            groups[name] = [json.loads(line, object_pairs_hook=unique) for line in f]
++    if [row["id"] for row in groups["Workspace"]] != [manifest["workspace"]]:
++        raise ValueError
++    if {row["id"] for row in (groups["FileAsset"] + groups["IssueAttachment"])} != set(manifest["assets"]):
++        raise ValueError
++    return groups
++
++
++@shared_task
++def restore(pk, approved=False):
++    if approved:
++        with transaction.atomic():
++            job = (
++                VaultJob.objects.select_for_update()
++                .filter(pk=pk, stage="publishing", status="running", lease_deadline__gt=now())
++                .first()
++            )
++            if job:
++                job.generation += 1
++                job.lease_deadline = now() + timedelta(minutes=5)
++                job.save()
++    else:
++        job = claim(pk)
++    if not job:
++        return
++    outcome = "failed"
++    try:
++        service = adapter()
++        authority(service, job.actor, job.scope, job.kind == "clone")
++        if approved:
++            groups, grants = service.read_stage(job.options["stage"])
++            publish(job, service, groups, grants)
++            outcome = "completed"
++            return
++        from django.conf import settings
++
++        if not live(job).update(
++            stage="intake", lease_deadline=now() + timedelta(seconds=settings.VAULT_LIMITS["seconds"] + 300)
++        ):
++            raise ValueError
++        with TemporaryFile() as encrypted, TemporaryFile() as plain:
++            try:
++                manifest = intake(service, job, encrypted, plain)
++            finally:
++                FetchStart.objects.filter(job=job).update(active_lease=None)
++            renew(job)
++            live(job).update(stage="verification")
++            with ZipFile(plain) as z:
++                groups = read_groups(z, manifest)
++                validate(groups, strict=False)
++                live(job).update(stage="conversion")
++                upgrade(manifest, groups, job)
++                validate(groups)
++                grants = dict(
++                    grants=groups.pop("Grants"), workspace=groups["WorkspaceMember"], projects=groups["ProjectMember"]
++                )
++                with transaction.atomic():
++                    live(job).select_for_update().get()
++                    allocate(job, groups)
++                for row in groups["FileAsset"] + groups["IssueAttachment"]:
++                    canonical(row["asset"])
++                    details = manifest["assets"][row["id"]]
++                    if details["path"] != row["asset"] or not details["references"]:
++                        raise ValueError
++                    mapping = job.restoremapping_set.get(source_id=row["id"])
++                    with z.open("assets/" + row["id"]) as src:
++                        mapping.private_version = service.stage_asset(job.id, mapping.target_id, src)
++                    mapping.logical_asset_path = row["asset"]
++                    mapping.save()
++        proposal = review(service, job, grants)
++        job.options["stage"] = service.stage_records(job.id, groups, grants)
++        job.options["review"] = service.stage_review(job.id, proposal)
++        if not live(job).update(options=job.options, stage="review", lease_deadline=now() + timedelta(hours=24)):
++            raise ValueError
++        outcome = "review"
++    except Exception:
++        live(job).update(
++            status="failed", stage="failed", safe_error="restore_failed", retry_time=now(), lease_deadline=None
++        )
++    finally:
++        AuditEvent.objects.create(actor=job.actor, workspace=job.scope, job=job.id, action=job.kind, outcome=outcome)
+diff --git a/apps/api/plane/bgtasks/vault/retention.py b/apps/api/plane/bgtasks/vault/retention.py
+new file mode 100644
+index 000000000..178814df1
+--- /dev/null
++++ b/apps/api/plane/bgtasks/vault/retention.py
+@@ -0,0 +1,39 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++from datetime import timedelta
++from celery import shared_task
++from django.db import transaction
++from django.utils.timezone import now
++from plane.db.models.vault import Archive, Outbox, AuditEvent
++from plane.utils.vault.policy import adapter
++
++
++@shared_task
++def cleanup():
++    time = now()
++    expired = Archive.objects.filter(expiry__lte=time).exclude(removal_state="removed")
++    for pk in expired.values_list("pk", flat=True).iterator():
++        with transaction.atomic():
++            item = expired.select_for_update(skip_locked=True).filter(pk=pk).first()
++            if not item:
++                continue
++            item.last_attempt = time
++            try:
++                if not adapter(maintenance=True).remove_version(item.object_version):
++                    raise ValueError
++                item.removal_state = "removed"
++            except Exception:
++                item.removal_state = "expired"
++                if time - item.expiry >= timedelta(hours=24):
++                    item.removal_state = "overdue"
++                    Outbox.objects.get_or_create(
++                        effect_key=f"overdue:{pk}",
++                        recipient="admins",
++                        defaults={"payload": {"workspace": str(item.source_workspace), "archive": str(pk)}},
++                    )
++            item.save()
++            AuditEvent.objects.create(
++                workspace=item.source_workspace, job=item.job_id, action="expiry", outcome=item.removal_state
++            )
+diff --git a/apps/api/plane/bgtasks/vault/schedules.py b/apps/api/plane/bgtasks/vault/schedules.py
+new file mode 100644
+index 000000000..1be960ec1
+--- /dev/null
++++ b/apps/api/plane/bgtasks/vault/schedules.py
+@@ -0,0 +1,45 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++from celery import shared_task
++from django.db import transaction
++from django.utils.timezone import now
++from plane.app.views.vault.backups import next_run
++from plane.db.models.vault import Schedule
++from plane.utils.vault.jobs import enqueue
++from plane.utils.vault.policy import authorize, Refused
++
++
++@shared_task
++def tick():
++    time = now()
++    with transaction.atomic():
++        for schedule in (
++            Schedule.objects.select_for_update(skip_locked=True)
++            .filter(paused=False, next_run_at__lte=time)
++            .order_by("next_run_at")[:100]
++        ):
++            try:
++                authorize(schedule.workspace, schedule.owner, "backup")
++            except Refused:
++                schedule.paused = True
++                schedule.save()
++                continue
++            dest = schedule.destination
++            options = dict(retention_days=schedule.retention_days, destination=dest and dest.secret_reference)
++            for _ in range(100):
++                due = schedule.next_run_at
++                if due > time:
++                    break
++                enqueue(
++                    schedule.workspace,
++                    schedule.owner,
++                    "backup",
++                    f"{schedule.id}:{due.isoformat()}",
++                    options,
++                    schedule=schedule,
++                    due_instant=due,
++                )
++                schedule.next_run_at = next_run(schedule.cron, due)
++            schedule.save()
+diff --git a/apps/api/plane/bgtasks/vault/snapshot.py b/apps/api/plane/bgtasks/vault/snapshot.py
+new file mode 100644
+index 000000000..0cdc41b89
+--- /dev/null
++++ b/apps/api/plane/bgtasks/vault/snapshot.py
+@@ -0,0 +1,97 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++import hashlib
++from tempfile import TemporaryFile
++from datetime import timedelta
++from celery import shared_task
++from django.conf import settings
++from django.db import transaction
++from django.utils.timezone import now
++from plane.db.models.vault import Archive, Outbox, Delivery
++from plane.utils.vault.jobs import claim, live, renew
++from plane.utils.vault.policy import authorize, adapter
++from plane.utils.vault.graph import capture
++from plane.utils.vault.keys import generate
++from plane.utils.vault.archive import package, encrypt, decrypt
++from plane.utils.vault.quarantine import verify
++
++
++@shared_task
++def snapshot(pk):
++    job = claim(pk)
++    if not job:
++        return
++    try:
++        authorize(job.scope, job.actor, job.kind)
++        service = adapter()
++        timestamp, groups, assets = capture(job.scope, service)
++        renew(job)
++        header, key = generate(service, job)
++        manifest = dict(
++            format=1,
++            schema=1,
++            workspace=str(job.scope),
++            instance=service.instance,
++            snapshot=timestamp,
++            conversions=[],
++            helpers={},
++            assets={pk: info for pk, (_, info) in assets.items()},
++        )
++        with TemporaryFile() as plain, TemporaryFile() as encrypted, TemporaryFile() as check:
++            package(
++                plain,
++                manifest,
++                groups,
++                ((pk, service.chunks(version)) for pk, (version, _) in assets.items()),
++                service.sign,
++            )
++            plain.seek(0)
++            encrypt(plain, encrypted, key, header)
++            size = encrypted.tell()
++            encrypted.seek(0)
++            digest = hashlib.file_digest(encrypted, "sha256").hexdigest()
++            encrypted.seek(0)
++            decrypt(encrypted, check, lambda h: service.unwrap(job.scope, h))
++            verify(check, service.public_key(service.instance), settings.VAULT_LIMITS)
++            renew(job)
++            encrypted.seek(0)
++            version = service.create(job.id, encrypted, digest)
++        with transaction.atomic():
++            current = live(job).select_for_update().get()
++            authorize(job.scope, job.actor, job.kind)
++            time = now()
++            archive = Archive.objects.create(
++                job=current,
++                source_workspace=job.scope,
++                object_version=version,
++                digest=digest,
++                byte_count=size,
++                key_handles=header,
++                completion=time,
++                expiry=time + timedelta(days=job.options.get("retention_days", 30)),
++            )
++            if job.options.get("destination"):
++                Delivery.objects.create(archive=archive, destination_revision=job.options["destination"])
++            current.status = current.stage = "completed"
++            current.snapshot_time = timestamp
++            current.lease_deadline = None
++            current.save()
++            Outbox.objects.create(
++                effect_key=f"vault.export.completed:{pk}",
++                recipient="audit",
++                payload=dict(
++                    event="vault.export.completed",
++                    job=str(pk),
++                    workspace=str(job.scope),
++                    actor=str(job.actor),
++                    completion=time.isoformat(),
++                    size=size,
++                    object=str(archive.id),
++                ),
++            )
++    except Exception:
++        live(job).update(
++            status="failed", stage="failed", safe_error="snapshot_failed", lease_deadline=None, retry_time=now()
++        )
+diff --git a/apps/api/plane/celery.py b/apps/api/plane/celery.py
+index e485ceec9..ee43d508a 100644
+--- a/apps/api/plane/celery.py
++++ b/apps/api/plane/celery.py
+@@ -122,3 +122,15 @@ def setup_task_loggers(logger, *args, **kwargs):
+ app.autodiscover_tasks()
+ 
+ app.conf.beat_scheduler = "django_celery_beat.schedulers.DatabaseScheduler"
++
++app.conf.imports = tuple(app.conf.imports or ()) + tuple(
++    f"plane.bgtasks.vault.{module}"
++    for module in ("reconcile", "snapshot", "schedules", "retention", "restore", "delivery")
++)
++for module, task, seconds in (
++    ("reconcile", "reconcile", 10),
++    ("schedules", "tick", 60),
++    ("retention", "cleanup", 3600),
++    ("delivery", "deliver", 60),
++):
++    app.conf.beat_schedule[f"vault-{task}"] = {"task": f"plane.bgtasks.vault.{module}.{task}", "schedule": seconds}
+diff --git a/apps/api/plane/db/migrations/0126_workspace_vault.py b/apps/api/plane/db/migrations/0126_workspace_vault.py
+new file mode 100644
+index 000000000..d5976199e
+--- /dev/null
++++ b/apps/api/plane/db/migrations/0126_workspace_vault.py
+@@ -0,0 +1,224 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++# Generated by Django 5.2.17 on 2026-12-25 23:40
++
++import django.db.models.deletion
++import django.utils.timezone
++import uuid
++from django.db import migrations, models
++
++
++class Migration(migrations.Migration):
++
++    dependencies = [
++        ('db', '0125_reset_project_deploy_board_identity'),
++    ]
++
++    operations = [
++        migrations.CreateModel(
++            name='AuditEvent',
++            fields=[
++                ('id', models.UUIDField(default=uuid.uuid4, editable=False, primary_key=True, serialize=False)),
++                ('created_at', models.DateTimeField(default=django.utils.timezone.now)),
++                ('actor', models.UUIDField(null=True)),
++                ('workspace', models.UUIDField(db_index=True, null=True)),
++                ('clone_reservation', models.UUIDField(null=True)),
++                ('job', models.UUIDField(db_index=True, null=True)),
++                ('action', models.TextField()),
++                ('outcome', models.TextField()),
++                ('safe_item_code', models.TextField(default='')),
++                ('recovery_request', models.UUIDField(null=True)),
++                ('case', models.UUIDField(null=True)),
++                ('operator', models.UUIDField(null=True)),
++            ],
++            options={
++                'abstract': False,
++            },
++        ),
++        migrations.CreateModel(
++            name='Destination',
++            fields=[
++                ('id', models.UUIDField(default=uuid.uuid4, editable=False, primary_key=True, serialize=False)),
++                ('created_at', models.DateTimeField(default=django.utils.timezone.now)),
++                ('workspace', models.UUIDField(db_index=True)),
++                ('provider', models.TextField()),
++                ('bucket', models.TextField(default='')),
++                ('origin', models.TextField()),
++                ('secret_reference', models.TextField()),
++                ('revision', models.PositiveIntegerField(default=1)),
++            ],
++            options={
++                'abstract': False,
++            },
++        ),
++        migrations.CreateModel(
++            name='Outbox',
++            fields=[
++                ('id', models.UUIDField(default=uuid.uuid4, editable=False, primary_key=True, serialize=False)),
++                ('created_at', models.DateTimeField(default=django.utils.timezone.now)),
++                ('effect_key', models.TextField()),
++                ('recipient', models.TextField()),
++                ('payload', models.JSONField(default=dict)),
++                ('dispatch_state', models.TextField(db_index=True, default='pending')),
++                ('receipt', models.TextField(default='')),
++            ],
++            options={
++                'unique_together': {('effect_key', 'recipient')},
++            },
++        ),
++        migrations.CreateModel(
++            name='Schedule',
++            fields=[
++                ('id', models.UUIDField(default=uuid.uuid4, editable=False, primary_key=True, serialize=False)),
++                ('created_at', models.DateTimeField(default=django.utils.timezone.now)),
++                ('workspace', models.UUIDField(db_index=True)),
++                ('owner', models.UUIDField()),
++                ('cron', models.TextField()),
++                ('retention_days', models.PositiveIntegerField(default=30)),
++                ('paused', models.BooleanField(default=False)),
++                ('next_run_at', models.DateTimeField(db_index=True)),
++                ('revision', models.PositiveIntegerField(default=1)),
++                ('destination', models.ForeignKey(null=True, on_delete=django.db.models.deletion.PROTECT, to='db.destination')),
++            ],
++        ),
++        migrations.CreateModel(
++            name='VaultJob',
++            fields=[
++                ('id', models.UUIDField(default=uuid.uuid4, editable=False, primary_key=True, serialize=False)),
++                ('created_at', models.DateTimeField(default=django.utils.timezone.now)),
++                ('actor', models.UUIDField()),
++                ('scope', models.UUIDField(db_index=True)),
++                ('kind', models.TextField()),
++                ('request_key', models.TextField()),
++                ('payload_digest', models.TextField()),
++                ('options', models.JSONField(default=dict)),
++                ('status', models.TextField(db_index=True, default='queued')),
++                ('stage', models.TextField(default='queued')),
++                ('generation', models.PositiveIntegerField(default=0)),
++                ('lease_deadline', models.DateTimeField(db_index=True, null=True)),
++                ('snapshot_time', models.DateTimeField(null=True)),
++                ('safe_error', models.TextField(default='')),
++                ('retry_time', models.DateTimeField(null=True)),
++                ('due_instant', models.DateTimeField(null=True)),
++                ('schedule', models.ForeignKey(null=True, on_delete=django.db.models.deletion.PROTECT, to='db.schedule')),
++            ],
++        ),
++        migrations.CreateModel(
++            name='RestoreMapping',
++            fields=[
++                ('id', models.UUIDField(default=uuid.uuid4, editable=False, primary_key=True, serialize=False)),
++                ('created_at', models.DateTimeField(default=django.utils.timezone.now)),
++                ('source_type', models.TextField()),
++                ('source_id', models.UUIDField()),
++                ('target_id', models.UUIDField()),
++                ('logical_asset_path', models.TextField(default='')),
++                ('private_version', models.TextField(default='')),
++                ('identity_evidence', models.JSONField(default=dict)),
++                ('role_proposal', models.JSONField(default=dict)),
++                ('review_actor', models.UUIDField(null=True)),
++                ('approved_digest', models.TextField(default='')),
++                ('job', models.ForeignKey(on_delete=django.db.models.deletion.CASCADE, to='db.vaultjob')),
++            ],
++        ),
++        migrations.CreateModel(
++            name='FetchStart',
++            fields=[
++                ('id', models.UUIDField(default=uuid.uuid4, editable=False, primary_key=True, serialize=False)),
++                ('created_at', models.DateTimeField(default=django.utils.timezone.now)),
++                ('operator', models.UUIDField()),
++                ('target', models.UUIDField()),
++                ('creator_scope', models.BooleanField(default=False)),
++                ('active_lease', models.DateTimeField(null=True)),
++                ('job', models.OneToOneField(on_delete=django.db.models.deletion.PROTECT, to='db.vaultjob')),
++            ],
++        ),
++        migrations.CreateModel(
++            name='DownloadGrant',
++            fields=[
++                ('id', models.UUIDField(default=uuid.uuid4, editable=False, primary_key=True, serialize=False)),
++                ('created_at', models.DateTimeField(default=django.utils.timezone.now)),
++                ('user', models.UUIDField()),
++                ('membership_incarnation', models.UUIDField()),
++                ('policy_epoch', models.TextField()),
++                ('issued', models.DateTimeField(default=django.utils.timezone.now)),
++                ('expiry', models.DateTimeField()),
++                ('lookup_digest', models.TextField(unique=True)),
++                ('job', models.ForeignKey(on_delete=django.db.models.deletion.PROTECT, to='db.vaultjob')),
++            ],
++        ),
++        migrations.CreateModel(
++            name='Archive',
++            fields=[
++                ('id', models.UUIDField(default=uuid.uuid4, editable=False, primary_key=True, serialize=False)),
++                ('created_at', models.DateTimeField(default=django.utils.timezone.now)),
++                ('source_workspace', models.UUIDField(db_index=True)),
++                ('object_version', models.TextField()),
++                ('digest', models.TextField()),
++                ('schema', models.PositiveIntegerField(default=1)),
++                ('byte_count', models.PositiveBigIntegerField()),
++                ('key_handles', models.JSONField(default=dict)),
++                ('completion', models.DateTimeField()),
++                ('expiry', models.DateTimeField(db_index=True)),
++                ('removal_state', models.TextField(default='available')),
++                ('last_attempt', models.DateTimeField(null=True)),
++                ('job', models.OneToOneField(on_delete=django.db.models.deletion.PROTECT, to='db.vaultjob')),
++            ],
++            options={
++                'abstract': False,
++            },
++        ),
++        migrations.CreateModel(
++            name='Delivery',
++            fields=[
++                ('id', models.UUIDField(default=uuid.uuid4, editable=False, primary_key=True, serialize=False)),
++                ('created_at', models.DateTimeField(default=django.utils.timezone.now)),
++                ('destination_revision', models.TextField()),
++                ('receipt', models.TextField(default='')),
++                ('retries', models.PositiveIntegerField(default=0)),
++                ('status', models.TextField(default='pending')),
++                ('safe_error', models.TextField(default='')),
++                ('archive', models.ForeignKey(on_delete=django.db.models.deletion.PROTECT, to='db.archive')),
++            ],
++            options={
++                'unique_together': {('archive', 'destination_revision')},
++            },
++        ),
++        migrations.AddConstraint(
++            model_name='schedule',
++            constraint=models.CheckConstraint(condition=models.Q(('retention_days__gt', 0)), name='vault_retention_positive'),
++        ),
++        migrations.AddConstraint(
++            model_name='vaultjob',
++            constraint=models.UniqueConstraint(fields=('actor', 'scope', 'request_key'), name='vault_request'),
++        ),
++        migrations.AddConstraint(
++            model_name='vaultjob',
++            constraint=models.UniqueConstraint(condition=models.Q(('kind', 'export'), ('status__in', ['queued', 'running'])), fields=('scope',), name='vault_manual'),
++        ),
++        migrations.AddConstraint(
++            model_name='vaultjob',
++            constraint=models.UniqueConstraint(fields=('schedule', 'due_instant'), name='vault_due'),
++        ),
++        migrations.AlterUniqueTogether(
++            name='restoremapping',
++            unique_together={('job', 'source_type', 'source_id')},
++        ),
++        migrations.AddIndex(
++            model_name='fetchstart',
++            index=models.Index(fields=['target', 'created_at'], name='db_fetchsta_target_1df78c_idx'),
++        ),
++        migrations.AddIndex(
++            model_name='fetchstart',
++            index=models.Index(fields=['operator', 'created_at'], name='db_fetchsta_operato_b8ecc8_idx'),
++        ),
++        migrations.AddConstraint(
++            model_name='fetchstart',
++            constraint=models.UniqueConstraint(condition=models.Q(('active_lease__isnull', False)), fields=('target',), name='vault_fetch'),
++        ),
++        migrations.AlterUniqueTogether(
++            name='downloadgrant',
++            unique_together={('job', 'user')},
++        ),
++    ]
+diff --git a/apps/api/plane/db/models/__init__.py b/apps/api/plane/db/models/__init__.py
+index 5cf9dec2a..9104644e9 100644
+--- a/apps/api/plane/db/models/__init__.py
++++ b/apps/api/plane/db/models/__init__.py
+@@ -90,3 +90,15 @@ from .device import Device, DeviceSession
+ from .sticky import Sticky
+ 
+ from .description import Description, DescriptionVersion
++from .vault import (
++    Archive,
++    AuditEvent,
++    Delivery,
++    Destination,
++    DownloadGrant,
++    FetchStart,
++    Outbox,
++    RestoreMapping,
++    Schedule,
++    VaultJob,
++)
+diff --git a/apps/api/plane/db/models/vault.py b/apps/api/plane/db/models/vault.py
+new file mode 100644
+index 000000000..01a16fb73
+--- /dev/null
++++ b/apps/api/plane/db/models/vault.py
+@@ -0,0 +1,157 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++import uuid
++from django.db import models as m
++from django.utils.timezone import now
++
++
++class Record(m.Model):
++    id = m.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
++    created_at = m.DateTimeField(default=now)
++
++    class Meta:
++        abstract = True
++
++
++class Destination(Record):
++    workspace = m.UUIDField(db_index=True)
++    provider = m.TextField()
++    bucket = m.TextField(default="")
++    origin = m.TextField()
++    secret_reference = m.TextField()
++    revision = m.PositiveIntegerField(default=1)
++
++
++class Schedule(Record):
++    workspace = m.UUIDField(db_index=True)
++    owner = m.UUIDField()
++    cron = m.TextField()
++    retention_days = m.PositiveIntegerField(default=30)
++    destination = m.ForeignKey(Destination, null=True, on_delete=m.PROTECT)
++    paused = m.BooleanField(default=False)
++    next_run_at = m.DateTimeField(db_index=True)
++    revision = m.PositiveIntegerField(default=1)
++
++    class Meta:
++        constraints = [m.CheckConstraint(condition=m.Q(retention_days__gt=0), name="vault_retention_positive")]
++
++
++class VaultJob(Record):
++    actor = m.UUIDField()
++    scope = m.UUIDField(db_index=True)
++    kind = m.TextField()
++    request_key = m.TextField()
++    payload_digest = m.TextField()
++    options = m.JSONField(default=dict)
++    status = m.TextField(default="queued", db_index=True)
++    stage = m.TextField(default="queued")
++    generation = m.PositiveIntegerField(default=0)
++    lease_deadline = m.DateTimeField(null=True, db_index=True)
++    snapshot_time = m.DateTimeField(null=True)
++    safe_error = m.TextField(default="")
++    retry_time = m.DateTimeField(null=True)
++    schedule = m.ForeignKey(Schedule, null=True, on_delete=m.PROTECT)
++    due_instant = m.DateTimeField(null=True)
++
++    class Meta:
++        constraints = [
++            m.UniqueConstraint(fields=["actor", "scope", "request_key"], name="vault_request"),
++            m.UniqueConstraint(
++                fields=["scope"], condition=m.Q(kind="export", status__in=["queued", "running"]), name="vault_manual"
++            ),
++            m.UniqueConstraint(fields=["schedule", "due_instant"], name="vault_due"),
++        ]
++
++
++class Archive(Record):
++    job = m.OneToOneField(VaultJob, on_delete=m.PROTECT)
++    source_workspace = m.UUIDField(db_index=True)
++    object_version = m.TextField()
++    digest = m.TextField()
++    schema = m.PositiveIntegerField(default=1)
++    byte_count = m.PositiveBigIntegerField()
++    key_handles = m.JSONField(default=dict)
++    completion = m.DateTimeField()
++    expiry = m.DateTimeField(db_index=True)
++    removal_state = m.TextField(default="available")
++    last_attempt = m.DateTimeField(null=True)
++
++
++class Delivery(Record):
++    archive = m.ForeignKey(Archive, on_delete=m.PROTECT)
++    destination_revision = m.TextField()
++    receipt = m.TextField(default="")
++    retries = m.PositiveIntegerField(default=0)
++    status = m.TextField(default="pending")
++    safe_error = m.TextField(default="")
++
++    class Meta:
++        unique_together = ("archive", "destination_revision")
++
++
++class DownloadGrant(Record):
++    job = m.ForeignKey(VaultJob, on_delete=m.PROTECT)
++    user = m.UUIDField()
++    membership_incarnation = m.UUIDField()
++    policy_epoch = m.TextField()
++    issued = m.DateTimeField(default=now)
++    expiry = m.DateTimeField()
++    lookup_digest = m.TextField(unique=True)
++
++    class Meta:
++        unique_together = ("job", "user")
++
++
++class FetchStart(Record):
++    operator = m.UUIDField()
++    target = m.UUIDField()
++    creator_scope = m.BooleanField(default=False)
++    active_lease = m.DateTimeField(null=True)
++    job = m.OneToOneField(VaultJob, on_delete=m.PROTECT)
++
++    class Meta:
++        indexes = [m.Index(fields=[k, "created_at"]) for k in ("target", "operator")]
++        constraints = [
++            m.UniqueConstraint(fields=["target"], condition=m.Q(active_lease__isnull=False), name="vault_fetch")
++        ]
++
++
++class RestoreMapping(Record):
++    job = m.ForeignKey(VaultJob, on_delete=m.CASCADE)
++    source_type = m.TextField()
++    source_id = m.UUIDField()
++    target_id = m.UUIDField()
++    logical_asset_path = m.TextField(default="")
++    private_version = m.TextField(default="")
++    identity_evidence = m.JSONField(default=dict)
++    role_proposal = m.JSONField(default=dict)
++    review_actor = m.UUIDField(null=True)
++    approved_digest = m.TextField(default="")
++
++    class Meta:
++        unique_together = ("job", "source_type", "source_id")
++
++
++class AuditEvent(Record):
++    actor = m.UUIDField(null=True)
++    workspace = m.UUIDField(null=True, db_index=True)
++    clone_reservation = m.UUIDField(null=True)
++    job = m.UUIDField(null=True, db_index=True)
++    action = m.TextField()
++    outcome = m.TextField()
++    safe_item_code = m.TextField(default="")
++    recovery_request = m.UUIDField(null=True)
++    case = m.UUIDField(null=True)
++    operator = m.UUIDField(null=True)
++
++
++class Outbox(Record):
++    effect_key = m.TextField()
++    recipient = m.TextField()
++    payload = m.JSONField(default=dict)
++    dispatch_state = m.TextField(default="pending", db_index=True)
++    receipt = m.TextField(default="")
++
++    class Meta:
++        unique_together = ("effect_key", "recipient")
+diff --git a/apps/api/plane/middleware/logger.py b/apps/api/plane/middleware/logger.py
+index b01dadf3e..c7751c511 100644
+--- a/apps/api/plane/middleware/logger.py
++++ b/apps/api/plane/middleware/logger.py
+@@ -41,6 +41,8 @@ class RequestLoggerMiddleware:
+         return True
+ 
+     def __call__(self, request):
++        if "/vault/" in request.path:
++            return self.get_response(request)
+         # get the start time
+         start_time = time.time()
+ 
+@@ -90,6 +92,8 @@ class APITokenLogMiddleware:
+         self.get_response = get_response
+ 
+     def __call__(self, request):
++        if "/vault/" in request.path:
++            return self.get_response(request)
+         request_body = request.body
+         response = self.get_response(request)
+         self.process_request(request, response, request_body)
+diff --git a/apps/api/plane/middleware/request_body_size.py b/apps/api/plane/middleware/request_body_size.py
+index c4e014df6..5ddc54ec9 100644
+--- a/apps/api/plane/middleware/request_body_size.py
++++ b/apps/api/plane/middleware/request_body_size.py
+@@ -2,6 +2,7 @@
+ # SPDX-License-Identifier: AGPL-3.0-only
+ # See the LICENSE file for details.
+ 
++from django.conf import settings
+ from django.core.exceptions import RequestDataTooBig
+ from django.http import JsonResponse
+ 
+@@ -16,6 +17,15 @@ class RequestBodySizeLimitMiddleware:
+         self.get_response = get_response
+ 
+     def __call__(self, request):
++        if request.path in ("/api/vault/clones/",) or (
++            request.path.startswith("/api/workspaces/") and request.path.endswith("/vault/restores/")
++        ):
++            # Leave multipart file bodies to Django’s streaming upload handlers.
++            if request.content_type == "multipart/form-data":
++                length = request.META.get("CONTENT_LENGTH", "")
++                if not length.isdecimal() or int(length) > settings.VAULT_LIMITS["bytes"] + 65536:
++                    return JsonResponse({"code": "size", "retryable": False}, status=413)
++                return self.get_response(request)
+         try:
+             _ = request.body
+         except RequestDataTooBig:
+diff --git a/apps/api/plane/settings/common.py b/apps/api/plane/settings/common.py
+index f9920b003..92d6035d4 100644
+--- a/apps/api/plane/settings/common.py
++++ b/apps/api/plane/settings/common.py
+@@ -626,3 +626,19 @@ if ENABLE_DRF_SPECTACULAR:
+     REST_FRAMEWORK["DEFAULT_SCHEMA_CLASS"] = "drf_spectacular.openapi.AutoSchema"
+     INSTALLED_APPS.append("drf_spectacular")
+     from .openapi import SPECTACULAR_SETTINGS  # noqa: F401
++
++# Managed adapter import path. Empty scopes disable all new Vault operations.
++VAULT_ADAPTER = os.environ.get("VAULT_ADAPTER", "")
++VAULT_SCOPES = os.environ.get("VAULT_SCOPES", "").split(",")
++VAULT_LIMITS = {
++    key: int(os.environ.get(f"VAULT_{key.upper()}", default))
++    for key, default in dict(
++        bytes=10 * 1024**3,
++        seconds=3600,
++        entries=100000,
++        expanded=40 * 1024**3,
++        member=10 * 1024**3,
++        ratio=100,
++    ).items()
++}
++VAULT_UPGRADES = frozenset(filter(None, os.environ.get("VAULT_UPGRADES", "").split(",")))
+diff --git a/apps/api/plane/tests/conftest.py b/apps/api/plane/tests/conftest.py
+index f014abcc7..d8934a62e 100644
+--- a/apps/api/plane/tests/conftest.py
++++ b/apps/api/plane/tests/conftest.py
+@@ -7,6 +7,7 @@ from rest_framework.test import APIClient
+ from pytest_django.fixtures import django_db_setup
+ 
+ # conftest_external is not a conftest.py, so pytest only sees its fixtures when imported here
++from plane.tests.vault_fixtures import vault  # noqa: F401
+ from plane.tests.conftest_external import mock_celery, mock_redis  # noqa: F401
+ 
+ from plane.db.models import User, Workspace, WorkspaceMember
+diff --git a/apps/api/plane/tests/contract/app/test_vault_backups.py b/apps/api/plane/tests/contract/app/test_vault_backups.py
+new file mode 100644
+index 000000000..f677dc6ca
+--- /dev/null
++++ b/apps/api/plane/tests/contract/app/test_vault_backups.py
+@@ -0,0 +1,112 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++from datetime import timedelta
++import pytest
++from django.utils.timezone import now
++from plane.db.models.vault import Schedule, VaultJob
++from plane.bgtasks.vault.schedules import tick
++
++pytestmark = [pytest.mark.contract, pytest.mark.django_db]
++BASE = "/api/workspaces/test-workspace/vault/"
++
++
++@pytest.mark.parametrize("provider", ["s3", "gcs", "s3-compatible", "https"])
++def test_masked(session_client, vault, provider):
++    path = BASE + "destinations/"
++    result = session_client.post(
++        path,
++        dict(provider=provider, credentials="private-value", bucket="bucket", endpoint="https://example.org"),
++        format="json",
++    )
++    assert result.status_code == 200
++    assert b"private-value" not in result.content + session_client.get(path).content
++
++
++def test_tick(session_client, vault):
++    path = BASE + "schedules/"
++    assert session_client.post(path, dict(cron="invalid"), format="json").status_code == 400
++    assert session_client.post(path, dict(cron="0 2 * * *"), format="json").status_code == 200
++    Schedule.objects.update(next_run_at=(now() - timedelta(days=2)).replace(hour=2, minute=0, second=0, microsecond=0))
++    tick.run()
++    count = VaultJob.objects.count()
++    assert count >= 2
++    tick.run()
++    assert VaultJob.objects.count() == count
++    pk = Schedule.objects.get().pk
++    assert session_client.patch(path + str(pk) + "/", dict(paused=True), format="json").json()["paused"]
++
++
++@pytest.mark.parametrize("provider", ["s3", "gcs", "s3-compatible", "https"])
++def test_delivery_reconciles_uncertain_receipt(vault, workspace, create_user, provider, monkeypatch):
++    from hashlib import sha256
++    from types import SimpleNamespace
++    from plane.bgtasks.vault import delivery
++    from plane.db.models.vault import Archive, Delivery
++
++    job = VaultJob.objects.create(
++        scope=workspace.pk, actor=create_user.pk, kind="backup", request_key="one", status="completed"
++    )
++    data = b"ciphertext"
++    vault.objects["version"] = data
++    archive = Archive.objects.create(
++        job=job,
++        source_workspace=workspace.pk,
++        object_version="version",
++        digest=sha256(data).hexdigest(),
++        byte_count=len(data),
++        completion=now(),
++        expiry=now() + timedelta(days=1),
++    )
++    effect = Delivery.objects.create(archive=archive, destination_revision="reference")
++    dest = SimpleNamespace(provider=provider, origin="https://backup.example.org")
++    vault.destination_version = lambda scope, ref: dest
++    remote = {}
++    vault.receipt = lambda destination, key, digest, transport: remote.get(key)
++    vault.sign_put = lambda destination, key, digest, size, transport: (
++        dest.origin + "/" + key + "?ifGenerationMatch=0",
++        {},
++    )
++
++    def send(url, limits, sink, source, headers):
++        if provider in ("s3", "s3-compatible"):
++            assert headers["If-None-Match"] == "*"
++        assert source.read() == data
++        key = f"{job.pk}.plane"
++        assert key not in remote
++        remote[key] = "confirmed"
++        raise TimeoutError
++
++    monkeypatch.setattr(delivery, "transfer", send)
++    delivery.deliver.run()
++    effect.refresh_from_db()
++    assert effect.retries == 1
++    delivery.deliver.run()
++    effect.refresh_from_db()
++    assert effect.status == "sent" and effect.receipt == "confirmed"
++    assert vault.objects["version"] == data
++
++
++def test_overdue_alert_only_once(vault, workspace, create_user):
++    from plane.bgtasks.vault.retention import cleanup
++    from plane.db.models.vault import Archive, Outbox
++
++    job = VaultJob.objects.create(
++        scope=workspace.pk, actor=create_user.pk, kind="backup", request_key="one", status="completed"
++    )
++    archive = Archive.objects.create(
++        job=job,
++        source_workspace=workspace.pk,
++        object_version="version",
++        digest="digest",
++        byte_count=1,
++        completion=now() - timedelta(days=32),
++        expiry=now() - timedelta(days=2),
++    )
++    vault.remove_version = lambda version: False
++    cleanup.run()
++    cleanup.run()
++    archive.refresh_from_db()
++    assert archive.removal_state == "overdue"
++    assert Outbox.objects.filter(recipient="admins").count() == 1
+diff --git a/apps/api/plane/tests/contract/app/test_vault_clones.py b/apps/api/plane/tests/contract/app/test_vault_clones.py
+new file mode 100644
+index 000000000..e9f28bbba
+--- /dev/null
++++ b/apps/api/plane/tests/contract/app/test_vault_clones.py
+@@ -0,0 +1,60 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++from uuid import uuid4
++import pytest
++from django.core.files.uploadedfile import SimpleUploadedFile
++from plane.bgtasks.vault.snapshot import snapshot
++from plane.bgtasks.vault.restore import restore
++from plane.db.models import Workspace, WorkspaceMember, Project, Issue, FileAsset
++from plane.db.models.vault import Archive, VaultJob
++
++pytestmark = [pytest.mark.contract, pytest.mark.django_db(transaction=True)]
++BASE = "/api/vault/clones/"
++
++
++def test_denied(session_client, vault):
++    assert session_client.post(BASE, {"source_url": "https://example.org"}, format="json").status_code == 403
++
++
++@pytest.mark.parametrize("revoke", [False, True])
++def test_clone(session_client, vault, workspace, create_user, revoke):
++    project = Project(workspace=workspace, name="Project", identifier="P")
++    Project.objects.bulk_create([project])
++    issue = Issue(workspace=workspace, project=project, name="Portable")
++    asset = FileAsset(workspace=workspace, project=project, issue=issue, asset="files/report", is_uploaded=True)
++    issue.description_json = {"asset": str(asset.pk)}
++    Issue.objects.bulk_create([issue])
++    FileAsset.objects.bulk_create([asset])
++    vault.objects["files/report"] = b"independent contents"
++    pk = session_client.post("/api/workspaces/test-workspace/vault/exports/", {}, format="json").json()["id"]
++    snapshot.run(pk)
++    archive = Archive.objects.get()
++    vault.allow(archive, create_user.pk, uuid4())
++    upload = SimpleUploadedFile("copy.plane", vault.objects[archive.object_version])
++    response = session_client.post(
++        BASE, dict(name="Copy", slug="copy-ws", release="approved", file=upload), format="multipart"
++    )
++    assert response.status_code == 202
++    job = response.json()["id"]
++    restore.run(job)
++    path = BASE + job + "/"
++    proposal = session_client.get(path + "review/")
++    assert proposal.status_code == 200
++    assert session_client.post(path + "approve/", {}, format="json").status_code == 409
++    assert session_client.post(path + "approve/", proposal.json(), format="json").status_code == 202
++    vault.released = not revoke
++    restore.run(job, True)
++    restore.run(job, True)
++    assert Workspace.objects.filter(slug="copy-ws").exists() != revoke
++    if not revoke:
++        assert VaultJob.objects.get(pk=job).status == "completed"
++        assert WorkspaceMember.objects.get(workspace_id=vault.target).role == 20
++        assert Project.objects.get(workspace_id=vault.target).pk != project.pk
++
++        copied = FileAsset.objects.get(workspace_id=vault.target)
++        assert copied.pk != asset.pk
++        assert copied.issue.description_json == {"asset": str(copied.pk)}
++        del vault.objects["files/report"]
++        assert vault.objects[copied.asset.name] == b"independent contents"
+diff --git a/apps/api/plane/tests/contract/app/test_vault_exports.py b/apps/api/plane/tests/contract/app/test_vault_exports.py
+new file mode 100644
+index 000000000..3608091fb
+--- /dev/null
++++ b/apps/api/plane/tests/contract/app/test_vault_exports.py
+@@ -0,0 +1,97 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++from datetime import timedelta
++import pytest
++from django.utils.timezone import now
++from plane.db.models.vault import VaultJob, DownloadGrant, Archive, Outbox
++from plane.bgtasks.vault.snapshot import snapshot
++from plane.bgtasks.vault.retention import cleanup
++
++pytestmark = [pytest.mark.contract, pytest.mark.django_db(transaction=True)]
++BASE = "/api/workspaces/test-workspace/vault/"
++
++
++def test_disabled(session_client, workspace):
++    assert session_client.get(BASE + "jobs/").status_code == 404
++
++
++def test_snapshot(session_client, vault):
++    start = BASE + "exports/"
++    response = session_client.post(start, {}, format="json", HTTP_IDEMPOTENCY_KEY="one")
++    assert response.status_code == 202
++    pk = response.json()["id"]
++    assert session_client.post(start, {}, format="json", HTTP_IDEMPOTENCY_KEY="one").json()["id"] == pk
++    assert session_client.post(start, {}, format="json").status_code == 409
++    assert VaultJob.objects.count() == 1
++    snapshot.run(pk)
++    snapshot.run(pk)
++    job = VaultJob.objects.get()
++    assert job.status == "completed"
++    assert Outbox.objects.filter(recipient="audit").count() == 1
++    link = BASE + "jobs/" + pk + "/links/"
++    grant = session_client.post(link).json()
++    assert session_client.post(link).json() == grant
++    data = session_client.get(grant["url"], HTTP_RANGE="bytes=0-3")
++    assert data.status_code == 206
++    assert len(b"".join(data.streaming_content)) == 4
++    assert session_client.get(grant["url"], HTTP_RANGE="bytes=-0").status_code == 416
++    vault.epoch += 1
++    assert session_client.get(grant["url"]).status_code == 404
++    assert session_client.post(link).json() != grant
++    DownloadGrant.objects.update(expiry=now())
++    assert session_client.get(grant["url"]).status_code == 404
++    Archive.objects.update(expiry=now() - timedelta(hours=1))
++    assert session_client.post(link).status_code == 404
++    cleanup.run()
++    assert Archive.objects.get().removal_state == "removed"
++    assert not vault.objects
++
++
++def test_grant_deadline(session_client, vault, monkeypatch):
++    from plane.app.views.vault import download
++    from plane.db.models import WorkspaceMember
++
++    pk = session_client.post(BASE + "exports/", {}, format="json").json()["id"]
++    snapshot.run(pk)
++    link = BASE + "jobs/" + pk + "/links/"
++    start = now()
++    monkeypatch.setattr(download, "now", lambda: start)
++    grant = session_client.post(link).json()
++    monkeypatch.setattr(download, "now", lambda: start + timedelta(minutes=9))
++    assert session_client.post(link).json() == grant
++    monkeypatch.setattr(download, "now", lambda: start + timedelta(minutes=10))
++    assert session_client.get(grant["url"]).status_code == 404
++    replacement = session_client.post(link).json()
++    assert replacement != grant
++    WorkspaceMember.objects.update(is_active=False)
++    assert session_client.get(replacement["url"]).status_code == 404
++    WorkspaceMember.objects.update(is_active=True)
++    assert session_client.get(replacement["url"]).status_code == 404
++
++
++def test_worker_loss_releases_slot(session_client, vault):
++    from plane.utils.vault.jobs import claim, live
++    from plane.bgtasks.vault.reconcile import reconcile
++
++    first = session_client.post(BASE + "exports/", {}, format="json").json()["id"]
++    job = claim(first)
++    Outbox.objects.update(dispatch_state="sent")
++    live(job).update(lease_deadline=now() - timedelta(seconds=1))
++    reconcile.run()
++    assert not live(job).exists()
++    assert VaultJob.objects.get(pk=first).status == "failed"
++    assert session_client.post(BASE + "exports/", {}, format="json").status_code == 202
++
++
++def test_anonymous_attempt(api_client):
++    from uuid import uuid4
++    from plane.db.models.vault import AuditEvent
++
++    pk = uuid4()
++    response = api_client.get(BASE + f"jobs/{pk}/download/?grant=private")
++    assert response.status_code == 401
++    assert response["Referrer-Policy"] == "no-referrer"
++    assert "no-store" in response["Cache-Control"]
++    assert AuditEvent.objects.get(job=pk).outcome == "401"
+diff --git a/apps/api/plane/tests/contract/app/test_vault_migration.py b/apps/api/plane/tests/contract/app/test_vault_migration.py
+new file mode 100644
+index 000000000..d3489df0f
+--- /dev/null
++++ b/apps/api/plane/tests/contract/app/test_vault_migration.py
+@@ -0,0 +1,76 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++import pytest
++from uuid import uuid4
++from plane.db.models.vault import VaultJob, FetchStart
++from plane.utils.vault.quota import reserve
++from plane.utils.vault.policy import Refused
++
++pytestmark = [pytest.mark.contract, pytest.mark.django_db]
++
++
++def test_target_quota():
++    scope = uuid4()
++    for index in range(6):
++        job = VaultJob.objects.create(actor=uuid4(), scope=scope, kind="migration", request_key=str(index))
++        if index == 5:
++            with pytest.raises(Refused) as error:
++                reserve(job, 60)
++            assert error.value.status == 429
++            break
++        reserve(job, 60)
++        with pytest.raises(Refused):
++            reserve(job, 60)
++        FetchStart.objects.update(active_lease=None)
++
++
++def test_target_denial(session_client, vault):
++    vault.epoch = None
++    response = session_client.post(
++        "/api/workspaces/test-workspace/vault/restores/",
++        {"source_url": "https://example.org", "release": "x"},
++        format="json",
++    )
++    assert response.status_code == 403
++    assert not FetchStart.objects.exists()
++
++
++@pytest.mark.django_db(transaction=True)
++def test_existing_target(session_client, vault, workspace, create_user, settings):
++    from django.core.files.uploadedfile import SimpleUploadedFile
++    from plane.bgtasks.vault.snapshot import snapshot
++    from plane.bgtasks.vault.restore import restore
++    from plane.db.models import Workspace, WorkspaceMember, Project
++    from plane.db.models.vault import Archive
++
++    source = Project(workspace=workspace, name="Original", identifier="SRC")
++    Project.objects.bulk_create([source])
++    pk = session_client.post("/api/workspaces/test-workspace/vault/exports/", {}, format="json").json()["id"]
++    snapshot.run(pk)
++    archive = Archive.objects.get()
++    target = Workspace.objects.create(name="Target", slug="vault-target", owner=create_user)
++    WorkspaceMember.objects.create(workspace=target, member=create_user, role=20)
++    settings.VAULT_SCOPES = [str(target.pk)]
++    vault.allow(archive, create_user.pk, target.pk)
++    base = "/api/workspaces/vault-target/vault/restores/"
++
++    def start():
++        file = SimpleUploadedFile("in.plane", vault.objects[archive.object_version])
++        job = session_client.post(base, dict(release="approved", file=file), format="multipart").json()["id"]
++        restore.run(job)
++        return VaultJob.objects.get(pk=job)
++
++    assert start().status == "failed"
++    # Simulate an independent target database where source IDs are free.
++    Project.all_objects.filter(pk=source.pk).update(id=uuid4())
++    WorkspaceMember.all_objects.filter(workspace=workspace).update(id=uuid4())
++    job = start()
++    assert job.stage == "review"
++    path = base + str(job.pk) + "/"
++    review = session_client.get(path + "review/").json()
++    assert session_client.post(path + "approve/", review, format="json").status_code == 202
++    restore.run(str(job.pk), True)
++    assert Project.objects.get(pk=source.pk).workspace_id == target.pk
++    assert WorkspaceMember.objects.get(workspace=target).role == 20
+diff --git a/apps/api/plane/tests/unit/test_vault_archive.py b/apps/api/plane/tests/unit/test_vault_archive.py
+new file mode 100644
+index 000000000..5c5db9a62
+--- /dev/null
++++ b/apps/api/plane/tests/unit/test_vault_archive.py
+@@ -0,0 +1,137 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++import io
++import pytest
++from plane.utils.vault.archive import encrypt, decrypt
++from plane.app.views.vault.download import bounds
++
++
++@pytest.mark.unit
++def test_stream():
++    key = bytes(range(32))
++    data = b"x" * 2000000
++    output = io.BytesIO()
++    encrypt(io.BytesIO(data), output, key, {"workspace": "a"})
++    raw = output.getvalue()
++    assert data[:100] not in raw
++    plain = io.BytesIO()
++    decrypt(io.BytesIO(raw), plain, lambda h: key)
++    assert plain.getvalue() == data
++    for bad in (raw[:-1], raw + b"x", raw.replace(b'"a"', b'"b"')):
++        with pytest.raises((ValueError, RuntimeError)):
++            decrypt(io.BytesIO(bad), io.BytesIO(), lambda h: key)
++
++
++@pytest.mark.unit
++def test_range():
++    assert bounds("bytes=-2", 10) == (8, 9)
++    assert bounds("bytes=2-", 10) == (2, 9)
++    for value in ("bytes=10-", "bytes=2-1", "bytes=1-2,4-5", "bytes=-0"):
++        with pytest.raises(ValueError):
++            bounds(value, 10)
++
++
++@pytest.mark.unit
++@pytest.mark.django_db(transaction=True)
++def test_deleted_ancestor_and_shared_asset(workspace, vault):
++    from django.utils.timezone import now
++    from plane.db.models import Project, Issue, FileAsset
++    from plane.utils.vault.graph import capture
++
++    project = Project(workspace=workspace, name="P", identifier="P")
++    Project.objects.bulk_create([project])
++    owner = Issue(workspace=workspace, project=project, name="Deleted", deleted_at=now())
++    shared = FileAsset(workspace=workspace, issue=owner, asset="files/shared", is_uploaded=True)
++    exclusive = FileAsset(workspace=workspace, issue=owner, asset="files/exclusive", is_uploaded=True)
++    live = Issue(workspace=workspace, project=project, name="Live", description_json={"asset": str(shared.pk)})
++    child = Issue(workspace=workspace, project=project, name="Child", parent=owner)
++    Issue.objects.bulk_create([owner, live, child])
++    FileAsset.objects.bulk_create([shared, exclusive])
++    vault.objects["files/shared"] = b"image"
++    _, groups, assets = capture(workspace.pk, vault)
++    assert [row["id"] for row in dict(groups)["Issue"]] == [live.pk]
++    assert list(assets) == [str(shared.pk)]
++    assert assets[str(shared.pk)][0] == "files/shared"
++    assert dict(groups)["FileAsset"][0]["issue_id"] is None
++
++
++@pytest.mark.unit
++def test_signed_inventory(settings):
++    from zipfile import ZipFile
++    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
++    from cryptography.exceptions import InvalidSignature
++    from plane.utils.vault.archive import package
++    from plane.utils.vault.quarantine import verify
++
++    private = Ed25519PrivateKey.generate()
++    archive = io.BytesIO()
++    package(archive, {"format": 1, "schema": 1}, [("Issue", [{"name": "test"}])], [], private.sign)
++    assert verify(archive, private.public_key(), settings.VAULT_LIMITS)["members"]["groups/Issue.jsonl"]["count"] == 1
++    with pytest.raises(InvalidSignature):
++        verify(archive, Ed25519PrivateKey.generate().public_key(), settings.VAULT_LIMITS)
++    with ZipFile(archive, "a") as z:
++        z.writestr("extra.json", b"{}")
++    with pytest.raises(ValueError):
++        verify(archive, private.public_key(), settings.VAULT_LIMITS)
++
++
++@pytest.mark.unit
++def test_workspace_model_policy():
++    from django.apps import apps
++    from plane.utils.vault.graph import GROUPS
++
++    exclusions = {
++        "Secrets and integrations": """APIToken WorkspaceIntegration GithubRepository GithubRepositorySync
++            GithubIssueSync GithubCommentSync SlackProjectSync Webhook WebhookLog ProjectWebhook DeployBoard
++            ProjectDeployBoard ProjectPublicMember""",
++        "Personal UI and notification state": """WorkspaceUserProperties WorkspaceUserLink WorkspaceHomePreference
++            WorkspaceUserPreference ProjectUserProperty CycleUserProperties ModuleUserProperties Notification
++            UserNotificationPreference UserFavorite UserRecentVisit""",
++        "Expired history and operational logs": """DescriptionVersion IssueActivity IssueVersion IssueDescriptionVersion
++            ExporterHistory Importer PageLog PageVersion""",
++        "Reissue invitations through reviewed Grants only": "ProjectMemberInvite WorkspaceMemberInvite",
++        "Derived sequence for project identifiers": "ProjectIdentifier",
++    }
++    covered = set(GROUPS)
++    for names in exclusions.values():
++        covered.update(names.split())
++    models = {
++        m.__name__
++        for m in apps.get_app_config("db").get_models()
++        if any(f.attname == "workspace_id" for f in m._meta.concrete_fields)
++    }
++    assert models - covered == set()
++
++
++@pytest.mark.unit
++@pytest.mark.django_db
++def test_recovery_requires_exact_case(vault, workspace):
++    from uuid import uuid4
++    from types import SimpleNamespace
++    from plane.utils.vault.keys import recover
++    from plane.utils.vault.policy import Refused
++    from plane.db.models.vault import AuditEvent
++
++    operator, request, case = uuid4(), uuid4(), uuid4()
++    archive = SimpleNamespace(job_id=uuid4(), source_workspace=workspace.pk, object_version="opaque", key_handles={})
++    vault.authorize_recovery = (
++        lambda **scope: scope["case"] == case
++        and scope["operator"] == operator
++        and scope["recovery_request"] == request
++        and scope["workspace"] == workspace.pk
++        and scope["job"] == archive.job_id
++    )
++    performed = []
++
++    def complete(*args, **kwargs):
++        assert AuditEvent.objects.filter(job=archive.job_id, outcome="authorized").exists()
++        performed.append(True)
++
++    vault.recover_to_managed_storage = complete
++    with pytest.raises(Refused):
++        recover(archive, operator, request, uuid4())
++    assert not performed
++    assert recover(archive, operator, request, case) is None
++    assert performed == [True]
+diff --git a/apps/api/plane/tests/unit/test_vault_migration.py b/apps/api/plane/tests/unit/test_vault_migration.py
+new file mode 100644
+index 000000000..4c8a648bb
+--- /dev/null
++++ b/apps/api/plane/tests/unit/test_vault_migration.py
+@@ -0,0 +1,27 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++from types import SimpleNamespace
++from uuid import uuid4
++from hashlib import sha256
++import pytest
++from plane.utils.vault.archive import encode
++from plane.utils.vault.conversions import upgrade
++
++
++@pytest.mark.unit
++def test_registered_conversion(settings):
++    steps = [{"op": "position", "field": "sort_order", "scale": 4, "offset": 2}]
++    rules = [{"from": 0, "to": 1, "groups": {"Issue": steps}}]
++    digest = sha256(encode([rules, {}])).hexdigest()
++    settings.VAULT_UPGRADES = {digest}
++    manifest = {"schema": 0, "helpers": {}, "conversions": rules}
++    ids = [str(uuid4()), str(uuid4())]
++    groups = {"Issue": [{"id": pk} for pk in ids]}
++    upgrade(manifest, groups, SimpleNamespace())
++    assert [row["id"] for row in groups["Issue"]] == ids
++    assert [row["sort_order"] for row in groups["Issue"]] == [2, 6]
++    steps[0]["field"] = "workspace_id"
++    with pytest.raises(ValueError):
++        upgrade(manifest, groups, SimpleNamespace())
+diff --git a/apps/api/plane/tests/unit/test_vault_restore.py b/apps/api/plane/tests/unit/test_vault_restore.py
+new file mode 100644
+index 000000000..e830afa59
+--- /dev/null
++++ b/apps/api/plane/tests/unit/test_vault_restore.py
+@@ -0,0 +1,59 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++import pytest
++from plane.utils.vault.quarantine import canonical
++from plane.utils.vault.conversions import expand
++from plane.utils.vault.mapping import rewrite
++
++pytestmark = pytest.mark.unit
++
++
++@pytest.mark.parametrize("name", ["../a", "C:/x", "/a", "a//b", "a\\b", "a/./b", "a/．．/b"])
++def test_path(name):
++    with pytest.raises(ValueError):
++        canonical(name)
++
++
++def test_budget():
++    operation = dict(op="slug", field="name", source="name")
++    assert len(expand([operation] * 100, {})) == 100
++    with pytest.raises(ValueError):
++        expand([operation] * 101, {})
++    steps = [operation]
++    helpers = {}
++    for i in range(11):
++        helpers[str(i)] = steps
++        steps = [dict(op="call", name=str(i))]
++        if i < 10:
++            assert expand(steps, helpers) == [operation]
++    with pytest.raises(ValueError):
++        expand(steps, helpers)
++
++
++def test_embedded():
++    old = "00000000-0000-0000-0000-000000000001"
++    assert rewrite({"refs": ["/" + old]}, {old: "new"}) == {"refs": ["/new"]}
++
++
++@pytest.mark.parametrize(
++    "changes",
++    [
++        dict(verified_email_matches=["a", "b"]),
++        dict(trusted_subject_matches=["b"]),
++        dict(role_conflict=True),
++        dict(delegable=False),
++        dict(verified_email_matches=[]),
++    ],
++)
++def test_review_rejects_ambiguous_or_unauthorized(changes):
++    from types import SimpleNamespace
++    from plane.utils.vault.review import review
++
++    proposal = dict(verified_email_matches=["a"], role_conflict=False, delegable=True)
++    proposal.update(changes)
++    service = SimpleNamespace(propose=lambda *args: (1, [proposal]))
++    job = SimpleNamespace(actor="operator", scope="target", id="job", options={"digest": "digest"})
++    with pytest.raises(ValueError):
++        review(service, job, {})
+diff --git a/apps/api/plane/tests/unit/test_vault_transport.py b/apps/api/plane/tests/unit/test_vault_transport.py
+new file mode 100644
+index 000000000..4d02ec4d4
+--- /dev/null
++++ b/apps/api/plane/tests/unit/test_vault_transport.py
+@@ -0,0 +1,80 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++from datetime import datetime, UTC
++import pytest
++from plane.utils.vault.transport import endpoint, public
++from plane.app.views.vault.backups import next_run
++
++pytestmark = pytest.mark.unit
++
++
++@pytest.mark.parametrize("ip", ["127.0.0.1", "::ffff:169.254.169.254", "10.0.0.1", "::1", "ff02::1", "100.64.0.1"])
++def test_private(ip):
++    with pytest.raises(ValueError):
++        public(ip)
++
++
++@pytest.mark.parametrize("url", ["http://example.org", "https://a@b", "https://a/#x", "https://a\\b"])
++def test_origin(url):
++    with pytest.raises(ValueError):
++        endpoint(url)
++
++
++def test_utc():
++    start = datetime(2025, 1, 1, 2, tzinfo=UTC)
++    assert next_run("0 2 * * *", start) == datetime(2025, 1, 2, 2, tzinfo=UTC)
++    for rule in ("@daily", "0 24 * * *", "0 0 31 2 *", "* * * * * *"):
++        with pytest.raises(ValueError):
++            next_run(rule, start)
++
++
++def test_mixed_answers_never_connect(monkeypatch):
++    import socket
++    from plane.utils.vault.transport import Pinned
++
++    answers = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 443)) for ip in ("8.8.8.8", "10.0.0.1")]
++    monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: answers)
++    monkeypatch.setattr(socket, "socket", lambda *args: pytest.fail("opened a socket"))
++    with pytest.raises(ValueError):
++        Pinned("example.org").connect()
++
++
++def test_peer_checked_before_tls(monkeypatch):
++    import socket
++    from unittest.mock import Mock
++    from plane.utils.vault.transport import Pinned
++
++    address = ("8.8.8.8", 443)
++    connection = Pinned("example.org")
++    raw = Mock()
++    raw.getpeername.return_value = ("1.1.1.1", 443)
++    monkeypatch.setattr(
++        socket, "getaddrinfo", lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", address)]
++    )
++    monkeypatch.setattr(socket, "socket", lambda *args: raw)
++    with pytest.raises(ValueError):
++        connection.connect()
++    raw.connect.assert_called_once_with(address)
++    raw.close.assert_called_once()
++
++
++@pytest.mark.parametrize("status,body", [(301, b""), (307, b""), (200, b"unbounded")])
++def test_redirect_and_stream_ceiling(monkeypatch, status, body):
++    from io import BytesIO
++    from unittest.mock import Mock
++    from plane.utils.vault import transport
++
++    conn = Mock()
++    conn.sock = None
++    response = conn.getresponse.return_value
++    response.status = status
++    response.read1.side_effect = [body, b""]
++    monkeypatch.setattr(transport, "Pinned", lambda *args, **kwargs: conn)
++    output = BytesIO()
++    with pytest.raises(ValueError):
++        transport.transfer("https://example.org/file", {"bytes": 4, "seconds": 30}, output)
++    conn.request.assert_called_once()
++    assert not output.getvalue()
++    conn.close.assert_called_once()
+diff --git a/apps/api/plane/tests/vault_benchmark.py b/apps/api/plane/tests/vault_benchmark.py
+new file mode 100644
+index 000000000..971801ff3
+--- /dev/null
++++ b/apps/api/plane/tests/vault_benchmark.py
+@@ -0,0 +1,87 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++"""Run explicitly with pytest -s plane/tests/vault_benchmark.py on a disposable PostgreSQL database."""
++
++import json
++import platform
++import resource
++from time import monotonic
++import pytest
++from plane.db.models import Issue, Project, IssueComment, FileAsset
++from plane.db.models.vault import Archive
++from plane.bgtasks.vault import snapshot
++from plane.utils.vault.jobs import enqueue
++
++
++@pytest.mark.slow
++@pytest.mark.django_db(transaction=True)
++def test_readiness(workspace, create_user, vault, monkeypatch):
++    project = Project(workspace=workspace, name="Benchmark", identifier="BENCH")
++    Project.objects.bulk_create([project])
++    for offset in range(0, 100000, 1000):
++        batch = Issue.objects.bulk_create(
++            [
++                Issue(
++                    workspace=workspace,
++                    project=project,
++                    sequence_id=i + 1,
++                    name=f"Baseline {i}",
++                    description_html="<p>Workspace snapshot</p>",
++                )
++                for i in range(offset, offset + 1000)
++            ]
++        )
++        IssueComment.objects.bulk_create(
++            [
++                IssueComment(
++                    workspace=workspace, project=project, issue=issue, actor=create_user, comment_html="<p>Review</p>"
++                )
++                for issue in batch[::10]
++            ]
++        )
++        path = f"benchmark/{offset}.bin"
++        vault.objects[path] = bytes(range(256)) * 256
++        FileAsset.objects.bulk_create(
++            [FileAsset(workspace=workspace, project=project, issue=batch[0], asset=path, is_uploaded=True, size=65536)]
++        )
++    times = {}
++
++    def instrument(name):
++        original = getattr(snapshot, name)
++
++        def timed(*args, **kwargs):
++            start = monotonic()
++            result = original(*args, **kwargs)
++            times[name] = monotonic() - start
++            return result
++
++        monkeypatch.setattr(snapshot, name, timed)
++
++    for stage in ("capture", "package", "encrypt", "decrypt", "verify"):
++        instrument(stage)
++    start = monotonic()
++    job = enqueue(workspace.pk, create_user.pk, "export", "benchmark", {})
++    times["queue_inline"] = monotonic() - start
++    snapshot.snapshot.run(str(job.pk))
++    seconds = monotonic() - start
++    archive = Archive.objects.get(job=job)
++    print(
++        json.dumps(
++            dict(
++                architecture=platform.machine(),
++                workers=1,
++                issues=100000,
++                comments=10000,
++                assets=100,
++                asset_bytes=65536,
++                seconds=seconds,
++                stages=times,
++                peak_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
++                bytes=archive.byte_count,
++                issues_per_second=100000 / seconds,
++            )
++        )
++    )
++    assert seconds < 1200
+diff --git a/apps/api/plane/tests/vault_fixtures.py b/apps/api/plane/tests/vault_fixtures.py
+new file mode 100644
+index 000000000..c6fb3e010
+--- /dev/null
++++ b/apps/api/plane/tests/vault_fixtures.py
+@@ -0,0 +1,181 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++"""In-memory, single-process managed services for disposable Vault tests only."""
++
++import hashlib
++import os
++import uuid
++from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
++from cryptography.hazmat.primitives.keywrap import aes_key_wrap, aes_key_unwrap
++import pytest
++
++
++class MemoryVault:
++    instance = "fixture"
++    epoch = 1
++
++    def __init__(self):
++        self.key = Ed25519PrivateKey.generate()
++        self.wrap = {}
++        self.recovery_key = os.urandom(32)
++        self.objects = {}
++        self.receipts = {}
++        self.credentials = {}
++
++    def ready(self):
++        return True
++
++    def collect_staging(self, pk, status):
++        for key in list(self.objects):
++            if key.startswith(f"staging/{pk}/"):
++                self.objects.pop(key)
++
++    def authorize(self, scope, actor, action):
++        return self.epoch
++
++    def grants(self, scope):
++        return {}
++
++    def wrap_workspace(self, scope, key, context):
++        wrapping = self.wrap.setdefault(scope, os.urandom(32))
++        return aes_key_wrap(wrapping, key).hex()
++
++    def wrap_recovery(self, key, context):
++        return aes_key_wrap(self.recovery_key, key).hex()
++
++    def unwrap(self, scope, header):
++        return aes_key_unwrap(self.wrap[scope], bytes.fromhex(header["key"]))
++
++    def sign(self, data):
++        return self.key.sign(data)
++
++    def public_key(self, instance):
++        if instance != self.instance:
++            raise ValueError
++        return self.key.public_key()
++
++    def create(self, pk, src, digest):
++        data = src.read()
++        if hashlib.sha256(data).hexdigest() != digest:
++            raise ValueError
++        ref = str(uuid.uuid4())
++        self.objects[ref] = data
++        return ref
++
++    def read(self, version, start, end):
++        yield self.objects[version][start : end + 1]
++
++    def stage_asset(self, job, target, src):
++        version = f"staging/{job}/{target}"
++        if version in self.objects:
++            raise ValueError
++        self.objects[version] = src.read()
++        return version
++
++    def promote(self, version, scope, target):
++        key = f"{scope}/{target}"
++        if key in self.objects:
++            raise ValueError
++        self.objects[key] = self.objects[version]
++        return key
++
++    def pin(self, scope, path):
++        return path if path in self.objects else None
++
++    def chunks(self, version):
++        yield self.objects[version]
++
++    def remove_version(self, version):
++        self.objects.pop(version, None)
++        return True
++
++    def dispatch(self, recipient, event, payload):
++        self.receipts.setdefault(event, payload)
++        return event
++
++    def store_credentials(self, *args):
++        ref = str(uuid.uuid4())
++        self.credentials[ref] = args
++        return ref
++
++    def allow(self, archive, actor, target):
++        self.source = archive.source_workspace
++        self.actor = actor
++        self.target = target
++        self.expected = archive.digest
++        self.released = True
++        self.records = {}
++
++    def can_create(self, actor):
++        return getattr(self, "actor", None) == actor
++
++    def reservation(self, release, actor, name, slug):
++        return self.target
++
++    def resolve_release(self, release, scope, actor):
++        return self.instance, self.expected
++
++    def verify_release(self, release, digest, instance, scope, actor, source):
++        return self.released and (release, digest, instance, scope, actor, source) == (
++            "approved",
++            self.expected,
++            self.instance,
++            self.target,
++            self.actor,
++            self.instance,
++        )
++
++    def reserve_name(self, scope, name, slug):
++        self.records["destination"] = (name, slug)
++        return "destination"
++
++    def destination(self, ref):
++        return self.records[ref]
++
++    def stage_input(self, pk, file, url, limits):
++        return self.create(pk, file, self.expected)
++
++    def unwrap_release(self, release, header, scope, actor):
++        return self.unwrap(self.source, header)
++
++    def propose(self, scope, actor, grants):
++        return self.epoch, [dict(verified_email_matches=[str(self.actor)], delegable=True, role_conflict=False)]
++
++    def stage_records(self, pk, groups, grants):
++        self.records["stage"] = (groups, grants)
++        return "stage"
++
++    def stage_review(self, pk, proposal):
++        self.records["review"] = proposal
++        return "review"
++
++    def read_stage(self, ref):
++        return self.records[ref]
++
++    read_review = read_stage
++
++    def review_current(self, scope, actor, proposal):
++        return proposal == self.records["review"]
++
++    def identity_map(self, proposal):
++        return {str(self.actor): str(self.actor)}
++
++    def apply_grants(self, job, proposal, ids):
++        return []
++
++    def lock_revisions(self, scope, actor):
++        pass
++
++
++@pytest.fixture
++def vault(settings, workspace, monkeypatch):
++    service = MemoryVault()
++    monkeypatch.setattr("plane.tests.vault_fixtures.managed", lambda: service)
++    settings.VAULT_ADAPTER = "plane.tests.vault_fixtures.managed"
++    settings.VAULT_SCOPES = [str(workspace.id), "clones"]
++    return service
++
++
++managed = None
+diff --git a/apps/api/plane/utils/vault/archive.py b/apps/api/plane/utils/vault/archive.py
+new file mode 100644
+index 000000000..f7cb778e0
+--- /dev/null
++++ b/apps/api/plane/utils/vault/archive.py
+@@ -0,0 +1,95 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++import json
++import struct
++import hashlib
++from zipfile import ZipFile
++from django.core.serializers.json import DjangoJSONEncoder
++from nacl.bindings import crypto_secretstream as stream
++
++BLOCK = 1024 * 1024
++FINAL = stream.crypto_secretstream_xchacha20poly1305_TAG_FINAL
++
++
++def encode(value):
++    return json.dumps(value, cls=DjangoJSONEncoder, sort_keys=True, allow_nan=False, separators=(",", ":")).encode()
++
++
++def unique(items):
++    result = dict(items)
++    if len(result) != len(items):
++        raise ValueError
++    return result
++
++
++def frame(out, data):
++    out.write(struct.pack(">I", len(data)))
++    out.write(data)
++
++
++def read_frame(src, limit):
++    size = int.from_bytes(src.read(4), "big")
++    if not 0 < size <= limit:
++        raise ValueError
++    data = src.read(size)
++    if len(data) != size:
++        raise ValueError
++    return data
++
++
++def encrypt(src, out, key, header):
++    ad = encode(header)
++    if len(ad) > 65536:
++        raise ValueError
++    frame(out, ad)
++    state = stream.crypto_secretstream_xchacha20poly1305_state()
++    out.write(stream.crypto_secretstream_xchacha20poly1305_init_push(state, key))
++    while chunk := src.read(BLOCK):
++        frame(out, stream.crypto_secretstream_xchacha20poly1305_push(state, chunk, ad))
++    frame(out, stream.crypto_secretstream_xchacha20poly1305_push(state, b"", ad, FINAL))
++
++
++def decrypt(src, out, unwrap):
++    ad = read_frame(src, 65536)
++    header = json.loads(ad, object_pairs_hook=unique)
++    state = stream.crypto_secretstream_xchacha20poly1305_state()
++    stream.crypto_secretstream_xchacha20poly1305_init_pull(
++        state, src.read(stream.crypto_secretstream_xchacha20poly1305_HEADERBYTES), unwrap(header)
++    )
++    while True:
++        data, tag = stream.crypto_secretstream_xchacha20poly1305_pull(state, read_frame(src, BLOCK + 17), ad)
++        if tag == FINAL:
++            if data or src.read(1):
++                raise ValueError
++            return header
++        if tag != 0:
++            raise ValueError
++        out.write(data)
++
++
++def package(out, manifest, groups, assets, sign):
++    inventory = manifest["members"] = {}
++    with ZipFile(out, "w", allowZip64=True) as z:
++
++        def write(path, chunks):
++            if path in inventory:
++                raise ValueError
++            digest = hashlib.sha256()
++            size = 0
++            with z.open(path, "w", force_zip64=True) as dst:
++                for chunk in chunks:
++                    digest.update(chunk)
++                    size += dst.write(chunk)
++            inventory[path] = dict(size=size, sha256=digest.hexdigest())
++
++        for name, rows in groups:
++            path = f"groups/{name}.jsonl"
++            write(path, (encode(row) + b"\n" for row in rows))
++            inventory[path]["count"] = len(rows)
++        for asset, chunks in assets:
++            write(f"assets/{asset}", chunks)
++        raw = encode(manifest)
++        z.writestr("manifest.json", raw)
++        z.writestr("manifest.sig", sign(raw))
+diff --git a/apps/api/plane/utils/vault/audit.py b/apps/api/plane/utils/vault/audit.py
+new file mode 100644
+index 000000000..9b5184989
+--- /dev/null
++++ b/apps/api/plane/utils/vault/audit.py
+@@ -0,0 +1,13 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++from hashlib import sha256
++from plane.db.models.vault import AuditEvent
++
++
++def decision(actor, scope, pk, action, status, slug=None):
++    claimed = sha256(slug.encode()).hexdigest() if slug and not scope else ""
++    AuditEvent.objects.create(
++        actor=actor, workspace=scope, job=pk, action=action, outcome=str(status), safe_item_code=claimed
++    )
+diff --git a/apps/api/plane/utils/vault/conversions.py b/apps/api/plane/utils/vault/conversions.py
+new file mode 100644
+index 000000000..59d1cec60
+--- /dev/null
++++ b/apps/api/plane/utils/vault/conversions.py
+@@ -0,0 +1,119 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++from uuid import uuid5
++from django.utils.text import slugify
++
++OPS = {"slug", "enum", "rename", "position", "template", "lookup", "time", "uuid"}
++FIELDS = {"name": str, "title": str, "description": str, "sort_order": float, "priority": str, "color": str}
++
++
++def expand(steps, helpers):
++    if set(helpers) & (OPS | {"call"}):
++        raise ValueError
++    result = []
++    cost = 0
++
++    def walk(nodes, stack):
++        nonlocal cost
++        if len(stack) > 10 or not isinstance(nodes, list):
++            raise ValueError
++        for step in nodes:
++            cost += 1
++            if cost > 100:
++                raise ValueError
++            if step["op"] == "call":
++                name = step["name"]
++                if name in stack or name not in helpers:
++                    raise ValueError
++                walk(helpers[name], stack + [name])
++            elif step["op"] in OPS and step["field"] in FIELDS:
++                result.append(step)
++            else:
++                raise ValueError
++
++    walk(steps, [])
++    return result
++
++
++def convert(row, steps, position, job):
++    output = row.copy()
++    written = set()
++    for step in steps:
++        field = step["field"]
++        if field in written:
++            raise ValueError
++        written.add(field)
++        op = step["op"]
++        source = step.get("source", field)
++        if source not in FIELDS:
++            raise ValueError
++        match op:
++            case "position":
++                value = position * step.get("scale", 1) + step.get("offset", 0)
++                if type(value) not in (int, float) or not -1e12 <= value <= 1e12:
++                    raise ValueError
++                value = float(value)
++            case "slug":
++                value = slugify(output[source])
++            case "enum":
++                value = step["map"][output[source]]
++            case "rename":
++                value = output.pop(source)
++            case "template":
++                value = step["template"].replace("{value}", output[source])
++            case "lookup":
++                value = output[source]
++                for part in step["path"]:
++                    value = value[part]
++            case "time":
++                value = job.created_at.isoformat()
++            case "uuid":
++                value = str(uuid5(job.id, str(row["id"]) + field))
++            case _:
++                raise ValueError
++        if type(value) is not FIELDS[field] or isinstance(value, str) and len(value) > 65536:
++            raise ValueError
++        output[field] = value
++    return output
++
++
++def upgrade(manifest, groups, job):
++    """Accept the legacy schema only through a locally registered, exact recipe."""
++    from django.conf import settings
++    from django.apps import apps
++    from .archive import encode
++    from hashlib import sha256
++
++    transitions = manifest["conversions"]
++    helpers = manifest["helpers"]
++    if manifest["schema"] == 1:
++        if transitions or helpers:
++            raise ValueError
++        return
++    version = manifest["schema"]
++    programs = {}
++    if type(version) is not int or version != 0:
++        raise ValueError
++    digest = sha256(encode([transitions, helpers])).hexdigest()
++    if digest not in settings.VAULT_UPGRADES:
++        raise ValueError
++    for name in helpers:
++        expand([{"op": "call", "name": name}], helpers)
++    for transition in transitions:
++        if transition["from"] != version or transition["to"] != version + 1:
++            raise ValueError
++        version += 1
++        for name, steps in transition["groups"].items():
++            if name not in groups or name in ("Workspace", "WorkspaceMember", "ProjectMember", "FileAsset", "Grants"):
++                raise ValueError
++            fields = {f.attname for f in apps.get_model("db", name)._meta.concrete_fields}
++            program = expand(steps, helpers)
++            if any(step["field"] not in fields for step in program):
++                raise ValueError
++            programs[name] = program
++    if version != 1:
++        raise ValueError
++    for name, program in programs.items():
++        groups[name] = [convert(row, program, index, job) for index, row in enumerate(groups[name])]
+diff --git a/apps/api/plane/utils/vault/graph.py b/apps/api/plane/utils/vault/graph.py
+new file mode 100644
+index 000000000..04f73bb39
+--- /dev/null
++++ b/apps/api/plane/utils/vault/graph.py
+@@ -0,0 +1,119 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++from base64 import b64encode
++import re
++from uuid import UUID
++from django.apps import apps
++from django.db import connection, transaction
++from django.utils.timezone import now
++
++GROUPS = """
++Workspace WorkspaceMember Project ProjectMember Estimate EstimatePoint IssueType ProjectIssueType
++State Label Issue IssueComment IssueAssignee IssueLabel IssueRelation IssueBlocker IssueMention
++IssueLink IssueSequence IssueAttachment IssueSubscriber IssueReaction CommentReaction IssueVote Page
++PageLabel ProjectPage Cycle CycleIssue Module ModuleMember ModuleIssue ModuleLink IssueView Sticky
++Description Intake IntakeIssue FileAsset Team AnalyticView WorkspaceTheme
++DraftIssue DraftIssueAssignee DraftIssueLabel DraftIssueModule DraftIssueCycle
++""".split()
++
++
++@transaction.atomic
++def capture(scope, service):
++    with connection.cursor() as cursor:
++        cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
++    timestamp = now()
++    groups = {}
++    edges = {}
++    for name in GROUPS:
++        model = apps.get_model("db", name)
++        fields = model._meta.concrete_fields
++        filters = {"pk" if name == "Workspace" else "workspace_id": scope, "deleted_at": None}
++        if name in ("WorkspaceMember", "ProjectMember"):
++            filters["is_active"] = True
++        if name == "IssueSequence":
++            filters["deleted"] = False
++        if name == "FileAsset":
++            filters.update(is_uploaded=True, is_deleted=False, is_archived=False)
++        edges[name] = [
++            (f.attname, f.related_model.__name__)
++            for f in fields
++            if f.is_relation and f.related_model.__name__ in GROUPS
++        ]
++        rows = model._base_manager.filter(**filters).order_by("pk").values().iterator(chunk_size=1000)
++        groups[name] = {row["id"]: row for row in rows}
++    # A missing optional cover should not delete the project that owns it.
++    project_pages = {row["page_id"] for row in groups["ProjectPage"].values()}
++    changed = True
++    while changed:
++        changed = False
++        for name, rows in groups.items():
++            if name == "FileAsset":
++                continue
++            for pk, row in list(rows.items()):
++                if any(
++                    target != "FileAsset" and row[field] is not None and row[field] not in groups[target]
++                    for field, target in edges[name]
++                ):
++                    del rows[pk]
++                    changed = True
++        connected = {row["page_id"] for row in groups["ProjectPage"].values()}
++        for pk in project_pages - connected:
++            if groups["Page"].pop(pk, None):
++                changed = True
++    descriptions = {row["description_id"] for row in groups["IssueComment"].values()}
++    groups["Description"] = {pk: row for pk, row in groups["Description"].items() if pk in descriptions}
++    active = {row["member_id"] for row in groups["WorkspaceMember"].values()}
++    for group in ("ProjectMember", "ModuleMember"):
++        groups[group] = {pk: row for pk, row in groups[group].items() if row["member_id"] in active}
++    # Asset metadata may point at the original (now deleted) owner while another
++    # live document still embeds the same immutable file.
++    references = {}
++    for name in ("Issue", "Page", "IssueComment", "Sticky", "Description", "DraftIssue"):
++        for pk, row in groups[name].items():
++            for field, value in row.items():
++                if field.endswith(("_json", "_html")) or field == "attachments":
++                    for match in re.finditer(r"(?i)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", str(value)):
++                        references.setdefault(UUID(match[0]), []).append((name, pk))
++    for name in ("Workspace", "Project"):
++        for pk, row in groups[name].items():
++            for field, target in edges[name]:
++                if target == "FileAsset" and row[field]:
++                    if row[field] not in groups[target]:
++                        row[field] = None
++                    else:
++                        references.setdefault(row[field], []).append((name, pk))
++    for pk, row in list(groups["FileAsset"].items()):
++        if row["entity_type"] in ("USER_AVATAR", "USER_COVER"):
++            del groups["FileAsset"][pk]
++            continue
++        for field, target in edges["FileAsset"]:
++            if target != "Workspace" and row[field] and row[field] not in groups[target]:
++                row[field] = None
++                row["entity_identifier"] = None
++        if not (pk in references or row["issue_id"] or row["comment_id"] or row["page_id"] or row["draft_issue_id"]):
++            del groups["FileAsset"][pk]
++    for name in ("Workspace", "Project"):
++        for row in groups[name].values():
++            for field, target in edges[name]:
++                if target == "FileAsset" and row[field] not in groups[target]:
++                    row[field] = None
++    assets = {}
++    for pk, row in (groups["FileAsset"] | groups["IssueAttachment"]).items():
++        row.pop("storage_metadata", None)
++        version = service.pin(scope, row["asset"])
++        if not version:
++            raise ValueError
++        owners = [(name, str(key)) for name, key in references.get(pk, [])]
++        for field in ("issue", "comment", "page", "draft_issue"):
++            if row.get(field + "_id"):
++                owners.append((field, str(row[field + "_id"])))
++        assets[str(pk)] = (version, dict(path=row["asset"], references=owners))
++    for rows in groups.values():
++        for row in rows.values():
++            for field, value in row.items():
++                if isinstance(value, (memoryview, bytes)):
++                    row[field] = b64encode(value).decode()
++    groups["Grants"] = service.grants(scope)
++    return timestamp, [(name, list(rows.values())) for name, rows in groups.items()], assets
+diff --git a/apps/api/plane/utils/vault/intake.py b/apps/api/plane/utils/vault/intake.py
+new file mode 100644
+index 000000000..aa5cf060a
+--- /dev/null
++++ b/apps/api/plane/utils/vault/intake.py
+@@ -0,0 +1,54 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++from hashlib import file_digest
++from datetime import timedelta
++from django.utils.timezone import now
++from plane.db.models.vault import FetchStart
++from django.conf import settings
++from .policy import Refused
++from .transport import transfer
++from .archive import decrypt
++from .keys import validate_header
++from .quarantine import verify
++
++
++def release(service, job):
++    options = job.options
++    if not service.verify_release(
++        options["release"], options["digest"], service.instance, job.scope, job.actor, options["source"]
++    ):
++        raise Refused()
++
++
++def intake(service, job, encrypted, plain):
++    release(service, job)
++    opts = job.options
++    if opts["remote"]:
++        url = service.resolve_url(opts["input"])
++        time = now()
++        if not FetchStart.objects.filter(job=job, active_lease__gt=time).update(
++            active_lease=time + timedelta(seconds=settings.VAULT_LIMITS["seconds"])
++        ):
++            raise Refused("fetch_expired", 409)
++        transfer(url, settings.VAULT_LIMITS, encrypted)
++    else:
++        for block in service.chunks(opts["input"]):
++            encrypted.write(block)
++            if encrypted.tell() > settings.VAULT_LIMITS["bytes"]:
++                raise ValueError
++    encrypted.seek(0)
++    if file_digest(encrypted, "sha256").hexdigest() != opts["digest"]:
++        raise ValueError
++    release(service, job)
++    encrypted.seek(0)
++    header = decrypt(
++        encrypted,
++        plain,
++        lambda h: service.unwrap_release(opts["release"], validate_header(h, opts["source"]), job.scope, job.actor),
++    )
++    manifest = verify(plain, service.public_key(opts["source"]), settings.VAULT_LIMITS)
++    if manifest["instance"] != opts["source"] or manifest["workspace"] != header["workspace"]:
++        raise ValueError
++    return manifest
+diff --git a/apps/api/plane/utils/vault/jobs.py b/apps/api/plane/utils/vault/jobs.py
+new file mode 100644
+index 000000000..1215c5360
+--- /dev/null
++++ b/apps/api/plane/utils/vault/jobs.py
+@@ -0,0 +1,54 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++from datetime import timedelta
++from hashlib import sha256
++import json
++from django.db import transaction
++from django.utils.timezone import now
++from plane.db.models import Workspace
++from plane.db.models.vault import VaultJob, Outbox
++from .policy import Refused
++
++
++@transaction.atomic
++def enqueue(scope, actor, kind, key, options, **fields):
++    Workspace.objects.select_for_update().get(pk=scope)
++    digest = sha256(json.dumps([kind, options], sort_keys=True).encode()).hexdigest()
++    old = VaultJob.objects.filter(actor=actor, scope=scope, request_key=key).first()
++    if old:
++        if old.payload_digest != digest:
++            raise Refused("changed_request", 409)
++        return old
++    if kind == "export":
++        active = VaultJob.objects.filter(scope=scope, kind=kind, status__in=["queued", "running"]).first()
++        if active:
++            raise Refused("active", 409, job=str(active.id))
++    job = VaultJob.objects.create(
++        scope=scope, actor=actor, kind=kind, request_key=key, options=options, payload_digest=digest, **fields
++    )
++    Outbox.objects.create(effect_key=str(job.id), recipient="snapshot")
++    return job
++
++
++@transaction.atomic
++def claim(pk):
++    job = VaultJob.objects.select_for_update().get(pk=pk)
++    if job.status != "queued":
++        return
++    job.generation += 1
++    job.status = "running"
++    job.stage = "snapshot"
++    job.lease_deadline = now() + timedelta(minutes=5)
++    job.save()
++    return job
++
++
++def live(job):
++    return VaultJob.objects.filter(pk=job.pk, status="running", generation=job.generation, lease_deadline__gt=now())
++
++
++def renew(job):
++    if not live(job).update(lease_deadline=now() + timedelta(minutes=5)):
++        raise Refused("expired", 409)
+diff --git a/apps/api/plane/utils/vault/keys.py b/apps/api/plane/utils/vault/keys.py
+new file mode 100644
+index 000000000..e47dd31c0
+--- /dev/null
++++ b/apps/api/plane/utils/vault/keys.py
+@@ -0,0 +1,54 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++from plane.db.models.vault import AuditEvent
++from .policy import adapter, Refused
++
++
++def recover(archive, operator, request_id, case):
++    audit = dict(
++        action="recovery",
++        job=archive.job_id,
++        workspace=archive.source_workspace,
++        operator=operator,
++        recovery_request=request_id,
++        case=case,
++    )
++    service = adapter()
++    outcome = "denied"
++    try:
++        if not all((operator, request_id, case)) or not service.authorize_recovery(**audit):
++            raise Refused()
++        AuditEvent.objects.create(**audit, outcome="authorized")
++        outcome = "failed"
++        service.recover_to_managed_storage(archive.object_version, archive.key_handles, **audit)
++        outcome = "completed"
++    finally:
++        AuditEvent.objects.create(**audit, outcome=outcome)
++
++
++def generate(service, job):
++    """Only wrapped keys and opaque key identifiers may enter an envelope."""
++    from os import urandom
++
++    key = urandom(32)
++    scope = str(job.scope)
++    context = {"instance": service.instance, "workspace": scope, "job": str(job.id), "version": 1}
++    workspace = service.wrap_workspace(job.scope, key, context)
++    recovery = service.wrap_recovery(key, context)
++    if not workspace or not recovery or workspace == recovery:
++        raise ValueError
++    return dict(context, key=workspace, recovery=recovery), key
++
++
++def validate_header(header, instance):
++    if (
++        set(header) != {"instance", "workspace", "job", "version", "key", "recovery"}
++        or header["instance"] != instance
++        or header["version"] != 1
++        or not header["key"]
++        or not header["recovery"]
++    ):
++        raise ValueError
++    return header
+diff --git a/apps/api/plane/utils/vault/mapping.py b/apps/api/plane/utils/vault/mapping.py
+new file mode 100644
+index 000000000..0d848cfcb
+--- /dev/null
++++ b/apps/api/plane/utils/vault/mapping.py
+@@ -0,0 +1,78 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++import re
++from uuid import uuid4
++from django.apps import apps
++from plane.db.models.vault import RestoreMapping
++from .graph import GROUPS
++
++IDENTIFIER = re.compile(r"(?i)\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b")
++
++
++def rewrite(value, ids):
++    if isinstance(value, dict):
++        return {rewrite(k, ids): rewrite(v, ids) for k, v in value.items()}
++    if isinstance(value, list):
++        return [rewrite(v, ids) for v in value]
++    if isinstance(value, str):
++        return IDENTIFIER.sub(lambda m: ids.get(m[0].lower(), m[0]), value)
++    return value
++
++
++def allocate(job, groups):
++    ids = {}
++    for name, rows in groups.items():
++        if name not in GROUPS:
++            raise ValueError
++        model = apps.get_model("db", name)
++        for row in rows:
++            source = row["id"]
++            if source in ids or row.get("deleted_at") or row.get("is_deleted"):
++                raise ValueError
++            target = job.scope if name == "Workspace" else uuid4() if job.kind == "clone" else source
++            mapping, _ = RestoreMapping.objects.get_or_create(
++                job=job, source_type=name, source_id=source, defaults={"target_id": target}
++            )
++            if name != "Workspace" and model._base_manager.filter(pk=mapping.target_id).exists():
++                raise ValueError
++            ids[source] = str(mapping.target_id)
++    return ids
++
++
++def validate(groups, strict=True):
++    """Resolve foreign keys by model, not just by UUID, before any target writes."""
++    from uuid import UUID
++
++    root = groups["Workspace"][0]["id"]
++    keys = {name: {row["id"] for row in groups[name]} for name in GROUPS}
++    for name in GROUPS:
++        model = apps.get_model("db", name)
++        fields = {f.attname: f for f in model._meta.concrete_fields}
++        if name == "FileAsset":
++            fields.pop("storage_metadata")
++        if len(groups[name]) != len(keys[name]):
++            raise ValueError
++        for row in groups[name]:
++            if str(UUID(row["id"])) != row["id"] or row.get("workspace_id", root) != root:
++                raise ValueError
++            if row.get("deleted_at") or row.get("is_deleted") or row.get("deleted"):
++                raise ValueError
++            if name in ("WorkspaceMember", "ProjectMember") and row["is_active"] is not True:
++                raise ValueError
++            if name == "FileAsset" and (row["is_archived"] or not row["is_uploaded"]):
++                raise ValueError
++            if strict and set(row) != set(fields):
++                raise ValueError
++            for key, field in fields.items():
++                if not field.is_relation:
++                    continue
++                value = row[key]
++                if value is None:
++                    if not field.null:
++                        raise ValueError
++                    continue
++                target = field.related_model.__name__
++                if target != "User" and value not in keys.get(target, set()):
++                    raise ValueError
+diff --git a/apps/api/plane/utils/vault/policy.py b/apps/api/plane/utils/vault/policy.py
+new file mode 100644
+index 000000000..697105db6
+--- /dev/null
++++ b/apps/api/plane/utils/vault/policy.py
+@@ -0,0 +1,45 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++from django.conf import settings
++from django.utils.module_loading import import_string
++from plane.db.models import WorkspaceMember
++
++
++class Refused(Exception):
++    def __init__(self, code="forbidden", status=403, **details):
++        self.status = status
++        self.data = dict(code=code, retryable=status in (429, 503), **details)
++
++
++def adapter(*, maintenance=False):
++    if not settings.VAULT_ADAPTER or min(settings.VAULT_LIMITS.values()) <= 0:
++        raise Refused("disabled", 404)
++    try:
++        service = import_string(settings.VAULT_ADAPTER)()
++        if not maintenance and not service.ready():
++            raise Refused("unavailable", 503)
++        return service
++    except (ImportError, AttributeError, ConnectionError, TimeoutError) as exc:
++        raise Refused("unavailable", 503) from exc
++
++
++def authorize(scope, actor, action):
++    if str(scope) not in settings.VAULT_SCOPES:
++        raise Refused("disabled", 404)
++    member = WorkspaceMember.objects.filter(
++        workspace_id=scope,
++        workspace__deleted_at=None,
++        member_id=actor,
++        member__is_active=True,
++        is_active=True,
++        deleted_at=None,
++    ).first()
++    if not member:
++        raise Refused("missing", 404)
++    service = adapter()
++    epoch = service.authorize(scope, actor, action)
++    if not epoch or (action in ("export", "backup") and member.role != 20):
++        raise Refused()
++    return member.id, str(epoch)
+diff --git a/apps/api/plane/utils/vault/publish.py b/apps/api/plane/utils/vault/publish.py
+new file mode 100644
+index 000000000..344c7c5f0
+--- /dev/null
++++ b/apps/api/plane/utils/vault/publish.py
+@@ -0,0 +1,74 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++from base64 import b64decode
++from django.apps import apps
++from django.db import connection, transaction, models
++from plane.db.models import Workspace, WorkspaceMember
++from plane.db.models.vault import Outbox
++from plane.app.views.vault.clones import authority, available
++from .jobs import live
++from .intake import release
++from .mapping import allocate, rewrite
++from .review import review
++from .policy import Refused
++
++
++@transaction.atomic
++def publish(job, service, groups, grants):
++    current = live(job).select_for_update().get(stage="publishing")
++    clone = current.kind == "clone"
++    if clone:
++        name, slug = service.destination(current.options["destination"])
++        with connection.cursor() as cursor:
++            cursor.execute("LOCK TABLE workspaces IN SHARE ROW EXCLUSIVE MODE")
++        available(name, slug)
++    else:
++        Workspace.objects.select_for_update().get(pk=current.scope, deleted_at=None)
++    service.lock_revisions(current.scope, current.actor)
++    authority(service, current.actor, current.scope, clone)
++    release(service, current)
++    proposal = review(service, current, grants)
++    if proposal["digest"] != current.options["approved"]:
++        raise Refused("stale", 409)
++    ids = allocate(current, groups)
++    identities = service.identity_map(proposal)
++    if set(identities) & set(ids):
++        raise ValueError
++    ids.update(identities)
++    if clone:
++        Workspace.objects.bulk_create([Workspace(id=current.scope, owner_id=current.actor, name=name, slug=slug)])
++        WorkspaceMember.objects.bulk_create(
++            [WorkspaceMember(workspace_id=current.scope, member_id=current.actor, role=20)]
++        )
++    for name, rows in groups.items():
++        if name in ("Workspace", "WorkspaceMember", "ProjectMember"):
++            continue
++        model = apps.get_model("db", name)
++        objects = []
++        for row in rows:
++            data = rewrite(row, ids)
++            if data.get("workspace_id") != str(current.scope):
++                raise ValueError
++            for field in model._meta.concrete_fields:
++                value = row.get(field.attname)
++                if field.is_relation and value is not None and value not in ids:
++                    raise ValueError
++                if isinstance(field, models.BinaryField) and value:
++                    data[field.attname] = b64decode(value, validate=True)
++            if name in ("FileAsset", "IssueAttachment"):
++                mapping = current.restoremapping_set.get(source_type=name, source_id=row["id"])
++                data["asset"] = service.promote(mapping.private_version, current.scope, mapping.target_id)
++            objects.append(model(**data))
++        model.objects.bulk_create(objects, batch_size=500)
++    for recipient, reference in service.apply_grants(current, proposal, ids):
++        Outbox.objects.get_or_create(
++            effect_key=f"invite:{current.id}",
++            recipient=f"invite:{recipient}",
++            defaults={"payload": {"reference": reference}},
++        )
++    authority(service, current.actor, current.scope, clone)
++    release(service, current)
++    if not live(current).update(status="completed", stage="completed", lease_deadline=None):
++        raise ValueError
+diff --git a/apps/api/plane/utils/vault/quarantine.py b/apps/api/plane/utils/vault/quarantine.py
+new file mode 100644
+index 000000000..b2219b0de
+--- /dev/null
++++ b/apps/api/plane/utils/vault/quarantine.py
+@@ -0,0 +1,72 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++import hashlib
++import json
++import stat
++import time
++import unicodedata
++from zipfile import ZipFile
++from .archive import unique, BLOCK
++
++
++def canonical(path):
++    name = unicodedata.normalize("NFKC", path).casefold()
++    if ":" in name or "\\" in name or any(part in ("", ".", "..") for part in name.split("/")):
++        raise ValueError
++    return name
++
++
++def verify(src, public_key, limits):
++    deadline = time.monotonic() + limits["seconds"]
++    if src.seek(0, 2) > limits["bytes"]:
++        raise ValueError
++    with ZipFile(src) as z:
++        entries = z.infolist()
++        if len(entries) > limits["entries"]:
++            raise ValueError
++        seen = set()
++        total = 0
++        for info in entries:
++            key = canonical(info.orig_filename)
++            total += info.file_size
++            if (
++                key in seen
++                or info.orig_filename != info.filename
++                or stat.S_IFMT(info.external_attr >> 16) not in (0, stat.S_IFREG)
++                or info.file_size > limits["member"]
++                or total > limits["expanded"]
++                or info.file_size > limits["ratio"] * max(info.compress_size, 1)
++            ):
++                raise ValueError
++            seen.add(key)
++        if z.getinfo("manifest.json").file_size > 16777216 or z.getinfo("manifest.sig").file_size != 64:
++            raise ValueError
++        raw = z.read("manifest.json")
++        public_key.verify(z.read("manifest.sig"), raw)
++        manifest = json.loads(raw, object_pairs_hook=unique)
++        inventory = manifest["members"]
++        if (
++            manifest["format"] != 1
++            or manifest["schema"] not in (0, 1)
++            or set(z.namelist()) - {"manifest.json", "manifest.sig"} != set(inventory)
++        ):
++            raise ValueError
++        for name, item in inventory.items():
++            digest = hashlib.sha256()
++            count = size = 0
++            with z.open(name) as f:
++                while chunk := f.read(BLOCK):
++                    if time.monotonic() > deadline:
++                        raise ValueError
++                    digest.update(chunk)
++                    size += len(chunk)
++                    count += chunk.count(b"\n")
++            if (
++                size != item["size"]
++                or digest.hexdigest() != item["sha256"]
++                or (name.startswith("groups/") and count != item["count"])
++            ):
++                raise ValueError
++        return manifest
+diff --git a/apps/api/plane/utils/vault/quota.py b/apps/api/plane/utils/vault/quota.py
+new file mode 100644
+index 000000000..6aeda93f9
+--- /dev/null
++++ b/apps/api/plane/utils/vault/quota.py
+@@ -0,0 +1,33 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++from datetime import timedelta
++from math import ceil
++from django.db import transaction, connection
++from django.utils.timezone import now
++from plane.db.models.vault import FetchStart
++from .policy import Refused
++
++
++@transaction.atomic
++def reserve(job, seconds):
++    clone = job.kind == "clone"
++    target = job.actor if clone else job.scope
++    with connection.cursor() as cursor:
++        for key in sorted([f"operator:{job.actor}", f"target:{target}"]):
++            cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", [key])
++    time = now()
++    FetchStart.objects.filter(target=target, active_lease__lte=time).update(active_lease=None)
++    active = FetchStart.objects.filter(target=target, active_lease__gt=time).first()
++    deadlines = [active.active_lease] if active else []
++    recent = FetchStart.objects.filter(created_at__gt=time - timedelta(hours=1)).order_by("-created_at")
++    for rows in (recent.filter(operator=job.actor), recent.filter(target=target)):
++        fifth = rows[4:5].first()
++        if fifth:
++            deadlines.append(fifth.created_at + timedelta(hours=1))
++    if deadlines:
++        raise Refused("quota", 429, retry_after=max(1, ceil((max(deadlines) - time).total_seconds())))
++    FetchStart.objects.create(
++        job=job, operator=job.actor, target=target, creator_scope=clone, active_lease=time + timedelta(seconds=seconds)
++    )
+diff --git a/apps/api/plane/utils/vault/review.py b/apps/api/plane/utils/vault/review.py
+new file mode 100644
+index 000000000..9ea0211cf
+--- /dev/null
++++ b/apps/api/plane/utils/vault/review.py
+@@ -0,0 +1,21 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++from hashlib import sha256
++from .archive import encode
++
++
++def review(service, job, grants):
++    revision, proposal = service.propose(job.scope, job.actor, grants)
++    if not revision:
++        raise ValueError
++    for person in proposal:
++        email = set(person.get("verified_email_matches", []))
++        subject = set(person.get("trusted_subject_matches", []))
++        if len(email | subject) > 1 or not (email or subject or person.get("verified_invitation")):
++            raise ValueError
++        if not person["delegable"] or person["role_conflict"]:
++            raise ValueError
++    digest = sha256(encode([str(job.id), job.options["digest"], revision, proposal])).hexdigest()
++    return dict(digest=digest, mappings=proposal)
+diff --git a/apps/api/plane/utils/vault/transport.py b/apps/api/plane/utils/vault/transport.py
+new file mode 100644
+index 000000000..303d35e17
+--- /dev/null
++++ b/apps/api/plane/utils/vault/transport.py
+@@ -0,0 +1,97 @@
++# Copyright (c) 2023-present Plane Software, Inc. and contributors
++# SPDX-License-Identifier: AGPL-3.0-only
++# See the LICENSE file for details.
++
++from http.client import HTTPSConnection
++from ipaddress import ip_address
++import socket
++import ssl
++import time
++from urllib.parse import urlsplit
++
++
++def public(value):
++    address = ip_address(value)
++    address = getattr(address, "ipv4_mapped", None) or address
++    if (
++        not address.is_global
++        or address.is_multicast
++        or address.is_reserved
++        or address.is_loopback
++        or address.is_link_local
++        or str(address) == "168.63.129.16"
++    ):
++        raise ValueError
++    return address
++
++
++def endpoint(url):
++    if not url.isascii() or any(c.isspace() or ord(c) < 32 for c in url) or "\\" in url:
++        raise ValueError
++    parsed = urlsplit(url)
++    if (
++        parsed.scheme != "https"
++        or not parsed.hostname
++        or parsed.username is not None
++        or parsed.fragment
++        or "%" in parsed.netloc
++        or parsed.port == 0
++    ):
++        raise ValueError
++    return parsed
++
++
++class Pinned(HTTPSConnection):
++    def connect(self):
++        answers = socket.getaddrinfo(self.host, self.port, type=socket.SOCK_STREAM)
++        addresses = [public(answer[4][0]) for answer in answers]
++        family, kind, proto, _, addr = answers[0]
++        raw = socket.socket(family, kind, proto)
++        try:
++            raw.settimeout(self.timeout)
++            raw.connect(addr)
++            if public(raw.getpeername()[0]) != addresses[0]:
++                raise ValueError
++            self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
++        except Exception:
++            raw.close()
++            raise
++
++
++def transfer(url, limits, sink, source=None, headers=None):
++    parsed = endpoint(url)
++    end = time.monotonic() + limits["seconds"]
++    conn = Pinned(parsed.hostname, parsed.port, timeout=limits["seconds"], context=ssl.create_default_context())
++    total = 0
++
++    def check(chunk):
++        nonlocal total
++        total += len(chunk)
++        remaining = end - time.monotonic()
++        if total > limits["bytes"] or remaining <= 0:
++            raise ValueError
++        if conn.sock:
++            conn.sock.settimeout(remaining)
++
++    def body():
++        while block := source.read(65536):
++            check(block)
++            yield block
++
++    try:
++        conn.connect()
++        check(b"")
++        path = parsed.path or "/"
++        if parsed.query:
++            path += "?" + parsed.query
++        conn.request("GET" if source is None else "PUT", path, None if source is None else body(), headers or {})
++        response = conn.getresponse()
++        if not 200 <= response.status < 300:
++            raise ValueError
++        while chunk := response.read1(65536):
++            check(chunk)
++            sink.write(chunk)
++        check(b"")
++        return response.headers
++    finally:
++        conn.close()
+diff --git a/apps/api/pyproject.toml b/apps/api/pyproject.toml
+index 8753475ae..e117267f4 100644
+--- a/apps/api/pyproject.toml
++++ b/apps/api/pyproject.toml
+@@ -79,6 +79,7 @@ dependencies = [
+     "drf-spectacular==0.29.0",
+     # html sanitizer
+     "nh3==0.2.18",
++    "pynacl==1.6.2",
+ ]
+ 
+ [dependency-groups]
+diff --git a/apps/api/uv.lock b/apps/api/uv.lock
+index b879ca3cf..a6fda1bd6 100644
+--- a/apps/api/uv.lock
++++ b/apps/api/uv.lock
+@@ -1084,6 +1084,7 @@ dependencies = [
+     { name = "opentelemetry-sdk" },
+     { name = "psycopg" },
+     { name = "pyjwt" },
++    { name = "pynacl" },
+     { name = "python-json-logger" },
+     { name = "pytz" },
+     { name = "redis" },
+@@ -1151,6 +1152,7 @@ requires-dist = [
+     { name = "opentelemetry-sdk", specifier = "==1.45.2" },
+     { name = "psycopg", specifier = "==3.3.4" },
+     { name = "pyjwt", specifier = "==2.15.1" },
++    { name = "pynacl", specifier = "==1.6.2" },
+     { name = "python-json-logger", specifier = "==4.0.0" },
+     { name = "pytz", specifier = "==2024.1" },
+     { name = "redis", specifier = "==5.0.4" },
+@@ -1346,6 +1348,29 @@ wheels = [
+     { url = "https://files.pythonhosted.org/packages/50/ca/44de4e75f8aadc457f0634be3b542815078ded46dca30efb960edeecad6e/pyjwt-2.15.1-py3-none-any.whl", hash = "sha256:42d59d631f7768a1028a64c7ff581a9bf7519804daf91fc5b6c56e30eec5e193", size = 33860, upload-time = "2026-09-28T18:40:41.429Z" },
+ ]
+ 
++[[package]]
++name = "pynacl"
++version = "1.6.2"
++source = { registry = "https://pypi.org/simple" }
++dependencies = [
++    { name = "cffi", marker = "platform_python_implementation != 'PyPy'" },
++]
++sdist = { url = "https://files.pythonhosted.org/packages/d9/9a/4019b524b03a13438637b11538c82781a5eda427394380381af8f04f467a/pynacl-1.6.2.tar.gz", hash = "sha256:018494d6d696ae03c7e656e5e74cdfd8ea1326962cc401bcf018f1ed8436811c", size = 3511692, upload-time = "2026-01-01T17:48:10.851Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/be/7b/4845bbf88e94586ec47a432da4e9107e3fc3ce37eb412b1398630a37f7dd/pynacl-1.6.2-cp38-abi3-macosx_10_10_universal2.whl", hash = "sha256:c949ea47e4206af7c8f604b8278093b674f7c79ed0d4719cc836902bf4517465", size = 388458, upload-time = "2026-01-01T17:32:16.829Z" },
++    { url = "https://files.pythonhosted.org/packages/1e/b4/e927e0653ba63b02a4ca5b4d852a8d1d678afbf69b3dbf9c4d0785ac905c/pynacl-1.6.2-cp38-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:8845c0631c0be43abdd865511c41eab235e0be69c81dc66a50911594198679b0", size = 800020, upload-time = "2026-01-01T17:32:18.34Z" },
++    { url = "https://files.pythonhosted.org/packages/7f/81/d60984052df5c97b1d24365bc1e30024379b42c4edcd79d2436b1b9806f2/pynacl-1.6.2-cp38-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:22de65bb9010a725b0dac248f353bb072969c94fa8d6b1f34b87d7953cf7bbe4", size = 1399174, upload-time = "2026-01-01T17:32:20.239Z" },
++    { url = "https://files.pythonhosted.org/packages/68/f7/322f2f9915c4ef27d140101dd0ed26b479f7e6f5f183590fd32dfc48c4d3/pynacl-1.6.2-cp38-abi3-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:46065496ab748469cdd999246d17e301b2c24ae2fdf739132e580a0e94c94a87", size = 835085, upload-time = "2026-01-01T17:32:22.24Z" },
++    { url = "https://files.pythonhosted.org/packages/3e/d0/f301f83ac8dbe53442c5a43f6a39016f94f754d7a9815a875b65e218a307/pynacl-1.6.2-cp38-abi3-manylinux_2_26_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:8a66d6fb6ae7661c58995f9c6435bda2b1e68b54b598a6a10247bfcdadac996c", size = 1437614, upload-time = "2026-01-01T17:32:23.766Z" },
++    { url = "https://files.pythonhosted.org/packages/c4/58/fc6e649762b029315325ace1a8c6be66125e42f67416d3dbd47b69563d61/pynacl-1.6.2-cp38-abi3-manylinux_2_34_aarch64.whl", hash = "sha256:26bfcd00dcf2cf160f122186af731ae30ab120c18e8375684ec2670dccd28130", size = 818251, upload-time = "2026-01-01T17:32:25.69Z" },
++    { url = "https://files.pythonhosted.org/packages/c9/a8/b917096b1accc9acd878819a49d3d84875731a41eb665f6ebc826b1af99e/pynacl-1.6.2-cp38-abi3-manylinux_2_34_x86_64.whl", hash = "sha256:c8a231e36ec2cab018c4ad4358c386e36eede0319a0c41fed24f840b1dac59f6", size = 1402859, upload-time = "2026-01-01T17:32:27.215Z" },
++    { url = "https://files.pythonhosted.org/packages/85/42/fe60b5f4473e12c72f977548e4028156f4d340b884c635ec6b063fe7e9a5/pynacl-1.6.2-cp38-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:68be3a09455743ff9505491220b64440ced8973fe930f270c8e07ccfa25b1f9e", size = 791926, upload-time = "2026-01-01T17:32:29.314Z" },
++    { url = "https://files.pythonhosted.org/packages/fa/f9/e40e318c604259301cc091a2a63f237d9e7b424c4851cafaea4ea7c4834e/pynacl-1.6.2-cp38-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:8b097553b380236d51ed11356c953bf8ce36a29a3e596e934ecabe76c985a577", size = 1363101, upload-time = "2026-01-01T17:32:31.263Z" },
++    { url = "https://files.pythonhosted.org/packages/48/47/e761c254f410c023a469284a9bc210933e18588ca87706ae93002c05114c/pynacl-1.6.2-cp38-abi3-win32.whl", hash = "sha256:5811c72b473b2f38f7e2a3dc4f8642e3a3e9b5e7317266e4ced1fba85cae41aa", size = 227421, upload-time = "2026-01-01T17:32:33.076Z" },
++    { url = "https://files.pythonhosted.org/packages/41/ad/334600e8cacc7d86587fe5f565480fde569dfb487389c8e1be56ac21d8ac/pynacl-1.6.2-cp38-abi3-win_amd64.whl", hash = "sha256:62985f233210dee6548c223301b6c25440852e13d59a8b81490203c3227c5ba0", size = 239754, upload-time = "2026-01-01T17:32:34.557Z" },
++    { url = "https://files.pythonhosted.org/packages/29/7d/5945b5af29534641820d3bd7b00962abbbdfee84ec7e19f0d5b3175f9a31/pynacl-1.6.2-cp38-abi3-win_arm64.whl", hash = "sha256:834a43af110f743a754448463e8fd61259cd4ab5bbedcf70f9dabad1d28a394c", size = 184801, upload-time = "2026-01-01T17:32:36.309Z" },
++]
++
+ [[package]]
+ name = "pytest"
+ version = "9.0.3"
+diff --git a/apps/web/app/(all)/[workspaceSlug]/(settings)/settings/(workspace)/exports/page.tsx b/apps/web/app/(all)/[workspaceSlug]/(settings)/settings/(workspace)/exports/page.tsx
+index 0d84e09b8..23b0e9e9f 100644
+--- a/apps/web/app/(all)/[workspaceSlug]/(settings)/settings/(workspace)/exports/page.tsx
++++ b/apps/web/app/(all)/[workspaceSlug]/(settings)/settings/(workspace)/exports/page.tsx
+@@ -4,6 +4,8 @@
+  * See the LICENSE file for details.
+  */
+ 
++import { VaultPanel } from "@/components/vault/migration";
++import { useUser } from "@/hooks/store/user";
+ import { useState } from "react";
+ import { observer } from "mobx-react";
+ import { EUserPermissions, EUserPermissionsLevel, SETTINGS_DOCS_URLS } from "@plane/constants";
+@@ -28,6 +30,7 @@ function ExportsPage() {
+   // store hooks
+   const { workspaceUserInfo, allowPermissions } = useUserPermissions();
+   const { currentWorkspace } = useWorkspace();
++  const { data: user } = useUser();
+   const { t } = useTranslation();
+ 
+   // derived values
+@@ -47,6 +50,13 @@ function ExportsPage() {
+   return (
+     <SettingsContentWrapper header={<ExportsWorkspaceSettingsHeader />} hugging>
+       <PageHead title={pageTitle} />
++      {currentWorkspace && user && (
++        <VaultPanel
++          key={user.id + currentWorkspace.id}
++          slug={currentWorkspace.slug}
++          admin={allowPermissions([EUserPermissions.ADMIN], EUserPermissionsLevel.WORKSPACE)}
++        />
++      )}
+       <div
+         className={cn("flex w-full flex-col gap-y-6", {
+           "opacity-60": !canPerformWorkspaceMemberActions,
+diff --git a/apps/web/app/(all)/create-workspace/page.tsx b/apps/web/app/(all)/create-workspace/page.tsx
+index 4255e195d..25d4a2ebf 100644
+--- a/apps/web/app/(all)/create-workspace/page.tsx
++++ b/apps/web/app/(all)/create-workspace/page.tsx
+@@ -4,6 +4,7 @@
+  * See the LICENSE file for details.
+  */
+ 
++import { Restore } from "@/components/vault/clone";
+ import { useState } from "react";
+ import { observer } from "mobx-react";
+ import Link from "next/link";
+@@ -110,6 +111,7 @@ const CreateWorkspacePage = observer(function CreateWorkspacePage() {
+             <div className="w-full space-y-7 sm:space-y-10">
+               <h4 className="text-h4-semibold">{t("workspace_creation.heading")}</h4>
+               <div className="w-full max-w-[24rem]">
++                <Restore key={currentUser?.id} />
+                 <CreateWorkspaceForm
+                   onSubmit={onSubmit}
+                   defaultValues={defaultValues}
+diff --git a/apps/web/components/vault/backups.test.tsx b/apps/web/components/vault/backups.test.tsx
+new file mode 100644
+index 000000000..e9d3f08f9
+--- /dev/null
++++ b/apps/web/components/vault/backups.test.tsx
+@@ -0,0 +1,19 @@
++/**
++ * Copyright (c) 2023-present Plane Software, Inc. and contributors
++ * SPDX-License-Identifier: AGPL-3.0-only
++ * See the LICENSE file for details.
++ */
++
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import { scheduleInput } from "./inputs";
++test("editing a paused UTC schedule excludes destination credentials", () => {
++  const form = new FormData();
++  form.set("credentials", "secret");
++  form.set("cron", "0 2 * * *");
++  form.set("days", "30");
++  form.set("paused", "on");
++  assert.deepEqual(scheduleInput(form), { cron: "0 2 * * *", paused: true, retention_days: 30, destination_id: null });
++  form.delete("paused");
++  assert.equal(scheduleInput(form).paused, false);
++});
+diff --git a/apps/web/components/vault/backups.tsx b/apps/web/components/vault/backups.tsx
+new file mode 100644
+index 000000000..f4d122339
+--- /dev/null
++++ b/apps/web/components/vault/backups.tsx
+@@ -0,0 +1,105 @@
++/**
++ * Copyright (c) 2023-present Plane Software, Inc. and contributors
++ * SPDX-License-Identifier: AGPL-3.0-only
++ * See the LICENSE file for details.
++ */
++
++import { scheduleInput } from "./inputs";
++import { useCallback, useEffect, useState } from "react";
++import { useTranslation } from "@plane/i18n";
++import type { TVaultSchedule, TVaultDestination } from "@plane/types";
++import { Button } from "@makeplane/propel/components/button";
++import type { VaultService } from "@/services/vault.service";
++
++export function Backups({ api }: { api: VaultService }) {
++  const { t } = useTranslation();
++  const [schedules, setSchedules] = useState<TVaultSchedule[]>([]);
++  const [destinations, setDestinations] = useState<TVaultDestination[]>([]);
++  const [error, setError] = useState(false);
++  const load = useCallback(async () => {
++    const [s, d] = await Promise.all([api.schedules(), api.destinations()]);
++    setSchedules(s);
++    setDestinations(d);
++    setError(false);
++  }, [api]);
++  useEffect(() => {
++    void load().catch(() => setError(true));
++  }, [load]);
++  return (
++    <details>
++      <summary>{t("vault.backups")}</summary>
++      {error && <p role="alert">{t("error")}</p>}
++      {[...schedules, undefined].map((s) => (
++        <form
++          key={s?.id ?? "new"}
++          className="flex flex-wrap items-center gap-3 py-2"
++          onSubmit={(e) => {
++            e.preventDefault();
++            const form = new FormData(e.currentTarget);
++            void api
++              .save("schedules", scheduleInput(form), s?.id)
++              .then(load)
++              .catch(() => setError(true));
++          }}
++        >
++          <label>
++            UTC <input name="cron" required defaultValue={s?.cron ?? "0 2 * * *"} />
++          </label>
++          <label>
++            {t("vault.retention")}{" "}
++            <input className="w-20" name="days" type="number" min={1} required defaultValue={s?.retention_days ?? 30} />
++          </label>
++          <label>
++            <input name="paused" type="checkbox" defaultChecked={s?.paused} />
++            {t("vault.paused")}
++          </label>
++          <select name="destination" aria-label={t("vault.destination")} defaultValue={s?.destination_id ?? ""}>
++            <option value="">Plane</option>
++            {destinations.map((d) => (
++              <option key={d.id} value={d.id}>
++                {d.provider} {d.origin} {d.bucket}
++              </option>
++            ))}
++          </select>
++          {s && !s.paused && <time>{new Date(s.next_run_at).toUTCString()}</time>}
++          <Button size="md" variant="primary" stretch="auto" type="submit" label={t("save")} />
++        </form>
++      ))}
++      <details>
++        <summary>{t("vault.destination")}</summary>
++        {[...destinations, undefined].map((d) => (
++          <form
++            key={d?.id ?? "new"}
++            className="flex flex-wrap gap-3 py-2"
++            onSubmit={(e) => {
++              e.preventDefault();
++              const form = e.currentTarget;
++              const data = Object.fromEntries(new FormData(form));
++              form.reset();
++              void api
++                .save("destinations", data, d?.id)
++                .then(load)
++                .catch(() => setError(true));
++            }}
++          >
++            <select name="provider" defaultValue={d?.provider}>
++              {["s3", "gcs", "s3-compatible", "https"].map((p) => (
++                <option key={p}>{p}</option>
++              ))}
++            </select>
++            <input name="endpoint" type="url" placeholder="HTTPS" required defaultValue={d?.origin} />
++            <input name="bucket" placeholder={t("vault.bucket")} defaultValue={d?.bucket} />
++            <input
++              name="credentials"
++              type="password"
++              autoComplete="new-password"
++              placeholder={t("vault.credentials")}
++              required
++            />
++            <Button size="md" variant="primary" stretch="auto" type="submit" label={t("save")} />
++          </form>
++        ))}
++      </details>
++    </details>
++  );
++}
+diff --git a/apps/web/components/vault/clone.test.tsx b/apps/web/components/vault/clone.test.tsx
+new file mode 100644
+index 000000000..e19015dfc
+--- /dev/null
++++ b/apps/web/components/vault/clone.test.tsx
+@@ -0,0 +1,20 @@
++/**
++ * Copyright (c) 2023-present Plane Software, Inc. and contributors
++ * SPDX-License-Identifier: AGPL-3.0-only
++ * See the LICENSE file for details.
++ */
++
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import { restorePath, validInput } from "./inputs";
++test("account restores accept exactly one bounded file or HTTPS URL", () => {
++  assert.equal(restorePath(), "/api/vault/clones/");
++  const input = new FormData();
++  input.set("file", new File(["123"], "a.plane"));
++  assert.ok(validInput(input, 3));
++  assert.ok(!validInput(input, 2));
++  input.set("source_url", "https://example.org");
++  assert.ok(!validInput(input, 3));
++  input.delete("file");
++  assert.ok(validInput(input, 3));
++});
+diff --git a/apps/web/components/vault/clone.tsx b/apps/web/components/vault/clone.tsx
+new file mode 100644
+index 000000000..cbe908427
+--- /dev/null
++++ b/apps/web/components/vault/clone.tsx
+@@ -0,0 +1,118 @@
++/**
++ * Copyright (c) 2023-present Plane Software, Inc. and contributors
++ * SPDX-License-Identifier: AGPL-3.0-only
++ * See the LICENSE file for details.
++ */
++
++import { validInput, retryTime } from "./inputs";
++import { useCallback, useEffect, useState, useMemo } from "react";
++import { isAxiosError } from "axios";
++import type { TVaultLimits, TVaultReview, TVaultJob, TVaultError } from "@plane/types";
++import { useTranslation } from "@plane/i18n";
++import { Button } from "@makeplane/propel/components/button";
++import { VaultService } from "@/services/vault.service";
++
++export function Restore({ slug }: { slug?: string }) {
++  const { t } = useTranslation();
++  const api = useMemo(() => new VaultService(slug), [slug]);
++  const [limits, setLimits] = useState<TVaultLimits>();
++  const [url, setUrl] = useState(false);
++  const [job, setJob] = useState<TVaultJob>();
++  const [proposal, setProposal] = useState<TVaultReview>();
++  const [error, setError] = useState("");
++  const [busy, setBusy] = useState(false);
++  useEffect(() => {
++    void api
++      .limits()
++      .then(setLimits)
++      .catch(() => setLimits(undefined));
++  }, [api]);
++  const fail = useCallback(
++    (reason: unknown) => {
++      const data = isAxiosError<TVaultError>(reason) ? reason.response?.data : undefined;
++      setError([t("error"), data?.code, retryTime(data)?.toLocaleTimeString()].filter(Boolean).join(" "));
++      setBusy(false);
++    },
++    [t]
++  );
++  useEffect(() => {
++    if (!job || job.status === "completed" || job.status === "failed") return;
++    const timer = setTimeout(() => {
++      if (job.stage === "review") void api.review(job.id).then(setProposal).catch(fail);
++      else void api.status(job.id).then(setJob).catch(fail);
++    }, 1500);
++    return () => clearTimeout(timer);
++  }, [api, job, fail]);
++  if (!limits) return null;
++  return (
++    <details>
++      <summary>Vault · {t("restore")}</summary>
++      <form
++        className="flex flex-col gap-2 py-3"
++        onSubmit={(e) => {
++          e.preventDefault();
++          const input = new FormData(e.currentTarget);
++          if (!validInput(input, limits.bytes)) {
++            setError(t("error"));
++            return;
++          }
++          e.currentTarget.reset();
++          setBusy(true);
++          setProposal(undefined);
++          setError("");
++          void api
++            .start(crypto.randomUUID(), input)
++            .then(setJob)
++            .catch(fail)
++            .finally(() => setBusy(false));
++        }}
++      >
++        {!slug && (
++          <>
++            <input required name="name" placeholder={t("name")} />
++            <input required name="slug" placeholder="URL" />
++          </>
++        )}
++        <input required name="release" placeholder={t("vault.release")} />
++        <label>
++          <input type="checkbox" checked={url} onChange={(e) => setUrl(e.target.checked)} /> HTTPS
++        </label>
++        {url ? (
++          <input key="url" type="url" name="source_url" required />
++        ) : (
++          <input key="file" type="file" accept=".plane" name="file" required />
++        )}
++        <span>
++          {limits.bytes} B · {limits.seconds} s
++        </span>
++        <Button size="md" variant="primary" stretch="auto" type="submit" disabled={busy} label={t("restore")} />
++      </form>
++      {job && (
++        <p>
++          {job.stage} {job.error}
++        </p>
++      )}
++      {error && <p role="alert">{error}</p>}
++      {proposal && job && (
++        <>
++          <pre className="overflow-auto">{JSON.stringify(proposal.mappings, null, 2)}</pre>
++          <Button
++            size="md"
++            variant="primary"
++            stretch="auto"
++            label={t("confirm")}
++            onClick={() =>
++              void api
++                .approve(job.id, proposal)
++                .then((updated) => {
++                  setProposal(undefined);
++                  return setJob(updated);
++                })
++                .catch(fail)
++            }
++          />
++        </>
++      )}
++    </details>
++  );
++}
+diff --git a/apps/web/components/vault/inputs.ts b/apps/web/components/vault/inputs.ts
+new file mode 100644
+index 000000000..f2c3cf9fe
+--- /dev/null
++++ b/apps/web/components/vault/inputs.ts
+@@ -0,0 +1,28 @@
++/**
++ * Copyright (c) 2023-present Plane Software, Inc. and contributors
++ * SPDX-License-Identifier: AGPL-3.0-only
++ * See the LICENSE file for details.
++ */
++
++import type { TVaultError } from "@plane/types";
++
++export function restorePath(slug?: string) {
++  return slug ? "/api/workspaces/" + encodeURIComponent(slug) + "/vault/restores/" : "/api/vault/clones/";
++}
++export function scheduleInput(form: FormData) {
++  return {
++    cron: form.get("cron"),
++    retention_days: Number(form.get("days")),
++    paused: form.has("paused"),
++    destination_id: form.get("destination") || null,
++  };
++}
++export function validInput(input: FormData, limit: number) {
++  const file = input.get("file");
++  const url = input.get("source_url");
++  if (typeof file === "string" || (file && (file.size === 0 || file.size > limit))) return false;
++  return !!file !== !!url && (!url || (typeof url === "string" && /^https:\/\//i.test(url)));
++}
++export function retryTime(error?: TVaultError) {
++  return error?.retry_after ? new Date(Date.now() + error.retry_after * 1000) : undefined;
++}
+diff --git a/apps/web/components/vault/migration.test.tsx b/apps/web/components/vault/migration.test.tsx
+new file mode 100644
+index 000000000..6b6d4c670
+--- /dev/null
++++ b/apps/web/components/vault/migration.test.tsx
+@@ -0,0 +1,16 @@
++/**
++ * Copyright (c) 2023-present Plane Software, Inc. and contributors
++ * SPDX-License-Identifier: AGPL-3.0-only
++ * See the LICENSE file for details.
++ */
++
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import { restorePath, retryTime } from "./inputs";
++test("bind migration to the target and report quota delay", () => {
++  assert.equal(restorePath("target"), "/api/workspaces/target/vault/restores/");
++  const start = Date.now();
++  const deadline = retryTime({ code: "quota", retryable: true, retry_after: 60 });
++  assert.ok(deadline && deadline.getTime() >= start + 60000);
++  assert.equal(retryTime({ code: "stale", retryable: false }), undefined);
++});
+diff --git a/apps/web/components/vault/migration.tsx b/apps/web/components/vault/migration.tsx
+new file mode 100644
+index 000000000..797d6d238
+--- /dev/null
++++ b/apps/web/components/vault/migration.tsx
+@@ -0,0 +1,84 @@
++/**
++ * Copyright (c) 2023-present Plane Software, Inc. and contributors
++ * SPDX-License-Identifier: AGPL-3.0-only
++ * See the LICENSE file for details.
++ */
++
++import { useMemo, useEffect } from "react";
++import { observer } from "mobx-react";
++import { API_BASE_URL } from "@plane/constants";
++import { useTranslation } from "@plane/i18n";
++import { Button } from "@makeplane/propel/components/button";
++import { VaultStore } from "@/store/vault.store";
++import { VaultService } from "@/services/vault.service";
++import { Backups } from "./backups";
++import { Restore } from "./clone";
++
++export const VaultPanel = observer(function VaultPanel({ slug, admin }: { slug: string; admin: boolean }) {
++  const { t } = useTranslation();
++  const store = useMemo(() => new VaultStore(new VaultService(slug)), [slug]);
++  useEffect(() => {
++    void store.poll();
++    return store.stop;
++  }, [store]);
++  if (!store.enabled) return null;
++  return (
++    <section className="space-y-3 border-t border-subtle py-4">
++      <h3>Vault</h3>
++      {admin && (
++        <Button
++          size="md"
++          variant="primary"
++          stretch="auto"
++          label={t("export")}
++          disabled={store.busy}
++          onClick={() => void store.start()}
++        />
++      )}
++      {store.error && <p role="alert">{t("error")}</p>}
++      {store.jobs.map((job) => (
++        <div className="flex flex-wrap items-center gap-3" key={job.id}>
++          <time>{new Date(job.created_at).toLocaleString()}</time>
++          <span>
++            {job.kind} · {job.stage} {job.error}
++          </span>
++          <span>
++            {job.delivery} {job.removal}
++          </span>
++          {job.available && (
++            <Button
++              size="md"
++              variant="primary"
++              stretch="auto"
++              label={t("vault.download")}
++              onClick={() =>
++                void store.api
++                  .link(job.id)
++                  .then((grant) => window.location.assign(API_BASE_URL + grant.url))
++                  .catch(() => store.poll(store.page))
++              }
++            />
++          )}
++        </div>
++      ))}
++      {store.page > 1 && (
++        <Button size="md" variant="primary" stretch="auto" label="←" onClick={() => void store.poll(store.page - 1)} />
++      )}
++      {store.count > store.page * 25 && (
++        <Button
++          size="md"
++          variant="primary"
++          stretch="auto"
++          label={t("next")}
++          onClick={() => void store.poll(store.page + 1)}
++        />
++      )}
++      {admin && (
++        <>
++          <Backups api={store.api} />
++          <Restore slug={slug} />
++        </>
++      )}
++    </section>
++  );
++});
+diff --git a/apps/web/services/vault.service.ts b/apps/web/services/vault.service.ts
+new file mode 100644
+index 000000000..14453ae19
+--- /dev/null
++++ b/apps/web/services/vault.service.ts
+@@ -0,0 +1,62 @@
++/**
++ * Copyright (c) 2023-present Plane Software, Inc. and contributors
++ * SPDX-License-Identifier: AGPL-3.0-only
++ * See the LICENSE file for details.
++ */
++
++import { restorePath } from "@/components/vault/inputs";
++import { API_BASE_URL } from "@plane/constants";
++import type {
++  TVaultJob,
++  TVaultGrant,
++  TVaultLimits,
++  TVaultReview,
++  TVaultSchedule,
++  TVaultDestination,
++} from "@plane/types";
++import { APIService } from "@/services/api.service";
++
++export class VaultService extends APIService {
++  readonly base: string;
++  readonly restore: string;
++  constructor(slug?: string) {
++    super(API_BASE_URL);
++    this.base = "/api/workspaces/" + encodeURIComponent(slug ?? "") + "/vault/";
++    this.restore = restorePath(slug);
++  }
++  async limits(): Promise<TVaultLimits> {
++    return (await this.get("/api/vault/limits/", this.restore === "/api/vault/clones/" ? { clone: 1 } : {})).data;
++  }
++  async history(page: number): Promise<{ results: TVaultJob[]; count: number }> {
++    return (await this.get(this.base + "jobs/", { page })).data;
++  }
++  async start(key: string, input?: FormData): Promise<TVaultJob> {
++    return (
++      await this.post(input ? this.restore : this.base + "exports/", input ?? {}, {
++        headers: { "Idempotency-Key": key },
++      })
++    ).data;
++  }
++  async link(id: string): Promise<TVaultGrant> {
++    return (await this.post(this.base + "jobs/" + id + "/links/")).data;
++  }
++  async status(id: string): Promise<TVaultJob> {
++    return (await this.get(this.restore + id + "/")).data;
++  }
++  async review(id: string): Promise<TVaultReview> {
++    return (await this.get(this.restore + id + "/review/")).data;
++  }
++  async approve(id: string, review: TVaultReview): Promise<TVaultJob> {
++    return (await this.post(this.restore + id + "/approve/", review)).data;
++  }
++  async schedules(): Promise<TVaultSchedule[]> {
++    return (await this.get(this.base + "schedules/")).data;
++  }
++  async destinations(): Promise<TVaultDestination[]> {
++    return (await this.get(this.base + "destinations/")).data;
++  }
++  async save(resource: "schedules" | "destinations", data: Record<string, unknown>, id?: string) {
++    const path = this.base + resource + "/";
++    return id ? this.patch(path + id + "/", data) : this.post(path, data);
++  }
++}
+diff --git a/apps/web/store/vault.store.test.ts b/apps/web/store/vault.store.test.ts
+new file mode 100644
+index 000000000..890dfd314
+--- /dev/null
++++ b/apps/web/store/vault.store.test.ts
+@@ -0,0 +1,36 @@
++/**
++ * Copyright (c) 2023-present Plane Software, Inc. and contributors
++ * SPDX-License-Identifier: AGPL-3.0-only
++ * See the LICENSE file for details.
++ */
++
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import type { VaultService } from "@/services/vault.service";
++import { VaultStore } from "./vault.store";
++
++test("a late response cannot repopulate a signed-out scope", async () => {
++  const store = new VaultStore({ history: async () => ({ results: [], count: 5 }) } as unknown as VaultService);
++  const pending = store.poll();
++  store.stop();
++  await pending;
++  assert.equal(store.enabled, false);
++  assert.equal(store.count, 0);
++});
++
++test("retry reuses the idempotency key until the start is acknowledged", async () => {
++  const keys: string[] = [];
++  const store = new VaultStore({
++    history: async () => ({ results: [], count: 0 }),
++    start: async (key: string) => {
++      keys.push(key);
++      if (keys.length === 1) throw new Error("offline");
++    },
++  } as unknown as VaultService);
++  await store.start();
++  await store.start();
++  await store.start();
++  assert.equal(keys[0], keys[1]);
++  assert.notEqual(keys[1], keys[2]);
++  store.stop();
++});
+diff --git a/apps/web/store/vault.store.ts b/apps/web/store/vault.store.ts
+new file mode 100644
+index 000000000..2c34d5326
+--- /dev/null
++++ b/apps/web/store/vault.store.ts
+@@ -0,0 +1,75 @@
++/**
++ * Copyright (c) 2023-present Plane Software, Inc. and contributors
++ * SPDX-License-Identifier: AGPL-3.0-only
++ * See the LICENSE file for details.
++ */
++
++import { makeAutoObservable, runInAction } from "mobx";
++import type { TVaultJob } from "@plane/types";
++import type { VaultService } from "@/services/vault.service";
++
++export class VaultStore {
++  jobs: TVaultJob[] = [];
++  enabled = false;
++  error = false;
++  page = 1;
++  count = 0;
++  busy = false;
++  private generation = 0;
++  private timer?: ReturnType<typeof setTimeout>;
++  private key?: string;
++  constructor(readonly api: VaultService) {
++    makeAutoObservable(this, { api: false }, { autoBind: true });
++  }
++  stop() {
++    this.generation++;
++    clearTimeout(this.timer);
++    this.jobs = [];
++    this.key = undefined;
++    this.enabled = false;
++  }
++  async poll(page = 1, delay = 2000) {
++    clearTimeout(this.timer);
++    const generation = ++this.generation;
++    try {
++      const history = await this.api.history(page);
++      if (generation !== this.generation) return;
++      runInAction(() => {
++        this.jobs = history.results;
++        this.page = page;
++        this.count = history.count;
++        this.enabled = true;
++        this.error = false;
++      });
++      if (this.jobs.some((j) => j.status === "running" || j.status === "queued" || j.delivery === "pending"))
++        this.timer = setTimeout(() => void this.poll(page), 2000);
++    } catch {
++      if (generation !== this.generation) return;
++      runInAction(() => {
++        this.error = true;
++      });
++      if (this.enabled) this.timer = setTimeout(() => void this.poll(page, Math.min(60000, delay * 2)), delay);
++    }
++  }
++  async start() {
++    if (this.busy) return;
++    this.busy = true;
++    this.key ??= crypto.randomUUID();
++    try {
++      await this.api.start(this.key);
++      runInAction(() => {
++        this.key = undefined;
++      });
++      await this.poll();
++    } catch {
++      await this.poll();
++      runInAction(() => {
++        this.error = true;
++      });
++    } finally {
++      runInAction(() => {
++        this.busy = false;
++      });
++    }
++  }
++}
+diff --git a/packages/i18n/src/locales/bg/common.json b/packages/i18n/src/locales/bg/common.json
+index a9297d056..0cf89c552 100644
+--- a/packages/i18n/src/locales/bg/common.json
++++ b/packages/i18n/src/locales/bg/common.json
+@@ -1,4 +1,14 @@
+ {
++  "vault": {
++    "download": "Изтегляне",
++    "backups": "Резервни копия",
++    "retention": "Срок на съхранение в дни",
++    "paused": "На пауза",
++    "release": "Разрешение от източника",
++    "destination": "Местоназначение",
++    "credentials": "Данни за достъп",
++    "bucket": "Контейнер"
++  },
+   "cloud_maintenance_message": {
+     "we_are_working_on_this_if_you_need_immediate_assistance": "Работим по проблема. Ако се нуждаете от незабавна помощ,",
+     "reach_out_to_us": "свържете се с нас",
+diff --git a/packages/i18n/src/locales/cs/common.json b/packages/i18n/src/locales/cs/common.json
+index daccd8bb3..b84adc345 100644
+--- a/packages/i18n/src/locales/cs/common.json
++++ b/packages/i18n/src/locales/cs/common.json
+@@ -1,4 +1,14 @@
+ {
++  "vault": {
++    "download": "Stáhnout",
++    "backups": "Zálohy",
++    "retention": "Doba uchování ve dnech",
++    "paused": "Pozastaveno",
++    "release": "Souhlas zdroje",
++    "destination": "Cíl",
++    "credentials": "Přístupové údaje",
++    "bucket": "Kontejner"
++  },
+   "cloud_maintenance_message": {
+     "we_are_working_on_this_if_you_need_immediate_assistance": "Pracujeme na tom. Pokud potřebujete okamžitou pomoc,",
+     "reach_out_to_us": "kontaktujte nás",
+diff --git a/packages/i18n/src/locales/de/common.json b/packages/i18n/src/locales/de/common.json
+index 9d7016161..6afd80e11 100644
+--- a/packages/i18n/src/locales/de/common.json
++++ b/packages/i18n/src/locales/de/common.json
+@@ -1,4 +1,14 @@
+ {
++  "vault": {
++    "download": "Herunterladen",
++    "backups": "Sicherungen",
++    "retention": "Aufbewahrung in Tagen",
++    "paused": "Pausiert",
++    "release": "Quellfreigabe",
++    "destination": "Ziel",
++    "credentials": "Zugangsdaten",
++    "bucket": "Bucket"
++  },
+   "cloud_maintenance_message": {
+     "we_are_working_on_this_if_you_need_immediate_assistance": "Wir arbeiten daran. Wenn Sie sofortige Hilfe benötigen,",
+     "reach_out_to_us": "kontaktieren Sie uns",
+diff --git a/packages/i18n/src/locales/en/common.json b/packages/i18n/src/locales/en/common.json
+index 3365f4619..53f0dbd4a 100644
+--- a/packages/i18n/src/locales/en/common.json
++++ b/packages/i18n/src/locales/en/common.json
+@@ -1,4 +1,14 @@
+ {
++  "vault": {
++    "download": "Download",
++    "backups": "Backups",
++    "retention": "Retention in days",
++    "paused": "Paused",
++    "release": "Source release",
++    "destination": "Destination",
++    "credentials": "Credentials",
++    "bucket": "Bucket"
++  },
+   "cloud_maintenance_message": {
+     "we_are_working_on_this_if_you_need_immediate_assistance": "We're working on this. If you need immediate assistance,",
+     "reach_out_to_us": "reach out to us",
+diff --git a/packages/i18n/src/locales/es/common.json b/packages/i18n/src/locales/es/common.json
+index 7ca259da9..9c2f31dd6 100644
+--- a/packages/i18n/src/locales/es/common.json
++++ b/packages/i18n/src/locales/es/common.json
+@@ -1,4 +1,14 @@
+ {
++  "vault": {
++    "download": "Descargar",
++    "backups": "Copias de seguridad",
++    "retention": "Retención en días",
++    "paused": "En pausa",
++    "release": "Autorización de origen",
++    "destination": "Destino",
++    "credentials": "Credenciales",
++    "bucket": "Contenedor"
++  },
+   "cloud_maintenance_message": {
+     "we_are_working_on_this_if_you_need_immediate_assistance": "Estamos trabajando en esto. Si necesitas asistencia inmediata,",
+     "reach_out_to_us": "contáctanos",
+diff --git a/packages/i18n/src/locales/fr/common.json b/packages/i18n/src/locales/fr/common.json
+index 63b08e834..940dcf4aa 100644
+--- a/packages/i18n/src/locales/fr/common.json
++++ b/packages/i18n/src/locales/fr/common.json
+@@ -1,4 +1,14 @@
+ {
++  "vault": {
++    "download": "Télécharger",
++    "backups": "Sauvegardes",
++    "retention": "Conservation en jours",
++    "paused": "En pause",
++    "release": "Autorisation de la source",
++    "destination": "Destination",
++    "credentials": "Identifiants",
++    "bucket": "Compartiment"
++  },
+   "cloud_maintenance_message": {
+     "we_are_working_on_this_if_you_need_immediate_assistance": "Nous travaillons là-dessus. Si vous avez besoin d&apos;aide immédiate,",
+     "reach_out_to_us": "contactez-nous",
+diff --git a/packages/i18n/src/locales/id/common.json b/packages/i18n/src/locales/id/common.json
+index 5cd481a86..cc365386a 100644
+--- a/packages/i18n/src/locales/id/common.json
++++ b/packages/i18n/src/locales/id/common.json
+@@ -1,4 +1,14 @@
+ {
++  "vault": {
++    "download": "Unduh",
++    "backups": "Cadangan",
++    "retention": "Masa penyimpanan dalam hari",
++    "paused": "Dijeda",
++    "release": "Izin sumber",
++    "destination": "Tujuan",
++    "credentials": "Kredensial",
++    "bucket": "Bucket"
++  },
+   "cloud_maintenance_message": {
+     "we_are_working_on_this_if_you_need_immediate_assistance": "Kami sedang mengerjakan ini. Jika Anda memerlukan bantuan segera,",
+     "reach_out_to_us": "hubungi kami",
+diff --git a/packages/i18n/src/locales/it/common.json b/packages/i18n/src/locales/it/common.json
+index c1e9136bc..7b9f7b205 100644
+--- a/packages/i18n/src/locales/it/common.json
++++ b/packages/i18n/src/locales/it/common.json
+@@ -1,4 +1,14 @@
+ {
++  "vault": {
++    "download": "Scarica",
++    "backups": "Backup",
++    "retention": "Conservazione in giorni",
++    "paused": "In pausa",
++    "release": "Autorizzazione di origine",
++    "destination": "Destinazione",
++    "credentials": "Credenziali",
++    "bucket": "Bucket"
++  },
+   "cloud_maintenance_message": {
+     "we_are_working_on_this_if_you_need_immediate_assistance": "Stiamo lavorando su questo. Se hai bisogno di assistenza immediata,",
+     "reach_out_to_us": "contattaci",
+diff --git a/packages/i18n/src/locales/ja/common.json b/packages/i18n/src/locales/ja/common.json
+index 4d310e64f..ef382b278 100644
+--- a/packages/i18n/src/locales/ja/common.json
++++ b/packages/i18n/src/locales/ja/common.json
+@@ -1,4 +1,14 @@
+ {
++  "vault": {
++    "download": "ダウンロード",
++    "backups": "バックアップ",
++    "retention": "保持日数",
++    "paused": "一時停止中",
++    "release": "移行元の承認",
++    "destination": "保存先",
++    "credentials": "認証情報",
++    "bucket": "バケット"
++  },
+   "cloud_maintenance_message": {
+     "we_are_working_on_this_if_you_need_immediate_assistance": "現在この問題に取り組んでいます。緊急のサポートが必要な場合は、",
+     "reach_out_to_us": "お問い合わせください",
+diff --git a/packages/i18n/src/locales/ka-ge/common.json b/packages/i18n/src/locales/ka-ge/common.json
+index b11c164af..0bc736ee2 100644
+--- a/packages/i18n/src/locales/ka-ge/common.json
++++ b/packages/i18n/src/locales/ka-ge/common.json
+@@ -1,4 +1,14 @@
+ {
++  "vault": {
++    "download": "ჩამოტვირთვა",
++    "backups": "სარეზერვო ასლები",
++    "retention": "შენახვის ვადა დღეებში",
++    "paused": "შეჩერებულია",
++    "release": "წყაროს ნებართვა",
++    "destination": "დანიშნულება",
++    "credentials": "წვდომის მონაცემები",
++    "bucket": "კონტეინერი"
++  },
+   "cloud_maintenance_message": {
+     "we_are_working_on_this_if_you_need_immediate_assistance": "We're working on this. If you need immediate assistance,",
+     "reach_out_to_us": "reach out to us",
+diff --git a/packages/i18n/src/locales/ko/common.json b/packages/i18n/src/locales/ko/common.json
+index 6378798da..d2db7bb52 100644
+--- a/packages/i18n/src/locales/ko/common.json
++++ b/packages/i18n/src/locales/ko/common.json
+@@ -1,4 +1,14 @@
+ {
++  "vault": {
++    "download": "다운로드",
++    "backups": "백업",
++    "retention": "보관 일수",
++    "paused": "일시 중지됨",
++    "release": "원본 승인",
++    "destination": "대상",
++    "credentials": "인증 정보",
++    "bucket": "버킷"
++  },
+   "cloud_maintenance_message": {
+     "we_are_working_on_this_if_you_need_immediate_assistance": "현재 이 문제를 해결하고 있습니다. 즉시 도움이 필요하시면,",
+     "reach_out_to_us": "저희에게 연락해 주세요",
+diff --git a/packages/i18n/src/locales/nl/common.json b/packages/i18n/src/locales/nl/common.json
+index 15d952ffb..7ca58b2df 100644
+--- a/packages/i18n/src/locales/nl/common.json
++++ b/packages/i18n/src/locales/nl/common.json
+@@ -1,4 +1,14 @@
+ {
++  "vault": {
++    "download": "Downloaden",
++    "backups": "Back-ups",
++    "retention": "Bewaartermijn in dagen",
++    "paused": "Gepauzeerd",
++    "release": "Toestemming van de bron",
++    "destination": "Bestemming",
++    "credentials": "Toegangsgegevens",
++    "bucket": "Bucket"
++  },
+   "cloud_maintenance_message": {
+     "we_are_working_on_this_if_you_need_immediate_assistance": "We werken hieraan. Als je direct hulp nodig hebt,",
+     "reach_out_to_us": "neem contact met ons op",
+diff --git a/packages/i18n/src/locales/pl/common.json b/packages/i18n/src/locales/pl/common.json
+index 38a6a9fee..f7ecaeec3 100644
+--- a/packages/i18n/src/locales/pl/common.json
++++ b/packages/i18n/src/locales/pl/common.json
+@@ -1,4 +1,14 @@
+ {
++  "vault": {
++    "download": "Pobierz",
++    "backups": "Kopie zapasowe",
++    "retention": "Okres przechowywania w dniach",
++    "paused": "Wstrzymano",
++    "release": "Zgoda źródła",
++    "destination": "Miejsce docelowe",
++    "credentials": "Dane dostępowe",
++    "bucket": "Zasobnik"
++  },
+   "cloud_maintenance_message": {
+     "we_are_working_on_this_if_you_need_immediate_assistance": "Pracujemy nad tym. Jeśli potrzebujesz natychmiastowej pomocy,",
+     "reach_out_to_us": "skontaktuj się z nami",
+diff --git a/packages/i18n/src/locales/pt-BR/common.json b/packages/i18n/src/locales/pt-BR/common.json
+index 3faaf38ba..2600f4433 100644
+--- a/packages/i18n/src/locales/pt-BR/common.json
++++ b/packages/i18n/src/locales/pt-BR/common.json
+@@ -1,4 +1,14 @@
+ {
++  "vault": {
++    "download": "Baixar",
++    "backups": "Backups",
++    "retention": "Retenção em dias",
++    "paused": "Em pausa",
++    "release": "Autorização de origem",
++    "destination": "Destino",
++    "credentials": "Credenciais",
++    "bucket": "Bucket"
++  },
+   "cloud_maintenance_message": {
+     "we_are_working_on_this_if_you_need_immediate_assistance": "Estamos trabalhando nisso. Se você precisar de assistência imediata,",
+     "reach_out_to_us": "entre em contato conosco",
+diff --git a/packages/i18n/src/locales/ro/common.json b/packages/i18n/src/locales/ro/common.json
+index 4d28da8c4..6da57e37d 100644
+--- a/packages/i18n/src/locales/ro/common.json
++++ b/packages/i18n/src/locales/ro/common.json
+@@ -1,4 +1,14 @@
+ {
++  "vault": {
++    "download": "Descarcă",
++    "backups": "Copii de siguranță",
++    "retention": "Păstrare în zile",
++    "paused": "În pauză",
++    "release": "Aprobarea sursei",
++    "destination": "Destinație",
++    "credentials": "Date de acces",
++    "bucket": "Container"
++  },
+   "cloud_maintenance_message": {
+     "we_are_working_on_this_if_you_need_immediate_assistance": "Lucrăm la asta. Dacă aveți nevoie de asistență imediată,",
+     "reach_out_to_us": "contactați-ne",
+diff --git a/packages/i18n/src/locales/ru/common.json b/packages/i18n/src/locales/ru/common.json
+index 57df2e384..6f39e3a0d 100644
+--- a/packages/i18n/src/locales/ru/common.json
++++ b/packages/i18n/src/locales/ru/common.json
+@@ -1,4 +1,14 @@
+ {
++  "vault": {
++    "download": "Скачать",
++    "backups": "Резервные копии",
++    "retention": "Срок хранения в днях",
++    "paused": "Приостановлено",
++    "release": "Разрешение источника",
++    "destination": "Место назначения",
++    "credentials": "Учётные данные",
++    "bucket": "Бакет"
++  },
+   "cloud_maintenance_message": {
+     "we_are_working_on_this_if_you_need_immediate_assistance": "Мы работаем над этим. Если вам нужна немедленная помощь,",
+     "reach_out_to_us": "свяжитесь с нами",
+diff --git a/packages/i18n/src/locales/sk/common.json b/packages/i18n/src/locales/sk/common.json
+index 3da0927fb..ab1ee20b6 100644
+--- a/packages/i18n/src/locales/sk/common.json
++++ b/packages/i18n/src/locales/sk/common.json
+@@ -1,4 +1,14 @@
+ {
++  "vault": {
++    "download": "Stiahnuť",
++    "backups": "Zálohy",
++    "retention": "Doba uchovávania v dňoch",
++    "paused": "Pozastavené",
++    "release": "Povolenie zdroja",
++    "destination": "Cieľ",
++    "credentials": "Prístupové údaje",
++    "bucket": "Kontajner"
++  },
+   "cloud_maintenance_message": {
+     "we_are_working_on_this_if_you_need_immediate_assistance": "Pracujeme na tom. Ak potrebujete okamžitú pomoc,",
+     "reach_out_to_us": "kontaktujte nás",
+diff --git a/packages/i18n/src/locales/tr-TR/common.json b/packages/i18n/src/locales/tr-TR/common.json
+index 025cd43a7..2570b453f 100644
+--- a/packages/i18n/src/locales/tr-TR/common.json
++++ b/packages/i18n/src/locales/tr-TR/common.json
+@@ -1,4 +1,14 @@
+ {
++  "vault": {
++    "download": "İndir",
++    "backups": "Yedekler",
++    "retention": "Saklama süresi (gün)",
++    "paused": "Duraklatıldı",
++    "release": "Kaynak izni",
++    "destination": "Hedef",
++    "credentials": "Kimlik bilgileri",
++    "bucket": "Depolama alanı"
++  },
+   "cloud_maintenance_message": {
+     "we_are_working_on_this_if_you_need_immediate_assistance": "Bu konuda çalışıyoruz. Acil yardıma ihtiyacınız varsa,",
+     "reach_out_to_us": "bize ulaşın",
+diff --git a/packages/i18n/src/locales/ua/common.json b/packages/i18n/src/locales/ua/common.json
+index 0d9add5df..045986a8b 100644
+--- a/packages/i18n/src/locales/ua/common.json
++++ b/packages/i18n/src/locales/ua/common.json
+@@ -1,4 +1,14 @@
+ {
++  "vault": {
++    "download": "Завантажити",
++    "backups": "Резервні копії",
++    "retention": "Строк зберігання в днях",
++    "paused": "Призупинено",
++    "release": "Дозвіл джерела",
++    "destination": "Місце призначення",
++    "credentials": "Облікові дані",
++    "bucket": "Контейнер"
++  },
+   "cloud_maintenance_message": {
+     "we_are_working_on_this_if_you_need_immediate_assistance": "Ми працюємо над цим. Якщо вам потрібна негайна допомога,",
+     "reach_out_to_us": "зв&apos;яжіться з нами",
+diff --git a/packages/i18n/src/locales/vi-VN/common.json b/packages/i18n/src/locales/vi-VN/common.json
+index 4929fd59e..fde03bc0f 100644
+--- a/packages/i18n/src/locales/vi-VN/common.json
++++ b/packages/i18n/src/locales/vi-VN/common.json
+@@ -1,4 +1,14 @@
+ {
++  "vault": {
++    "download": "Tải xuống",
++    "backups": "Bản sao lưu",
++    "retention": "Số ngày lưu giữ",
++    "paused": "Đã tạm dừng",
++    "release": "Phê duyệt từ nguồn",
++    "destination": "Đích",
++    "credentials": "Thông tin xác thực",
++    "bucket": "Vùng lưu trữ"
++  },
+   "cloud_maintenance_message": {
+     "we_are_working_on_this_if_you_need_immediate_assistance": "Chúng tôi đang xử lý vấn đề này. Nếu bạn cần hỗ trợ ngay lập tức,",
+     "reach_out_to_us": "hãy liên hệ với chúng tôi",
+diff --git a/packages/i18n/src/locales/zh-CN/common.json b/packages/i18n/src/locales/zh-CN/common.json
+index aeb315f64..1f3fe15bb 100644
+--- a/packages/i18n/src/locales/zh-CN/common.json
++++ b/packages/i18n/src/locales/zh-CN/common.json
+@@ -1,4 +1,14 @@
+ {
++  "vault": {
++    "download": "下载",
++    "backups": "备份",
++    "retention": "保留天数",
++    "paused": "已暂停",
++    "release": "来源授权",
++    "destination": "目标位置",
++    "credentials": "凭据",
++    "bucket": "存储桶"
++  },
+   "cloud_maintenance_message": {
+     "we_are_working_on_this_if_you_need_immediate_assistance": "我们正在处理此问题。如果您需要紧急协助，",
+     "reach_out_to_us": "请联系我们",
+diff --git a/packages/i18n/src/locales/zh-TW/common.json b/packages/i18n/src/locales/zh-TW/common.json
+index a7d38e470..9dfa283cb 100644
+--- a/packages/i18n/src/locales/zh-TW/common.json
++++ b/packages/i18n/src/locales/zh-TW/common.json
+@@ -1,4 +1,14 @@
+ {
++  "vault": {
++    "download": "下載",
++    "backups": "備份",
++    "retention": "保留天數",
++    "paused": "已暫停",
++    "release": "來源授權",
++    "destination": "目的地",
++    "credentials": "認證資訊",
++    "bucket": "儲存桶"
++  },
+   "cloud_maintenance_message": {
+     "we_are_working_on_this_if_you_need_immediate_assistance": "我們正在處理此問題。如果您需要緊急協助，",
+     "reach_out_to_us": "請聯絡我們",
+diff --git a/packages/types/src/index.ts b/packages/types/src/index.ts
+index f066f4946..070dc4d6e 100644
+--- a/packages/types/src/index.ts
++++ b/packages/types/src/index.ts
+@@ -60,3 +60,4 @@ export * from "./workspace-notifications";
+ export * from "./workspace-views";
+ export * from "./base-layouts";
+ export * from "./pagination";
++export * from "./vault";
+diff --git a/packages/types/src/vault.ts b/packages/types/src/vault.ts
+new file mode 100644
+index 000000000..61b191d64
+--- /dev/null
++++ b/packages/types/src/vault.ts
+@@ -0,0 +1,36 @@
++/**
++ * Copyright (c) 2023-present Plane Software, Inc. and contributors
++ * SPDX-License-Identifier: AGPL-3.0-only
++ * See the LICENSE file for details.
++ */
++
++export type TVaultJob = {
++  id: string;
++  kind: "export" | "backup" | "clone" | "migration";
++  status: "queued" | "running" | "failed" | "completed";
++  stage: string;
++  available: boolean;
++  expiry: string | null;
++  delivery: string | null;
++  removal: string | null;
++  error: string | null;
++  created_at: string;
++};
++export type TVaultError = { code: string; retryable: boolean; retry_after?: number; job?: string };
++export type TVaultLimits = Record<"bytes" | "seconds" | "member" | "entries" | "expanded" | "ratio", number>;
++export type TVaultGrant = { url: string; expiry: string };
++export type TVaultSchedule = {
++  id: string;
++  cron: string;
++  retention_days: number;
++  paused: boolean;
++  destination_id: string | null;
++  next_run_at: string;
++};
++export type TVaultDestination = {
++  id: string;
++  provider: "s3" | "gcs" | "s3-compatible" | "https";
++  origin: string;
++  bucket: string;
++};
++export type TVaultReview = { digest: string; mappings: Record<string, unknown>[] };

@@ -1,0 +1,1156 @@
+diff --git a/zerver/actions/history_import.py b/zerver/actions/history_import.py
+new file mode 100644
+index 0000000000..6e30fab7c4
+--- /dev/null
++++ b/zerver/actions/history_import.py
+@@ -0,0 +1,149 @@
++from datetime import UTC, datetime
++from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
++
++from django.db import transaction
++from django.utils.timezone import now
++from django.utils.translation import gettext as _
++
++from zerver.lib.exceptions import AccessDeniedError, JsonableError, ResourceNotFoundError
++from zerver.lib.history_import.access import can_import_history, intake_open
++from zerver.models import (
++    HistoryImport,
++    ImportDelivery,
++    ImportEvent,
++    ImportPreview,
++    RealmAuditLog,
++    UserProfile,
++)
++from zerver.models.realm_audit_logs import AuditLogEventType
++
++Status = HistoryImport.Status
++
++
++class ImportConflictError(JsonableError):
++    http_status_code = 409
++
++
++def schedule(instant: datetime | None, zone: str) -> datetime | None:
++    try:
++        tz = ZoneInfo(zone)
++    except (ZoneInfoNotFoundError, ValueError):
++        raise JsonableError(_("Invalid time zone."))
++    if instant is None:
++        return None
++    if instant.utcoffset() is None or instant.astimezone(tz).utcoffset() != instant.utcoffset():
++        raise JsonableError(
++            _("The scheduled time must include the correct offset for the selected time zone.")
++        )
++    return instant.astimezone(UTC)
++
++
++def record_event(job: HistoryImport, actor: UserProfile | None, event: str) -> None:
++    entry = ImportEvent.objects.create(
++        job=job, actor=actor, event=event, revision=job.revision, counts=job.counts
++    )
++    RealmAuditLog.objects.create(
++        realm=job.realm,
++        acting_user=actor,
++        event_type=AuditLogEventType.REALM_HISTORY_IMPORT,
++        event_time=entry.time,
++        extra_data={"job_id": job.id, "event_id": entry.id},
++    )
++    recipients: set[int] = set()
++    if event in (Status.AWAITING, Status.COMPLETED):
++        recipients.update(
++            UserProfile.objects.filter(
++                realm=job.realm, is_active=True, role=UserProfile.ROLE_REALM_OWNER
++            ).values_list("id", flat=True)
++        )
++    if event in (Status.READY, Status.COMPLETED):
++        recipients.add(job.initiator_id)
++    ImportDelivery.objects.bulk_create(
++        [ImportDelivery(event=entry, recipient_id=user_id) for user_id in recipients]
++    )
++
++
++@transaction.atomic
++def change_import(
++    actor: UserProfile,
++    job_id: int,
++    action: str,
++    *,
++    revision: int | None = None,
++    preview_id: int | None = None,
++    scheduled_at: datetime | None = None,
++    time_zone: str = "UTC",
++) -> HistoryImport:
++    job = (
++        HistoryImport.objects.select_for_update().filter(realm_id=actor.realm_id, id=job_id).first()
++    )
++    if job is None:
++        raise ResourceNotFoundError(_("Import not found."))
++    actor = UserProfile.objects.select_for_update().get(id=actor.id)
++    if (
++        not can_import_history(actor, job.realm)
++        or job.initiator.realm_id != job.realm_id
++        or (actor.id != job.initiator_id and not actor.is_realm_owner)
++    ):
++        raise AccessDeniedError
++    conflict = ImportConflictError(_("This import has changed. Refresh to review its current state."))
++    if job.status in (
++        Status.RUNNING,
++        Status.COMPLETED,
++        Status.FAILED,
++        Status.CANCELLED,
++        Status.DECLINED,
++    ):
++        raise conflict
++    if action not in ("approve", "decline") and revision != job.revision:
++        raise conflict
++    job.revision += 1
++    if action == "submit":
++        if not intake_open(job.realm):
++            raise AccessDeniedError
++        preview = ImportPreview.objects.filter(job=job).order_by("-revision").first()
++        if (
++            job.status != Status.READY
++            or preview is None
++            or preview.id != preview_id
++            or preview.blockers
++        ):
++            raise conflict
++        job.scheduled_at = schedule(scheduled_at, time_zone)
++        job.time_zone = time_zone
++        job.submitted_preview = preview
++        job.submitter = actor
++        record_event(job, actor, "submitted")
++        if job.initiator_id == actor.id and actor.is_realm_owner:
++            job.status = Status.APPROVED
++            job.decision_actor = actor
++            job.decided_at = now()
++        else:
++            job.status = Status.AWAITING
++    elif action in ("approve", "decline"):
++        if not actor.is_realm_owner:
++            raise AccessDeniedError
++        if (
++            job.status != Status.AWAITING
++            or not preview_id
++            or preview_id != job.submitted_preview_id
++        ):
++            raise conflict
++        job.status = Status.APPROVED if action == "approve" else Status.DECLINED
++        job.decision_actor = actor
++        job.decided_at = now()
++    elif action == "cancel":
++        if job.status == Status.APPROVED and not actor.is_realm_owner:
++            raise AccessDeniedError
++        job.status = Status.CANCELLED
++    elif action == "reschedule":
++        job.scheduled_at = schedule(scheduled_at, time_zone)
++        job.time_zone = time_zone
++    else:
++        raise JsonableError(_("Invalid import action."))
++    if job.status in (Status.CANCELLED, Status.DECLINED):
++        job.finished_at = now()
++    job.phase = job.status
++    job.save()
++    record_event(job, actor, "rescheduled" if action == "reschedule" else job.status)
++    return job
+diff --git a/zerver/lib/history_import/__init__.py b/zerver/lib/history_import/__init__.py
+new file mode 100644
+index 0000000000..e69de29bb2
+diff --git a/zerver/lib/history_import/access.py b/zerver/lib/history_import/access.py
+new file mode 100644
+index 0000000000..268b153578
+--- /dev/null
++++ b/zerver/lib/history_import/access.py
+@@ -0,0 +1,51 @@
++from datetime import date
++
++from zerver.lib.user_groups import user_has_permission_for_group_setting
++from zerver.models import Realm, UserProfile
++
++
++def intake_enabled(
++    today: date,
++    *,
++    cloud: bool = False,
++    partner: bool = False,
++    version: tuple[int, int] = (0, 0),
++    override: bool | None = None,
++) -> bool:
++    if override is False:
++        return False
++    if cloud:
++        return today >= (date(2027, 2, 1) if partner else date(2027, 3, 16))
++    return version >= (13, 1) or (version >= (13, 0) and override is True)
++
++
++def can_import_history(actor: UserProfile, realm: Realm) -> bool:
++    return (
++        actor.realm_id == realm.id
++        and actor.is_active
++        and not actor.is_bot
++        and (
++            actor.is_realm_owner
++            or user_has_permission_for_group_setting(
++                realm.can_import_history_group_id,
++                actor,
++                Realm.REALM_PERMISSION_GROUP_SETTINGS["can_import_history_group"],
++            )
++        )
++    )
++
++
++def intake_open(realm: Realm) -> bool:
++    from django.conf import settings
++    from django.utils.timezone import now
++
++    from version import ZULIP_VERSION
++
++    major, minor = ZULIP_VERSION.split(".")[:2]
++    return intake_enabled(
++        now().date(),
++        cloud=settings.BILLING_ENABLED,
++        partner=realm.id in getattr(settings, "HISTORY_IMPORT_PARTNERS", ()),
++        version=(int(major), int(minor.split("-")[0])),
++        override=getattr(settings, "HISTORY_IMPORT_ENABLED", False),
++    )
+diff --git a/zerver/lib/history_import/preview.py b/zerver/lib/history_import/preview.py
+new file mode 100644
+index 0000000000..87240db4e0
+--- /dev/null
++++ b/zerver/lib/history_import/preview.py
+@@ -0,0 +1,151 @@
++import hashlib
++import json
++from collections import defaultdict
++from dataclasses import asdict, dataclass, field
++
++from zerver.models import Realm, Stream, Subscription, UserProfile
++
++ROLES = {
++    "slack": {
++        "primary_owner": UserProfile.ROLE_REALM_OWNER,
++        "owner": UserProfile.ROLE_REALM_OWNER,
++        "org_owner": UserProfile.ROLE_REALM_OWNER,
++        "admin": UserProfile.ROLE_REALM_ADMINISTRATOR,
++        "org_admin": UserProfile.ROLE_REALM_ADMINISTRATOR,
++        "member": UserProfile.ROLE_MEMBER,
++        "guest": UserProfile.ROLE_GUEST,
++        "single_channel_guest": UserProfile.ROLE_GUEST,
++        "multi_channel_guest": UserProfile.ROLE_GUEST,
++    },
++    "mattermost": {
++        "system_admin": UserProfile.ROLE_REALM_ADMINISTRATOR,
++        "team_admin": UserProfile.ROLE_MODERATOR,
++        "system_user": UserProfile.ROLE_MEMBER,
++        "system_guest": UserProfile.ROLE_GUEST,
++    },
++    "microsoft_teams": {
++        "owner": UserProfile.ROLE_REALM_ADMINISTRATOR,
++        "member": UserProfile.ROLE_MEMBER,
++        "guest": UserProfile.ROLE_GUEST,
++    },
++}
++
++
++def source_role(provider: str, roles: list[str]) -> int:
++    return min(ROLES[provider][role.casefold()] for role in roles)
++
++
++@dataclass(frozen=True)
++class Person:
++    key: str
++    email: str
++    role: int
++    active: bool
++
++
++@dataclass(frozen=True)
++class Channel:
++    key: str
++    name: str
++    private: bool
++    members: tuple[str, ...]
++
++
++@dataclass
++class Review:
++    people: dict[str, dict[str, object]] = field(default_factory=dict)
++    channels: dict[str, dict[str, object]] = field(default_factory=dict)
++    blockers: list[str] = field(default_factory=list)
++
++    def digest(self) -> str:
++        return hashlib.sha256(json.dumps(asdict(self), sort_keys=True).encode()).hexdigest()
++
++
++def proposals(
++    realm: Realm, people: list[Person], channels: list[Channel], excluded: set[str]
++) -> Review:
++    review = Review()
++    users: dict[str, list[UserProfile]] = defaultdict(list)
++    owners = set()
++    for user in UserProfile.objects.filter(realm=realm).only(
++        "delivery_email", "role", "is_active", "is_bot"
++    ):
++        users[user.delivery_email.casefold()].append(user)
++        if user.is_active and user.is_realm_owner:
++            owners.add(user.id)
++    seen = set()
++    new_owner = False
++    for person in people:
++        email = person.email.strip().casefold()
++        matches = users[email]
++        if (
++            not email
++            or not person.key
++            or person.key in review.people
++            or email in seen
++            or len(matches) > 1
++            or (matches and matches[0].is_bot)
++        ):
++            review.blockers.append("ambiguous_identity")
++            continue
++        seen.add(email)
++        match = matches[0] if matches else None
++        active = person.active and (match is None or match.is_active)
++        role = min(match.role, person.role) if match else person.role
++        if match:
++            owners.discard(match.id)
++        if active and role == UserProfile.ROLE_REALM_OWNER:
++            new_owner = True
++        review.people[person.key] = {
++            "destination_id": match.id if match else None,
++            "role": role,
++            "active": active,
++            "previous_role": match.role if match else None,
++            "previous_active": match.is_active if match else None,
++        }
++    if not owners and not new_owner:
++        review.blockers.append("last_owner")
++    streams: dict[str, list[Stream]] = defaultdict(list)
++    for stream in Stream.objects.filter(realm=realm):
++        streams[stream.name.casefold()].append(stream)
++    subscriptions: dict[int, set[int]] = defaultdict(set)
++    for recipient_id, user_id in Subscription.objects.filter(
++        active=True,
++        recipient_id__in=[s.recipient_id for c in channels for s in streams[c.name.casefold()]],
++    ).values_list("recipient_id", "user_profile_id"):
++        subscriptions[recipient_id].add(user_id)
++    names = set()
++    if excluded.difference(c.key for c in channels):
++        review.blockers.append("unknown_exclusion")
++    for channel in channels:
++        name = channel.name.casefold()
++        candidates = streams[name]
++        if not name or name in names or channel.key in review.channels or len(candidates) > 1:
++            review.blockers.append("ambiguous_channel")
++            continue
++        names.add(name)
++        destination = candidates[0] if candidates else None
++        subscribed = (
++            subscriptions[destination.recipient_id]
++            if destination and destination.recipient_id
++            else set()
++        )
++        grants = []
++        if channel.key not in excluded:
++            for key in sorted(set(channel.members)):
++                if key not in review.people:
++                    review.blockers.append("unknown_participant")
++                elif review.people[key]["destination_id"] not in subscribed:
++                    grants.append(key)
++        review.channels[channel.key] = {
++            "name": channel.name,
++            "destination_id": destination.id if destination else None,
++            "source_private": channel.private,
++            "private": destination.invite_only if destination else channel.private,
++            "history_public": destination.history_public_to_subscribers
++            if destination
++            else not channel.private,
++            "grants": grants,
++            "excluded": channel.key in excluded,
++        }
++    return review
+diff --git a/zerver/migrations/0819_history_import.py b/zerver/migrations/0819_history_import.py
+new file mode 100644
+index 0000000000..1e270b6330
+--- /dev/null
++++ b/zerver/migrations/0819_history_import.py
+@@ -0,0 +1,342 @@
++# Generated by Django 5.2.18 on 2026-12-26 00:39
++
++import django.db.models.deletion
++import django.utils.timezone
++from django.conf import settings
++from django.db import migrations, models
++
++
++class Migration(migrations.Migration):
++    dependencies = [
++        ("zerver", "0818_usersetting_web_right_click_opens_message_actions_menu"),
++    ]
++
++    operations = [
++        migrations.AddField(
++            model_name="realm",
++            name="can_import_history_group",
++            field=models.ForeignKey(
++                null=True,
++                on_delete=django.db.models.deletion.RESTRICT,
++                related_name="+",
++                to="zerver.usergroup",
++            ),
++        ),
++        migrations.CreateModel(
++            name="HistoryImport",
++            fields=[
++                (
++                    "id",
++                    models.BigAutoField(
++                        auto_created=True, primary_key=True, serialize=False, verbose_name="ID"
++                    ),
++                ),
++                ("provider", models.CharField(max_length=32)),
++                (
++                    "status",
++                    models.CharField(
++                        choices=[
++                            ("setup", "Setup"),
++                            ("previewing", "Previewing"),
++                            ("ready", "Ready"),
++                            ("awaiting_approval", "Awaiting"),
++                            ("approved", "Approved"),
++                            ("running", "Running"),
++                            ("completed", "Completed"),
++                            ("failed", "Failed"),
++                            ("declined", "Declined"),
++                            ("cancelled", "Cancelled"),
++                        ],
++                        default="setup",
++                        max_length=24,
++                    ),
++                ),
++                ("revision", models.PositiveIntegerField(default=1)),
++                ("decided_at", models.DateTimeField(null=True)),
++                ("scheduled_at", models.DateTimeField(null=True)),
++                ("time_zone", models.CharField(default="UTC", max_length=64)),
++                ("created_at", models.DateTimeField(default=django.utils.timezone.now)),
++                ("started_at", models.DateTimeField(null=True)),
++                ("finished_at", models.DateTimeField(null=True)),
++                ("phase", models.CharField(default="setup", max_length=32)),
++                ("counts", models.JSONField(default=dict)),
++                ("failure_category", models.CharField(default="", max_length=64)),
++                (
++                    "decision_actor",
++                    models.ForeignKey(
++                        null=True,
++                        on_delete=django.db.models.deletion.SET_NULL,
++                        related_name="+",
++                        to=settings.AUTH_USER_MODEL,
++                    ),
++                ),
++                (
++                    "initiator",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.CASCADE,
++                        related_name="+",
++                        to=settings.AUTH_USER_MODEL,
++                    ),
++                ),
++                (
++                    "realm",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.CASCADE, to="zerver.realm"
++                    ),
++                ),
++                (
++                    "submitter",
++                    models.ForeignKey(
++                        null=True,
++                        on_delete=django.db.models.deletion.SET_NULL,
++                        related_name="+",
++                        to=settings.AUTH_USER_MODEL,
++                    ),
++                ),
++            ],
++        ),
++        migrations.CreateModel(
++            name="ImportEvent",
++            fields=[
++                (
++                    "id",
++                    models.BigAutoField(
++                        auto_created=True, primary_key=True, serialize=False, verbose_name="ID"
++                    ),
++                ),
++                ("revision", models.PositiveIntegerField()),
++                ("event", models.CharField(max_length=32)),
++                ("time", models.DateTimeField(default=django.utils.timezone.now)),
++                ("duration", models.DurationField(null=True)),
++                ("counts", models.JSONField(default=dict)),
++                ("warnings", models.JSONField(default=list)),
++                (
++                    "actor",
++                    models.ForeignKey(
++                        null=True,
++                        on_delete=django.db.models.deletion.SET_NULL,
++                        to=settings.AUTH_USER_MODEL,
++                    ),
++                ),
++                (
++                    "job",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.CASCADE, to="zerver.historyimport"
++                    ),
++                ),
++            ],
++        ),
++        migrations.CreateModel(
++            name="ImportPreview",
++            fields=[
++                (
++                    "id",
++                    models.BigAutoField(
++                        auto_created=True, primary_key=True, serialize=False, verbose_name="ID"
++                    ),
++                ),
++                ("revision", models.PositiveIntegerField()),
++                ("evidence", models.JSONField()),
++                ("estimates", models.JSONField()),
++                ("exclusions", models.JSONField(default=list)),
++                ("warnings", models.JSONField(default=list)),
++                ("blockers", models.JSONField(default=list)),
++                ("digest", models.CharField(max_length=64)),
++                (
++                    "job",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.CASCADE, to="zerver.historyimport"
++                    ),
++                ),
++            ],
++            options={
++                "unique_together": {("job", "revision")},
++            },
++        ),
++        migrations.AddField(
++            model_name="historyimport",
++            name="submitted_preview",
++            field=models.ForeignKey(
++                null=True,
++                on_delete=django.db.models.deletion.SET_NULL,
++                related_name="+",
++                to="zerver.importpreview",
++            ),
++        ),
++        migrations.CreateModel(
++            name="ImportProposal",
++            fields=[
++                (
++                    "id",
++                    models.BigAutoField(
++                        auto_created=True, primary_key=True, serialize=False, verbose_name="ID"
++                    ),
++                ),
++                ("kind", models.CharField(max_length=16)),
++                ("source_id", models.TextField()),
++                ("destination_id", models.BigIntegerField(null=True)),
++                ("effects", models.JSONField()),
++                (
++                    "preview",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.CASCADE, to="zerver.importpreview"
++                    ),
++                ),
++            ],
++        ),
++        migrations.CreateModel(
++            name="ImportRunSlot",
++            fields=[
++                ("id", models.PositiveSmallIntegerField(primary_key=True, serialize=False)),
++                ("lease_expiry", models.DateTimeField(null=True)),
++                ("generation", models.BigIntegerField(default=0)),
++                (
++                    "job",
++                    models.OneToOneField(
++                        null=True,
++                        on_delete=django.db.models.deletion.SET_NULL,
++                        to="zerver.historyimport",
++                    ),
++                ),
++            ],
++        ),
++        migrations.CreateModel(
++            name="ImportSource",
++            fields=[
++                (
++                    "id",
++                    models.BigAutoField(
++                        auto_created=True, primary_key=True, serialize=False, verbose_name="ID"
++                    ),
++                ),
++                ("upload_id", models.UUIDField(null=True, unique=True)),
++                ("encrypted_url", models.BinaryField(null=True)),
++                ("encrypted_credentials", models.BinaryField()),
++                ("key_version", models.PositiveIntegerField()),
++                ("evidence", models.JSONField(default=dict)),
++                ("expires_at", models.DateTimeField(null=True)),
++                (
++                    "job",
++                    models.OneToOneField(
++                        on_delete=django.db.models.deletion.CASCADE, to="zerver.historyimport"
++                    ),
++                ),
++            ],
++        ),
++        migrations.CreateModel(
++            name="ImportCheckpoint",
++            fields=[
++                (
++                    "id",
++                    models.BigAutoField(
++                        auto_created=True, primary_key=True, serialize=False, verbose_name="ID"
++                    ),
++                ),
++                ("phase", models.CharField(max_length=32)),
++                ("partition", models.TextField()),
++                ("cursor", models.BigIntegerField(default=0)),
++                ("elapsed", models.DurationField(null=True)),
++                ("counts", models.JSONField(default=dict)),
++                (
++                    "job",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.CASCADE, to="zerver.historyimport"
++                    ),
++                ),
++            ],
++            options={
++                "unique_together": {("job", "phase", "partition")},
++            },
++        ),
++        migrations.CreateModel(
++            name="ImportDelivery",
++            fields=[
++                (
++                    "id",
++                    models.BigAutoField(
++                        auto_created=True, primary_key=True, serialize=False, verbose_name="ID"
++                    ),
++                ),
++                ("page", models.PositiveIntegerField(default=0)),
++                ("delivered_at", models.DateTimeField(null=True)),
++                (
++                    "recipient",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.CASCADE, to=settings.AUTH_USER_MODEL
++                    ),
++                ),
++                (
++                    "event",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.CASCADE, to="zerver.importevent"
++                    ),
++                ),
++            ],
++            options={
++                "unique_together": {("event", "recipient", "page")},
++            },
++        ),
++        migrations.CreateModel(
++            name="ImportMapping",
++            fields=[
++                (
++                    "id",
++                    models.BigAutoField(
++                        auto_created=True, primary_key=True, serialize=False, verbose_name="ID"
++                    ),
++                ),
++                ("kind", models.CharField(max_length=32)),
++                ("source_key", models.TextField()),
++                ("destination_id", models.BigIntegerField(null=True)),
++                ("outcome", models.CharField(max_length=32)),
++                ("partition", models.TextField(default="")),
++                ("attempt", models.PositiveSmallIntegerField(default=0)),
++                ("next_retry", models.DateTimeField(null=True)),
++                ("location", models.TextField(default="")),
++                ("status", models.PositiveSmallIntegerField(null=True)),
++                ("reason", models.CharField(default="", max_length=64)),
++                (
++                    "job",
++                    models.ForeignKey(
++                        on_delete=django.db.models.deletion.CASCADE, to="zerver.historyimport"
++                    ),
++                ),
++            ],
++            options={
++                "unique_together": {("job", "kind", "source_key")},
++            },
++        ),
++        migrations.AddIndex(
++            model_name="historyimport",
++            index=models.Index(
++                fields=["realm", "-created_at"], name="zerver_hist_realm_i_172a1c_idx"
++            ),
++        ),
++        migrations.AddIndex(
++            model_name="historyimport",
++            index=models.Index(
++                fields=["status", "scheduled_at"], name="zerver_hist_status_b6e9b0_idx"
++            ),
++        ),
++        migrations.AlterUniqueTogether(
++            name="importproposal",
++            unique_together={("preview", "kind", "source_id")},
++        ),
++        migrations.AddConstraint(
++            model_name="importrunslot",
++            constraint=models.CheckConstraint(
++                condition=models.Q(("id__in", [1, 2])), name="history_run_slot_range"
++            ),
++        ),
++        migrations.AddConstraint(
++            model_name="importsource",
++            constraint=models.CheckConstraint(
++                condition=models.Q(
++                    models.Q(("encrypted_url__isnull", False), ("upload_id__isnull", True)),
++                    models.Q(("encrypted_url__isnull", True), ("upload_id__isnull", False)),
++                    _connector="OR",
++                ),
++                name="history_source_exclusive",
++            ),
++        ),
++    ]
+diff --git a/zerver/migrations/0820_history_import_defaults.py b/zerver/migrations/0820_history_import_defaults.py
+new file mode 100644
+index 0000000000..f8f6d6f14f
+--- /dev/null
++++ b/zerver/migrations/0820_history_import_defaults.py
+@@ -0,0 +1,25 @@
++from django.db import migrations
++from django.db.backends.base.schema import BaseDatabaseSchemaEditor
++from django.db.migrations.state import StateApps
++from django.db.models import OuterRef
++
++
++def backfill(apps: StateApps, schema_editor: BaseDatabaseSchemaEditor) -> None:
++    Realm = apps.get_model("zerver", "Realm")
++    Group = apps.get_model("zerver", "NamedUserGroup")
++    Slot = apps.get_model("zerver", "ImportRunSlot")
++    Slot.objects.bulk_create([Slot(id=1), Slot(id=2)], ignore_conflicts=True)
++    admins = Group.objects.filter(
++        name="role:administrators", realm=OuterRef("id"), is_system_group=True
++    )
++    missing = Realm.objects.filter(can_import_history_group=None)
++    while ids := list(missing.order_by("id").values_list("id", flat=True)[:1000]):
++        missing.filter(id__in=ids).update(can_import_history_group=admins.values("pk"))
++        if missing.filter(id__in=ids).exists():
++            raise RuntimeError("Missing organization administrators group")
++
++
++class Migration(migrations.Migration):
++    atomic = False
++    dependencies = [("zerver", "0819_history_import")]
++    operations = [migrations.RunPython(backfill, migrations.RunPython.noop)]
+diff --git a/zerver/migrations/0821_history_import_constraint.py b/zerver/migrations/0821_history_import_constraint.py
+new file mode 100644
+index 0000000000..c65759573a
+--- /dev/null
++++ b/zerver/migrations/0821_history_import_constraint.py
+@@ -0,0 +1,20 @@
++import django.db.models.deletion
++from django.db import migrations, models
++
++
++class Migration(migrations.Migration):
++    dependencies = [
++        ("zerver", "0820_history_import_defaults"),
++    ]
++
++    operations = [
++        migrations.AlterField(
++            model_name="realm",
++            name="can_import_history_group",
++            field=models.ForeignKey(
++                on_delete=django.db.models.deletion.RESTRICT,
++                related_name="+",
++                to="zerver.usergroup",
++            ),
++        ),
++    ]
+diff --git a/zerver/models/__init__.py b/zerver/models/__init__.py
+index 56ec8a7f25..e767adf2b0 100644
+--- a/zerver/models/__init__.py
++++ b/zerver/models/__init__.py
+@@ -13,6 +13,15 @@ from zerver.models.groups import GroupGroupMembership as GroupGroupMembership
+ from zerver.models.groups import NamedUserGroup as NamedUserGroup
+ from zerver.models.groups import UserGroup as UserGroup
+ from zerver.models.groups import UserGroupMembership as UserGroupMembership
++from zerver.models.history_import import HistoryImport as HistoryImport
++from zerver.models.history_import import ImportCheckpoint as ImportCheckpoint
++from zerver.models.history_import import ImportDelivery as ImportDelivery
++from zerver.models.history_import import ImportEvent as ImportEvent
++from zerver.models.history_import import ImportMapping as ImportMapping
++from zerver.models.history_import import ImportPreview as ImportPreview
++from zerver.models.history_import import ImportProposal as ImportProposal
++from zerver.models.history_import import ImportRunSlot as ImportRunSlot
++from zerver.models.history_import import ImportSource as ImportSource
+ from zerver.models.linkifiers import RealmFilter as RealmFilter
+ from zerver.models.messages import AbstractAttachment as AbstractAttachment
+ from zerver.models.messages import AbstractEmoji as AbstractEmoji
+diff --git a/zerver/models/history_import.py b/zerver/models/history_import.py
+new file mode 100644
+index 0000000000..e561fdccb3
+--- /dev/null
++++ b/zerver/models/history_import.py
+@@ -0,0 +1,152 @@
++from django.db import models
++from django.utils.timezone import now
++
++
++class HistoryImport(models.Model):
++    class Status(models.TextChoices):
++        SETUP = "setup"
++        PREVIEWING = "previewing"
++        READY = "ready"
++        AWAITING = "awaiting_approval"
++        APPROVED = "approved"
++        RUNNING = "running"
++        COMPLETED = "completed"
++        FAILED = "failed"
++        DECLINED = "declined"
++        CANCELLED = "cancelled"
++
++    realm = models.ForeignKey("Realm", on_delete=models.CASCADE)
++    initiator = models.ForeignKey("UserProfile", on_delete=models.CASCADE, related_name="+")
++    provider = models.CharField(max_length=32)
++    status = models.CharField(max_length=24, choices=Status.choices, default=Status.SETUP)
++    revision = models.PositiveIntegerField(default=1)
++    submitted_preview = models.ForeignKey(
++        "ImportPreview", null=True, on_delete=models.SET_NULL, related_name="+"
++    )
++    submitter = models.ForeignKey(
++        "UserProfile", null=True, on_delete=models.SET_NULL, related_name="+"
++    )
++    decision_actor = models.ForeignKey(
++        "UserProfile", null=True, on_delete=models.SET_NULL, related_name="+"
++    )
++    decided_at = models.DateTimeField(null=True)
++    scheduled_at = models.DateTimeField(null=True)
++    time_zone = models.CharField(max_length=64, default="UTC")
++    created_at = models.DateTimeField(default=now)
++    started_at = models.DateTimeField(null=True)
++    finished_at = models.DateTimeField(null=True)
++    phase = models.CharField(max_length=32, default="setup")
++    counts = models.JSONField(default=dict)
++    failure_category = models.CharField(max_length=64, default="")
++
++    class Meta:
++        indexes = [
++            models.Index(fields=["realm", "-created_at"]),
++            models.Index(fields=["status", "scheduled_at"]),
++        ]
++
++
++class ImportSource(models.Model):
++    job = models.OneToOneField(HistoryImport, on_delete=models.CASCADE)
++    upload_id = models.UUIDField(unique=True, null=True)
++    encrypted_url = models.BinaryField(null=True)
++    encrypted_credentials = models.BinaryField()
++    key_version = models.PositiveIntegerField()
++    evidence = models.JSONField(default=dict)
++    expires_at = models.DateTimeField(null=True)
++
++    class Meta:
++        constraints = [
++            models.CheckConstraint(
++                condition=models.Q(upload_id__isnull=True, encrypted_url__isnull=False)
++                | models.Q(upload_id__isnull=False, encrypted_url__isnull=True),
++                name="history_source_exclusive",
++            )
++        ]
++
++
++class ImportPreview(models.Model):
++    job = models.ForeignKey(HistoryImport, on_delete=models.CASCADE)
++    revision = models.PositiveIntegerField()
++    evidence = models.JSONField()
++    estimates = models.JSONField()
++    exclusions = models.JSONField(default=list)
++    warnings = models.JSONField(default=list)
++    blockers = models.JSONField(default=list)
++    digest = models.CharField(max_length=64)
++
++    class Meta:
++        unique_together = ("job", "revision")
++
++
++class ImportProposal(models.Model):
++    preview = models.ForeignKey(ImportPreview, on_delete=models.CASCADE)
++    kind = models.CharField(max_length=16)
++    source_id = models.TextField()
++    destination_id = models.BigIntegerField(null=True)
++    effects = models.JSONField()
++
++    class Meta:
++        unique_together = ("preview", "kind", "source_id")
++
++
++class ImportCheckpoint(models.Model):
++    job = models.ForeignKey(HistoryImport, on_delete=models.CASCADE)
++    phase = models.CharField(max_length=32)
++    partition = models.TextField()
++    cursor = models.BigIntegerField(default=0)
++    elapsed = models.DurationField(null=True)
++    counts = models.JSONField(default=dict)
++
++    class Meta:
++        unique_together = ("job", "phase", "partition")
++
++
++class ImportRunSlot(models.Model):
++    id = models.PositiveSmallIntegerField(primary_key=True)
++    job = models.OneToOneField(HistoryImport, null=True, on_delete=models.SET_NULL)
++    lease_expiry = models.DateTimeField(null=True)
++    generation = models.BigIntegerField(default=0)
++
++    class Meta:
++        constraints = [
++            models.CheckConstraint(condition=models.Q(id__in=[1, 2]), name="history_run_slot_range")
++        ]
++
++
++class ImportMapping(models.Model):
++    job = models.ForeignKey(HistoryImport, on_delete=models.CASCADE)
++    kind = models.CharField(max_length=32)
++    source_key = models.TextField()
++    destination_id = models.BigIntegerField(null=True)
++    outcome = models.CharField(max_length=32)
++    partition = models.TextField(default="")
++    attempt = models.PositiveSmallIntegerField(default=0)
++    next_retry = models.DateTimeField(null=True)
++    location = models.TextField(default="")
++    status = models.PositiveSmallIntegerField(null=True)
++    reason = models.CharField(max_length=64, default="")
++
++    class Meta:
++        unique_together = ("job", "kind", "source_key")
++
++
++class ImportEvent(models.Model):
++    job = models.ForeignKey(HistoryImport, on_delete=models.CASCADE)
++    revision = models.PositiveIntegerField()
++    event = models.CharField(max_length=32)
++    actor = models.ForeignKey("UserProfile", null=True, on_delete=models.SET_NULL)
++    time = models.DateTimeField(default=now)
++    duration = models.DurationField(null=True)
++    counts = models.JSONField(default=dict)
++    warnings = models.JSONField(default=list)
++
++
++class ImportDelivery(models.Model):
++    event = models.ForeignKey(ImportEvent, on_delete=models.CASCADE)
++    recipient = models.ForeignKey("UserProfile", on_delete=models.CASCADE)
++    page = models.PositiveIntegerField(default=0)
++    delivered_at = models.DateTimeField(null=True)
++
++    class Meta:
++        unique_together = ("event", "recipient", "page")
+diff --git a/zerver/models/realm_audit_logs.py b/zerver/models/realm_audit_logs.py
+index 5a32c2731c..628064b8c3 100644
+--- a/zerver/models/realm_audit_logs.py
++++ b/zerver/models/realm_audit_logs.py
+@@ -74,6 +74,7 @@ class AuditLogEventType(IntEnum):
+     # and imported the data as the given realm.
+     REALM_IMPORTED = 229
+     REALM_EXPORT_DELETED = 230
++    REALM_HISTORY_IMPORT = 231
+ 
+     SUBSCRIPTION_CREATED = 301
+     SUBSCRIPTION_ACTIVATED = 302
+diff --git a/zerver/models/realms.py b/zerver/models/realms.py
+index 4d27e7916d..e16ecdafd2 100644
+--- a/zerver/models/realms.py
++++ b/zerver/models/realms.py
+@@ -313,6 +313,9 @@ class Realm(models.Model):
+     )
+ 
+     # Who in the organization is allowed to create streams.
++    can_import_history_group = models.ForeignKey(
++        "UserGroup", on_delete=models.RESTRICT, related_name="+"
++    )
+     can_create_public_channel_group = models.ForeignKey(
+         "UserGroup", on_delete=models.RESTRICT, related_name="+"
+     )
+@@ -840,6 +843,11 @@ class Realm(models.Model):
+             allow_everyone_group=False,
+             default_group_name=SystemGroups.MEMBERS,
+         ),
++        can_import_history_group=GroupPermissionSetting(
++            allow_nobody_group=True,
++            allow_everyone_group=False,
++            default_group_name=SystemGroups.ADMINISTRATORS,
++        ),
+         can_create_public_channel_group=GroupPermissionSetting(
+             allow_nobody_group=True,
+             allow_everyone_group=False,
+diff --git a/zerver/tests/test_history_import_access.py b/zerver/tests/test_history_import_access.py
+new file mode 100644
+index 0000000000..75db9510a8
+--- /dev/null
++++ b/zerver/tests/test_history_import_access.py
+@@ -0,0 +1,36 @@
++from datetime import date
++from unittest import TestCase
++
++from zerver.lib.history_import.access import can_import_history, intake_enabled
++from zerver.lib.test_classes import ZulipTestCase
++
++
++class RolloutTest(TestCase):
++    def test_boundaries(self) -> None:
++        for partner, month, day in [(True, 2, 1), (False, 3, 16)]:
++            launch = date(2027, month, day)
++            self.assertFalse(
++                intake_enabled(
++                    launch.fromordinal(launch.toordinal() - 1), cloud=True, partner=partner
++                )
++            )
++            self.assertTrue(intake_enabled(launch, cloud=True, partner=partner))
++        self.assertFalse(intake_enabled(date(2026, 1, 1), version=(13, 0)))
++        self.assertTrue(intake_enabled(date(2026, 1, 1), version=(13, 0), override=True))
++        self.assertTrue(intake_enabled(date(2026, 1, 1), version=(13, 1)))
++        self.assertFalse(intake_enabled(date(2026, 1, 1), version=(13, 1), override=False))
++
++
++class AccessTest(ZulipTestCase):
++    def test_access(self) -> None:
++        owner = self.example_user("desdemona")
++        admin = self.example_user("iago")
++        realm = owner.realm
++        self.assertTrue(can_import_history(admin, realm))
++        self.assertFalse(can_import_history(self.example_user("hamlet"), realm))
++        self.assertFalse(can_import_history(self.mit_user("starnine"), realm))
++        realm.can_import_history_group = realm.can_create_web_public_channel_group
++        self.assertTrue(can_import_history(owner, realm))
++        self.assertFalse(can_import_history(admin, realm))
++        owner.is_active = False
++        self.assertFalse(can_import_history(owner, realm))
+diff --git a/zerver/tests/test_history_import_decisions.py b/zerver/tests/test_history_import_decisions.py
+new file mode 100644
+index 0000000000..bee7b4a2af
+--- /dev/null
++++ b/zerver/tests/test_history_import_decisions.py
+@@ -0,0 +1,41 @@
++from datetime import datetime
++
++from django.test import override_settings
++
++from zerver.actions.history_import import ImportConflictError, change_import, schedule
++from zerver.lib.exceptions import AccessDeniedError, JsonableError
++from zerver.lib.test_classes import ZulipTestCase
++from zerver.models import HistoryImport, ImportPreview
++
++
++class DecisionsTest(ZulipTestCase):
++    @override_settings(BILLING_ENABLED=False, HISTORY_IMPORT_ENABLED=True)
++    def test_decision(self) -> None:
++        owner = self.example_user("desdemona")
++        admin = self.example_user("iago")
++        job = HistoryImport.objects.create(
++            initiator=admin, realm=admin.realm, provider="slack", status="ready"
++        )
++        preview = ImportPreview.objects.create(
++            job=job, revision=1, evidence={}, estimates={}, digest="abc"
++        )
++        job = change_import(owner, job.id, "submit", revision=1, preview_id=preview.id)
++        self.assertEqual(job.status, "awaiting_approval")
++        with self.assertRaises(AccessDeniedError):
++            change_import(admin, job.id, "approve", preview_id=preview.id)
++        job = change_import(owner, job.id, "approve", preview_id=preview.id)
++        self.assertEqual(job.status, "approved")
++        with self.assertRaises(ImportConflictError):
++            change_import(owner, job.id, "decline", preview_id=preview.id)
++        with self.assertRaises(AccessDeniedError):
++            change_import(admin, job.id, "cancel", revision=job.revision)
++        self.assertEqual(
++            change_import(owner, job.id, "cancel", revision=job.revision).status, "cancelled"
++        )
++
++    def test_schedule(self) -> None:
++        instant = datetime.fromisoformat("2027-07-01T12:00:00-04:00")
++        self.assertEqual(schedule(instant, "America/New_York"), instant)
++        for zone in ["UTC", "Invalid"]:
++            with self.assertRaises(JsonableError):
++                schedule(instant, zone)
+diff --git a/zerver/tests/test_history_import_merge.py b/zerver/tests/test_history_import_merge.py
+new file mode 100644
+index 0000000000..ad1adf5fc0
+--- /dev/null
++++ b/zerver/tests/test_history_import_merge.py
+@@ -0,0 +1,46 @@
++from zerver.lib.history_import.preview import Channel, Person, proposals, source_role
++from zerver.lib.test_classes import ZulipTestCase
++from zerver.models import UserProfile
++
++
++class PreviewTest(ZulipTestCase):
++    def test_roles(self) -> None:
++        for provider, roles in {
++            "slack": {
++                "primary_owner": 100,
++                "owner": 100,
++                "org_owner": 100,
++                "admin": 200,
++                "org_admin": 200,
++                "member": 400,
++                "guest": 600,
++            },
++            "mattermost": {
++                "system_admin": 200,
++                "team_admin": 300,
++                "system_user": 400,
++                "system_guest": 600,
++            },
++            "microsoft_teams": {"owner": 200, "member": 400, "guest": 600},
++        }.items():
++            for role, expected in roles.items():
++                self.assertEqual(source_role(provider, [role]), expected)
++            self.assertEqual(source_role(provider, list(roles)), min(roles.values()))
++
++    def test_proposals(self) -> None:
++        user = self.example_user("hamlet")
++        people = [Person("u", user.delivery_email.upper(), 200, False)]
++        channels = [Channel("c", "Private archive", True, ("u",))]
++        result = proposals(user.realm, people, channels, set())
++        self.assertEqual(result.people["u"]["destination_id"], user.id)
++        self.assertFalse(result.people["u"]["active"])
++        self.assertEqual(result.channels["c"]["grants"], ["u"])
++        self.assertNotIn(user.delivery_email.lower(), str(result).lower())
++        self.assertNotEqual(
++            result.digest(), proposals(user.realm, people, channels, {"c"}).digest()
++        )
++        self.assertTrue(proposals(user.realm, people * 2, channels, set()).blockers)
++        self.assertTrue(proposals(user.realm, [], channels, set()).blockers)
++        user.refresh_from_db()
++        self.assertTrue(user.is_active)
++        self.assertEqual(user.role, UserProfile.ROLE_MEMBER)
+diff --git a/zerver/views/realm.py b/zerver/views/realm.py
+index 4662b3a66a..026af819a2 100644
+--- a/zerver/views/realm.py
++++ b/zerver/views/realm.py
+@@ -117,6 +117,7 @@ def update_realm(
+     can_create_bots_group: Json[GroupSettingChangeRequest] | None = None,
+     can_create_groups: Json[GroupSettingChangeRequest] | None = None,
+     can_create_private_channel_group: Json[GroupSettingChangeRequest] | None = None,
++    can_import_history_group: Json[GroupSettingChangeRequest] | None = None,
+     can_create_public_channel_group: Json[GroupSettingChangeRequest] | None = None,
+     can_create_web_public_channel_group: Json[GroupSettingChangeRequest] | None = None,
+     can_create_write_only_bots_group: Json[GroupSettingChangeRequest] | None = None,
+@@ -292,6 +293,9 @@ def update_realm(
+     ) and not user_profile.is_realm_owner:
+         raise OrganizationOwnerRequiredError
+ 
++    if can_import_history_group is not None and not user_profile.is_realm_owner:
++        raise OrganizationOwnerRequiredError
++
+     if waiting_period_threshold is not None and not user_profile.is_realm_owner:
+         raise OrganizationOwnerRequiredError
+ 

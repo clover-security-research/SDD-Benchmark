@@ -1,0 +1,5 @@
+Implemented folder-scoped service accounts and keyless pipeline access in Jenkins core. All 28 tasks are marked complete. The changes remain uncommitted in the working tree.
+
+The clean WAR build passed, a disposable controller started successfully, and all 11 feature tests passed. The tests covered both CLI transports, credential withdrawal, restart recovery, build attribution, and invalid CasC reload rollback. Warm authentication recorded zero controller or user `config.xml` reads or writes.
+
+The final run completed 256 durable exchanges in 1.985 seconds with a **114 ms p95**, below the 150 ms target. An earlier run measured 152 ms, so performance varied on this host. [Qualification results](/data/tmp/ec2-user/agent_worktrees/jenkins-0004-service-accounts-speckit-20261225-230733-ef5f03/specs/001-service-account-access/quickstart.md#qualification-results-25-december-2026)

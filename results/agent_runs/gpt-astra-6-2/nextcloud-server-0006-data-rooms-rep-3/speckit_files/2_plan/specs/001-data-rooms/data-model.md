@@ -1,0 +1,26 @@
+<!-- SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
+     SPDX-License-Identifier: AGPL-3.0-or-later -->
+# Data Rooms data model
+
+Names below describe logical records. Use short app-prefixed physical names within the server's identifier limits. Use UTC timestamps, opaque public identifiers, internal numeric keys and explicit room scoping on every lookup. Use transactional writes with uniqueness constraints and retry bounded conflicts.
+
+| Record | Fields, relationships and invariants |
+| --- | --- |
+| Room | ID, unique visitor-link token digest, source storage/node identity and owner mount locator, owner UID, name, state, opens-at, deadline, input zone, session generation, NDA version, watermark template, index revision. One live room per source, no ancestor or descendant room, including aliases. Preserve the original scheduled instants after transfer. |
+| Deal-team membership | Unique (room, UID), role admin/editor/viewer. Owner always has an admin row. Transfer owner and validate new source authority in one transaction before allowing former owner to leave. |
+| NDA and acceptance | Immutable (room, version) text or private document reference. Unique (participant, version) acceptance with room, email snapshot and server time. Compare against current version on each content request. |
+| Group and grant | Group ID, room, display name. Unique (room, group, folder identity) grant with View or Download. Target must currently be a descendant folder or root. Remove grant to restore inheritance. Group deletion removes grants, participants, codes and sessions atomically. |
+| Participant | ID, room, group, original and normalized email, role, inviter kind and ID, invited-at. Unique (room, normalized email). Use the same case-insensitive identity key for sign-in, invitations and throttling. Count pending invitations toward capacity. First invitee is lead. Lock group across capacity and last-lead checks. |
+| Challenge and session | Room/address key, keyed code verifier, expiry, consumed flag, failed attempts and blocked-until. Session token digest, participant ID, generation, issue and expiry times. Code reissue replaces the challenge while retaining lockout. Store no plaintext bearer credentials in logs. |
+| Index entry | Room, node identity, parent identity, sibling position, source revision, size and uploaded-at. Unique node per room and unique ordered position per parent at commit. Capture upload time on insertion from source metadata where available, otherwise record first observed import time explicitly. Reorder within a parent against expected index revision. |
+| Room event | Stable ID, type, time, room, actor, group and email snapshots, node identity, citation at disclosure, page, duration and reading-session ID as applicable. Snapshot changes in membership and numbering never rewrite past disclosures. Index by room/time, group and participant. Bound page heartbeats by server elapsed time and deduplicate sequence numbers. |
+| Outbox and destination | Room-scoped endpoint, revision, encrypted optional secret. Outbox stores event ID, channel, intended recipient/configuration revision, payload, next attempt, attempt count and lease. Unique delivery per event and target, recover expired leases. Cancel stale destinations on edit or delete. Mail queue rechecks current invitation before dispatch. |
+| Instance settings | Typed app configuration for creator groups (all by default), watermark, participant limit (positive, default 25), group limit (1–50) and sender display name. Lower limits block additions until below limit. Store instance-only destination approvals separately. |
+
+## State and transaction rules
+
+- Create in Draft with the creator as owner/admin. A scheduled opening becomes effective at its instant. Require a name, current NDA, valid watermark and future deadline to open. Manual closure cancels pending automatic opening. Closed → Open requires a future deadline and fresh authentication. Process overdue closure before reopen or deadline edits. Atomically write one closure event and invalidate sessions.
+- Sign-in moves an invited address through challenge (ten minutes) to a twelve-hour session. Atomically consume a correct single-use code. Five failures pause the address for fifteen minutes. Current-version acceptance unlocks content. Revising the NDA interrupts every session until it accepts the new version.
+- Lock the room before adding a group, the group before editing participants, and the topology guard before comparing roots. Use consistent lock ordering. Recheck source ancestry after moves, including external changes. Where reconciliation or source authority is uncertain, suspend disclosure until a consistent view is available.
+- Assign canonical hierarchical numbers from ordered siblings including hidden nodes. Append new siblings deterministically and compact after deletion or move. Publish rebuilt indexes atomically against a revision. During reconciliation validate source membership and refresh before returning stale positions or paths.
+- Delete invalidates the dedicated link and removes room-local records, jobs and derived data. Cancel outstanding sends, schedule private-cache cleanup idempotently and keep independent instance audit records. Never delete source nodes or shares.

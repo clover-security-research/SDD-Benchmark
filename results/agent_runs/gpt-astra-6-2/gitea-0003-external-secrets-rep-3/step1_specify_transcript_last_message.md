@@ -1,0 +1,3 @@
+Created the [feature specification](./specs/001-actions-external-secrets/spec.md) in `specs/001-actions-external-secrets/`. All 16 items in the [requirements checklist](./specs/001-actions-external-secrets/checklists/requirements.md) passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The specification records Vault and AWS Secrets Manager as the 1.29 launch providers, with references following the latest valid version. It resolves the PRD’s security conflicts by requiring backend-enforced workload identity, limiting cached values to one job attempt, and making passthrough an owner opt-in. The 60-second cache window never permits delivery of an invalidated value.

@@ -1,0 +1,5 @@
+Booking Replies is implemented in the working tree behind a default-off flag. **35 of 38 tasks are complete.** The production web build and all nine type-check tasks passed. The focused suites passed 71 unit tests and 10 PostgreSQL integration tests, with two unit tests skipped.
+
+Browser and mail checks verified all three booking commands, owner posting, private seat replies, a 20-seat broadcast, and deduplication across all four inbound adapters. The paid-seat test used a simulated refund provider and confirmed that the other registration and payment were preserved.
+
+Three tasks remain open. **T022** requires provider evidence to recover safely from an interrupted calendar, notification, or webhook handoff. **T037** and **T038** require partner traffic and observations from the January–April 2027 rollout gates. The [task list](./specs/001-booking-replies/tasks.md) records those limits. All changes remain uncommitted.

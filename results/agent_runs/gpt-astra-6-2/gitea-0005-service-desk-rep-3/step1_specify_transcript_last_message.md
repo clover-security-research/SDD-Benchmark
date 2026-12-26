@@ -1,0 +1,5 @@
+Created the [Gitea Service Desk specification](./specs/001-service-desk/spec.md) in `specs/001-service-desk/`. All 16 [quality checklist](./specs/001-service-desk/checklists/requirements.md) items passed. No clarification markers remain, and the specification is ready for `$speckit-plan`.
+
+The specification resolves the four open product questions for 1.27. The tab is **Desk**, only agents can edit request titles, outgoing mail uses the desk name, and requests waiting on customers stay open until explicitly closed.
+
+One assumption affects the forwarded-email flow. A new correspondent must verify their mailbox and demonstrate an invitation or obtain agent approval before receiving private request history. This preserves forwarding without treating a predictable reply address as proof of access.

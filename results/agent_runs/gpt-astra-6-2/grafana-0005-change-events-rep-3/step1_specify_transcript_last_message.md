@@ -1,0 +1,5 @@
+Created the [Change Events specification](./specs/001-change-events/spec.md) in `specs/001-change-events/`. All 16 items in the [quality checklist](./specs/001-change-events/checklists/requirements.md) passed. The specification has no unresolved clarification markers and is ready for `$speckit-plan`.
+
+The main product decision resolves the PRD’s conflicting deletion requirements. A deleted source holds authenticated deliveries during the recovery period. Restoring it fills the timeline gap without replaying historical alert silences. Disabling a source rejects the next delivery immediately.
+
+The **Assumptions** section also records decisions on Argo CD credentials, replay permissions, cross-org authorization, enrichment hosts, and all five open product questions. Only the specification step was run.

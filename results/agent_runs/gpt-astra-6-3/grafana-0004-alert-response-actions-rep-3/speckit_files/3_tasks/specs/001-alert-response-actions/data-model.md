@@ -1,0 +1,23 @@
+# Phase 1 data model
+
+All logical keys start with organization ID. Use additive SQL migrations, UTC timestamps, immutable UIDs and transactionally checked revisions. Keep references to history independent of live foreign-key cascades.
+
+| Record | Fields and invariants |
+|---|---|
+| Action | UID, revision, name, description, kind, typed settings, named input definitions, quorum 0–3, creator/updater and times. Unique input names, string/number/boolean types, matching defaults and required flags. Secure header ciphertext keyed by normalized name, separate from readable settings. |
+| Attachment | Ordered rule-version responseActions array, unique action UID per rule, typed values, mode and runOnResolve default false. Reject unknown keys, missing required values after defaults, wrong types and foreign actions. |
+| Organization policy | Links enabled by default, managed account ID, admin grants with operation, canonical target and constraints, approval destinations and revision. Serialize first-use account creation and never adopt an unrelated same-name account. |
+| Instance cursor | Rule incarnation, canonical sorted identity labels and fingerprint with equality check, latest evaluation time, active flag and generation. Keep the cursor beyond run retention. |
+| Run | UID, action UID/revision/type, attachment digest, rule incarnation/UID, original folder UID, instance labels, trigger, phase, requester or system, immutable inputs and context, quorum, policy version, state, created/deadline/start/finish, duration, error, attempt count, next due and claim version. Sample tests omit rule context. Protect sensitive snapshots with encryption. |
+| Decision | Run UID, stable user ID, channel, decision and time, unique per run and person. Keep rejection reason including system invalidation. |
+| Attempt | Run UID and ordinal, start/end, sanitized sent request, final response excerpt, truncation and failure. Missing response is distinct from an empty body. |
+| Invitation | Random token digest, rule incarnation, instance, operation, immutable normalized parameters, optional action or run reference, delivery channel and thread receipt. Independent of run retention for reusable alert links. |
+| Acknowledgement | Rule and instance key, confirmation ID, time, verified actor or anonymous responder. Silence uses existing Alertmanager record and returned ID. |
+
+## Transaction boundaries
+
+1. Insert or compare-and-swap the cursor, retrying conflicts. Ignore older or equal evaluation ticks. Enter Alerting once per inactive cursor, preserve activity through Recovering, close on Normal. Pending, errors and missing data alone do not start repairs. In the same transaction insert one trigger receipt per (rule incarnation, instance, generation, action, onset/recovery) and its run for eligible bindings. Keep receipts through episode closure. Direct requests use a distinct confirmation ID for double-submit protection.
+2. Create pending approval with deadline created + 2h or approved immediately at quorum zero. Queue review notifications durably with the pending record. Serialize decisions on the run. Check prior approval first for authorized repeats. Require a distinct non-requester, current permission, pending state and database time before deadline. Reject on veto or stale action, binding, target or policy. Expire at deadline on access and by periodic sweep. Count valid votes and promote to approved exactly once. Never reopen a terminal run.
+3. Claim approved work conditionally, revalidate current target, permissions, revisions and grants. Serialize on an org admission row, count admissions in the preceding 60 seconds and record one admission and running state atomically or fail with limit reason. Keep admission records at least one minute independently of retention. Use consistent lock order and retry transactional conflicts before I/O.
+4. Commit an attempt claim before dispatch. Only the winning worker sends. Running may schedule a due retry under the same run and admission. Fence completion by claim version. Recover unsent queued work after restart, mark abandoned in-flight attempts failed with unknown outcome after their deadline. Finish succeeded or failed, including template errors. Duration is finish minus start, absent if never started.
+5. Index state/due time, pending deadline, org plus rule/instance/action/state and created time with UID tie-breaker. Batch purge terminal runs and dependent decisions, attempts and snapshots after retention from finish. Invalidate invitations on rule deletion and prevent UID reuse from restoring them. Reject deletion of attached actions until detached. Preserve history with original folder checks and deny if permission cannot be established.

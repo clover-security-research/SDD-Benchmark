@@ -1,0 +1,3 @@
+Created the [feature specification](./specs/001-workload-identity/spec.md) in `specs/001-workload-identity/`. All 16 [quality checklist items](./specs/001-workload-identity/checklists/requirements.md) passed. The specification is ready for `$speckit-plan`.
+
+The specification records decisions on all four PRD open questions: the preview GitHub Action targets github.com, last-used timestamps are deferred, Kubernetes namespace matching uses `glob`, and exchange history stays specific to workload identities. No clarification markers remain.

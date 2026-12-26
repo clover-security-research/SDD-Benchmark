@@ -1,0 +1,5 @@
+Completed the [technical implementation plan](./specs/001-offboarding-handover/plan.md) for `001-offboarding-handover` and verified the local document links. Spec Kit identified the feature by that name while Git remained at detached HEAD.
+
+The plan addresses two integration decisions in particular: how to reuse Files ownership transfer while preserving the required cutoff order, and how to revoke account access while retaining the device wipe handshake.
+
+Supporting artifacts include the [research decisions](./specs/001-offboarding-handover/research.md), [data model](./specs/001-offboarding-handover/data-model.md), [interface contracts](./specs/001-offboarding-handover/contracts/interfaces.md), and [live validation guide](./specs/001-offboarding-handover/quickstart.md). Work ended after Phase 1 design.

@@ -1,0 +1,21 @@
+# Webhook data model
+
+## Configuration
+
+- Job → zero to twenty hooks including disabled entries. Each hook stores random globally unique UUID, nonblank name, preset, Secret, version, enabled flag, owner user ID, selected events, optional glob, ordered parameter/path pairs, distinct additional full job names, optional callback and append-only audit entries (actor ID, UTC instant, operation, changed field names only). Preserve creation and edits across reload. Reject duplicate names within mappings, invalid paths and UUID collisions. Copies require fresh IDs and secrets.
+- Creation and conversion assign the actor. Only explicit takeover changes owner. Bind a trusted revision to accepted work. Stop pending dispatch on removal, disablement or ownership change. Never apply expanded targets to older receipts. Replay snapshots current rules.
+- Global settings store positive worker count, history limit and timeout seconds plus approved HTTPS origins. Validate before save and apply retention reductions per hook. The system property overrides activation without modifying settings.
+
+## Attempt journal
+
+Each attempt has an internal UUID, monotonic sequence, hook UUID/version, sender or generated ID, receipt UTC time, remote address, authenticated flag, state, reasons, event, ref, filter expectations, mapping results, optional original attempt UUID and replay actor. Keep exact header multimap, query and raw body in a separate encrypted envelope using controller ConfidentialKey material and authenticated encryption with unique nonce per record. Bind ciphertext to hook and attempt IDs. Rejects have metadata only. Protect effective values and callback details likewise.
+
+Serialize admission, ID claims and capacity reservation. Write length-delimited versioned records and force grouped writes before acknowledgment. On startup discard only an incomplete tail, fail closed on corruption and rebuild indices from snapshot and log. Compact by atomically replacing a forced snapshot before retiring covered segments. Bound pending memory to references, monitor disk headroom and reject unavailable storage. The pending raw body ceiling alone approaches 49 GiB before encryption and history.
+
+- Invalid proof → rejected without claim. First authenticated (hook, ID) → received or disabled. Existing claim → separate duplicate pointing to first. Hold claim while any authenticated occurrence is retained or work remains active. Allocate replay suffix atomically, skipping collisions.
+- Dequeue received in sequence to parallel FIFO workers. Event or ref mismatch → filtered with observed and expected values. No schedulable target → processing failure with reasons. Any successful submission → triggered with independent skip or failure details. Preserve cancellation outcomes. Keep newest N rows by receipt sequence per hook, pin unfinished work privately until terminal and erase expired protected blobs during compaction.
+- Each (attempt, target) stores full name, owner, optional replay actor, effective parameters, queue ID, run external ID, number, URL, timestamps, result and reason. Transition planned → durable submitting intent → queued → started → completed, or skipped, failed or canceled before start. Persist marker on queue item and run. After restart resume unsubmitted plans and attach matching queue items or runs by marker. If submission remains uncertain after loading both, record failure and never automatically resubmit. This can lose a start in the crash window. Reconcile canceled queue entries and deleted runs to terminal reasons.
+
+## Callback
+
+One optional record per attempt stores selected destination and source, frozen JSON bytes, try count, next deadline, status/error, elapsed time and bounded response preview. Seal target selection before evaluating completion. Wait for every target to terminate. Suppress if none started. Combine started results with Result.combine, counting lost started runs as aborted with a diagnostic. Persist waiting → ready → sending → retry due or succeeded/failed. Recover interrupted sends within the retry budget using identical bytes. Receivers may observe repeats after uncertain responses and should deduplicate by hook and delivery IDs.

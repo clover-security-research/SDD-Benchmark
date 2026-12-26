@@ -1,0 +1,5 @@
+Implemented authenticated email posting to Zulip channels and completed 31 of 32 tasks. The working tree includes relay intake, sender and permission checks, notification replies, attachment handling, channel settings, and operator reporting. Nothing was committed or pushed.
+
+**Verification passed:** 346 backend tests, the full Node suite, TypeScript, migration checks, and browser checks for settings and image requests. Source lint passed with `gitlint` skipped because the checkout lacks `upstream/main`.
+
+**T032 remains open.** Release approval requires independent mail-client results from Acme Freight, Helioscale, and Larksfield Capital, plus a month of delivery records demonstrating at least 98% correct exactly-once posting. This workspace has neither partner deployment access nor those records. The [release evidence](./specs/001-email-in-channel-posting/quickstart.md#release-evidence) documents what was verified locally and what remains.

@@ -1,0 +1,26 @@
+# Backups RPC and client contract
+
+Authenticated POST under /api/ with existing result, policy, pagination and error envelopes. Use Zod strict bodies, canonical UUIDs, ISO timestamps, bounded cursor pages, request rate limits and normal CSRF protection. Derive team from authentication. Scope queries before presentation. Return validation errors for invalid fields, forbidden for unavailable actions, indistinguishable missing results for foreign or hidden IDs, and conflicts for stale revisions or occupied routes. Never return hidden IDs, provider bodies, raw object access URLs or secrets.
+
+| RPC suffix | Input → result |
+| --- | --- |
+| backups.info / backups.update | empty → effective availability, enabled, delegation, timezone and abilities. Admin patch of flags or zone → refreshed settings. When disabled permit only eligible re-enable and minimal status. |
+| backupDestinations.list / .info / .create / .update / .delete | cursor, id, destination fields, id plus revision and patch, or id → filtered records or deletion acknowledgement. |
+| backupDestinations.check | saved id and revision or proposed configuration → checkedAt and ordered write/list/read/delete results with success, failure or skipped, optional HTTP status and sanitized explanation. Persist latest saved results only for matching revision. Keep draft results in form until save. |
+| backupSchedules.list / .info / .create / .update / .delete | cursor, id, schedule fields, revisioned patch or id → visible configuration, next occurrence, validity and allowed actions. Patch paused for pause/resume. |
+| backupSchedules.run | id → runId and duplicate boolean. Toast on duplicate. |
+| backupRuns.list / .info | scheduleId and cursor or runId → authorized history, progress, verification, duration, summary, cleanup warning and permitted links per [model](../data-model.md). |
+| backupArchives.list | destinationId, relative prefix and cursor → authorized archive handles, schedule label, bytes and time descending. Intersect bucket objects with trusted catalog or verified manifest. |
+| backupRestores.upload / .preview / .create | bounded multipart ZIP → expiring handle. Handle → verified status, origin and permitted source choices. Handle, mode new/inPlace and explicit source/target pairs → pending runId. |
+
+## Settings and authorization
+
+Hide settings from viewers and guests. Admins and delegated collection managers may discover, check, use and create team destinations. Only admins or still-eligible creators may edit/delete. Reject deletion while referenced even if paused. Treat endpoint, credentials, region, path style, bucket and prefix edits or proposed checks with saved credentials as sensitive. Require administration or management of all affected collections for routing edits and fresh pair or renewed provider binding on endpoint change. Restrict saved checks to approved routes.
+
+Destination fields follow [model](../data-model.md). Require nonblank name, region, bucket and valid endpoint. Prefill editable HTTPS virtual-host endpoints for Amazon S3 (s3.{region}.amazonaws.com), B2 (s3.{region}.backblazeb2.com), Wasabi (s3.{region}.wasabisys.com), and path-style R2 ({account}.r2.cloudflarestorage.com), Google interoperability (storage.googleapis.com), MinIO (operator/customer host and port) and custom hosts. Resolve placeholders before submission. Require both keys or neither on creation. Blank secret retains existing pair on edit, changed ID requires new secret. Explicit mode change selects approved default. Present nonsecret fields, mode, opaque replacement revision and at most last four ID characters.
+
+Check prefix/outline-check.txt with conditional create and random body, paginated list for exact key, byte comparison and ownership-conditional delete. Each step has a 20-second deadline. Skip dependent reads when unavailable, attempt safe cleanup after failures, never delete preexisting objects. Show redacted allowlisted explanations as text.
+
+Schedule requires name, destinationId, scope, cadence and keep. Hourly on the hour, daily HH:mm, weekly plus ISO weekday 1–7. Use explicit workspace confirmation by admins only. Show readable choices with ineligible entries disabled. Delegated managers of at least one selection may view history, rename, retime, change retention, pause/resume, run and delete. Use addIds/removeIds deltas requiring management of each changed item, preserving hidden selections. Require full management for destination, folder, attachment or scope-kind changes. Admins may repair missing IDs.
+
+Stored source access requires destination eligibility and independent collection read rights. Filter preview per source. Upload entry remains accessible outside management settings to eligible members even without delegation. Require admin or createCollection for new copies. Require admin or management over targets, originals and current locations for in-place. Reauthorize on submission, worker start and before commit. Restrict restore progress to authorized initiators/admins. Provide keyboard-accessible dialogs, field errors, live progress and final links. Overview receives only lastSuccessfulBackupAt for readable scheduled collections, null displays “Never backed up”, absent hides it. Refresh after success.

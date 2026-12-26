@@ -1,0 +1,5 @@
+Implemented scoped API tokens and connected apps in the working tree, including channel restrictions, consent and referral, credential rotation, revocation, activity reporting, and personal and organization settings. All changes are uncommitted.
+
+**39 of 40 tasks are complete.** T040 requires four partner representatives to identify the acting account, permitted access, and expiry at the January 19, 2027 review. Their responses and the external binding release gates remain pending. [Task checklist](specs/001-api-tokens-apps/tasks.md)
+
+Verification passed across 579 focused backend tests, 14 additional legacy authentication tests, the API and Node suites, TypeScript, Chromium, the help build, and the documentation crawler. Changed-file lint passed with `gitlint` skipped because the checkout has no upstream remote. The documentation crawl skipped external links. [Verification record](specs/001-api-tokens-apps/quickstart.md)

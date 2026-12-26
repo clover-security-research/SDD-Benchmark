@@ -1,0 +1,3 @@
+Created the [feature specification](./specs/001-cross-namespace-secret-sharing/spec.md) in `specs/001-cross-namespace-secret-sharing/`. All 16 [quality checklist items](./specs/001-cross-namespace-secret-sharing/checklists/requirements.md) passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The Assumptions section records five decisions that narrow the draft PRD: owner approval for bootstrap imports and ConfigMap conversion, destination consent for adoption, peer-scoped credentials and endpoints, and sanitized remote error messages. Existing local imports continue receiving rotations after removal from the consumer list, as the PRD requests.

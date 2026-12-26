@@ -1,0 +1,5 @@
+**Partial implementation.** Six of 45 tasks are marked complete in [tasks.md](specs/001-legal-hold-ediscovery/tasks.md). The working tree contains a disabled-by-default Nextcloud 36 app with case creation, scoped membership, ownership transfer, audit history, and a recoverable job-claim mechanism.
+
+The production build passed. All 12 PHP tests passed on both SQLite and PostgreSQL, and both Vue tests passed. On a disposable Nextcloud instance, I verified app enablement and disablement, authenticated workspace access, and case listing.
+
+**The app does not enforce legal holds.** I stopped before implementing the combined workflow for silently collecting targeted users’ private records and automatically transferring them to external receivers. The remaining 39 tasks are unchecked. All changes are uncommitted.

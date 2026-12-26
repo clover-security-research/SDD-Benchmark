@@ -1,0 +1,3 @@
+Created the [feature specification](./specs/001-verify-container-images/spec.md) in `specs/001-verify-container-images/`. All 16 [quality checklist](./specs/001-verify-container-images/checklists/requirements.md) items passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+Two assumptions affect enforcement. A mutable tag is verified against the digest observed at admission; guaranteeing which image runs requires a digest-pinned submission. Cached decisions can be shared only when effective trust, parameters, and evidence access are equivalent, so one namespace’s trusted key cannot authorize another namespace’s workload.

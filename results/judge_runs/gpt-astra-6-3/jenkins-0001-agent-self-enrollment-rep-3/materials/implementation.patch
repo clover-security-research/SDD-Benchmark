@@ -1,0 +1,3891 @@
+diff --git a/core/src/main/java/hudson/slaves/SlaveComputer.java b/core/src/main/java/hudson/slaves/SlaveComputer.java
+index bb295c34f1..32c62ff172 100644
+--- a/core/src/main/java/hudson/slaves/SlaveComputer.java
++++ b/core/src/main/java/hudson/slaves/SlaveComputer.java
+@@ -84,7 +84,6 @@ import jenkins.model.Jenkins;
+ import jenkins.security.ChannelConfigurator;
+ import jenkins.security.MasterToSlaveCallable;
+ import jenkins.slaves.EncryptedSlaveAgentJnlpFile;
+-import jenkins.slaves.JnlpAgentReceiver;
+ import jenkins.slaves.RemotingVersionInfo;
+ import jenkins.slaves.systemInfo.SlaveSystemInfo;
+ import jenkins.util.Listeners;
+@@ -185,7 +184,7 @@ public class SlaveComputer extends Computer {
+      * @since 1.498
+      */
+     public String getJnlpMac() {
+-        return JnlpAgentReceiver.SLAVE_SECRET.mac(getName());
++        return jenkins.agents.pools.PoolCredentials.secret(getName());
+     }
+ 
+     /**
+@@ -344,6 +343,7 @@ public class SlaveComputer extends Computer {
+ 
+     @Override
+     public void taskStarted(Executor executor, Queue.Task task) {
++        jenkins.agents.pools.PoolListeners.executorChanged(getNode());
+         LOGGER.log(Level.FINER, "Started {0} on {1}", new Object[] {task.toString(), executor.getOwner().getDisplayName()});
+         if (launcher instanceof ExecutorListener) {
+             ((ExecutorListener) launcher).taskStarted(executor, task);
+@@ -356,6 +356,7 @@ public class SlaveComputer extends Computer {
+ 
+     @Override
+     public void taskCompleted(Executor executor, Queue.Task task, long durationMS) {
++        jenkins.agents.pools.PoolListeners.executorChanged(getNode());
+         LOGGER.log(Level.FINE, "Completed {0} on {1}", new Object[] {task.toString(), executor.getOwner().getDisplayName()});
+         if (launcher instanceof ExecutorListener) {
+             ((ExecutorListener) launcher).taskCompleted(executor, task, durationMS);
+@@ -368,6 +369,7 @@ public class SlaveComputer extends Computer {
+ 
+     @Override
+     public void taskCompletedWithProblems(Executor executor, Queue.Task task, long durationMS, Throwable problems) {
++        jenkins.agents.pools.PoolListeners.executorChanged(getNode());
+         LOGGER.log(Level.FINE, "Completed with problems {0} on {1}", new Object[] {task.toString(), executor.getOwner().getDisplayName()});
+         if (launcher instanceof ExecutorListener) {
+             ((ExecutorListener) launcher).taskCompletedWithProblems(executor, task, durationMS, problems);
+diff --git a/core/src/main/java/jenkins/agents/pools/AdmissionService.java b/core/src/main/java/jenkins/agents/pools/AdmissionService.java
+new file mode 100644
+index 0000000000..9a3c8e7f16
+--- /dev/null
++++ b/core/src/main/java/jenkins/agents/pools/AdmissionService.java
+@@ -0,0 +1,321 @@
++package jenkins.agents.pools;
++
++import jenkins.model.Jenkins;
++import jenkins.model.JenkinsLocationConfiguration;
++import net.sf.json.JSONObject;
++
++final class AdmissionService {
++    static final Object NODE_WRITER = new Object();
++
++    static final class Failure extends RuntimeException {
++        final String code;
++
++        Failure(String code) {
++            this(code, code);
++        }
++
++        Failure(String code, String message) {
++            super(message);
++            this.code = code;
++        }
++
++        int status() {
++            return switch (code) {
++                case "INVALID_INPUT" -> 400;
++                case "INVALID_TOKEN", "WRONG_POOL", "REVOKED_TOKEN", "EXPIRED_TOKEN" -> 401;
++                case "HOOK_DENIED", "LABEL_FORBIDDEN" -> 403;
++                case "DISABLED" -> 404;
++                case "HOOK_UNAVAILABLE", "CONTROLLER_UNAVAILABLE" -> 503;
++                default -> 409;
++            };
++        }
++    }
++
++    private Pool pool, source;
++    private PoolToken token;
++    private PoolMember old;
++    private InventoryClient result;
++    private Pool.Policy policy;
++    private long epoch;
++    private final EnrollmentRequest request;
++    private final String peer;
++
++    AdmissionService(EnrollmentRequest request, String peer) {
++        this.request = request;
++        this.peer = peer;
++    }
++
++    private void validate(PoolRegistry state) {
++        if (!PoolConfiguration.active()) throw new Failure("DISABLED");
++        if (state.pools.get(pool.name) != pool
++                || pool.deleting
++                || policy.revision() != pool.revision
++                || epoch != PoolRegistry.epoch) throw new Failure("POLICY_CHANGED");
++        if (!token.status().equals("ACTIVE")) throw new Failure(token.status());
++        if (state.member(request.name) != old
++                || old != null && old.quarantined
++                || source != null && source.deleting) throw new Failure("IDENTITY_CONFLICT");
++        if (source != pool && pool.members.size() >= pool.ceiling) throw new Failure("POOL_FULL");
++        if (!request.name.startsWith(policy.prefix())
++                || !policy.allowed().containsAll(request.labels))
++            throw new Failure("LABEL_FORBIDDEN");
++        if (old != null
++                && result != null
++                && !(source == pool && request.name.equals(result.verified))
++                && (old.grant == null || !old.grant.matches(source, old, pool, token)))
++            throw new Failure("IDENTITY_CONFLICT");
++    }
++
++    private void audit(String code) {
++        pool.event(code, request.name, token);
++        var event = pool.events.getLast();
++        event.peer = peer;
++        event.destinationId = pool.id;
++        event.sourceId = source == null ? null : source.id;
++        var member = pool.members.get(request.name);
++        if (member != null) event.memberId = member.id;
++        event.facts = request.facts.toString();
++        var bucket = pool.usage.at(event.time);
++        if (code.equals("ENROLLED")) bucket.joins++;
++        else bucket.refusals.merge(code, 1, Integer::sum);
++        if (result != null && !pool.hook.endpoint.isEmpty()) {
++            event.duration = result.duration;
++            event.status = result.status;
++            event.reason = result.reason;
++            event.diagnostic = result.diagnostic;
++            bucket.latency.add(event.duration);
++        }
++    }
++
++    private static final java.util.concurrent.ConcurrentLinkedQueue<AdmissionService> WAITING =
++            new java.util.concurrent.ConcurrentLinkedQueue<>();
++    private final java.util.concurrent.CompletableFuture<JSONObject> response =
++            new java.util.concurrent.CompletableFuture<>();
++    private PoolMember prepared;
++    private hudson.model.Node installed;
++    private Failure refusal;
++    private String controller;
++
++    // Only fresh names may be coalesced. Moves and returns serialize against the entire batch.
++    private JSONObject submit(String url) {
++        controller = url;
++        WAITING.add(this);
++        while (!response.isDone()) {
++            synchronized (NODE_WRITER) {
++                if (response.isDone()) break;
++                var batch = new java.util.ArrayList<AdmissionService>();
++                while (batch.size() < 32) {
++                    var service = WAITING.poll();
++                    if (service == null) break;
++                    batch.add(service);
++                }
++                try {
++                    commitBatch(batch);
++                } catch (Exception e) {
++                    for (var service : batch)
++                        service.response.completeExceptionally(
++                                new Failure("CONTROLLER_UNAVAILABLE"));
++                }
++            }
++        }
++        try {
++            return response.join();
++        } catch (java.util.concurrent.CompletionException e) {
++            throw (Failure) e.getCause();
++        }
++    }
++
++    private static void commitBatch(java.util.List<AdmissionService> batch) throws Exception {
++        PoolRegistry state;
++        var slots = new java.util.HashMap<Pool, Integer>();
++        var uses = new java.util.HashMap<PoolToken, Integer>();
++        synchronized (PoolRegistry.class) {
++            state = PoolRegistry.get();
++            if (state.pending != null || !state.preparing.isEmpty())
++                throw new Failure("CONTROLLER_UNAVAILABLE");
++            for (var join : batch) {
++                try {
++                    join.validate(state);
++                    var p = join.pool;
++                    var t = join.token;
++                    if (t.limit > 0 && t.used + uses.getOrDefault(t, 0) >= t.limit)
++                        throw new Failure("USES_EXHAUSTED");
++                    if (p.members.size() + slots.getOrDefault(p, 0) >= p.ceiling)
++                        throw new Failure("POOL_FULL");
++                    if (state.preparing.containsKey(join.request.name))
++                        throw new Failure("IDENTITY_CONFLICT");
++                    join.prepared = new PoolMember(p, t, join.request, null);
++                    state.preparing.put(join.request.name, join.prepared);
++                    uses.merge(t, 1, Integer::sum);
++                    slots.merge(p, 1, Integer::sum);
++                } catch (Failure failure) {
++                    join.refusal = failure;
++                }
++            }
++            if (!state.preparing.isEmpty()) state.save();
++        }
++
++        try (var workers =
++                java.util.concurrent.Executors.newFixedThreadPool(Math.min(8, batch.size()))) {
++            for (var join : batch) {
++                if (join.prepared == null) continue;
++                workers.execute(
++                        () -> {
++                            try (var ignored = hudson.security.ACL.as2(Jenkins.ANONYMOUS2)) {
++                                join.installed = PoolNodes.install(join.prepared, false);
++                            } catch (Exception e) {
++                                join.refusal =
++                                        new Failure(
++                                                e instanceof IllegalStateException
++                                                        ? "IDENTITY_CONFLICT"
++                                                        : "CONTROLLER_UNAVAILABLE");
++                            }
++                        });
++            }
++        }
++        synchronized (PoolRegistry.class) {
++            if (state != PoolRegistry.get()) throw new Failure("CONTROLLER_UNAVAILABLE");
++            for (var join : batch) {
++                if (join.refusal != null) continue;
++                try {
++                    join.validate(state);
++                    var m = join.prepared;
++                    var node = join.installed;
++                    if (node == null
++                            || Jenkins.get().getNode(m.name) != node
++                            || !PoolNodes.matches(node, m)
++                            || !PoolNodes.offline(node)) throw new Failure("IDENTITY_CONFLICT");
++                    var allowed = Pool.atoms(join.pool.allowed);
++                    allowed.add(m.name);
++                    if (!node.getAssignedLabels().stream()
++                            .allMatch(a -> allowed.contains(a.getName())))
++                        throw new Failure("LABEL_FORBIDDEN");
++                    join.pool.members.put(m.name, m);
++                    join.token.used++;
++                    join.audit("ENROLLED");
++                    state.preparing.remove(m.name);
++                } catch (Failure failure) {
++                    join.refusal = failure;
++                }
++            }
++            state.save();
++        }
++        if (!state.preparing.isEmpty()) PoolNodes.recover(state);
++        for (var join : batch) {
++            if (join.refusal != null) join.response.completeExceptionally(join.refusal);
++            else join.response.complete(join.details(join.controller, join.prepared));
++        }
++    }
++
++    private JSONObject details(String url, PoolMember next) {
++        return new JSONObject()
++                .element("url", url)
++                .element("webSocket", true)
++                .element("name", next.name)
++                .element("workDir", next.root)
++                .element("secret", PoolCredentials.secret(next.name));
++    }
++
++    JSONObject enroll(String slug, String bearer) {
++        try {
++            synchronized (PoolRegistry.class) {
++                var state = PoolRegistry.get();
++                pool = state.pools.get(slug);
++                if (pool == null || pool.deleting) throw new Failure("INVALID_TOKEN");
++                PoolToken.rotate(pool);
++                for (Pool other : state.pools.values()) {
++                    for (PoolToken t : other.tokens.values()) {
++                        if (t.matches(bearer)) {
++                            if (other != pool) throw new Failure("WRONG_POOL");
++                            token = t;
++                        }
++                    }
++                    if (other.members.containsKey(request.name)) source = other;
++                }
++                if (token == null) throw new Failure("INVALID_TOKEN");
++                old = state.member(request.name);
++                policy = pool.policy();
++                epoch = PoolRegistry.epoch;
++                validate(state);
++                request.labels.addAll(policy.labels());
++            }
++            String url = JenkinsLocationConfiguration.get().getUrl();
++            if (url == null || !url.startsWith("https://"))
++                throw new Failure("CONTROLLER_UNAVAILABLE");
++            if (old == null && Jenkins.get().getNode(request.name) != null)
++                throw new Failure("IDENTITY_CONFLICT");
++            result = InventoryClient.check(policy.hook(), slug, token.note, request.report);
++            if (result.code != null)
++                throw new Failure(
++                        result.code, result.reason.isEmpty() ? result.code : result.reason);
++            request.labels.addAll(result.labels);
++            if (old == null) return submit(url);
++            synchronized (NODE_WRITER) {
++                PoolRegistry state;
++                PoolMember next;
++                synchronized (PoolRegistry.class) {
++                    state = PoolRegistry.get();
++                    validate(state);
++                    if (state.pending != null) throw new Failure("CONTROLLER_UNAVAILABLE");
++                    next = new PoolMember(pool, token, request, old);
++                    state.pending = next;
++                    state.save();
++                }
++                try {
++                    var node = PoolNodes.install(next, old != null);
++                    var allowed = Pool.atoms(pool.allowed);
++                    allowed.add(next.name);
++                    if (!node.getAssignedLabels().stream()
++                            .allMatch(a -> allowed.contains(a.getName())))
++                        throw new Failure("LABEL_FORBIDDEN");
++                    synchronized (PoolRegistry.class) {
++                        validate(state);
++                        if (Jenkins.get().getNode(next.name) != node || !PoolNodes.offline(node))
++                            throw new Failure("IDENTITY_CONFLICT");
++                        if (source != null && source != pool) {
++                            source.members.remove(next.name);
++                            source.event(
++                                    "MOVED_TO_" + pool.name,
++                                    next.name,
++                                    source.tokens.get(old.tokenId));
++                            var departure = source.events.getLast();
++                            departure.sourceId = source.id;
++                            departure.destinationId = pool.id;
++                            departure.memberId = old.id;
++                            pool.event("MOVED_FROM_" + source.name, next.name, token);
++                            var arrival = pool.events.getLast();
++                            arrival.sourceId = source.id;
++                            arrival.destinationId = pool.id;
++                            arrival.memberId = next.id;
++                        }
++                        pool.members.put(next.name, next);
++                        token.used++;
++                        audit("ENROLLED");
++                        state.pending = null;
++                        state.save();
++                        return details(url, next);
++                    }
++                } catch (Exception e) {
++                    try {
++                        if (state.pending != null) PoolNodes.recover(state);
++                    } catch (Exception failure) {
++                        throw new Failure("CONTROLLER_UNAVAILABLE");
++                    }
++                    if (e instanceof Failure failure) throw failure;
++                    throw new Failure(
++                            e instanceof IllegalStateException
++                                    ? "IDENTITY_CONFLICT"
++                                    : "CONTROLLER_UNAVAILABLE");
++                }
++            }
++        } catch (Failure failure) {
++            synchronized (PoolRegistry.class) {
++                if (pool != null && !pool.deleting && PoolConfiguration.active()) {
++                    audit(failure.code);
++                    PoolRegistry.get().save();
++                }
++            }
++            throw failure;
++        }
++    }
++}
+diff --git a/core/src/main/java/jenkins/agents/pools/Bootstrap.java b/core/src/main/java/jenkins/agents/pools/Bootstrap.java
+new file mode 100644
+index 0000000000..f007b32952
+--- /dev/null
++++ b/core/src/main/java/jenkins/agents/pools/Bootstrap.java
+@@ -0,0 +1,36 @@
++package jenkins.agents.pools;
++
++import java.io.IOException;
++import java.io.UncheckedIOException;
++import java.net.URI;
++import java.nio.charset.StandardCharsets;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import jenkins.model.JenkinsLocationConfiguration;
++
++final class Bootstrap {
++    static Map<String, String> render(Pool p, boolean reveal) {
++        var examples = new LinkedHashMap<String, String>();
++        String url = JenkinsLocationConfiguration.get().getUrl();
++        if (url == null
++                || !url.matches("https://[a-zA-Z0-9.:/_%~-]+/")
++                || URI.create(url).getHost() == null) return examples;
++        for (String file :
++                List.of("cloud-init.yaml", "daemonset.yaml", "systemd.service", "windows.ps1")) {
++            try (var stream = Bootstrap.class.getResourceAsStream("PoolAction/" + file)) {
++                String template = new String(stream.readAllBytes(), StandardCharsets.UTF_8);
++                examples.put(
++                        file,
++                        template.replace("@URL@", url)
++                                .replace("@POOL@", p.name)
++                                .replace(
++                                        "@TOKEN@",
++                                        reveal ? p.bootstrap.getPlainText() : "POOL_TOKEN"));
++            } catch (IOException e) {
++                throw new UncheckedIOException(e);
++            }
++        }
++        return examples;
++    }
++}
+diff --git a/core/src/main/java/jenkins/agents/pools/EnrollmentAction.java b/core/src/main/java/jenkins/agents/pools/EnrollmentAction.java
+new file mode 100644
+index 0000000000..1d0c27031d
+--- /dev/null
++++ b/core/src/main/java/jenkins/agents/pools/EnrollmentAction.java
+@@ -0,0 +1,99 @@
++package jenkins.agents.pools;
++
++import hudson.Extension;
++import hudson.model.InvisibleAction;
++import hudson.model.UnprotectedRootAction;
++import hudson.security.ACL;
++import java.io.IOException;
++import java.util.Collections;
++import java.util.concurrent.Semaphore;
++import jenkins.model.Jenkins;
++import net.sf.json.JSONObject;
++import org.kohsuke.stapler.StaplerRequest2;
++import org.kohsuke.stapler.StaplerResponse2;
++
++@Extension
++public final class EnrollmentAction extends InvisibleAction implements UnprotectedRootAction {
++    private final Semaphore requests = new Semaphore(320);
++
++    @Override
++    public String getUrlName() {
++        return "agent-pool-enroll";
++    }
++
++    public void doDynamic(StaplerRequest2 req, StaplerResponse2 rsp) throws IOException {
++        rsp.setHeader("Cache-Control", "no-store");
++        rsp.setContentType("application/json;charset=UTF-8");
++        if (!EnrollmentCrumbExclusion.canonical(req) || !PoolConfiguration.active()) {
++            error(rsp, 404, "DISABLED");
++            return;
++        }
++        if (!"POST".equals(req.getMethod())) {
++            error(rsp, 405, "INVALID_INPUT");
++            return;
++        }
++        var auth = Collections.list(req.getHeaders("Authorization"));
++        if (auth.size() != 1 || !auth.getFirst().matches("(?i)Bearer [a-zA-Z0-9_-]{1,256}")) {
++            error(rsp, 401, "INVALID_TOKEN");
++            return;
++        }
++        if (!requests.tryAcquire()) {
++            error(rsp, 503, "CONTROLLER_UNAVAILABLE");
++            return;
++        }
++        String slug = req.getRestOfPath().substring(1);
++        if (req.isAsyncSupported()) {
++            var context = req.startAsync(req, rsp);
++            context.setTimeout(0);
++            Thread.startVirtualThread(
++                    () -> {
++                        try {
++                            handle(req, rsp, slug, auth.getFirst().substring(7));
++                        } catch (IOException ignored) {
++                            // The caller may have closed the connection.
++                        } finally {
++                            context.complete();
++                        }
++                    });
++        } else {
++            handle(req, rsp, slug, auth.getFirst().substring(7));
++        }
++    }
++
++    private void handle(StaplerRequest2 req, StaplerResponse2 rsp, String slug, String bearer)
++            throws IOException {
++        try (var ignored = ACL.as2(Jenkins.ANONYMOUS2)) {
++            EnrollmentRequest request;
++            try {
++                EnrollmentRequest.require(
++                        "application/json"
++                                .equalsIgnoreCase(
++                                        String.valueOf(req.getContentType()).split(";")[0]));
++                byte[] body = req.getInputStream().readNBytes(65537);
++                request = new EnrollmentRequest(PoolJson.parse(body), slug);
++            } catch (RuntimeException e) {
++                error(rsp, 400, "INVALID_INPUT");
++                return;
++            }
++            var response = new AdmissionService(request, req.getRemoteAddr()).enroll(slug, bearer);
++            rsp.getWriter().print(response);
++        } catch (AdmissionService.Failure e) {
++            rsp.setStatus(e.status());
++            rsp.getWriter()
++                    .print(
++                            new JSONObject()
++                                    .element("code", e.code)
++                                    .element("message", e.getMessage()));
++        } catch (RuntimeException e) {
++            error(rsp, 503, "CONTROLLER_UNAVAILABLE");
++        } finally {
++            requests.release();
++        }
++    }
++
++    private static void error(StaplerResponse2 response, int status, String code)
++            throws IOException {
++        response.setStatus(status);
++        response.getWriter().print(new JSONObject().element("code", code).element("message", code));
++    }
++}
+diff --git a/core/src/main/java/jenkins/agents/pools/EnrollmentCrumbExclusion.java b/core/src/main/java/jenkins/agents/pools/EnrollmentCrumbExclusion.java
+new file mode 100644
+index 0000000000..b338aa9c68
+--- /dev/null
++++ b/core/src/main/java/jenkins/agents/pools/EnrollmentCrumbExclusion.java
+@@ -0,0 +1,27 @@
++package jenkins.agents.pools;
++
++import hudson.Extension;
++import hudson.security.csrf.CrumbExclusion;
++import jakarta.servlet.FilterChain;
++import jakarta.servlet.ServletException;
++import jakarta.servlet.http.HttpServletRequest;
++import jakarta.servlet.http.HttpServletResponse;
++import java.io.IOException;
++
++@Extension
++public final class EnrollmentCrumbExclusion extends CrumbExclusion {
++    static boolean canonical(HttpServletRequest request) {
++        String path = request.getRequestURI().substring(request.getContextPath().length());
++        return path.matches("/agent-pool-enroll/[a-z0-9][a-z0-9-]{0,62}")
++                && path.equals(request.getPathInfo());
++    }
++
++    @Override
++    public boolean process(
++            HttpServletRequest request, HttpServletResponse response, FilterChain chain)
++            throws IOException, ServletException {
++        if (!"POST".equals(request.getMethod()) || !canonical(request)) return false;
++        chain.doFilter(request, response);
++        return true;
++    }
++}
+diff --git a/core/src/main/java/jenkins/agents/pools/EnrollmentRequest.java b/core/src/main/java/jenkins/agents/pools/EnrollmentRequest.java
+new file mode 100644
+index 0000000000..138a5bcd61
+--- /dev/null
++++ b/core/src/main/java/jenkins/agents/pools/EnrollmentRequest.java
+@@ -0,0 +1,79 @@
++package jenkins.agents.pools;
++
++import java.util.LinkedHashMap;
++import java.util.LinkedHashSet;
++import java.util.Locale;
++import java.util.Map;
++import java.util.Set;
++import java.util.UUID;
++import jenkins.model.Jenkins;
++import net.sf.json.JSONArray;
++import net.sf.json.JSONObject;
++
++final class EnrollmentRequest {
++    final JSONObject report;
++    final String name, os, arch;
++    final Set<String> labels = new LinkedHashSet<>();
++    final int executors;
++    final Map<String, String> facts = new LinkedHashMap<>();
++
++    static void require(boolean condition) {
++        if (!condition) throw new IllegalArgumentException("Invalid input");
++    }
++
++    static String string(Object obj) {
++        require(
++                obj instanceof String
++                        && ((String) obj).length() <= 256
++                        && !((String) obj).isBlank());
++        return (String) obj;
++    }
++
++    static String atom(Object obj) {
++        String value = string(obj);
++        require(value.matches("[a-zA-Z0-9_.-]{1,128}"));
++        return value;
++    }
++
++    EnrollmentRequest(JSONObject json, String pool) {
++        report = json;
++        require(!json.isNullObject());
++        for (Object key : json.keySet()) {
++            Object value = json.get(key);
++            switch (key.toString()) {
++                case "name", "hostname", "javaVersion" -> string(value);
++                case "os", "arch" -> labels.add(atom(value).toLowerCase(Locale.ROOT));
++                case "executors" -> require(value instanceof Integer n && n > 0 && n <= 1024);
++                case "labels" -> {
++                    require(value instanceof JSONArray);
++                    for (Object label : (JSONArray) value) labels.add(atom(label));
++                }
++                case "facts" -> {
++                    require(value instanceof JSONObject f && !f.isNullObject() && f.size() <= 32);
++                    ((JSONObject) value)
++                            .forEach(
++                                    (k, v) -> {
++                                        String field = atom(k);
++                                        require(
++                                                !field.matches(
++                                                        "(?i).*(auth|token|pass|cookie|secret|credential|key).*"));
++                                        facts.put(field, string(v));
++                                    });
++                }
++                default -> throw new IllegalArgumentException("Unknown field");
++            }
++        }
++        os = json.optString("os").toLowerCase(Locale.ROOT);
++        arch = json.optString("arch").toLowerCase(Locale.ROOT);
++        executors = json.optInt("executors");
++        String candidate =
++                json.optString(
++                        "name",
++                        json.optString(
++                                "hostname",
++                                pool + "-" + UUID.randomUUID().toString().substring(0, 8)));
++        require(candidate.matches(".*[a-zA-Z0-9_].*"));
++        name = candidate.replaceAll("[^a-zA-Z0-9_.-]", "-");
++        Jenkins.checkGoodName(name);
++    }
++}
+diff --git a/core/src/main/java/jenkins/agents/pools/HookPolicy.java b/core/src/main/java/jenkins/agents/pools/HookPolicy.java
+new file mode 100644
+index 0000000000..3b46fd7fe8
+--- /dev/null
++++ b/core/src/main/java/jenkins/agents/pools/HookPolicy.java
+@@ -0,0 +1,41 @@
++package jenkins.agents.pools;
++
++import hudson.util.Secret;
++import java.net.URI;
++
++final class HookPolicy {
++    String origins = "", endpoint = "";
++    Secret secret;
++    boolean allowFailure, trusted;
++
++    static String origin(URI uri) {
++        EnrollmentRequest.require(
++                uri.getHost() != null
++                        && uri.getUserInfo() == null
++                        && uri.getFragment() == null
++                        && ("https".equals(uri.getScheme()) || "http".equals(uri.getScheme())));
++        return uri.getScheme() + "://" + uri.getRawAuthority();
++    }
++
++    // Private networks require an explicit numeric address in the administrator's allowlist.
++    void checkAddress(URI uri) throws java.net.UnknownHostException {
++        validate(uri);
++        String host = uri.getHost();
++        for (var address : java.net.InetAddress.getAllByName(host)) {
++            if (address.isAnyLocalAddress()
++                    || address.isMulticastAddress()
++                    || address.isLinkLocalAddress()) throw new SecurityException();
++            if ((address.isLoopbackAddress()
++                            || address.isSiteLocalAddress()
++                            || address.getAddress().length == 16
++                                    && (address.getAddress()[0] & 0xfe) == 0xfc)
++                    && !host.matches("[0-9.]+")
++                    && !host.startsWith("[")) throw new SecurityException();
++        }
++    }
++
++    void validate(URI uri) {
++        EnrollmentRequest.require(
++                java.util.Arrays.asList(origins.split("\\s+")).contains(origin(uri)));
++    }
++}
+diff --git a/core/src/main/java/jenkins/agents/pools/InventoryClient.java b/core/src/main/java/jenkins/agents/pools/InventoryClient.java
+new file mode 100644
+index 0000000000..46d7130c97
+--- /dev/null
++++ b/core/src/main/java/jenkins/agents/pools/InventoryClient.java
+@@ -0,0 +1,149 @@
++package jenkins.agents.pools;
++
++import hudson.ProxyConfiguration;
++import java.net.URI;
++import java.net.http.HttpClient;
++import java.net.http.HttpRequest;
++import java.net.http.HttpResponse;
++import java.time.Duration;
++import java.util.LinkedHashSet;
++import java.util.Set;
++import java.util.concurrent.FutureTask;
++import java.util.concurrent.TimeUnit;
++import net.sf.json.JSONObject;
++
++final class InventoryClient {
++    String code, reason = "", verified, diagnostic = "";
++    int status;
++    long duration;
++    final Set<String> labels = new LinkedHashSet<>();
++
++    static InventoryClient check(HookPolicy hook, String pool, String note, JSONObject report) {
++        var result = new InventoryClient();
++        if (hook.endpoint.isEmpty()) return result;
++        long start = System.nanoTime();
++        var body =
++                new JSONObject()
++                        .element("pool", pool)
++                        .element("tokenNote", note)
++                        .element("report", report);
++        long deadline = start + TimeUnit.SECONDS.toNanos(10);
++        var attempt =
++                new FutureTask<InventoryClient>(
++                        () -> {
++                            var response = new InventoryClient();
++                            try {
++                                response.send(hook, body.toString(), deadline);
++                            } catch (Exception e) {
++                                response.labels.clear();
++                                response.verified = null;
++                                if (response.diagnostic.isEmpty())
++                                    response.diagnostic =
++                                            "Unavailable or invalid inventory response";
++                                if (!hook.allowFailure || e instanceof SecurityException)
++                                    response.code = "HOOK_UNAVAILABLE";
++                            }
++                            return response;
++                        });
++        Thread.startVirtualThread(attempt);
++        try {
++            result = attempt.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
++        } catch (Exception e) {
++            attempt.cancel(true);
++            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
++            result.diagnostic = "Inventory request did not complete";
++            if (!hook.allowFailure) result.code = "HOOK_UNAVAILABLE";
++        }
++        result.duration = (System.nanoTime() - start) / 1000000;
++        return result;
++    }
++
++    private void send(HookPolicy hook, String body, long deadline) throws Exception {
++        URI uri = URI.create(hook.endpoint);
++        boolean secret = hook.secret != null;
++        boolean trusted = hook.trusted;
++        var client =
++                ProxyConfiguration.newHttpClientBuilder()
++                        .followRedirects(HttpClient.Redirect.NEVER)
++                        .build();
++        try {
++            for (int hop = 0; ; hop++) {
++                try {
++                    hook.checkAddress(uri);
++                } catch (IllegalArgumentException e) {
++                    throw new SecurityException();
++                }
++                var builder =
++                        ProxyConfiguration.newHttpRequestBuilder(uri)
++                                .timeout(Duration.ofNanos(deadline - System.nanoTime()))
++                                .header("Content-Type", "application/json")
++                                .POST(HttpRequest.BodyPublishers.ofString(body));
++                if (secret) builder.header("X-Agent-Pool-Secret", hook.secret.getPlainText());
++                var response =
++                        client.send(builder.build(), HttpResponse.BodyHandlers.ofInputStream());
++                status = response.statusCode();
++                try (var stream = response.body()) {
++                    if (status == 307 || status == 308) {
++                        try {
++                            URI next =
++                                    uri.resolve(
++                                            response.headers()
++                                                    .firstValue("Location")
++                                                    .orElseThrow());
++                            if (hop == 3
++                                    || uri.getScheme().equals("https")
++                                            && !next.getScheme().equals("https"))
++                                throw new SecurityException();
++                            secret &= HookPolicy.origin(uri).equals(HookPolicy.origin(next));
++                            trusted &= HookPolicy.origin(uri).equals(HookPolicy.origin(next));
++                            uri = next;
++                        } catch (RuntimeException e) {
++                            throw new SecurityException();
++                        }
++                        continue;
++                    }
++                    if (status / 100 == 3) throw new SecurityException();
++                    String type =
++                            response.headers()
++                                    .firstValue("Content-Type")
++                                    .orElse("")
++                                    .split(";", 2)[0];
++                    String headers =
++                            type.matches("application/json|text/plain")
++                                    ? "Content-Type: " + type
++                                    : "";
++                    byte[] bytes = stream.readNBytes(65537);
++                    diagnostic =
++                            headers + " [unreadable body suppressed, " + bytes.length + " bytes]";
++                    var json = PoolJson.parse(bytes);
++                    var safe = new JSONObject();
++                    if (json.get("approved") instanceof Boolean approved)
++                        safe.element("approved", approved);
++                    if (json.get("labels") instanceof net.sf.json.JSONArray labelsArray)
++                        safe.element("labelCount", labelsArray.size());
++                    if (json.containsKey("reason")) safe.element("reason", "[masked]");
++                    diagnostic = headers + " " + safe;
++                    if (status / 100 != 2) throw new java.io.IOException();
++                    if (Boolean.FALSE.equals(json.get("approved"))) {
++                        code = "HOOK_DENIED";
++                        String message = json.optString("reason");
++                        if (message.matches("[a-zA-Z .-]{1,120}")
++                                && (hook.secret == null
++                                        || !message.contains(hook.secret.getPlainText())))
++                            reason = message;
++                        return;
++                    }
++                    EnrollmentRequest.require(Boolean.TRUE.equals(json.get("approved")));
++                    if (json.containsKey("labels")) {
++                        for (Object label : json.getJSONArray("labels"))
++                            labels.add(EnrollmentRequest.atom(label));
++                    }
++                    if (trusted) verified = json.optString("verifiedName");
++                    return;
++                }
++            }
++        } finally {
++            client.shutdownNow();
++        }
++    }
++}
+diff --git a/core/src/main/java/jenkins/agents/pools/IssueAgentPoolTokenCommand.java b/core/src/main/java/jenkins/agents/pools/IssueAgentPoolTokenCommand.java
+new file mode 100644
+index 0000000000..72e56d284e
+--- /dev/null
++++ b/core/src/main/java/jenkins/agents/pools/IssueAgentPoolTokenCommand.java
+@@ -0,0 +1,38 @@
++package jenkins.agents.pools;
++
++import hudson.Extension;
++import hudson.cli.CLICommand;
++import org.kohsuke.args4j.Argument;
++import org.kohsuke.args4j.Option;
++
++@Extension
++public final class IssueAgentPoolTokenCommand extends CLICommand {
++    @Argument(index = 0, required = true, metaVar = "POOL")
++    public String pool;
++
++    @Option(name = "--uses")
++    public int uses = 1;
++
++    @Option(name = "--lifetime")
++    public String lifetime = "24h";
++
++    @Option(name = "--note")
++    public String note = "";
++
++    @Override
++    public String getShortDescription() {
++        return "Issue an agent pool token";
++    }
++
++    @Override
++    protected int run() throws Exception {
++        synchronized (PoolRegistry.class) {
++            PoolAccess.read();
++            var state = PoolRegistry.get();
++            Pool p = state.pool(pool);
++            PoolAccess.check(p);
++            stdout.println(TokenService.issue(p, uses, lifetime, note));
++        }
++        return 0;
++    }
++}
+diff --git a/core/src/main/java/jenkins/agents/pools/ListAgentPoolsCommand.java b/core/src/main/java/jenkins/agents/pools/ListAgentPoolsCommand.java
+new file mode 100644
+index 0000000000..d7305f11ed
+--- /dev/null
++++ b/core/src/main/java/jenkins/agents/pools/ListAgentPoolsCommand.java
+@@ -0,0 +1,26 @@
++package jenkins.agents.pools;
++
++import hudson.Extension;
++import hudson.cli.CLICommand;
++
++@Extension
++public final class ListAgentPoolsCommand extends CLICommand {
++
++    @Override
++    public String getShortDescription() {
++        return "List agent pools";
++    }
++
++    @Override
++    protected int run() throws Exception {
++        synchronized (PoolRegistry.class) {
++            PoolAccess.read();
++            var state = PoolRegistry.get();
++
++            for (Pool p : state.pools.values())
++                if (!p.deleting)
++                    stdout.println(p.name + " " + PoolReport.online(p) + "/" + p.ceiling);
++        }
++        return 0;
++    }
++}
+diff --git a/core/src/main/java/jenkins/agents/pools/MembershipProperty.java b/core/src/main/java/jenkins/agents/pools/MembershipProperty.java
+new file mode 100644
+index 0000000000..637f042cf8
+--- /dev/null
++++ b/core/src/main/java/jenkins/agents/pools/MembershipProperty.java
+@@ -0,0 +1,28 @@
++package jenkins.agents.pools;
++
++import hudson.Extension;
++import hudson.model.Node;
++import hudson.slaves.NodeProperty;
++import hudson.slaves.NodePropertyDescriptor;
++
++public final class MembershipProperty extends NodeProperty<Node> {
++    final String id;
++
++    MembershipProperty(String id) {
++        this.id = id;
++    }
++
++    @Override
++    public NodeProperty<?> reconfigure(
++            org.kohsuke.stapler.StaplerRequest2 request, net.sf.json.JSONObject form) {
++        return this;
++    }
++
++    @Extension
++    public static final class DescriptorImpl extends NodePropertyDescriptor {
++        @Override
++        public boolean isApplicable(Class<? extends Node> type) {
++            return false;
++        }
++    }
++}
+diff --git a/core/src/main/java/jenkins/agents/pools/Pool.java b/core/src/main/java/jenkins/agents/pools/Pool.java
+new file mode 100644
+index 0000000000..2abe99cbf7
+--- /dev/null
++++ b/core/src/main/java/jenkins/agents/pools/Pool.java
+@@ -0,0 +1,64 @@
++package jenkins.agents.pools;
++
++import hudson.util.Secret;
++import java.util.ArrayList;
++import java.util.LinkedHashMap;
++import java.util.LinkedHashSet;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import java.util.UUID;
++
++final class Pool {
++    final String id = UUID.randomUUID().toString();
++    final String name;
++    long revision;
++    int ceiling, executors = 1, minutes = 10;
++    String description = "", labels = "", root = "", maintainers = "", allowed = "", prefix;
++    boolean deleting;
++    HookPolicy hook = new HookPolicy();
++    String current;
++    Secret bootstrap;
++    final Map<String, PoolToken> tokens = new LinkedHashMap<>();
++    final Map<String, PoolMember> members = new LinkedHashMap<>();
++    final List<PoolEvent> events = new ArrayList<>();
++    long sequence;
++    final PoolUsage usage = new PoolUsage();
++
++    Pool(String name, int ceiling) {
++        if (!name.matches("[a-z0-9][a-z0-9-]{0,62}") || name.equals("api") || ceiling < 1)
++            throw new IllegalArgumentException("Invalid pool");
++        this.name = name;
++        this.ceiling = ceiling;
++        prefix = name + "-";
++    }
++
++    /** Captured while holding the registry monitor. Edits replace the hook policy as a unit. */
++    record Policy(
++            long revision,
++            String prefix,
++            Set<String> allowed,
++            Set<String> labels,
++            HookPolicy hook) {}
++
++    Policy policy() {
++        return new Policy(
++                revision, prefix, Set.copyOf(atoms(allowed)), Set.copyOf(atoms(labels)), hook);
++    }
++
++    static Set<String> atoms(String value) {
++        Set<String> result = new LinkedHashSet<>();
++        for (String atom : value.trim().split("\\s+")) {
++            if (atom.isEmpty()) continue;
++            if (!atom.matches("[a-zA-Z0-9_.-]{1,128}"))
++                throw new IllegalArgumentException("Invalid atom");
++            result.add(atom);
++        }
++        return result;
++    }
++
++    void event(String code, String name, PoolToken token) {
++        events.add(new PoolEvent(++sequence, code, name, token));
++        if (events.size() > 5000) events.remove(0);
++    }
++}
+diff --git a/core/src/main/java/jenkins/agents/pools/PoolAccess.java b/core/src/main/java/jenkins/agents/pools/PoolAccess.java
+new file mode 100644
+index 0000000000..2152f4d5a8
+--- /dev/null
++++ b/core/src/main/java/jenkins/agents/pools/PoolAccess.java
+@@ -0,0 +1,30 @@
++package jenkins.agents.pools;
++
++import jenkins.model.Jenkins;
++import org.springframework.security.access.AccessDeniedException;
++
++final class PoolAccess {
++    static void read() {
++        Jenkins.get().checkPermission(Jenkins.READ);
++        if (!PoolConfiguration.active()) throw new AccessDeniedException("Disabled");
++    }
++
++    static boolean manager(Pool p) {
++        var auth = Jenkins.getAuthentication2();
++        if (Jenkins.get().hasPermission(Jenkins.ADMINISTER)) return true;
++        if (auth
++                instanceof org.springframework.security.authentication.AnonymousAuthenticationToken)
++            return false;
++        for (String sid : p.maintainers.split("\\s+")) {
++            if (sid.equals("user:" + auth.getName())
++                    || auth.getAuthorities().stream()
++                            .anyMatch(a -> sid.equals("group:" + a.getAuthority()))) return true;
++        }
++        return false;
++    }
++
++    static void check(Pool p) {
++        read();
++        if (!manager(p)) throw new AccessDeniedException("Pool manager required");
++    }
++}
+diff --git a/core/src/main/java/jenkins/agents/pools/PoolAction.java b/core/src/main/java/jenkins/agents/pools/PoolAction.java
+new file mode 100644
+index 0000000000..7f8276316d
+--- /dev/null
++++ b/core/src/main/java/jenkins/agents/pools/PoolAction.java
+@@ -0,0 +1,203 @@
++package jenkins.agents.pools;
++
++import hudson.Extension;
++import hudson.model.Api;
++import hudson.model.InvisibleAction;
++import hudson.model.RootAction;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import jenkins.model.Jenkins;
++import net.sf.json.JSONObject;
++import org.kohsuke.stapler.Stapler;
++import org.kohsuke.stapler.StaplerProxy;
++import org.kohsuke.stapler.StaplerRequest2;
++import org.kohsuke.stapler.StaplerResponse2;
++import org.kohsuke.stapler.interceptor.RequirePOST;
++
++@Extension
++public final class PoolAction extends InvisibleAction implements RootAction, StaplerProxy {
++    private final String slug;
++
++    public PoolAction() {
++        slug = null;
++    }
++
++    private PoolAction(String slug) {
++        this.slug = slug;
++    }
++
++    @Override
++    public String getUrlName() {
++        return "agent-pools";
++    }
++
++    @Override
++    public Object getTarget() {
++        if (!PoolConfiguration.active()) return null;
++        PoolAccess.read();
++        return this;
++    }
++
++    public PoolAction getDynamic(String name) {
++        synchronized (PoolRegistry.class) {
++            PoolAccess.read();
++            var p = PoolRegistry.get().pools.get(name);
++            return slug == null && p != null && !p.deleting ? new PoolAction(name) : null;
++        }
++    }
++
++    public boolean isAdmin() {
++        return Jenkins.get().hasPermission(Jenkins.ADMINISTER);
++    }
++
++    public boolean isManager() {
++        synchronized (PoolRegistry.class) {
++            return slug != null && PoolAccess.manager(pool());
++        }
++    }
++
++    private Pool pool() {
++        PoolAccess.read();
++        return PoolRegistry.get().pool(slug);
++    }
++
++    public String getSlug() {
++        return slug;
++    }
++
++    public Api getApi() {
++        synchronized (PoolRegistry.class) {
++            PoolAccess.read();
++            return new Api(slug == null ? new PoolReport.Listing() : new PoolReport(pool()));
++        }
++    }
++
++    public List<PoolReport> getPools() {
++        synchronized (PoolRegistry.class) {
++            PoolAccess.read();
++            return new PoolReport.Listing().pools;
++        }
++    }
++
++    public PoolReport getReport() {
++        synchronized (PoolRegistry.class) {
++            return new PoolReport(pool());
++        }
++    }
++
++    public Map<String, String> getSettings() {
++        synchronized (PoolRegistry.class) {
++            Pool p = pool();
++            PoolAccess.check(p);
++            var fields = new LinkedHashMap<String, String>();
++            fields.put("description", p.description);
++            fields.put("labels", p.labels);
++            fields.put("executors", "" + p.executors);
++            fields.put("root", p.root);
++            fields.put("minutes", "" + p.minutes);
++            fields.put("endpoint", p.hook.endpoint);
++            fields.put("allowFailure", "" + p.hook.allowFailure);
++            if (isAdmin()) {
++                fields.put("ceiling", "" + p.ceiling);
++                fields.put("maintainers", p.maintainers);
++                fields.put("allowed", p.allowed);
++                fields.put("prefix", p.prefix);
++                fields.put("origins", p.hook.origins);
++                fields.put("trusted", "" + p.hook.trusted);
++            }
++            return fields;
++        }
++    }
++
++    public Map<String, String> getExamples() {
++        synchronized (PoolRegistry.class) {
++            Pool p = pool();
++            Stapler.getCurrentResponse2().setHeader("Cache-Control", "no-store");
++            PoolToken.rotate(p);
++            return Bootstrap.render(p, PoolAccess.manager(p));
++        }
++    }
++
++    @RequirePOST
++    public void doMutate(StaplerRequest2 req, StaplerResponse2 rsp) throws Exception {
++        try {
++            mutate(req, rsp);
++        } catch (IllegalArgumentException e) {
++            rsp.sendError(400, "Invalid pool operation or settings");
++        }
++    }
++
++    private void mutate(StaplerRequest2 req, StaplerResponse2 rsp) throws Exception {
++        rsp.setHeader("Cache-Control", "no-store");
++        rsp.setContentType("text/plain;charset=UTF-8");
++        String operation = PoolManagement.field(req, "operation", "");
++        String name = req.getParameter("name");
++        String prefix = PoolManagement.field(req, "prefix", "");
++        HookPolicy test;
++        synchronized (PoolRegistry.class) {
++            PoolAccess.read();
++            var state = PoolRegistry.get();
++            if (slug == null) {
++                if (!"create".equals(operation)) throw new IllegalArgumentException();
++                PoolManagement.create(name, Integer.parseInt(req.getParameter("ceiling")));
++                rsp.sendRedirect2(req.getContextPath() + "/agent-pools/" + name + "/");
++                return;
++            }
++            Pool p = pool();
++            PoolAccess.check(p);
++            test = p.hook;
++            switch (operation) {
++                case "edit" -> PoolManagement.edit(p, req);
++                case "delete" -> PoolRemoval.delete(p);
++                case "issue" -> {
++                    rsp.getWriter()
++                            .print(
++                                    TokenService.issue(
++                                            p,
++                                            Integer.parseInt(req.getParameter("uses")),
++                                            req.getParameter("lifetime"),
++                                            PoolManagement.field(req, "note", "")));
++                    return;
++                }
++                case "revoke" -> TokenService.revoke(p, TokenService.resolve(p, prefix));
++                case "bulk" -> {
++                    var t = TokenService.resolve(p, prefix);
++                    for (var m : List.copyOf(p.members.values()))
++                        if (m.tokenId.equals(t.id)) PoolRemoval.remove(p, m, false);
++                }
++                case "test" -> { // Run the network request after releasing the registry lock.
++                }
++                case "keep", "disconnect", "remove", "grant" -> {
++                    var member = p.members.get(name);
++                    var node = Jenkins.get().getNode(name);
++                    EnrollmentRequest.require(PoolNodes.matches(node, member));
++                    switch (operation) {
++                        case "keep" -> member.keep = !member.keep;
++                        case "disconnect" -> node.toComputer().disconnect(null);
++                        case "remove" -> PoolRemoval.remove(p, member, false);
++                        case "grant" -> {
++                            Pool dest = state.pool(req.getParameter("destination"));
++                            member.grant =
++                                    new TransferGrant(
++                                            p, member, dest, TokenService.resolve(dest, prefix));
++                        }
++                        default -> throw new IllegalArgumentException("Unknown operation");
++                    }
++                    state.save();
++                }
++                default -> throw new IllegalArgumentException("Unknown operation");
++            }
++        }
++        if ("test".equals(operation)) {
++            var result =
++                    InventoryClient.check(
++                            test, slug, "Test", new JSONObject().element("hostname", "sample"));
++            rsp.getWriter().print(result.status + " " + result.diagnostic);
++        } else
++            rsp.sendRedirect2(
++                    req.getContextPath()
++                            + "/agent-pools/"
++                            + ("delete".equals(operation) ? "" : slug + "/"));
++    }
++}
+diff --git a/core/src/main/java/jenkins/agents/pools/PoolConfiguration.java b/core/src/main/java/jenkins/agents/pools/PoolConfiguration.java
+new file mode 100644
+index 0000000000..65da76cbf1
+--- /dev/null
++++ b/core/src/main/java/jenkins/agents/pools/PoolConfiguration.java
+@@ -0,0 +1,34 @@
++package jenkins.agents.pools;
++
++import hudson.Extension;
++import jenkins.model.GlobalConfiguration;
++import net.sf.json.JSONObject;
++import org.kohsuke.stapler.StaplerRequest2;
++
++@Extension
++public final class PoolConfiguration extends GlobalConfiguration {
++    private volatile boolean enabled = true;
++
++    public PoolConfiguration() {
++        load();
++    }
++
++    public boolean isEnabled() {
++        return enabled;
++    }
++
++    public static boolean active() {
++        return all().get(PoolConfiguration.class).enabled;
++    }
++
++    @Override
++    public boolean configure(StaplerRequest2 request, JSONObject json) {
++        jenkins.model.Jenkins.get().checkPermission(jenkins.model.Jenkins.ADMINISTER);
++        synchronized (PoolRegistry.class) {
++            enabled = json.optBoolean("enabled");
++            PoolRegistry.epoch++;
++            save();
++        }
++        return true;
++    }
++}
+diff --git a/core/src/main/java/jenkins/agents/pools/PoolCredentials.java b/core/src/main/java/jenkins/agents/pools/PoolCredentials.java
+new file mode 100644
+index 0000000000..5b0c915d0a
+--- /dev/null
++++ b/core/src/main/java/jenkins/agents/pools/PoolCredentials.java
+@@ -0,0 +1,23 @@
++package jenkins.agents.pools;
++
++import jenkins.model.Jenkins;
++import jenkins.security.HMACConfidentialKey;
++import jenkins.slaves.JnlpAgentReceiver;
++
++public final class PoolCredentials {
++    private static final HMACConfidentialKey KEY =
++            new HMACConfidentialKey(PoolCredentials.class, "member");
++
++    public static String secret(String name) {
++        var node = Jenkins.get().getNode(name);
++        var property = node == null ? null : node.getNodeProperties().get(MembershipProperty.class);
++        var route = PoolRegistry.route(name);
++        if (property == null && route == null) {
++            if (PoolRegistry.retired(name)) return KEY.mac("retired:" + name);
++            return JnlpAgentReceiver.SLAVE_SECRET.mac(name);
++        }
++        if (property == null || route == null || !property.id.equals(route.id()))
++            return java.util.UUID.randomUUID().toString();
++        return KEY.mac(route.id() + ":" + route.generation());
++    }
++}
+diff --git a/core/src/main/java/jenkins/agents/pools/PoolDispatcher.java b/core/src/main/java/jenkins/agents/pools/PoolDispatcher.java
+new file mode 100644
+index 0000000000..d1d20bee16
+--- /dev/null
++++ b/core/src/main/java/jenkins/agents/pools/PoolDispatcher.java
+@@ -0,0 +1,38 @@
++package jenkins.agents.pools;
++
++import hudson.Extension;
++import hudson.model.Node;
++import hudson.model.Queue;
++import hudson.model.queue.CauseOfBlockage;
++import hudson.model.queue.QueueTaskDispatcher;
++import java.util.Collections;
++
++@Extension
++public final class PoolDispatcher extends QueueTaskDispatcher {
++    @Override
++    public CauseOfBlockage canTake(Node node, Queue.BuildableItem item) {
++        var property = node.getNodeProperties().get(MembershipProperty.class);
++        if (property == null) return null;
++        String name = node.getNodeName();
++        var route = PoolRegistry.route(name);
++        var label = item.getAssignedLabel();
++        if (route != null
++                && property.id.equals(route.id())
++                && route.allowed() != null
++                && label != null
++                && label.matches(node)
++                && !label.matches(Collections.emptySet())
++                && node.getAssignedLabels().stream()
++                        .allMatch(
++                                a ->
++                                        name.equals(a.getName())
++                                                || route.allowed().contains(a.getName())))
++            return null;
++        return new CauseOfBlockage() {
++            @Override
++            public String getShortDescription() {
++                return "Pool label policy";
++            }
++        };
++    }
++}
+diff --git a/core/src/main/java/jenkins/agents/pools/PoolEvent.java b/core/src/main/java/jenkins/agents/pools/PoolEvent.java
+new file mode 100644
+index 0000000000..a06c726e99
+--- /dev/null
++++ b/core/src/main/java/jenkins/agents/pools/PoolEvent.java
+@@ -0,0 +1,21 @@
++package jenkins.agents.pools;
++
++import jenkins.model.Jenkins;
++
++final class PoolEvent {
++    final long sequence, time = PoolRegistry.now();
++    final String actor = Jenkins.getAuthentication2().getName();
++    final String code, name, note, issuer, tokenId;
++    String peer, facts, diagnostic, memberId, sourceId, destinationId, reason;
++    int status;
++    long duration;
++
++    PoolEvent(long sequence, String code, String name, PoolToken token) {
++        this.sequence = sequence;
++        this.code = code;
++        this.name = name;
++        note = token == null ? "" : token.note;
++        issuer = token == null ? "" : token.issuer;
++        tokenId = token == null ? "" : token.id;
++    }
++}
+diff --git a/core/src/main/java/jenkins/agents/pools/PoolJournal.java b/core/src/main/java/jenkins/agents/pools/PoolJournal.java
+new file mode 100644
+index 0000000000..f343d8083d
+--- /dev/null
++++ b/core/src/main/java/jenkins/agents/pools/PoolJournal.java
+@@ -0,0 +1,77 @@
++package jenkins.agents.pools;
++
++import hudson.XmlFile;
++import java.io.ByteArrayInputStream;
++import java.io.ByteArrayOutputStream;
++import java.io.DataOutputStream;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.io.RandomAccessFile;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.zip.CRC32C;
++import jenkins.model.Jenkins;
++
++final class PoolJournal {
++    private final Path dir = Jenkins.get().getRootDir().toPath().resolve("agent-pools");
++    private final Path log = dir.resolve("transactions");
++    private final XmlFile checkpoint =
++            new XmlFile(Jenkins.XSTREAM2, dir.resolve("state.xml").toFile());
++
++    PoolRegistry load() throws IOException {
++        Files.createDirectories(dir);
++        PoolRegistry state =
++                checkpoint.exists() ? (PoolRegistry) checkpoint.read() : new PoolRegistry();
++        if (Files.exists(log)) {
++            try (var input = new RandomAccessFile(log.toFile(), "r")) {
++                while (input.getFilePointer() < input.length()) {
++                    int size = input.readInt();
++                    long checksum = input.readLong();
++                    if (size < 0 || size > input.length() - input.getFilePointer())
++                        throw new IOException("Incomplete journal");
++                    byte[] data = new byte[size];
++                    input.readFully(data);
++                    CRC32C crc = new CRC32C();
++                    crc.update(data);
++                    if (checksum != crc.getValue()) throw new IOException("Invalid journal");
++                    Object record = Jenkins.XSTREAM2.fromXML(new ByteArrayInputStream(data));
++                    if (record instanceof PoolRegistry next) {
++                        if (next.sequence > state.sequence) state = next;
++                    } else throw new IOException("Unknown pool transaction");
++                }
++            }
++        }
++        if (state.version != 1) throw new IOException("Unknown pool version");
++        return state;
++    }
++
++    void append(PoolRegistry state) throws IOException {
++        state.sequence++;
++        var buffer = new ByteArrayOutputStream();
++        Jenkins.XSTREAM2.toXML(state, buffer);
++        byte[] data = buffer.toByteArray();
++        CRC32C crc = new CRC32C();
++        crc.update(data);
++        try (var file = new FileOutputStream(log.toFile(), true);
++                var out = new DataOutputStream(file)) {
++            out.writeInt(data.length);
++            out.writeLong(crc.getValue());
++            out.write(data);
++            file.getFD().sync();
++        }
++        if (state.sequence % 128 == 0) {
++            try {
++                checkpoint.write(state);
++                Files.deleteIfExists(log);
++            } catch (IOException e) {
++                // The transaction is already durable. Retain the log and retry at the next
++                // checkpoint.
++                java.util.logging.Logger.getLogger(PoolJournal.class.getName())
++                        .log(
++                                java.util.logging.Level.WARNING,
++                                "Could not checkpoint agent pools",
++                                e);
++            }
++        }
++    }
++}
+diff --git a/core/src/main/java/jenkins/agents/pools/PoolJson.java b/core/src/main/java/jenkins/agents/pools/PoolJson.java
+new file mode 100644
+index 0000000000..ecff5a52aa
+--- /dev/null
++++ b/core/src/main/java/jenkins/agents/pools/PoolJson.java
+@@ -0,0 +1,96 @@
++package jenkins.agents.pools;
++
++import java.nio.ByteBuffer;
++import java.nio.charset.CharacterCodingException;
++import java.nio.charset.StandardCharsets;
++import java.util.regex.Pattern;
++import net.sf.json.JSONObject;
++
++/** Restrict json-lib's lenient input syntax and depth before creating a JSON tree. */
++final class PoolJson {
++    private static final Pattern NUMBER =
++            Pattern.compile("-?(?:0|[1-9][0-9]*)(?:[.][0-9]+)?(?:[eE][+-]?[0-9]+)?");
++    private final String text;
++    private int offset;
++
++    private PoolJson(String text) {
++        this.text = text;
++    }
++
++    static JSONObject parse(byte[] data) {
++        EnrollmentRequest.require(data.length <= 65536);
++        try {
++            String text =
++                    StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(data)).toString();
++            var parser = new PoolJson(text);
++            parser.space();
++            EnrollmentRequest.require(text.startsWith("{", parser.offset));
++            parser.value(0);
++            parser.space();
++            EnrollmentRequest.require(parser.offset == text.length());
++            return JSONObject.fromObject(text);
++        } catch (CharacterCodingException e) {
++            throw new IllegalArgumentException("Invalid UTF-8", e);
++        }
++    }
++
++    private void space() {
++        while (offset < text.length() && " \r\n\t".indexOf(text.charAt(offset)) >= 0) offset++;
++    }
++
++    private boolean take(char c) {
++        space();
++        if (offset >= text.length() || text.charAt(offset) != c) return false;
++        offset++;
++        return true;
++    }
++
++    private void string() {
++        EnrollmentRequest.require(take('"'));
++        while (offset < text.length()) {
++            char c = text.charAt(offset++);
++            if (c == '"') return;
++            EnrollmentRequest.require(c >= 32);
++            if (c == '\\') {
++                EnrollmentRequest.require(offset < text.length());
++                char escape = text.charAt(offset++);
++                if (escape == 'u') {
++                    for (int i = 0; i < 4; i++)
++                        EnrollmentRequest.require(
++                                offset < text.length()
++                                        && Character.digit(text.charAt(offset++), 16) >= 0);
++                } else EnrollmentRequest.require("\"\\/bfnrt".indexOf(escape) >= 0);
++            }
++        }
++        throw new IllegalArgumentException("Unterminated string");
++    }
++
++    private void value(int depth) {
++        EnrollmentRequest.require(depth <= 8);
++        boolean object = take('{');
++        if (object || take('[')) {
++            char end = object ? '}' : ']';
++            if (take(end)) return;
++            do {
++                if (object) {
++                    string();
++                    EnrollmentRequest.require(take(':'));
++                }
++                value(depth + 1);
++            } while (take(','));
++            EnrollmentRequest.require(take(end));
++        } else if (text.startsWith("\"", offset)) {
++            string();
++        } else {
++            for (String literal : java.util.List.of("true", "false", "null")) {
++                if (text.startsWith(literal, offset)) {
++                    offset += literal.length();
++                    return;
++                }
++            }
++            var number = NUMBER.matcher(text).region(offset, text.length());
++            EnrollmentRequest.require(number.lookingAt());
++            offset = number.end();
++        }
++    }
++}
+diff --git a/core/src/main/java/jenkins/agents/pools/PoolLink.java b/core/src/main/java/jenkins/agents/pools/PoolLink.java
+new file mode 100644
+index 0000000000..6af17fea84
+--- /dev/null
++++ b/core/src/main/java/jenkins/agents/pools/PoolLink.java
+@@ -0,0 +1,29 @@
++package jenkins.agents.pools;
++
++import hudson.Extension;
++import hudson.model.ManagementLink;
++import hudson.security.Permission;
++import jenkins.model.Jenkins;
++
++@Extension
++public final class PoolLink extends ManagementLink {
++    @Override
++    public String getDisplayName() {
++        return Messages.PoolLink_DisplayName();
++    }
++
++    @Override
++    public String getUrlName() {
++        return "agent-pools";
++    }
++
++    @Override
++    public String getIconFileName() {
++        return PoolConfiguration.active() ? "symbol-computer" : null;
++    }
++
++    @Override
++    public Permission getRequiredPermission() {
++        return Jenkins.READ;
++    }
++}
+diff --git a/core/src/main/java/jenkins/agents/pools/PoolListeners.java b/core/src/main/java/jenkins/agents/pools/PoolListeners.java
+new file mode 100644
+index 0000000000..ea2496f483
+--- /dev/null
++++ b/core/src/main/java/jenkins/agents/pools/PoolListeners.java
+@@ -0,0 +1,119 @@
++package jenkins.agents.pools;
++
++import hudson.Extension;
++import hudson.model.Computer;
++import hudson.model.Node;
++import hudson.model.Run;
++import hudson.model.TaskListener;
++import hudson.model.listeners.RunListener;
++import hudson.slaves.ComputerListener;
++import hudson.slaves.OfflineCause;
++import jenkins.model.Jenkins;
++import jenkins.model.NodeListener;
++import jenkins.util.Timer;
++
++@Extension
++public final class PoolListeners extends ComputerListener {
++    static void sample(Pool p) {
++        long now = PoolRegistry.now();
++        var usage = p.usage;
++        if (usage.last > 0) usage.add(usage.last, now, usage.online, usage.busy);
++        usage.last = now;
++        usage.online = usage.busy = 0;
++        for (var member : p.members.values()) {
++            var node = Jenkins.get().getNode(member.name);
++            if (!PoolNodes.matches(node, member)) {
++                if (!member.quarantined) {
++                    member.quarantined = true;
++                    p.event("IDENTITY_MISMATCH", member.name, p.tokens.get(member.tokenId));
++                }
++                continue;
++            }
++            member.quarantined = false;
++            member.executors = node.getNumExecutors();
++            member.labels = node.getLabelString();
++            var computer = node.toComputer();
++            if (computer != null && computer.isOnline()) {
++                member.offlineSince = 0;
++                usage.online += computer.countExecutors();
++                usage.busy += computer.countBusy();
++
++            } else if (member.offlineSince == 0) member.offlineSince = now;
++        }
++    }
++
++    public static void executorChanged(Node node) {
++        refresh(node, false, null);
++    }
++
++    private static void refresh(Node node, boolean deleted, String build) {
++        if (node == null || node.getNodeProperties().get(MembershipProperty.class) == null) return;
++        Timer.get()
++                .execute(
++                        () -> {
++                            synchronized (PoolRegistry.class) {
++                                if (!PoolConfiguration.active()) return;
++                                var state = PoolRegistry.get();
++                                for (var p : state.pools.values()) {
++                                    var m = p.members.get(node.getNodeName());
++                                    if (!PoolNodes.matches(node, m)) continue;
++                                    if (deleted
++                                            && !PoolNodes.matches(Jenkins.get().getNode(m.name), m))
++                                        PoolRemoval.release(p, m);
++                                    else {
++                                        sample(p);
++                                        if (build != null) {
++                                            m.lastBuild = build;
++                                            if (m.firstBuild == 0) {
++                                                m.firstBuild = PoolRegistry.now();
++                                                p.usage
++                                                        .at(m.firstBuild)
++                                                        .firstBuild
++                                                        .add(m.firstBuild - m.enrolled);
++                                            }
++                                        }
++                                        state.save();
++                                    }
++                                }
++                            }
++                        });
++    }
++
++    @Override
++    public void onOnline(Computer c, TaskListener listener) {
++        refresh(c.getNode(), false, null);
++    }
++
++    @Override
++    public void onOffline(Computer c, OfflineCause cause) {
++        refresh(c.getNode(), false, null);
++    }
++
++    @Override
++    public void onIdle(Computer c) {
++        refresh(c.getNode(), false, null);
++    }
++
++    @Extension
++    public static final class Nodes extends NodeListener {
++        @Override
++        protected void onDeleted(Node node) {
++            refresh(node, true, null);
++        }
++
++        @Override
++        protected void onUpdated(Node old, Node node) {
++            refresh(node, false, null);
++        }
++    }
++
++    @Extension
++    public static final class Builds extends RunListener<Run<?, ?>> {
++        @Override
++        public void onStarted(Run<?, ?> run, TaskListener listener) {
++            var executor = run.getExecutor();
++            if (executor != null)
++                refresh(executor.getOwner().getNode(), false, run.getExternalizableId());
++        }
++    }
++}
+diff --git a/core/src/main/java/jenkins/agents/pools/PoolMaintenance.java b/core/src/main/java/jenkins/agents/pools/PoolMaintenance.java
+new file mode 100644
+index 0000000000..ce62a38401
+--- /dev/null
++++ b/core/src/main/java/jenkins/agents/pools/PoolMaintenance.java
+@@ -0,0 +1,63 @@
++package jenkins.agents.pools;
++
++import hudson.Extension;
++import hudson.model.AsyncPeriodicWork;
++import hudson.model.TaskListener;
++import java.util.List;
++
++@Extension
++public final class PoolMaintenance extends AsyncPeriodicWork {
++    public PoolMaintenance() {
++        super("Agent pool maintenance");
++    }
++
++    @hudson.init.Initializer(after = hudson.init.InitMilestone.JOB_LOADED)
++    public static void initialize() {
++        synchronized (PoolRegistry.class) {
++            try {
++                var state = PoolRegistry.get();
++                if (!PoolConfiguration.active()) return;
++                PoolNodes.recover(state);
++                for (var pool : state.pools.values()) {
++                    PoolToken.rotate(pool);
++                    PoolListeners.sample(pool);
++                }
++                if (!state.pools.isEmpty()) state.save();
++            } catch (Exception e) {
++                java.util.logging.Logger.getLogger(PoolMaintenance.class.getName())
++                        .log(java.util.logging.Level.SEVERE, "Pool recovery failed", e);
++            }
++        }
++    }
++
++    @Override
++    public long getRecurrencePeriod() {
++        return 60000;
++    }
++
++    @Override
++    protected void execute(TaskListener listener) {
++        synchronized (AdmissionService.NODE_WRITER) {
++            synchronized (PoolRegistry.class) {
++                if (!PoolConfiguration.active()) return;
++                var state = PoolRegistry.get();
++                try {
++                    PoolNodes.recover(state);
++                    for (var p : List.copyOf(state.pools.values())) {
++                        if (p.deleting) {
++                            PoolRemoval.finish(p);
++                            continue;
++                        }
++                        PoolToken.rotate(p);
++                        PoolListeners.sample(p);
++                        for (var m : List.copyOf(p.members.values()))
++                            PoolRemoval.remove(p, m, true);
++                    }
++                    if (!state.pools.isEmpty()) state.save();
++                } catch (Exception e) {
++                    e.printStackTrace(listener.error("Pool reconciliation failed"));
++                }
++            }
++        }
++    }
++}
+diff --git a/core/src/main/java/jenkins/agents/pools/PoolManagement.java b/core/src/main/java/jenkins/agents/pools/PoolManagement.java
+new file mode 100644
+index 0000000000..0a122338d1
+--- /dev/null
++++ b/core/src/main/java/jenkins/agents/pools/PoolManagement.java
+@@ -0,0 +1,73 @@
++package jenkins.agents.pools;
++
++import hudson.util.Secret;
++import java.net.URI;
++import java.util.List;
++import jenkins.model.Jenkins;
++import org.kohsuke.stapler.StaplerRequest2;
++
++final class PoolManagement {
++    static Pool create(String name, int ceiling) {
++        PoolAccess.read();
++        Jenkins.get().checkPermission(Jenkins.ADMINISTER);
++        var state = PoolRegistry.get();
++        Pool p = new Pool(name, ceiling);
++        if (state.pools.putIfAbsent(name, p) != null)
++            throw new IllegalArgumentException("Duplicate pool");
++        PoolToken.issue(p, "Default", 0, 168);
++        state.save();
++        return p;
++    }
++
++    static String field(StaplerRequest2 req, String name, String fallback) {
++        String value = req.getParameter(name);
++        return value == null ? fallback : value.trim();
++    }
++
++    static void edit(Pool p, StaplerRequest2 req) {
++        PoolAccess.check(p);
++        if (!Jenkins.get().hasPermission(Jenkins.ADMINISTER)) {
++            for (String key :
++                    List.of("maintainers", "ceiling", "allowed", "prefix", "origins", "trusted"))
++                EnrollmentRequest.require(req.getParameter(key) == null);
++        }
++        int ceiling = Integer.parseInt(field(req, "ceiling", "" + p.ceiling));
++        int executors = Integer.parseInt(field(req, "executors", "" + p.executors));
++        int minutes = Integer.parseInt(field(req, "minutes", "" + p.minutes));
++        EnrollmentRequest.require(
++                ceiling > 0 && executors > 0 && executors <= 1024 && minutes >= 0);
++        final String prefix = EnrollmentRequest.atom(field(req, "prefix", p.prefix));
++        String maintainers = field(req, "maintainers", p.maintainers);
++        for (String sid : maintainers.split("\\s+"))
++            EnrollmentRequest.require(sid.isEmpty() || sid.matches("(user|group):.+"));
++        String allowed = field(req, "allowed", p.allowed);
++        String labels = field(req, "labels", p.labels);
++        EnrollmentRequest.require(Pool.atoms(allowed).containsAll(Pool.atoms(labels)));
++        HookPolicy hook = new HookPolicy();
++        hook.origins = field(req, "origins", p.hook.origins);
++        hook.endpoint = field(req, "endpoint", p.hook.endpoint);
++        hook.allowFailure =
++                Boolean.parseBoolean(field(req, "allowFailure", "" + p.hook.allowFailure));
++        hook.trusted = Boolean.parseBoolean(field(req, "trusted", "" + p.hook.trusted));
++        if (!hook.endpoint.isEmpty()) {
++            URI uri = URI.create(hook.endpoint);
++            hook.validate(uri);
++            if (hook.endpoint.equals(p.hook.endpoint)) hook.secret = p.hook.secret;
++            else if (!Jenkins.get().hasPermission(Jenkins.ADMINISTER)) hook.trusted = false;
++            String secret = field(req, "secret", "");
++            if (!secret.isEmpty()) hook.secret = Secret.fromString(secret);
++        }
++        p.description = field(req, "description", p.description);
++        p.root = field(req, "root", p.root);
++        p.ceiling = ceiling;
++        p.executors = executors;
++        p.minutes = minutes;
++        p.prefix = prefix;
++        p.maintainers = maintainers;
++        p.allowed = allowed;
++        p.labels = labels;
++        p.hook = hook;
++        p.revision++;
++        PoolRegistry.get().save();
++    }
++}
+diff --git a/core/src/main/java/jenkins/agents/pools/PoolMember.java b/core/src/main/java/jenkins/agents/pools/PoolMember.java
+new file mode 100644
+index 0000000000..f915a78a6c
+--- /dev/null
++++ b/core/src/main/java/jenkins/agents/pools/PoolMember.java
+@@ -0,0 +1,38 @@
++package jenkins.agents.pools;
++
++import java.util.Map;
++import java.util.UUID;
++
++final class PoolMember {
++    String id = UUID.randomUUID().toString();
++    final String generation = UUID.randomUUID().toString();
++    String name, poolId, tokenId, labels, root, os, arch, lastBuild;
++    Map<String, String> facts;
++    int executors;
++    long enrolled, offlineSince, firstBuild;
++    boolean keep, quarantined;
++    TransferGrant grant;
++
++    PoolMember(Pool p, PoolToken t, EnrollmentRequest request, PoolMember old) {
++        name = request.name;
++        poolId = p.id;
++        tokenId = t.id;
++        facts = request.facts;
++        os = request.os;
++        arch = request.arch;
++        labels = String.join(" ", request.labels);
++        executors = request.executors == 0 ? p.executors : request.executors;
++        root =
++                p.root.isBlank()
++                        ? (os.startsWith("win") ? "C:\\jenkins\\agent" : "/home/jenkins/agent")
++                        : p.root;
++        enrolled = offlineSince = PoolRegistry.now();
++        if (old != null) {
++            id = old.id;
++            root = old.root;
++            keep = old.keep;
++            firstBuild = old.firstBuild;
++            lastBuild = old.lastBuild;
++        }
++    }
++}
+diff --git a/core/src/main/java/jenkins/agents/pools/PoolNodes.java b/core/src/main/java/jenkins/agents/pools/PoolNodes.java
+new file mode 100644
+index 0000000000..b1d67b0a2e
+--- /dev/null
++++ b/core/src/main/java/jenkins/agents/pools/PoolNodes.java
+@@ -0,0 +1,67 @@
++package jenkins.agents.pools;
++
++import hudson.model.Node;
++import hudson.slaves.DumbSlave;
++import hudson.slaves.JNLPLauncher;
++import jenkins.model.Jenkins;
++
++final class PoolNodes {
++    static boolean matches(Node node, PoolMember member) {
++        var prop = node == null ? null : node.getNodeProperties().get(MembershipProperty.class);
++        return prop != null && member != null && prop.id.equals(member.id);
++    }
++
++    static DumbSlave install(PoolMember m, boolean returning) throws Exception {
++        Jenkins j = Jenkins.get();
++        Node existing = j.getNode(m.name);
++        if (returning) {
++            if (!matches(existing, m)
++                    || !(existing instanceof DumbSlave slave)
++                    || !offline(existing)) throw new IllegalStateException();
++            slave.setLabelString(m.labels);
++            slave.setNumExecutors(m.executors);
++            slave.setMode(Node.Mode.EXCLUSIVE);
++            slave.save();
++            return slave;
++        }
++        var launcher = new JNLPLauncher(true);
++        launcher.setWebSocket(true);
++        var slave = new DumbSlave(m.name, m.root, launcher);
++        slave.setMode(Node.Mode.EXCLUSIVE);
++        slave.setNumExecutors(m.executors);
++        slave.setLabelString(m.labels);
++        slave.getNodeProperties().add(new MembershipProperty(m.id));
++        if (!j.getNodesObject().addNodeIfAbsent(slave)) throw new IllegalStateException();
++        return slave;
++    }
++
++    static boolean offline(Node node) {
++        var c = node.toComputer();
++        return c == null || (c.getChannel() == null && !c.isConnecting());
++    }
++
++    static void recover(PoolRegistry state) throws Exception {
++        for (var m : java.util.List.copyOf(state.preparing.values())) {
++            var candidate = Jenkins.get().getNode(m.name);
++            if (matches(candidate, m)) Jenkins.get().removeNode(candidate);
++        }
++        synchronized (PoolRegistry.class) {
++            if (!state.preparing.isEmpty()) {
++                state.preparing.clear();
++                state.save();
++            }
++        }
++        PoolMember pending = state.pending;
++        if (pending == null) return;
++        var node = Jenkins.get().getNode(pending.name);
++        if (matches(node, pending)) {
++            var old = state.member(pending.name);
++            if (old == null) Jenkins.get().removeNode(node);
++            else install(old, true);
++        }
++        synchronized (PoolRegistry.class) {
++            state.pending = null;
++            state.save();
++        }
++    }
++}
+diff --git a/core/src/main/java/jenkins/agents/pools/PoolRegistry.java b/core/src/main/java/jenkins/agents/pools/PoolRegistry.java
+new file mode 100644
+index 0000000000..34717d5b9f
+--- /dev/null
++++ b/core/src/main/java/jenkins/agents/pools/PoolRegistry.java
+@@ -0,0 +1,96 @@
++package jenkins.agents.pools;
++
++import java.io.IOException;
++import java.io.UncheckedIOException;
++import java.time.Clock;
++import java.util.HashSet;
++import java.util.LinkedHashMap;
++import java.util.Map;
++import java.util.Set;
++import jenkins.model.Jenkins;
++
++final class PoolRegistry {
++    static Clock clock = Clock.systemUTC();
++    static long epoch;
++
++    static long now() {
++        return clock.millis();
++    }
++
++    private static Jenkins owner;
++    private static PoolRegistry instance;
++    private static PoolJournal journal;
++    int version = 1;
++    long sequence;
++    final Map<String, Pool> pools = new LinkedHashMap<>();
++    final Set<String> retired = new HashSet<>();
++    PoolMember pending;
++    final Map<String, PoolMember> preparing = new LinkedHashMap<>();
++
++    // Queue callbacks must never take the writer monitor while Jenkins holds the queue lock.
++    record Route(String id, String generation, Set<String> allowed) {}
++
++    private static volatile Map<String, Route> routes = Map.of();
++    private static volatile Set<String> fenced = Set.of();
++
++    static boolean retired(String name) {
++        return fenced.contains(name);
++    }
++
++    static Route route(String name) {
++        return routes.get(name);
++    }
++
++    private void publish() {
++        Map<String, Route> next = new LinkedHashMap<>();
++        for (var p : pools.values()) {
++            if (p.deleting) continue;
++            var allowed = Set.copyOf(Pool.atoms(p.allowed));
++            for (var m : p.members.values()) {
++                if (m.quarantined || pending != null && pending.name.equals(m.name)) continue;
++                next.put(
++                        m.name,
++                        new Route(
++                                m.id, m.generation, m.name.startsWith(p.prefix) ? allowed : null));
++            }
++        }
++        fenced = Set.copyOf(retired);
++        routes = Map.copyOf(next);
++    }
++
++    static synchronized PoolRegistry get() {
++        if (owner != Jenkins.get() || instance == null) {
++            try {
++                journal = new PoolJournal();
++                instance = journal.load();
++                instance.publish();
++                owner = Jenkins.get();
++            } catch (IOException e) {
++                routes = Map.of();
++                throw new UncheckedIOException(e);
++            }
++        }
++        return instance;
++    }
++
++    Pool pool(String name) {
++        Pool p = pools.get(name);
++        if (p == null || p.deleting) throw new IllegalArgumentException("Unknown pool");
++        return p;
++    }
++
++    PoolMember member(String name) {
++        for (Pool p : pools.values()) if (p.members.containsKey(name)) return p.members.get(name);
++        return null;
++    }
++
++    void save() {
++        try {
++            journal.append(this);
++            publish();
++        } catch (IOException ex) {
++            instance = null;
++            throw new UncheckedIOException(ex);
++        }
++    }
++}
+diff --git a/core/src/main/java/jenkins/agents/pools/PoolRemoval.java b/core/src/main/java/jenkins/agents/pools/PoolRemoval.java
+new file mode 100644
+index 0000000000..b5d889d000
+--- /dev/null
++++ b/core/src/main/java/jenkins/agents/pools/PoolRemoval.java
+@@ -0,0 +1,45 @@
++package jenkins.agents.pools;
++
++import hudson.model.Node;
++import jenkins.model.Jenkins;
++
++final class PoolRemoval {
++    static void remove(Pool p, PoolMember m, boolean expire) throws Exception {
++        Node node = Jenkins.get().getNode(m.name);
++        if (!PoolNodes.matches(node, m) || p.members.get(m.name) != m) return;
++        if (expire
++                && (m.keep
++                        || m.offlineSince == 0
++                        || PoolRegistry.now() - m.offlineSince < p.minutes * 60000L
++                        || !PoolNodes.offline(node))) return;
++        if (node.toComputer() != null) node.toComputer().disconnect(null);
++        Jenkins.get().removeNode(node);
++        release(p, m);
++    }
++
++    static void release(Pool p, PoolMember m) {
++        if (p.members.remove(m.name, m)) {
++            p.event("REMOVED", m.name, p.tokens.get(m.tokenId));
++            PoolRegistry.get().retired.add(m.name);
++            PoolRegistry.get().save();
++        }
++    }
++
++    static void delete(Pool p) throws Exception {
++        Jenkins.get().checkPermission(Jenkins.ADMINISTER);
++        p.deleting = true;
++        p.revision++;
++        for (PoolToken token : p.tokens.values())
++            if (token.revokedBy == null) TokenService.revoke(p, token);
++        PoolRegistry.get().save();
++        finish(p);
++    }
++
++    static void finish(Pool p) throws Exception {
++        for (var m : java.util.List.copyOf(p.members.values())) remove(p, m, false);
++        if (p.members.isEmpty()) {
++            PoolRegistry.get().pools.remove(p.name);
++            PoolRegistry.get().save();
++        }
++    }
++}
+diff --git a/core/src/main/java/jenkins/agents/pools/PoolReport.java b/core/src/main/java/jenkins/agents/pools/PoolReport.java
+new file mode 100644
+index 0000000000..d91841c3a4
+--- /dev/null
++++ b/core/src/main/java/jenkins/agents/pools/PoolReport.java
+@@ -0,0 +1,152 @@
++package jenkins.agents.pools;
++
++import hudson.model.Run;
++import java.util.ArrayList;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.TreeSet;
++import jenkins.model.Jenkins;
++import org.kohsuke.stapler.export.Exported;
++import org.kohsuke.stapler.export.ExportedBean;
++
++@ExportedBean(defaultVisibility = 2)
++public final class PoolReport {
++    @Exported public String name, description, labels, effectiveLabels;
++    @Exported public int online, ceiling, membership;
++    @Exported public Double utilization;
++    @Exported
++    public List<Map<String, Object>> agents = new ArrayList<>(),
++            activity = new ArrayList<>(),
++            tokens;
++    @Exported public Map<String, String> bootstrap;
++    @Exported public List<Map<String, Object>> metrics = new ArrayList<>();
++
++    static int online(Pool p) {
++        int count = 0;
++        for (var m : p.members.values()) {
++            var n = Jenkins.get().getNode(m.name);
++            if (PoolNodes.matches(n, m) && n.toComputer() != null && n.toComputer().isOnline())
++                count++;
++        }
++        return count;
++    }
++
++    PoolReport(Pool p) {
++        boolean manager = PoolAccess.manager(p);
++        name = p.name;
++        description = p.description;
++        labels = p.labels;
++        online = online(p);
++        ceiling = p.ceiling;
++        membership = p.members.size();
++        utilization = p.usage.utilization(PoolRegistry.now());
++        bootstrap = Bootstrap.render(p, false);
++        var effective = new TreeSet<String>();
++        for (var m : p.members.values()) {
++            var node = Jenkins.get().getNode(m.name);
++            var row = new LinkedHashMap<String, Object>();
++            row.put("name", m.name);
++            row.put(
++                    "online",
++                    PoolNodes.matches(node, m)
++                            && node.toComputer() != null
++                            && node.toComputer().isOnline());
++            row.put("labels", m.labels);
++            if (PoolNodes.matches(node, m)) {
++                for (var label : node.getAssignedLabels()) effective.add(label.getName());
++            }
++            row.put("executors", m.executors);
++            row.put("enrolled", m.enrolled);
++            row.put("note", p.tokens.get(m.tokenId).note);
++            row.put("image", m.facts.getOrDefault("image", ""));
++            row.put("keep", m.keep);
++            row.put("quarantined", m.quarantined);
++            if (manager) row.put("facts", m.facts);
++            if (m.lastBuild != null) {
++                try {
++                    var run = Run.fromExternalizableId(m.lastBuild);
++                    if (run != null && run.hasPermission(hudson.model.Item.READ))
++                        row.put("lastBuild", m.lastBuild);
++                } catch (org.springframework.security.access.AccessDeniedException ignored) {
++                    // Build visibility is independent of pool access.
++                }
++            }
++            agents.add(row);
++        }
++        effectiveLabels = String.join(" ", effective);
++        for (var e : p.events.reversed()) {
++            var row = new LinkedHashMap<String, Object>();
++            row.put("sequence", e.sequence);
++            row.put("time", e.time);
++            row.put("actor", e.actor);
++            row.put("code", e.code);
++            row.put("reason", e.reason);
++            row.put("memberId", e.memberId);
++            row.put("sourceId", e.sourceId);
++            row.put("destinationId", e.destinationId);
++            row.put("name", e.name);
++            row.put("note", e.note);
++            row.put("issuer", e.issuer);
++            row.put("tokenId", e.tokenId);
++            row.put("status", e.status);
++            row.put("duration", e.duration);
++            if (manager) {
++                row.put("peer", e.peer);
++                row.put("facts", e.facts);
++                row.put("diagnostic", e.diagnostic);
++            }
++            activity.add(row);
++        }
++        if (manager) {
++            tokens = new ArrayList<>();
++            for (var t : p.tokens.values()) {
++                var row = new LinkedHashMap<String, Object>();
++                row.put("id", t.id);
++                row.put("prefix", t.prefix);
++                row.put("issuer", t.issuer);
++                row.put("note", t.note);
++                row.put("created", t.created);
++                row.put("expiry", t.expiry);
++                row.put("used", t.used);
++                row.put("limit", t.limit);
++                row.put("status", t.status());
++                row.put("predecessor", t.predecessor);
++                row.put("rotationActor", t.rotationActor);
++                row.put("revokedBy", t.revokedBy);
++                row.put("revoked", t.revoked);
++                tokens.add(row);
++            }
++        }
++        p.usage.minutes.forEach(
++                (minute, b) -> {
++                    if (minute >= PoolRegistry.now() / 60000 - 1440)
++                        metrics.add(
++                                Map.of(
++                                        "minute",
++                                        minute,
++                                        "joins",
++                                        b.joins,
++                                        "refusals",
++                                        b.refusals,
++                                        "hookLatency",
++                                        b.latency,
++                                        "firstBuildDelay",
++                                        b.firstBuild,
++                                        "onlineMillis",
++                                        b.online,
++                                        "busyMillis",
++                                        b.busy));
++                });
++    }
++
++    @ExportedBean
++    public static final class Listing {
++        @Exported public final List<PoolReport> pools = new ArrayList<>();
++
++        Listing() {
++            for (Pool p : PoolRegistry.get().pools.values())
++                if (!p.deleting) pools.add(new PoolReport(p));
++        }
++    }
++}
+diff --git a/core/src/main/java/jenkins/agents/pools/PoolToken.java b/core/src/main/java/jenkins/agents/pools/PoolToken.java
+new file mode 100644
+index 0000000000..d173f0bf0d
+--- /dev/null
++++ b/core/src/main/java/jenkins/agents/pools/PoolToken.java
+@@ -0,0 +1,88 @@
++package jenkins.agents.pools;
++
++import hudson.util.Secret;
++import java.nio.charset.StandardCharsets;
++import java.security.MessageDigest;
++import java.security.NoSuchAlgorithmException;
++import java.security.SecureRandom;
++import java.util.Base64;
++import java.util.UUID;
++import jenkins.model.Jenkins;
++
++final class PoolToken {
++    private static final SecureRandom RANDOM = new SecureRandom();
++    final String id = UUID.randomUUID().toString();
++    final String prefix, issuer, note, poolId;
++    final long created = PoolRegistry.now(), expiry;
++    final int limit;
++    final byte[] digest;
++    int used;
++    long revoked;
++    String revokedBy, predecessor, rotationActor;
++
++    private PoolToken(Pool p, String value, String note, String issuer, int limit, int hours) {
++        prefix = value.substring(0, 6);
++        digest = hash(value);
++        this.note = note;
++        this.issuer = issuer;
++        this.limit = limit;
++        expiry = created + hours * 3600000L;
++        poolId = p.id;
++        p.tokens.put(id, this);
++        p.event("ISSUED", "", this);
++    }
++
++    private static byte[] hash(String value) {
++        try {
++            return MessageDigest.getInstance("SHA-256")
++                    .digest(value.getBytes(StandardCharsets.UTF_8));
++        } catch (NoSuchAlgorithmException e) {
++            throw new AssertionError(e);
++        }
++    }
++
++    boolean matches(String value) {
++        return MessageDigest.isEqual(digest, hash(value));
++    }
++
++    String status() {
++        if (revokedBy != null) return "REVOKED_TOKEN";
++        if (expiry <= PoolRegistry.now()) return "EXPIRED_TOKEN";
++        return limit > 0 && used >= limit ? "USES_EXHAUSTED" : "ACTIVE";
++    }
++
++    static String issue(Pool p, String note, int limit, int hours) {
++        byte[] bytes = new byte[32];
++        RANDOM.nextBytes(bytes);
++        String value = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
++        PoolToken old = p.tokens.get(p.current);
++        var token =
++                new PoolToken(
++                        p,
++                        value,
++                        note,
++                        limit == 0 && old != null
++                                ? old.issuer
++                                : Jenkins.getAuthentication2().getName(),
++                        limit,
++                        hours);
++        if (limit == 0) {
++            token.predecessor = p.current;
++            token.rotationActor = old == null ? token.issuer : "SYSTEM";
++            p.current = token.id;
++            p.bootstrap = Secret.fromString(value);
++        }
++        return value;
++    }
++
++    static void rotate(Pool p) {
++        PoolToken t = p.tokens.get(p.current);
++        if (!p.deleting
++                && (t == null
++                        || t.revokedBy != null
++                        || t.expiry - PoolRegistry.now() <= 86400000L)) {
++            issue(p, "Default", 0, 168);
++            PoolRegistry.get().save();
++        }
++    }
++}
+diff --git a/core/src/main/java/jenkins/agents/pools/PoolUsage.java b/core/src/main/java/jenkins/agents/pools/PoolUsage.java
+new file mode 100644
+index 0000000000..d32dfa87d9
+--- /dev/null
++++ b/core/src/main/java/jenkins/agents/pools/PoolUsage.java
+@@ -0,0 +1,45 @@
++package jenkins.agents.pools;
++
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.TreeMap;
++
++final class PoolUsage {
++    static final class Bucket {
++        long online, busy, joins;
++        Map<String, Integer> refusals = new HashMap<>();
++        List<Long> latency = new ArrayList<>(), firstBuild = new ArrayList<>();
++    }
++
++    final Map<Long, Bucket> minutes = new TreeMap<>();
++    transient long last;
++    transient int online, busy;
++
++    Bucket at(long time) {
++        long minute = time / 60000;
++        minutes.keySet().removeIf(k -> k < minute - 1440);
++        return minutes.computeIfAbsent(minute, k -> new Bucket());
++    }
++
++    void add(long from, long to, int count, int active) {
++        while (from < to) {
++            long end = Math.min(to, (from / 60000 + 1) * 60000);
++            var b = at(from);
++            b.online += count * (end - from);
++            b.busy += active * (end - from);
++            from = end;
++        }
++    }
++
++    Double utilization(long now) {
++        long total = 0, used = 0;
++        for (var entry : minutes.entrySet()) {
++            if (entry.getKey() < now / 60000 - 1440) continue;
++            total += entry.getValue().online;
++            used += entry.getValue().busy;
++        }
++        return total == 0 ? null : (double) used / total;
++    }
++}
+diff --git a/core/src/main/java/jenkins/agents/pools/RemoveAgentPoolMemberCommand.java b/core/src/main/java/jenkins/agents/pools/RemoveAgentPoolMemberCommand.java
+new file mode 100644
+index 0000000000..e84a4fde1d
+--- /dev/null
++++ b/core/src/main/java/jenkins/agents/pools/RemoveAgentPoolMemberCommand.java
+@@ -0,0 +1,33 @@
++package jenkins.agents.pools;
++
++import hudson.Extension;
++import hudson.cli.CLICommand;
++import org.kohsuke.args4j.Argument;
++
++@Extension
++public final class RemoveAgentPoolMemberCommand extends CLICommand {
++    @Argument(index = 0, required = true, metaVar = "POOL")
++    public String pool;
++
++    @Argument(index = 1, required = true, metaVar = "NAME")
++    public String name;
++
++    @Override
++    public String getShortDescription() {
++        return "Remove an agent pool member";
++    }
++
++    @Override
++    protected int run() throws Exception {
++        synchronized (PoolRegistry.class) {
++            PoolAccess.read();
++            var state = PoolRegistry.get();
++            Pool p = state.pool(pool);
++            PoolAccess.check(p);
++            var member = p.members.get(name);
++            if (member == null) throw new IllegalArgumentException("Unknown member");
++            PoolRemoval.remove(p, member, false);
++        }
++        return 0;
++    }
++}
+diff --git a/core/src/main/java/jenkins/agents/pools/RevokeAgentPoolTokenCommand.java b/core/src/main/java/jenkins/agents/pools/RevokeAgentPoolTokenCommand.java
+new file mode 100644
+index 0000000000..771feca327
+--- /dev/null
++++ b/core/src/main/java/jenkins/agents/pools/RevokeAgentPoolTokenCommand.java
+@@ -0,0 +1,31 @@
++package jenkins.agents.pools;
++
++import hudson.Extension;
++import hudson.cli.CLICommand;
++import org.kohsuke.args4j.Argument;
++
++@Extension
++public final class RevokeAgentPoolTokenCommand extends CLICommand {
++    @Argument(index = 0, required = true, metaVar = "POOL")
++    public String pool;
++
++    @Argument(index = 1, required = true, metaVar = "PREFIX")
++    public String prefix;
++
++    @Override
++    public String getShortDescription() {
++        return "Revoke an agent pool token";
++    }
++
++    @Override
++    protected int run() throws Exception {
++        synchronized (PoolRegistry.class) {
++            PoolAccess.read();
++            var state = PoolRegistry.get();
++            Pool p = state.pool(pool);
++            PoolAccess.check(p);
++            TokenService.revoke(p, TokenService.resolve(p, prefix));
++        }
++        return 0;
++    }
++}
+diff --git a/core/src/main/java/jenkins/agents/pools/TokenService.java b/core/src/main/java/jenkins/agents/pools/TokenService.java
+new file mode 100644
+index 0000000000..ddaaaed3ef
+--- /dev/null
++++ b/core/src/main/java/jenkins/agents/pools/TokenService.java
+@@ -0,0 +1,39 @@
++package jenkins.agents.pools;
++
++import jenkins.model.Jenkins;
++
++final class TokenService {
++    static String issue(Pool p, int uses, String lifetime, String note) {
++        PoolAccess.check(p);
++        EnrollmentRequest.require(uses > 0 && uses <= p.ceiling && note.length() <= 256);
++        int hours =
++                switch (lifetime) {
++                    case "1h" -> 1;
++                    case "24h" -> 24;
++                    case "7d" -> 168;
++                    default -> throw new IllegalArgumentException("Invalid lifetime");
++                };
++        String value = PoolToken.issue(p, note, uses, hours);
++        PoolRegistry.get().save();
++        return value;
++    }
++
++    static PoolToken resolve(Pool p, String prefix) {
++        var matches =
++                p.tokens.values().stream()
++                        .filter(t -> t.prefix.startsWith(prefix) || t.id.equals(prefix))
++                        .toList();
++        if (prefix.isBlank() || matches.size() != 1)
++            throw new IllegalArgumentException("Unknown or ambiguous prefix");
++        return matches.getFirst();
++    }
++
++    static void revoke(Pool p, PoolToken t) {
++        PoolAccess.check(p);
++        t.revoked = PoolRegistry.now();
++        t.revokedBy = Jenkins.getAuthentication2().getName();
++        p.event("REVOKED", "", t);
++        if (p.current.equals(t.id)) PoolToken.rotate(p);
++        PoolRegistry.get().save();
++    }
++}
+diff --git a/core/src/main/java/jenkins/agents/pools/TransferGrant.java b/core/src/main/java/jenkins/agents/pools/TransferGrant.java
+new file mode 100644
+index 0000000000..3a4812d12a
+--- /dev/null
++++ b/core/src/main/java/jenkins/agents/pools/TransferGrant.java
+@@ -0,0 +1,40 @@
++package jenkins.agents.pools;
++
++import jenkins.model.Jenkins;
++
++final class TransferGrant {
++    final String generation, destination, token, authorizer;
++    final long expiry, revision;
++    final boolean system;
++
++    TransferGrant(Pool source, PoolMember member, Pool dest, PoolToken t) {
++        PoolAccess.check(source);
++        generation = member.generation;
++        destination = dest.id;
++        token = t.id;
++        system = Jenkins.getAuthentication2() == hudson.security.ACL.SYSTEM2;
++        authorizer = Jenkins.getAuthentication2().getName();
++        expiry = Math.min(t.expiry, PoolRegistry.now() + 3600000L);
++        revision = source.revision;
++    }
++
++    boolean matches(Pool source, PoolMember m, Pool p, PoolToken t) {
++        return generation.equals(m.generation)
++                && destination.equals(p.id)
++                && token.equals(t.id)
++                && expiry > PoolRegistry.now()
++                && revision == source.revision
++                && stillAuthorized(source);
++    }
++
++    private boolean stillAuthorized(Pool source) {
++        if (system) return true;
++        var user = hudson.model.User.getById(authorizer, false);
++        if (user == null) return false;
++        try (var ignored = hudson.security.ACL.as2(user.impersonate2())) {
++            return Jenkins.get().hasPermission(Jenkins.READ) && PoolAccess.manager(source);
++        } catch (org.springframework.security.core.AuthenticationException e) {
++            return false;
++        }
++    }
++}
+diff --git a/core/src/main/java/jenkins/model/Jenkins.java b/core/src/main/java/jenkins/model/Jenkins.java
+index 1aa3a6aeb8..e8abafafd3 100644
+--- a/core/src/main/java/jenkins/model/Jenkins.java
++++ b/core/src/main/java/jenkins/model/Jenkins.java
+@@ -5302,6 +5302,10 @@ public class Jenkins extends AbstractCIBase implements DirectlyModifiableTopLeve
+         return restOfPath.matches("(/manage)?/computer/[^/]+/" + prefix + "-agent[.]jnlp");
+     }
+ 
++    public boolean isAgentPoolsVisible() {
++        return hasPermission(READ) && jenkins.agents.pools.PoolConfiguration.active();
++    }
++
+     /**
+      * Gets a list of unprotected root actions.
+      * These URL prefixes should be exempted from access control checks by container-managed security.
+diff --git a/core/src/main/java/jenkins/slaves/JnlpAgentReceiver.java b/core/src/main/java/jenkins/slaves/JnlpAgentReceiver.java
+index 774e65c170..703b85b9c2 100644
+--- a/core/src/main/java/jenkins/slaves/JnlpAgentReceiver.java
++++ b/core/src/main/java/jenkins/slaves/JnlpAgentReceiver.java
+@@ -73,7 +73,7 @@ public abstract class JnlpAgentReceiver extends JnlpConnectionStateListener impl
+ 
+         @Override
+         public String getSecretOf(@NonNull String clientName) {
+-            return SLAVE_SECRET.mac(clientName);
++            return jenkins.agents.pools.PoolCredentials.secret(clientName);
+         }
+     }
+ }
+diff --git a/core/src/main/resources/hudson/model/ComputerSet/index.jelly b/core/src/main/resources/hudson/model/ComputerSet/index.jelly
+index dc9a48ffed..82192e5d5b 100644
+--- a/core/src/main/resources/hudson/model/ComputerSet/index.jelly
++++ b/core/src/main/resources/hudson/model/ComputerSet/index.jelly
+@@ -61,6 +61,7 @@ THE SOFTWARE.
+   </j:set>
+ 
+   <l:settings-subpage header="${header}" width="wide">
++      <j:if test="${app.agentPoolsVisible}"><a href="${rootURL}/agent-pools/">${%Agent Pools}</a></j:if>
+     <j:set var="monitors" value="${it._monitors}"/>
+     <j:set var="tableWidth" value="${3}"/>
+     <t:setIconSize/>
+diff --git a/core/src/main/resources/hudson/model/View/sidepanel.jelly b/core/src/main/resources/hudson/model/View/sidepanel.jelly
+index 4b80df5131..0b1c7eb123 100644
+--- a/core/src/main/resources/hudson/model/View/sidepanel.jelly
++++ b/core/src/main/resources/hudson/model/View/sidepanel.jelly
+@@ -43,6 +43,7 @@ THE SOFTWARE.
+     <st:include page="app-bar.jelly" it="${it.owner.user}" optional="true" />
+ 
+     <l:tasks>
++      <j:if test="${app.agentPoolsVisible}"><l:task href="${rootURL}/agent-pools/" icon="symbol-computer" title="${%Agent Pools}" permission="${app.READ}"/></j:if>
+       <st:include page="tasks-top.jelly" it="${it.owner}" optional="true" />
+ 
+       <j:if test="${!newDashboardPage}">
+diff --git a/core/src/main/resources/jenkins/agents/pools/Messages.properties b/core/src/main/resources/jenkins/agents/pools/Messages.properties
+new file mode 100644
+index 0000000000..eb107fac25
+--- /dev/null
++++ b/core/src/main/resources/jenkins/agents/pools/Messages.properties
+@@ -0,0 +1 @@
++PoolLink.DisplayName=Agent Pools
+diff --git a/core/src/main/resources/jenkins/agents/pools/PoolAction/activity.jelly b/core/src/main/resources/jenkins/agents/pools/PoolAction/activity.jelly
+new file mode 100644
+index 0000000000..1fad2c434d
+--- /dev/null
++++ b/core/src/main/resources/jenkins/agents/pools/PoolAction/activity.jelly
+@@ -0,0 +1,12 @@
++<?jelly escape-by-default="true"?>
++<j:jelly xmlns:j="jelly:core" xmlns:st="jelly:stapler">
++<h2>${%Activity}</h2>
++<table class="jenkins-table">
++  <thead><tr><th>${%Time}</th><th>${%Actor}</th><th>${%Outcome}</th><th>${%Agent}</th><th>${%Token}</th><th>${%Note}</th><th>${%Issuer}</th><th>${%Hook status}</th><th>${%Duration in ms}</th><th></th></tr></thead>
++  <tbody>
++<j:forEach var="row" items="${p.activity}"><tr><td>${row.time}</td><td>${row.actor}</td><td>${row.code}</td><td>${row.name}</td><td>${row.tokenId}</td><td>${row.note}</td><td>${row.issuer}</td><td>${row.status}</td><td>${row.duration}</td><td></td></tr>
++<j:if test="${it.manager}"><tr><td colspan="10">${row.peer} ${row.facts} ${row.diagnostic}</td></tr></j:if>
++</j:forEach>
++  </tbody>
++</table>
++</j:jelly>
+diff --git a/core/src/main/resources/jenkins/agents/pools/PoolAction/agents.jelly b/core/src/main/resources/jenkins/agents/pools/PoolAction/agents.jelly
+new file mode 100644
+index 0000000000..2b555047e3
+--- /dev/null
++++ b/core/src/main/resources/jenkins/agents/pools/PoolAction/agents.jelly
+@@ -0,0 +1,24 @@
++<?jelly escape-by-default="true"?>
++<j:jelly xmlns:j="jelly:core" xmlns:st="jelly:stapler">
++<h2>${%Agents}</h2>
++<table class="jenkins-table">
++  <thead><tr><th>${%Name}</th><th>${%Online}</th><th>${%Labels}</th><th>${%Executors}</th><th>${%Enrolled}</th><th>${%Token note}</th><th>${%Image}</th><th>${%Last build}</th><th>${%Keep}</th><th></th></tr></thead>
++  <tbody>
++<j:forEach var="row" items="${p.agents}">
++  <tr><td>${row.name}</td><td>${row.online}</td><td>${row.labels}</td><td>${row.executors}</td><td>${row.enrolled}</td><td>${row.note}</td><td>${row.image}</td><td>${row.lastBuild}</td><td>${row.keep}</td><td>
++  <j:if test="${it.manager}">
++    <form method="post" action="mutate">
++      <input type="hidden" name="name" value="${row.name}"/>
++      <button name="operation" value="keep">${%Toggle Keep}</button>
++      <button name="operation" value="disconnect">${%Disconnect}</button>
++      <button name="operation" value="remove">${%Remove}</button>
++      <label>${%Destination}<input name="destination" value="${p.name}"/></label>
++      <label>${%Token prefix}<input name="prefix"/></label>
++      <button name="operation" value="grant">${%Grant return or move}</button>
++    </form>
++  </j:if>
++</td></tr>
++</j:forEach>
++  </tbody>
++</table>
++</j:jelly>
+diff --git a/core/src/main/resources/jenkins/agents/pools/PoolAction/bootstrap.jelly b/core/src/main/resources/jenkins/agents/pools/PoolAction/bootstrap.jelly
+new file mode 100644
+index 0000000000..ac288e9d58
+--- /dev/null
++++ b/core/src/main/resources/jenkins/agents/pools/PoolAction/bootstrap.jelly
+@@ -0,0 +1,9 @@
++<?jelly escape-by-default="true"?>
++<j:jelly xmlns:l="/lib/layout" xmlns:j="jelly:core" xmlns:st="jelly:stapler">
++<h2>${%Bootstrap}</h2>
++<st:include page="help.jelly"/>
++<j:forEach var="entry" items="${it.examples.entrySet()}">
++  <h3>${entry.key} <l:copyButton text="${entry.value}"/></h3>
++  <textarea class="jenkins-input" rows="16" readonly="readonly">${entry.value}</textarea>
++</j:forEach>
++</j:jelly>
+diff --git a/core/src/main/resources/jenkins/agents/pools/PoolAction/cloud-init.yaml b/core/src/main/resources/jenkins/agents/pools/PoolAction/cloud-init.yaml
+new file mode 100644
+index 0000000000..2a022f5a09
+--- /dev/null
++++ b/core/src/main/resources/jenkins/agents/pools/PoolAction/cloud-init.yaml
+@@ -0,0 +1,22 @@
++#cloud-config
++write_files:
++  - path: /etc/agent-token
++    permissions: '0600'
++    content: '@TOKEN@'
++runcmd:
++  - |
++    TOKEN_FILE=/etc/agent-token
++    set +x
++    set -eu
++    umask 077
++    mkdir -p /var/lib/pool-agent
++    cd /var/lib/pool-agent
++    if [ ! -s join.json ]; then
++      jq -n --arg host "${NODE_NAME:-$(hostname)}" '{name: ("@POOL@-" + $host), hostname:$host}' > report.json
++      printf 'Authorization: Bearer %s\n' "$(cat "$TOKEN_FILE")" | curl -fsS -H @- -H 'Content-Type: application/json' --data-binary @report.json '@URL@agent-pool-enroll/@POOL@' > tmp.json
++      jq -e '.webSocket == true and .url == "@URL@" and ([.secret,.name,.workDir] | all(type == "string" and length > 0))' tmp.json >/dev/null
++      mv tmp.json join.json
++    fi
++    jq -er .secret join.json > secret
++    curl -fsS '@URL@jnlpJars/agent.jar' -o agent.jar
++    exec java -jar agent.jar -url "$(jq -er .url join.json)" -name "$(jq -er .name join.json)" -secret @secret -webSocket -workDir "$(jq -er .workDir join.json)"
+diff --git a/core/src/main/resources/jenkins/agents/pools/PoolAction/daemonset.yaml b/core/src/main/resources/jenkins/agents/pools/PoolAction/daemonset.yaml
+new file mode 100644
+index 0000000000..e4dab03304
+--- /dev/null
++++ b/core/src/main/resources/jenkins/agents/pools/PoolAction/daemonset.yaml
+@@ -0,0 +1,52 @@
++apiVersion: v1
++kind: Secret
++metadata:
++  name: pool-agent
++stringData:
++  token: '@TOKEN@'
++---
++apiVersion: apps/v1
++kind: DaemonSet
++metadata:
++  name: pool-agent
++spec:
++  selector:
++    matchLabels: {app: pool-agent}
++  template:
++    metadata:
++      labels: {app: pool-agent}
++    spec:
++      automountServiceAccountToken: false
++      containers:
++        - name: agent
++          image: local/java21-curl-jq
++          env:
++            - name: NODE_NAME
++              valueFrom:
++                fieldRef: {fieldPath: spec.nodeName}
++          volumeMounts:
++            - {name: token, mountPath: /run/pool, readOnly: true}
++            - {name: state, mountPath: /var/lib/pool-agent}
++          command: [/bin/sh, -c]
++          args:
++            - |
++              TOKEN_FILE=/run/pool/token
++              set +x
++              set -eu
++              umask 077
++              mkdir -p /var/lib/pool-agent
++              cd /var/lib/pool-agent
++              if [ ! -s join.json ]; then
++                jq -n --arg host "${NODE_NAME:-$(hostname)}" '{name: ("@POOL@-" + $host), hostname:$host}' > report.json
++                printf 'Authorization: Bearer %s\n' "$(cat "$TOKEN_FILE")" | curl -fsS -H @- -H 'Content-Type: application/json' --data-binary @report.json '@URL@agent-pool-enroll/@POOL@' > tmp.json
++                jq -e '.webSocket == true and .url == "@URL@" and ([.secret,.name,.workDir] | all(type == "string" and length > 0))' tmp.json >/dev/null
++                mv tmp.json join.json
++              fi
++              jq -er .secret join.json > secret
++              curl -fsS '@URL@jnlpJars/agent.jar' -o agent.jar
++              exec java -jar agent.jar -url "$(jq -er .url join.json)" -name "$(jq -er .name join.json)" -secret @secret -webSocket -workDir "$(jq -er .workDir join.json)"
++      volumes:
++        - name: token
++          secret: {secretName: pool-agent, defaultMode: 0400}
++        - name: state
++          emptyDir: {}
+diff --git a/core/src/main/resources/jenkins/agents/pools/PoolAction/help.jelly b/core/src/main/resources/jenkins/agents/pools/PoolAction/help.jelly
+new file mode 100644
+index 0000000000..9035b2dc33
+--- /dev/null
++++ b/core/src/main/resources/jenkins/agents/pools/PoolAction/help.jelly
+@@ -0,0 +1,7 @@
++<?jelly escape-by-default="true"?>
++<j:jelly xmlns:j="jelly:core" xmlns:st="jelly:stapler">
++<p>${%Configure the HTTPS controller URL and install Java 21. Unix examples require curl and jq. Protect these files and refresh the default token before its seven-day expiry.}</p>
++<p>${%For Swarm migration map -labels to the labels array, -name to name and -executors to executors. Replace user credentials with a pool token.}</p>
++<p>${%Use a private directory for connection details. Keep join.json for reconnects. To enroll a replacement, obtain a return grant and remove the old connection details.}</p>
++<p>${%The DaemonSet needs an image with Java, curl and jq. For Windows, restrict the service directory to the service account and use a PowerShell service wrapper. Approve the windows label before enrolling.}</p>
++</j:jelly>
+diff --git a/core/src/main/resources/jenkins/agents/pools/PoolAction/index.jelly b/core/src/main/resources/jenkins/agents/pools/PoolAction/index.jelly
+new file mode 100644
+index 0000000000..710efd073f
+--- /dev/null
++++ b/core/src/main/resources/jenkins/agents/pools/PoolAction/index.jelly
+@@ -0,0 +1,41 @@
++<?jelly escape-by-default='true'?>
++<j:jelly xmlns:j="jelly:core" xmlns:l="/lib/layout" xmlns:st="jelly:stapler" xmlns:f="/lib/form">
++  <l:layout title="${%Agent Pools}">
++    <l:main-panel>
++      <h1><a href="${rootURL}/agent-pools/">${%Agent Pools}</a> ${it.slug}</h1>
++      <j:choose>
++        <j:when test="${empty(it.slug)}">
++          <table class="jenkins-table">
++            <j:forEach var="p" items="${it.pools}">
++              <tr><td><a href="${p.name}/">${p.name}</a></td><td>${p.online}/${p.ceiling}</td><td>${p.labels}</td><td>${p.utilization}</td></tr>
++            </j:forEach>
++          </table>
++          <j:if test="${it.admin}">
++            <form method="post" action="mutate">
++              <label>${%Name} <input name="name" required="required"/></label>
++              <label>${%Ceiling} <input type="number" min="1" name="ceiling" value="1"/></label>
++              <button class="jenkins-button" name="operation" value="create">${%Create pool}</button>
++            </form>
++          </j:if>
++        </j:when>
++        <j:otherwise>
++          <j:set var="p" value="${it.report}"/>
++          <nav>
++            <a href="?tab=overview">${%Overview}</a> · <a href="?tab=agents">${%Agents}</a> ·
++            <a href="?tab=activity">${%Activity}</a> · <a href="?tab=bootstrap">${%Bootstrap}</a>
++            <j:if test="${it.manager}"> · <a href="?tab=tokens">${%Tokens}</a> · <a href="?tab=settings">${%Settings}</a></j:if>
++          </nav>
++          <j:set var="tab" value="${request.getParameter('tab')}"/>
++          <j:choose>
++            <j:when test="${tab=='agents'}"><st:include page="agents.jelly"/></j:when>
++            <j:when test="${tab=='activity'}"><st:include page="activity.jelly"/></j:when>
++            <j:when test="${tab=='bootstrap'}"><st:include page="bootstrap.jelly"/></j:when>
++            <j:when test="${it.manager and tab=='tokens'}"><st:include page="tokens.jelly"/></j:when>
++            <j:when test="${it.manager and tab=='settings'}"><st:include page="settings.jelly"/></j:when>
++            <j:otherwise><st:include page="overview.jelly"/></j:otherwise>
++          </j:choose>
++        </j:otherwise>
++      </j:choose>
++    </l:main-panel>
++  </l:layout>
++</j:jelly>
+diff --git a/core/src/main/resources/jenkins/agents/pools/PoolAction/overview.jelly b/core/src/main/resources/jenkins/agents/pools/PoolAction/overview.jelly
+new file mode 100644
+index 0000000000..96de46b390
+--- /dev/null
++++ b/core/src/main/resources/jenkins/agents/pools/PoolAction/overview.jelly
+@@ -0,0 +1,9 @@
++<?jelly escape-by-default="true"?>
++<j:jelly xmlns:j="jelly:core" xmlns:st="jelly:stapler">
++<h2>${%Overview}</h2>
++<p>${p.description}</p>
++<p>${%Online} ${p.online}/${p.ceiling}</p>
++<p>${%Configured labels} ${p.labels}</p>
++<p>${%Effective labels} ${p.effectiveLabels}</p>
++<p>${%Executor utilization over 24 hours} ${p.utilization}</p>
++</j:jelly>
+diff --git a/core/src/main/resources/jenkins/agents/pools/PoolAction/settings.jelly b/core/src/main/resources/jenkins/agents/pools/PoolAction/settings.jelly
+new file mode 100644
+index 0000000000..8a232e9591
+--- /dev/null
++++ b/core/src/main/resources/jenkins/agents/pools/PoolAction/settings.jelly
+@@ -0,0 +1,17 @@
++<?jelly escape-by-default="true"?>
++<j:jelly xmlns:j="jelly:core" xmlns:st="jelly:stapler">
++<h2>${%Settings}</h2>
++<p>${%Enter space-separated labels. Offline retention is in minutes. Leave the root empty to select the platform default.}</p>
++<j:if test="${it.admin}">
++  <p>${%Use user:alice or group:operators for maintainers. Separate approved labels and inventory origins with spaces. Only trust an endpoint that independently verifies machine identity.}</p>
++</j:if>
++<form method="post" action="mutate">
++  <j:forEach var="field" items="${it.settings.entrySet()}">
++    <label>${field.key}<input class="jenkins-input" name="${field.key}" value="${field.value}"/></label>
++  </j:forEach>
++  <label>${%Inventory secret}<input type="password" autocomplete="new-password" name="secret"/></label>
++  <button class="jenkins-button" name="operation" value="edit">${%Save}</button>
++</form>
++<form method="post" action="mutate"><button name="operation" value="test">${%Test hook}</button></form>
++<j:if test="${it.admin}"><form method="post" action="mutate"><button name="operation" value="delete">${%Delete pool}</button></form></j:if>
++</j:jelly>
+diff --git a/core/src/main/resources/jenkins/agents/pools/PoolAction/systemd.service b/core/src/main/resources/jenkins/agents/pools/PoolAction/systemd.service
+new file mode 100644
+index 0000000000..e73b3096c9
+--- /dev/null
++++ b/core/src/main/resources/jenkins/agents/pools/PoolAction/systemd.service
+@@ -0,0 +1,12 @@
++# Store @TOKEN@ in /etc/agent-token (0600). Keep this unit private.
++[Unit]
++After=network-online.target
++[Service]
++User=jenkins
++StateDirectory=pool-agent
++LoadCredential=token:/etc/agent-token
++Environment=TOKEN_FILE=%d/token
++Restart=on-failure
++ExecStart=:/bin/sh -c "set +x; set -eu; umask 077; mkdir -p /var/lib/pool-agent; cd /var/lib/pool-agent; if [ ! -s join.json ]; then   jq -n --arg host \"${NODE_NAME:-$(hostname)}\" '{name: (\"@POOL@-\" + $host), hostname:$host}' > report.json;   printf 'Authorization: Bearer %%s\\n' \"$(cat \"$TOKEN_FILE\")\" | curl -fsS -H @- -H 'Content-Type: application/json' --data-binary @report.json '@URL@agent-pool-enroll/@POOL@' > tmp.json;   jq -e '.webSocket == true and .url == \"@URL@\" and ([.secret,.name,.workDir] | all(type == \"string\" and length > 0))' tmp.json >/dev/null;   mv tmp.json join.json; fi; jq -er .secret join.json > secret; curl -fsS '@URL@jnlpJars/agent.jar' -o agent.jar; exec java -jar agent.jar -url \"$(jq -er .url join.json)\" -name \"$(jq -er .name join.json)\" -secret @secret -webSocket -workDir \"$(jq -er .workDir join.json)\""
++[Install]
++WantedBy=multi-user.target
+diff --git a/core/src/main/resources/jenkins/agents/pools/PoolAction/tokens.jelly b/core/src/main/resources/jenkins/agents/pools/PoolAction/tokens.jelly
+new file mode 100644
+index 0000000000..9c1618e809
+--- /dev/null
++++ b/core/src/main/resources/jenkins/agents/pools/PoolAction/tokens.jelly
+@@ -0,0 +1,24 @@
++<?jelly escape-by-default="true"?>
++<j:jelly xmlns:j="jelly:core" xmlns:st="jelly:stapler">
++<h2>${%Tokens}</h2>
++<form method="post" action="mutate">
++  <label>${%Note}<input name="note"/></label>
++  <label>${%Uses}<input name="uses" type="number" min="1" max="${p.ceiling}" value="1"/></label>
++  <select name="lifetime"><option>24h</option><option>1h</option><option>7d</option></select>
++  <button name="operation" value="issue">${%Issue token}</button>
++</form>
++<table class="jenkins-table">
++  <thead><tr><th>${%Prefix}</th><th>${%Note}</th><th>${%Issuer}</th><th>${%Created}</th><th>${%Expires}</th><th>${%Uses}</th><th>${%Limit}</th><th>${%Status}</th><th></th></tr></thead>
++  <tbody>
++<j:forEach var="row" items="${p.tokens}">
++  <tr><td>${row.prefix}</td><td>${row.note}</td><td>${row.issuer}</td><td>${row.created}</td><td>${row.expiry}</td><td>${row.used}</td><td>${row.limit}</td><td>${row.status}</td><td>
++  <form method="post" action="mutate">
++    <input type="hidden" name="prefix" value="${row.id}"/>
++    <button name="operation" value="revoke">${%Revoke}</button>
++    <button name="operation" value="bulk">${%Remove matching agents}</button>
++  </form>
++</td></tr>
++</j:forEach>
++  </tbody>
++</table>
++</j:jelly>
+diff --git a/core/src/main/resources/jenkins/agents/pools/PoolAction/windows.ps1 b/core/src/main/resources/jenkins/agents/pools/PoolAction/windows.ps1
+new file mode 100644
+index 0000000000..857b4ac114
+--- /dev/null
++++ b/core/src/main/resources/jenkins/agents/pools/PoolAction/windows.ps1
+@@ -0,0 +1,17 @@
++# Run with a Windows service wrapper under a dedicated account.
++# Save @TOKEN@ in an ACL-restricted C:\ProgramData\PoolAgent\token.
++Set-PSDebug -Off
++$ErrorActionPreference = 'Stop'
++Set-Location C:\ProgramData\PoolAgent
++if (!(Test-Path join.json)) {
++    $headers = @{Authorization = 'Bearer ' + (Get-Content -Raw token).Trim()}
++    $body = @{name = '@POOL@-' + $env:COMPUTERNAME; os = 'windows'} | ConvertTo-Json
++    $join = Invoke-RestMethod -Method Post -Headers $headers -ContentType 'application/json' -Body $body -Uri '@URL@agent-pool-enroll/@POOL@'
++    if (!$join.webSocket -or $join.url -ne '@URL@' -or !$join.secret -or !$join.name -or !$join.workDir) { throw 'Enrollment refused' }
++    $join | ConvertTo-Json | Set-Content join.json
++}
++$join = Get-Content -Raw join.json | ConvertFrom-Json
++Set-Content -Encoding ascii -Path secret -Value $join.secret
++Invoke-WebRequest -Uri '@URL@jnlpJars/agent.jar' -OutFile agent.jar
++& java -jar agent.jar -url $join.url -name $join.name -secret '@secret' -webSocket -workDir $join.workDir
++exit $LASTEXITCODE
+diff --git a/core/src/main/resources/jenkins/agents/pools/PoolConfiguration/config.jelly b/core/src/main/resources/jenkins/agents/pools/PoolConfiguration/config.jelly
+new file mode 100644
+index 0000000000..170c261575
+--- /dev/null
++++ b/core/src/main/resources/jenkins/agents/pools/PoolConfiguration/config.jelly
+@@ -0,0 +1,6 @@
++<?jelly escape-by-default='true'?>
++<j:jelly xmlns:j="jelly:core" xmlns:f="/lib/form">
++  <f:section title="${%Agent Pools}">
++    <f:entry field="enabled" title="${%Enable agent pools}"><f:checkbox/></f:entry>
++  </f:section>
++</j:jelly>
+diff --git a/core/src/test/java/jenkins/agents/pools/AgentPoolUsageTest.java b/core/src/test/java/jenkins/agents/pools/AgentPoolUsageTest.java
+new file mode 100644
+index 0000000000..bf88366c0b
+--- /dev/null
++++ b/core/src/test/java/jenkins/agents/pools/AgentPoolUsageTest.java
+@@ -0,0 +1,31 @@
++package jenkins.agents.pools;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNull;
++
++import org.junit.jupiter.api.Test;
++
++class AgentPoolUsageTest {
++    @Test
++    void executorChangesAndDowntime() {
++        var usage = new PoolUsage();
++        usage.add(0, 60000, 1, 1);
++        usage.add(60000, 120000, 3, 0);
++        assertEquals(0.25, usage.utilization(120000));
++        usage.add(600000, 660000, 2, 1);
++        assertEquals(1.0 / 3, usage.utilization(660000));
++        assertEquals(3, usage.minutes.size());
++        usage.at(86700000);
++        assertEquals(2, usage.minutes.size());
++    }
++
++    @Test
++    void split() {
++        var usage = new PoolUsage();
++        assertNull(usage.utilization(60000));
++        usage.add(59000, 61000, 2, 1);
++        assertEquals(2, usage.minutes.size());
++        assertEquals(0.5, usage.utilization(61000));
++        assertNull(usage.utilization(90000000));
++    }
++}
+diff --git a/test/src/test/java/jenkins/agents/pools/AgentPoolBurstTest.java b/test/src/test/java/jenkins/agents/pools/AgentPoolBurstTest.java
+new file mode 100644
+index 0000000000..31fc0ff888
+--- /dev/null
++++ b/test/src/test/java/jenkins/agents/pools/AgentPoolBurstTest.java
+@@ -0,0 +1,130 @@
++package jenkins.agents.pools;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++import com.sun.net.httpserver.HttpServer;
++import java.net.InetSocketAddress;
++import java.net.http.HttpClient;
++import java.net.http.HttpRequest;
++import java.net.http.HttpResponse;
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.concurrent.CountDownLatch;
++import java.util.concurrent.Executors;
++import java.util.concurrent.Future;
++import java.util.concurrent.TimeUnit;
++import jenkins.model.JenkinsLocationConfiguration;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
++import org.jvnet.hudson.test.JenkinsRule;
++import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
++
++/** Controller-only burst trial. Agent boot time is measured separately on prepared hosts. */
++@WithJenkins
++@EnabledIfSystemProperty(named = "agentPool.burst", matches = "true")
++class AgentPoolBurstTest {
++    @Test
++    void burst(JenkinsRule rule) throws Exception {
++        JenkinsLocationConfiguration.get().setUrl("https://ci.example/jenkins/");
++        try (var workers = Executors.newVirtualThreadPerTaskExecutor();
++                var client = HttpClient.newHttpClient()) {
++            var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 320);
++            server.setExecutor(workers);
++            server.createContext(
++                    "/",
++                    exchange -> {
++                        try (exchange) {
++                            var input =
++                                    new String(
++                                            exchange.getRequestBody().readAllBytes(),
++                                            StandardCharsets.UTF_8);
++                            if (input.contains("\"delayed-0\"")) {
++                                try {
++                                    Thread.sleep(10000);
++                                } catch (InterruptedException e) {
++                                    Thread.currentThread().interrupt();
++                                    return;
++                                }
++                            }
++                            byte[] reply = "{\"approved\":true}".getBytes(StandardCharsets.UTF_8);
++                            exchange.sendResponseHeaders(200, reply.length);
++                            exchange.getResponseBody().write(reply);
++                        }
++                    });
++            server.start();
++            try {
++                for (String slug : java.util.List.of("direct", "delayed")) {
++                    var pool = PoolManagement.create(slug, 300);
++                    if (slug.equals("delayed")) {
++                        pool.hook.origins = "http://127.0.0.1:" + server.getAddress().getPort();
++                        pool.hook.endpoint = pool.hook.origins + "/";
++                        pool.hook.allowFailure = true;
++                        PoolRegistry.get().save();
++                    }
++                    var start = new CountDownLatch(1);
++                    var responses = new ArrayList<Future<Long>>();
++                    for (int i = 0; i < 300; i++) {
++                        var request =
++                                HttpRequest.newBuilder(
++                                                rule.getURL()
++                                                        .toURI()
++                                                        .resolve("agent-pool-enroll/" + slug))
++                                        .header(
++                                                "Authorization",
++                                                "Bearer " + pool.bootstrap.getPlainText())
++                                        .header("Content-Type", "application/json")
++                                        .POST(
++                                                HttpRequest.BodyPublishers.ofString(
++                                                        "{\"name\":\"" + slug + "-" + i + "\"}"))
++                                        .build();
++                        responses.add(
++                                workers.submit(
++                                        () -> {
++                                            start.await();
++                                            var response =
++                                                    client.send(
++                                                            request,
++                                                            HttpResponse.BodyHandlers.discarding());
++                                            return response.statusCode() == 200
++                                                    ? System.nanoTime()
++                                                    : -1L;
++                                        }));
++                    }
++                    long began = System.nanoTime();
++                    start.countDown();
++                    var times = new ArrayList<Long>();
++                    for (var response : responses) {
++                        long finished = response.get(120, TimeUnit.SECONDS);
++                        if (finished > 0)
++                            times.add(TimeUnit.NANOSECONDS.toMillis(finished - began));
++                    }
++                    long first = times.getFirst();
++                    Collections.sort(times);
++                    System.out.printf(
++                            "Burst %s successes=%d p95=%dms last=%dms client0=%dms%n",
++                            slug,
++                            times.size(),
++                            times.get((times.size() * 95 - 1) / 100),
++                            times.getLast(),
++                            first);
++                    assertEquals(times.size(), pool.tokens.get(pool.current).used);
++                    assertEquals(times.size(), pool.members.size());
++                    assertEquals(
++                            times.size(),
++                            pool.events.stream()
++                                    .filter(
++                                            e ->
++                                                    e.code.equals("ENROLLED")
++                                                            && e.issuer.equals(
++                                                                    pool.tokens.get(pool.current)
++                                                                            .issuer))
++                                    .count());
++                    assertEquals(300, times.size());
++                }
++            } finally {
++                server.stop(0);
++            }
++        }
++    }
++}
+diff --git a/test/src/test/java/jenkins/agents/pools/AgentPoolCliTest.java b/test/src/test/java/jenkins/agents/pools/AgentPoolCliTest.java
+new file mode 100644
+index 0000000000..ce1bef5c10
+--- /dev/null
++++ b/test/src/test/java/jenkins/agents/pools/AgentPoolCliTest.java
+@@ -0,0 +1,41 @@
++package jenkins.agents.pools;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNotEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++import hudson.cli.CLICommandInvoker;
++import org.junit.jupiter.api.Test;
++import org.jvnet.hudson.test.JenkinsRule;
++import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
++
++@WithJenkins
++class AgentPoolCliTest {
++    @Test
++    void commands(JenkinsRule rule) {
++        PoolManagement.create("lab", 2);
++        assertTrue(
++                new CLICommandInvoker(rule, "list-agent-pools")
++                        .invoke()
++                        .stdout()
++                        .contains("lab 0/2"));
++        var result = new CLICommandInvoker(rule, "issue-agent-pool-token").invokeWithArgs("lab");
++        assertEquals(0, result.returnCode());
++        assertEquals(43, result.stdout().trim().length());
++        assertEquals(
++                0,
++                new CLICommandInvoker(rule, "revoke-agent-pool-token")
++                        .invokeWithArgs("lab", result.stdout().substring(0, 6))
++                        .returnCode());
++        assertNotEquals(
++                0,
++                new CLICommandInvoker(rule, "issue-agent-pool-token")
++                        .invokeWithArgs("lab", "--lifetime", "0")
++                        .returnCode());
++        assertNotEquals(
++                0,
++                new CLICommandInvoker(rule, "remove-agent-pool-member")
++                        .invokeWithArgs("lab", "unknown")
++                        .returnCode());
++    }
++}
+diff --git a/test/src/test/java/jenkins/agents/pools/AgentPoolEnrollmentTest.java b/test/src/test/java/jenkins/agents/pools/AgentPoolEnrollmentTest.java
+new file mode 100644
+index 0000000000..0080cb6786
+--- /dev/null
++++ b/test/src/test/java/jenkins/agents/pools/AgentPoolEnrollmentTest.java
+@@ -0,0 +1,32 @@
++package jenkins.agents.pools;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++
++import net.sf.json.JSONObject;
++import org.junit.jupiter.api.Test;
++
++class AgentPoolEnrollmentTest {
++    @Test
++    void strictJson() {
++        for (String bad :
++                java.util.List.of("{name:1}", "{\"a\":1,}", "{}{}", "{'name':'x'}", "{\"a\":01}"))
++            assertThrows(
++                    IllegalArgumentException.class,
++                    () -> PoolJson.parse(bad.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
++    }
++
++    @Test
++    void validation() {
++        assertEquals(
++                "lab-a",
++                new EnrollmentRequest(JSONObject.fromObject("{name:'lab/a'}"), "lab").name);
++        for (String bad :
++                new String[] {
++                    "{secret:'x'}", "{executors:0}", "{labels:['a b']}", "{facts:{password:'x'}}",
++                })
++            assertThrows(
++                    IllegalArgumentException.class,
++                    () -> new EnrollmentRequest(JSONObject.fromObject(bad), "lab"));
++    }
++}
+diff --git a/test/src/test/java/jenkins/agents/pools/AgentPoolFixture.java b/test/src/test/java/jenkins/agents/pools/AgentPoolFixture.java
+new file mode 100644
+index 0000000000..fceb7684f9
+--- /dev/null
++++ b/test/src/test/java/jenkins/agents/pools/AgentPoolFixture.java
+@@ -0,0 +1,28 @@
++package jenkins.agents.pools;
++
++import java.time.Clock;
++import java.time.Instant;
++import java.time.ZoneOffset;
++import jenkins.model.JenkinsLocationConfiguration;
++import org.jvnet.hudson.test.JenkinsRule;
++
++class AgentPoolFixture {
++    final Clock clock = Clock.fixed(Instant.parse("2026-01-01T00:00:00Z"), ZoneOffset.UTC);
++
++    void setup(JenkinsRule rule) throws Exception {
++        var realm = rule.createDummySecurityRealm();
++        realm.addGroups("maintainer", "operators");
++        rule.jenkins.setSecurityRealm(realm);
++        rule.jenkins.setAuthorizationStrategy(
++                new org.jvnet.hudson.test.MockAuthorizationStrategy()
++                        .grant(jenkins.model.Jenkins.ADMINISTER)
++                        .everywhere()
++                        .to("admin")
++                        .grant(jenkins.model.Jenkins.READ)
++                        .everywhere()
++                        .toAuthenticated());
++        JenkinsLocationConfiguration.get().setUrl("https://ci.example/jenkins/");
++        rule.createFreeStyleProject("build")
++                .setAssignedLabel(rule.jenkins.getLabel("linux && docker"));
++    }
++}
+diff --git a/test/src/test/java/jenkins/agents/pools/AgentPoolInventoryTest.java b/test/src/test/java/jenkins/agents/pools/AgentPoolInventoryTest.java
+new file mode 100644
+index 0000000000..187b36c7cd
+--- /dev/null
++++ b/test/src/test/java/jenkins/agents/pools/AgentPoolInventoryTest.java
+@@ -0,0 +1,85 @@
++package jenkins.agents.pools;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNull;
++
++import com.sun.net.httpserver.HttpServer;
++import java.net.InetSocketAddress;
++import java.nio.charset.StandardCharsets;
++import net.sf.json.JSONObject;
++import org.junit.jupiter.api.Test;
++import org.jvnet.hudson.test.JenkinsRule;
++import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
++
++@WithJenkins
++class AgentPoolInventoryTest {
++    @Test
++    void denyAndRedirect(JenkinsRule rule) throws Exception {
++        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
++        var policy = new HookPolicy();
++        policy.origins = "http://127.0.0.1:" + server.getAddress().getPort();
++        policy.endpoint = policy.origins + "/deny";
++        policy.allowFailure = true;
++        server.createContext(
++                "/deny",
++                exchange -> {
++                    byte[] data =
++                            "{\"approved\":false,\"reason\":\"unknown host\",\"labels\":123}"
++                                    .getBytes(StandardCharsets.UTF_8);
++                    exchange.sendResponseHeaders(200, data.length);
++                    exchange.getResponseBody().write(data);
++                    exchange.close();
++                });
++        server.createContext(
++                "/redirect",
++                exchange -> {
++                    exchange.getResponseHeaders().add("Location", "https://unauthorized.invalid/");
++                    exchange.sendResponseHeaders(307, -1);
++                    exchange.close();
++                });
++        var observed = new java.util.concurrent.atomic.AtomicReference<String>();
++        server.createContext(
++                "/approve",
++                exchange -> {
++                    observed.set(exchange.getRequestHeaders().getFirst("X-Agent-Pool-Secret"));
++                    byte[] data =
++                            "{\"approved\":true,\"labels\":[\"rack2\"],\"cookie\":\"private\"}"
++                                    .getBytes(StandardCharsets.UTF_8);
++                    exchange.getResponseHeaders().add("Set-Cookie", "private");
++                    exchange.sendResponseHeaders(200, data.length);
++                    exchange.getResponseBody().write(data);
++                    exchange.close();
++                });
++        server.start();
++        try {
++            assertEquals(
++                    "HOOK_DENIED", InventoryClient.check(policy, "lab", "", new JSONObject()).code);
++            policy.endpoint = policy.origins + "/redirect";
++            assertEquals(
++                    "HOOK_UNAVAILABLE",
++                    InventoryClient.check(policy, "lab", "", new JSONObject()).code);
++            policy.endpoint = policy.origins + "/missing";
++            assertNull(InventoryClient.check(policy, "lab", "", new JSONObject()).code);
++            policy.allowFailure = false;
++            assertEquals(
++                    "HOOK_UNAVAILABLE",
++                    InventoryClient.check(policy, "lab", "", new JSONObject()).code);
++            policy.endpoint = policy.origins + "/approve";
++            policy.secret = hudson.util.Secret.fromString("private");
++            var result = InventoryClient.check(policy, "lab", "synthetic", new JSONObject());
++            assertNull(result.code);
++            assertEquals("private", observed.get());
++            org.junit.jupiter.api.Assertions.assertFalse(result.diagnostic.contains("private"));
++            jenkins.model.JenkinsLocationConfiguration.get().setUrl("https://ci.example/jenkins/");
++            var pool = PoolManagement.create("lab", 1);
++            pool.hook = policy;
++            pool.allowed = "rack2";
++            new AdmissionService(new EnrollmentRequest(new JSONObject(), pool.name), "local")
++                    .enroll(pool.name, pool.bootstrap.getPlainText());
++            assertEquals("rack2", pool.members.values().iterator().next().labels);
++            assertEquals(200, pool.events.getLast().status);
++        } finally {
++            server.stop(0);
++        }
++    }
++}
+diff --git a/test/src/test/java/jenkins/agents/pools/AgentPoolLaunchTest.java b/test/src/test/java/jenkins/agents/pools/AgentPoolLaunchTest.java
+new file mode 100644
+index 0000000000..9421218943
+--- /dev/null
++++ b/test/src/test/java/jenkins/agents/pools/AgentPoolLaunchTest.java
+@@ -0,0 +1,96 @@
++package jenkins.agents.pools;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++import java.net.http.HttpClient;
++import java.net.http.HttpRequest;
++import java.net.http.HttpResponse;
++import jenkins.model.JenkinsLocationConfiguration;
++import net.sf.json.JSONObject;
++import org.junit.jupiter.api.Test;
++import org.jvnet.hudson.test.JenkinsRule;
++import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
++
++@WithJenkins
++class AgentPoolLaunchTest {
++    @org.junit.jupiter.api.extension.RegisterExtension
++    final org.jvnet.hudson.test.junit.jupiter.InboundAgentExtension agents =
++            new org.jvnet.hudson.test.junit.jupiter.InboundAgentExtension();
++
++    @Test
++    void enroll(JenkinsRule rule) throws Exception {
++        JenkinsLocationConfiguration.get().setUrl("https://ci.example/jenkins/");
++        var pool = PoolManagement.create("lab", 1);
++        pool.root = rule.createTmpDir().getAbsolutePath();
++        pool.allowed = pool.labels = "linux docker";
++        var token = TokenService.issue(pool, 1, "1h", "sample");
++        var request =
++                HttpRequest.newBuilder(rule.getURL().toURI().resolve("agent-pool-enroll/lab"))
++                        .header("Authorization", "Bearer " + token)
++                        .header("Content-Type", "application/json")
++                        .POST(HttpRequest.BodyPublishers.ofString("{}"))
++                        .build();
++        try (var client = HttpClient.newHttpClient()) {
++            var get = HttpRequest.newBuilder(request.uri()).GET().build();
++            assertEquals(
++                    405, client.send(get, HttpResponse.BodyHandlers.discarding()).statusCode());
++            var collision = rule.createOnlineSlave();
++            pool.prefix = collision.getNodeName();
++            var conflict =
++                    HttpRequest.newBuilder(request, (key, value) -> true)
++                            .POST(
++                                    HttpRequest.BodyPublishers.ofString(
++                                            new JSONObject()
++                                                    .element("name", collision.getNodeName())
++                                                    .toString()))
++                            .build();
++            var refusal = client.send(conflict, HttpResponse.BodyHandlers.ofString());
++            assertEquals(409, refusal.statusCode());
++            assertTrue(refusal.body().contains("IDENTITY_CONFLICT"));
++            org.junit.jupiter.api.Assertions.assertFalse(refusal.body().contains("secret"));
++            pool.prefix = "lab-";
++            for (String body :
++                    java.util.List.of("{name:1}", "{\"executors\":0}", "x".repeat(65537))) {
++                var invalid =
++                        HttpRequest.newBuilder(request, (key, value) -> true)
++                                .POST(HttpRequest.BodyPublishers.ofString(body))
++                                .build();
++                assertEquals(
++                        400,
++                        client.send(invalid, HttpResponse.BodyHandlers.discarding()).statusCode());
++            }
++            var noAuth =
++                    HttpRequest.newBuilder(
++                                    request, (key, value) -> !key.equalsIgnoreCase("Authorization"))
++                            .build();
++            assertEquals(
++                    401, client.send(noAuth, HttpResponse.BodyHandlers.discarding()).statusCode());
++            assertTrue(pool.members.isEmpty());
++            assertEquals(0, TokenService.resolve(pool, token.substring(0, 6)).used);
++            var response = client.send(request, HttpResponse.BodyHandlers.ofString());
++            assertEquals(200, response.statusCode(), response.body());
++            var json = JSONObject.fromObject(response.body());
++            assertEquals("https://ci.example/jenkins/", json.getString("url"));
++            assertTrue(json.getBoolean("webSocket"));
++            assertEquals(PoolCredentials.secret(json.getString("name")), json.getString("secret"));
++            assertEquals(
++                    409, client.send(request, HttpResponse.BodyHandlers.ofString()).statusCode());
++            assertEquals(1, pool.members.size());
++            String name = json.getString("name");
++            JenkinsLocationConfiguration.get().setUrl(rule.getURL().toString());
++            agents.start(
++                    rule,
++                    org.jvnet.hudson.test.junit.jupiter.InboundAgentExtension.Options.newBuilder()
++                            .name(name)
++                            .webSocket()
++                            .build());
++            var project = rule.createFreeStyleProject();
++            project.setAssignedLabel(rule.jenkins.getLabel("linux && docker"));
++            assertEquals(name, rule.buildAndAssertSuccess(project).getBuiltOnStr());
++            agents.stop(rule, name);
++            PoolRemoval.delete(pool);
++            assertTrue(PoolRegistry.get().pools.isEmpty());
++        }
++    }
++}
+diff --git a/test/src/test/java/jenkins/agents/pools/AgentPoolRecoveryTest.java b/test/src/test/java/jenkins/agents/pools/AgentPoolRecoveryTest.java
+new file mode 100644
+index 0000000000..0a78123a85
+--- /dev/null
++++ b/test/src/test/java/jenkins/agents/pools/AgentPoolRecoveryTest.java
+@@ -0,0 +1,52 @@
++package jenkins.agents.pools;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++import jenkins.model.JenkinsLocationConfiguration;
++import net.sf.json.JSONObject;
++import org.junit.jupiter.api.Test;
++import org.jvnet.hudson.test.JenkinsRule;
++import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
++
++@WithJenkins
++class AgentPoolRecoveryTest {
++    @Test
++    void incompletePrepare(JenkinsRule rule) throws Exception {
++        var pool = PoolManagement.create("lab", 2);
++        var state = PoolRegistry.get();
++        var token = pool.tokens.get(pool.current);
++        var member =
++                new PoolMember(
++                        pool, token, new EnrollmentRequest(new JSONObject(), pool.name), null);
++        state.preparing.put(member.name, member);
++        state.save();
++        PoolNodes.install(member, false);
++        var restored = new PoolJournal().load();
++        PoolNodes.recover(restored);
++        org.junit.jupiter.api.Assertions.assertNull(rule.jenkins.getNode(member.name));
++        assertEquals(0, restored.pool(pool.name).tokens.get(token.id).used);
++        assertTrue(restored.pool(pool.name).members.isEmpty());
++        assertTrue(new PoolJournal().load().preparing.isEmpty());
++    }
++
++    @Test
++    void replay(JenkinsRule rule) throws Throwable {
++        JenkinsLocationConfiguration.get().setUrl("https://ci.example/jenkins/");
++        Pool p = PoolManagement.create("lab", 2);
++        var token = p.bootstrap.getPlainText();
++        new AdmissionService(new EnrollmentRequest(new JSONObject(), p.name), "local")
++                .enroll(p.name, token);
++        String name = p.members.keySet().iterator().next();
++        String credential = PoolCredentials.secret(name);
++        rule.restart();
++        var restored = PoolRegistry.get().pool(p.name);
++        assertTrue(PoolNodes.matches(rule.jenkins.getNode(name), restored.members.get(name)));
++        assertEquals(credential, PoolCredentials.secret(name));
++        assertEquals(1, restored.members.size());
++        assertEquals(1, restored.tokens.get(p.current).used);
++        assertEquals(token, restored.bootstrap.getPlainText());
++        assertTrue(restored.tokens.get(p.current).matches(token));
++        assertEquals("ENROLLED", restored.events.getLast().code);
++    }
++}
+diff --git a/test/src/test/java/jenkins/agents/pools/AgentPoolReportTest.java b/test/src/test/java/jenkins/agents/pools/AgentPoolReportTest.java
+new file mode 100644
+index 0000000000..5de2773d0a
+--- /dev/null
++++ b/test/src/test/java/jenkins/agents/pools/AgentPoolReportTest.java
+@@ -0,0 +1,63 @@
++package jenkins.agents.pools;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++import java.net.http.HttpClient;
++import java.net.http.HttpRequest;
++import java.net.http.HttpResponse;
++import java.util.List;
++import jenkins.model.JenkinsLocationConfiguration;
++import org.junit.jupiter.api.Test;
++import org.jvnet.hudson.test.JenkinsRule;
++import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
++
++@WithJenkins
++class AgentPoolReportTest {
++    @Test
++    void projection(JenkinsRule rule) throws Exception {
++        JenkinsLocationConfiguration.get().setUrl("https://ci.example/jenkins/");
++        var pool = PoolManagement.create("lab", 2);
++        String value = pool.bootstrap.getPlainText();
++        try (var client = HttpClient.newHttpClient()) {
++            for (String path :
++                    List.of(
++                            "",
++                            "lab/",
++                            "lab/?tab=settings",
++                            "lab/?tab=tokens",
++                            "lab/?tab=agents",
++                            "lab/?tab=activity",
++                            "lab/?tab=bootstrap",
++                            "api/json?depth=1",
++                            "lab/api/json?depth=1",
++                            "lab/api/xml?depth=1")) {
++                var response =
++                        client.send(
++                                HttpRequest.newBuilder(
++                                                rule.getURL()
++                                                        .toURI()
++                                                        .resolve("agent-pools/" + path))
++                                        .build(),
++                                HttpResponse.BodyHandlers.ofString());
++                assertEquals(200, response.statusCode(), path);
++                assertTrue(response.body().contains("lab"), path);
++                if (path.endsWith("bootstrap")) assertTrue(response.body().contains(value));
++                else assertFalse(response.body().contains(value));
++                if (path.contains("api/")) assertTrue(response.body().contains("POOL_TOKEN"), path);
++            }
++            var config = jenkins.model.GlobalConfiguration.all().get(PoolConfiguration.class);
++            config.configure(
++                    (org.kohsuke.stapler.StaplerRequest2) null,
++                    new net.sf.json.JSONObject().element("enabled", false));
++            var request =
++                    HttpRequest.newBuilder(
++                                    rule.getURL().toURI().resolve("agent-pools/lab/api/json"))
++                            .build();
++            assertEquals(
++                    404, client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode());
++            assertEquals(pool, PoolRegistry.get().pool("lab"));
++        }
++    }
++}
+diff --git a/test/src/test/java/jenkins/agents/pools/AgentPoolRetentionTest.java b/test/src/test/java/jenkins/agents/pools/AgentPoolRetentionTest.java
+new file mode 100644
+index 0000000000..c92befc3c8
+--- /dev/null
++++ b/test/src/test/java/jenkins/agents/pools/AgentPoolRetentionTest.java
+@@ -0,0 +1,34 @@
++package jenkins.agents.pools;
++
++import static org.junit.jupiter.api.Assertions.assertNotNull;
++import static org.junit.jupiter.api.Assertions.assertNull;
++
++import jenkins.model.JenkinsLocationConfiguration;
++import net.sf.json.JSONObject;
++import org.junit.jupiter.api.Test;
++import org.jvnet.hudson.test.JenkinsRule;
++import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
++
++@WithJenkins
++class AgentPoolRetentionTest {
++    @Test
++    void keep(JenkinsRule rule) throws Throwable {
++        JenkinsLocationConfiguration.get().setUrl("https://ci.example/jenkins/");
++        Pool p = PoolManagement.create("lab", 1);
++        new AdmissionService(new EnrollmentRequest(new JSONObject(), p.name), "local")
++                .enroll(p.name, p.bootstrap.getPlainText());
++        var m = p.members.values().iterator().next();
++        var enrolled = m.offlineSince;
++        rule.restart();
++        p = PoolRegistry.get().pool("lab");
++        m = p.members.values().iterator().next();
++        org.junit.jupiter.api.Assertions.assertEquals(enrolled, m.offlineSince);
++        p.minutes = 0;
++        m.keep = true;
++        PoolRemoval.remove(p, m, true);
++        assertNotNull(rule.jenkins.getNode(m.name));
++        m.keep = false;
++        PoolRemoval.remove(p, m, true);
++        assertNull(rule.jenkins.getNode(m.name));
++    }
++}
+diff --git a/test/src/test/java/jenkins/agents/pools/AgentPoolTokenTest.java b/test/src/test/java/jenkins/agents/pools/AgentPoolTokenTest.java
+new file mode 100644
+index 0000000000..6d0b43619d
+--- /dev/null
++++ b/test/src/test/java/jenkins/agents/pools/AgentPoolTokenTest.java
+@@ -0,0 +1,154 @@
++package jenkins.agents.pools;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNotEquals;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++
++import java.time.Clock;
++import java.time.Duration;
++import org.junit.jupiter.api.Test;
++import org.jvnet.hudson.test.JenkinsRule;
++import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
++
++@WithJenkins
++class AgentPoolTokenTest {
++    @Test
++    void roles(JenkinsRule rule) throws Exception {
++        new AgentPoolFixture().setup(rule);
++        var pool = PoolManagement.create("lab", 1);
++        pool.maintainers = "group:operators";
++        try (var ignored =
++                hudson.security.ACL.as2(
++                        hudson.model.User.getById("maintainer", true).impersonate2())) {
++            TokenService.issue(pool, 1, "24h", "delegated");
++            assertThrows(
++                    org.springframework.security.access.AccessDeniedException.class,
++                    () -> PoolManagement.create("other", 1));
++        }
++        try (var ignored =
++                hudson.security.ACL.as2(hudson.model.User.getById("reader", true).impersonate2())) {
++            org.junit.jupiter.api.Assertions.assertNull(new PoolReport(pool).tokens);
++            assertThrows(
++                    org.springframework.security.access.AccessDeniedException.class,
++                    () -> TokenService.issue(pool, 1, "24h", "unauthorized"));
++        }
++    }
++
++    @Test
++    void finalUseAndSlot(JenkinsRule rule) throws Exception {
++        new AgentPoolFixture().setup(rule);
++        var pool = PoolManagement.create("race", 1);
++        String value = TokenService.issue(pool, 1, "1h", "single");
++        var start = new java.util.concurrent.CountDownLatch(1);
++        var outcomes = new java.util.ArrayList<java.util.concurrent.Future<String>>();
++        try (var workers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
++            for (int i = 0; i < 8; i++) {
++                outcomes.add(
++                        workers.submit(
++                                () -> {
++                                    start.await();
++                                    var request =
++                                            new EnrollmentRequest(
++                                                    new net.sf.json.JSONObject(), "race");
++                                    try {
++                                        new AdmissionService(request, "local")
++                                                .enroll("race", value);
++                                        return "ENROLLED";
++                                    } catch (AdmissionService.Failure e) {
++                                        return e.code;
++                                    }
++                                }));
++            }
++            start.countDown();
++            int winners = 0;
++            for (var outcome : outcomes) {
++                if ("ENROLLED".equals(outcome.get())) winners++;
++                else assertEquals("USES_EXHAUSTED", outcome.get());
++            }
++            assertEquals(1, winners);
++            assertEquals(1, pool.members.size());
++            assertEquals(1, TokenService.resolve(pool, value.substring(0, 6)).used);
++        }
++    }
++
++    @Test
++    void revokeDuringApproval(JenkinsRule rule) throws Exception {
++        new AgentPoolFixture().setup(rule);
++        var p = PoolManagement.create("lab", 1);
++        var t = p.tokens.get(p.current);
++        var value = p.bootstrap.getPlainText();
++        var entered = new java.util.concurrent.CountDownLatch(1);
++        var release = new java.util.concurrent.CountDownLatch(1);
++        var server =
++                com.sun.net.httpserver.HttpServer.create(
++                        new java.net.InetSocketAddress("127.0.0.1", 0), 0);
++        server.createContext(
++                "/",
++                exchange -> {
++                    entered.countDown();
++                    try (exchange) {
++                        release.await();
++                        byte[] bytes =
++                                "{\"approved\":true}"
++                                        .getBytes(java.nio.charset.StandardCharsets.UTF_8);
++                        exchange.sendResponseHeaders(200, bytes.length);
++                        exchange.getResponseBody().write(bytes);
++                    } catch (InterruptedException e) {
++                        Thread.currentThread().interrupt();
++                    }
++                });
++        server.start();
++        p.hook.origins = "http://127.0.0.1:" + server.getAddress().getPort();
++        p.hook.endpoint = p.hook.origins + "/";
++        try (var workers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
++            var attempt =
++                    workers.submit(
++                            () -> {
++                                var request =
++                                        new EnrollmentRequest(new net.sf.json.JSONObject(), p.name);
++                                return assertThrows(
++                                                AdmissionService.Failure.class,
++                                                () ->
++                                                        new AdmissionService(request, "local")
++                                                                .enroll(p.name, value))
++                                        .code;
++                            });
++            try {
++                org.junit.jupiter.api.Assertions.assertTrue(
++                        entered.await(8, java.util.concurrent.TimeUnit.SECONDS));
++                synchronized (PoolRegistry.class) {
++                    TokenService.revoke(p, t);
++                }
++            } finally {
++                release.countDown();
++            }
++            assertEquals("REVOKED_TOKEN", attempt.get());
++            assertEquals(0, t.used);
++            assertEquals(0, p.members.size());
++        } finally {
++            server.stop(0);
++        }
++    }
++
++    @Test
++    void rotation(JenkinsRule rule) {
++        var clock = PoolRegistry.clock;
++        try {
++            Pool p = PoolManagement.create("lab", 2);
++            PoolToken first = p.tokens.get(p.current);
++            assertThrows(IllegalArgumentException.class, () -> TokenService.issue(p, 3, "1h", ""));
++            PoolRegistry.clock = Clock.offset(clock, Duration.ofDays(6));
++            PoolToken.rotate(p);
++            assertEquals("ACTIVE", first.status());
++            assertNotEquals(first.id, p.current);
++            PoolToken second = p.tokens.get(p.current);
++            TokenService.revoke(p, second);
++            assertEquals("REVOKED_TOKEN", second.status());
++            assertNotEquals(second.id, p.current);
++            PoolRegistry.clock = Clock.offset(clock, Duration.ofDays(7));
++            assertEquals("EXPIRED_TOKEN", first.status());
++        } finally {
++            PoolRegistry.clock = clock;
++        }
++    }
++}
+diff --git a/test/src/test/java/jenkins/agents/pools/AgentPoolTransferTest.java b/test/src/test/java/jenkins/agents/pools/AgentPoolTransferTest.java
+new file mode 100644
+index 0000000000..114f7be794
+--- /dev/null
++++ b/test/src/test/java/jenkins/agents/pools/AgentPoolTransferTest.java
+@@ -0,0 +1,47 @@
++package jenkins.agents.pools;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNotEquals;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++import jenkins.model.JenkinsLocationConfiguration;
++import net.sf.json.JSONObject;
++import org.junit.jupiter.api.Test;
++import org.jvnet.hudson.test.JenkinsRule;
++import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
++
++@WithJenkins
++class AgentPoolTransferTest {
++    @Test
++    void move(JenkinsRule rule) throws Throwable {
++        JenkinsLocationConfiguration.get().setUrl("https://ci.example/jenkins/");
++        Pool source = PoolManagement.create("src", 1);
++        Pool dest = PoolManagement.create("dest", 1);
++        dest.prefix = "src-";
++        String name = "src-test";
++        var request = new EnrollmentRequest(new JSONObject().element("name", name), source.name);
++        String secret =
++                new AdmissionService(request, "local")
++                        .enroll(source.name, source.bootstrap.getPlainText())
++                        .getString("secret");
++        var old = source.members.get(name);
++        String value = dest.bootstrap.getPlainText();
++        assertThrows(
++                AdmissionService.Failure.class,
++                () -> new AdmissionService(request, "local").enroll(dest.name, value));
++        old.grant = new TransferGrant(source, old, dest, dest.tokens.get(dest.current));
++        var response = new AdmissionService(request, "local").enroll(dest.name, value);
++        assertNotEquals(secret, response.getString("secret"));
++        assertTrue(source.members.isEmpty());
++        assertEquals(old.id, dest.members.get(name).id);
++        assertEquals(1, dest.tokens.get(dest.current).used);
++        rule.restart();
++        var state = PoolRegistry.get();
++        assertTrue(state.pool("src").members.isEmpty());
++        assertEquals(old.id, state.pool("dest").members.get(name).id);
++        assertTrue(state.pool("src").events.stream().anyMatch(e -> e.code.equals("MOVED_TO_dest")));
++        assertTrue(
++                state.pool("dest").events.stream().anyMatch(e -> e.code.equals("MOVED_FROM_src")));
++    }
++}

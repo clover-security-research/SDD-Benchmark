@@ -1,0 +1,3 @@
+Created the [feature specification](./specs/001-audit-compliance-streaming/spec.md) in `specs/001-audit-compliance-streaming/`. All 16 [quality checklist](./specs/001-audit-compliance-streaming/checklists/requirements.md) items passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The specification records four decisions for review: local retention defaults to **180 days**, hash chaining defaults **on** when compliance recording is enabled, matching events go to **both site and organization destinations**, and privileged service-account actions **always produce audit evidence**.

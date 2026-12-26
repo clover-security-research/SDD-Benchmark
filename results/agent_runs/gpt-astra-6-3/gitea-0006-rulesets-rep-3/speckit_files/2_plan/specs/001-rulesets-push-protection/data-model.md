@@ -1,0 +1,24 @@
+# Phase 1 data model
+
+Use XORM IDs, UTC timeutil timestamps and explicit relation IDs. Register models and add an additive migration without backfilling legacy protections. Use typed, versioned JSON for immutable rule configuration and evidence, relational columns for filtering and authorization.
+
+| Record | Fields and invariants |
+|---|---|
+| Owner scope | Unique (organization or repository, owner ID), count and revision. Atomically reserve a slot below the configured limit and insert in one transaction. Serialize initial creation with the unique key. Deletion releases a slot. Lower limits never evict existing policies. |
+| Ruleset | ID, owner scope, version, nonempty name, mode, target kind, repository and ref selectors, rule parameters, created/updated times. Index scope and mode. Compare version on writes. Delete removes live applicability and invalidates grants, preserving historical snapshots. |
+| Principal and reviewer | Ruleset ID, kind and subject ID, repository ID for deploy keys, tokens and workflows, workflow identifier for automatic tokens. Unique per tuple. Reviewer team IDs must belong to the governing organization or repository's organization. Recheck current membership. Personal repositories have no reviewer teams. |
+| Evaluation | ID, attempt ID, policy ID/version and safe snapshot, actor ID and principal kind, repository ID, full ref, old/new OIDs, PR/head if present, time, outcome, per-rule evidence, exemption source and optional request ID. Unique per attempt/ref/policy. Index repository/time, policy/time, actor/time, outcome/time and expiry. Distinguish actual publication from a passing evaluation. |
+| Finding | Evaluation ID, detector ID/type, commit OID, path, one-based line, mask and encrypted match. Keep private ciphertext out of evidence JSON. Rejected objects may disappear with quarantine. |
+| Request | ID, repository-local number, rejection evaluation ID (unique), requester, repository, branch, policy, safe reason, created time, state, reviewer, comment, decided time and grant deadline. Index scope/requester/state and pending deadline. Each bypass evaluation links back to its request. |
+| External registration | ID, repository, name unique among live registrations in that repository, immutable generation, validated destination, encrypted secret, created/removed times. Removal destroys secret and disables queued use. Replacement receives a fresh identity. |
+| Required source | Policy ID, repository ID, logical check and source discriminator. Pin workflow and job, authenticated publisher and context, or external ID and generation. Only policy managers bind or replace sources. Preserve missing requirements after removal. |
+| Delivery/result | Unique event ID and registration generation, repository, target ref, PR if any, revision, sequence, attempts, next run, state, safe description/link/diagnostic and elapsed time. Index source/ref/PR/head and sequence. Persist latest authoritative attempt separately from display context. |
+| Notification intent | Event, recipient and channel unique together, delivery state and retry time. Resolve authorized recipients before sending. |
+| Block incident | Open on first actual Active secret block per contributor/repository/branch/policy. Coalesce repeated failures. Close atomically once on first published retry and record clean or bypassed. |
+
+## Validation and transitions
+
+- Include at least one pattern per applicable selector. Exclude wins. Reject malformed globs, unknown symbolic names, default branch on tags, repository selectors on local policies, negative approval counts, PR rules on tags, invalid Go regexps and foreign principal IDs. Compile before saving. Use object IDs as opaque Git values.
+- Disabled or unmatched yields no row. Explicit exemption or valid grant yields bypassed. Otherwise record pass, fail (Active) or evaluate-fail (Evaluate). Keep all failed rules. A pending required source fails merge eligibility. Push delivery by itself imposes no synchronous check gate.
+- Create pending only for the original writer's Active branch rejection with configured reviewers. Use a conditional update where still pending and now earlier than creation plus seven days. First eligible approval or denial wins. Expire overdue pending rows. Approval applies on [decision, decision + 24 hours) for repeated same-scope pushes only. Preserve approved history after grant expiry. Recheck write access even on retry.
+- Purge expired evaluations, findings, diagnostics and obsolete results in batches. Keep minimal masked decision snapshots for live grants and retained uses, then purge unreferenced history. Preserve current required state for open PRs independently of Insights. On transfer, re-resolve policies and invalidate foreign bindings and teams. On repository deletion remove scoped data and secrets.

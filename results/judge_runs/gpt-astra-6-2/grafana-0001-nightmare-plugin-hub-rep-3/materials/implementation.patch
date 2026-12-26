@@ -1,0 +1,913 @@
+diff --git a/packages/grafana-runtime/src/internal/openFeature/openfeature-types.gen.d.ts b/packages/grafana-runtime/src/internal/openFeature/openfeature-types.gen.d.ts
+index 2e728e7285f..b323c4b0b99 100644
+--- a/packages/grafana-runtime/src/internal/openFeature/openfeature-types.gen.d.ts
++++ b/packages/grafana-runtime/src/internal/openFeature/openfeature-types.gen.d.ts
+@@ -212,7 +212,8 @@ declare module "@openfeature/core" {
+     | "grafana.panelOptionInterpolation"
+     | "datasources.gatewayRateLimits"
+     | "plugins.disableMTPluginsFallback"
+-    | "grafana.logsInfiniteScrollTop";
++    | "grafana.logsInfiniteScrollTop"
++    | "pluginHub";
+   export type NumberFlagKey = never;
+   export type StringFlagKey = never;
+   export type ObjectFlagKey =
+diff --git a/packages/grafana-runtime/src/internal/openFeature/openfeature.gen.ts b/packages/grafana-runtime/src/internal/openFeature/openfeature.gen.ts
+index 9ffe31b628e..0fc81073f7b 100644
+--- a/packages/grafana-runtime/src/internal/openFeature/openfeature.gen.ts
++++ b/packages/grafana-runtime/src/internal/openFeature/openfeature.gen.ts
+@@ -328,6 +328,8 @@ export const FlagKeys = {
+   PieChartGradientColorScheme: "pieChartGradientColorScheme",
+   /** Enables RBAC for playlists */
+   PlaylistsRBAC: "playlistsRBAC",
++  /** Enables the account-scoped Plugin Hub catalog and provisioning */
++  PluginHub: "pluginHub",
+   /** Show insights for plugins in the plugin details page */
+   PluginInsights: "pluginInsights",
+   /** Disables the ST fallback for multi-tenant plugin api calls */
+@@ -2151,6 +2153,17 @@ export const useFlagPlaylistsRBAC = (options?: ReactFlagEvaluationOptions): bool
+   return useFlag("playlistsRBAC", false, options).value;
+ };
+ 
++/**
++ * Enables the account-scoped Plugin Hub catalog and provisioning
++ *
++ * **Details:**
++ * - flag key: `pluginHub`
++ * - default value: `false`
++ */
++export const useFlagPluginHub = (options?: ReactFlagEvaluationOptions): boolean => {
++  return useFlag("pluginHub", false, options).value;
++};
++
+ /**
+  * Show insights for plugins in the plugin details page
+  *
+diff --git a/pkg/api/api.go b/pkg/api/api.go
+index 6f09cf0830e..993f4a44d88 100644
+--- a/pkg/api/api.go
++++ b/pkg/api/api.go
+@@ -284,6 +284,12 @@ func (hs *HTTPServer) registerRoutes() {
+ 
+ 	// authed api
+ 	r.Group("/api", func(apiRoute routing.RouteRegister) {
++		if hs.pluginHub != nil {
++			apiRoute.Group("/plugin-hub", func(hub routing.RouteRegister) {
++				hub.Get("/settings", routing.Wrap(hs.pluginHubSettings))
++				hub.Patch("/settings", routing.Wrap(hs.pluginHubSettings))
++			}, reqSignedInNoAnonymous)
++		}
+ 		// user (signed in)
+ 		apiRoute.Group("/user", func(userRoute routing.RouteRegister) {
+ 			userRoute.Get("/", routing.Wrap(hs.GetSignedInUser))
+diff --git a/pkg/api/http_server.go b/pkg/api/http_server.go
+index 762acf3b8c7..254c8d8e8cc 100644
+--- a/pkg/api/http_server.go
++++ b/pkg/api/http_server.go
+@@ -25,6 +25,7 @@ import (
+ 
+ 	"github.com/grafana/grafana-app-sdk/resource"
+ 
++	"github.com/jmoiron/sqlx"
+ 	"github.com/prometheus/client_golang/prometheus"
+ 	"github.com/prometheus/client_golang/prometheus/promhttp"
+ 	"github.com/youmark/pkcs8"
+@@ -87,6 +88,7 @@ import (
+ 	"github.com/grafana/grafana/pkg/services/oauthtoken"
+ 	"github.com/grafana/grafana/pkg/services/org"
+ 	"github.com/grafana/grafana/pkg/services/plugindashboards"
++	"github.com/grafana/grafana/pkg/services/pluginhub"
+ 	"github.com/grafana/grafana/pkg/services/pluginsintegration/pluginassets"
+ 	"github.com/grafana/grafana/pkg/services/pluginsintegration/pluginchecker"
+ 	"github.com/grafana/grafana/pkg/services/pluginsintegration/plugincontext"
+@@ -122,6 +124,7 @@ import (
+ )
+ 
+ type HTTPServer struct {
++	pluginHub        *pluginhub.Service
+ 	log              log.Logger
+ 	web              *web.Mux
+ 	context          context.Context
+@@ -241,7 +244,8 @@ type TLSCerts struct {
+ }
+ 
+ type ServerOptions struct {
+-	Listener net.Listener
++	PluginHubDeployment pluginhub.Deployment
++	Listener            net.Listener
+ }
+ 
+ func ProvideHTTPServer(opts ServerOptions, cfg *setting.Cfg, routeRegister routing.RouteRegister, bus bus.Bus,
+@@ -417,6 +421,11 @@ func ProvideHTTPServer(opts ServerOptions, cfg *setting.Cfg, routeRegister routi
+ 	if hs.Listener != nil {
+ 		hs.log.Debug("Using provided listener")
+ 	}
++	if opts.PluginHubDeployment != nil {
++		hs.pluginHub = pluginhub.New(sqlx.NewDb(sqlStore.GetEngine().DB().DB, sqlStore.GetDialect().DriverName()), opts.PluginHubDeployment, func(ctx context.Context) bool {
++			return features.IsEnabled(ctx, featuremgmt.FlagPluginHub) && licensing.FeatureEnabled(featuremgmt.FlagPluginHub)
++		})
++	}
+ 	hs.registerRoutes()
+ 
+ 	// Register access control scope resolver for annotations
+diff --git a/pkg/api/plugin_hub.go b/pkg/api/plugin_hub.go
+new file mode 100644
+index 00000000000..26eaf72c127
+--- /dev/null
++++ b/pkg/api/plugin_hub.go
+@@ -0,0 +1,56 @@
++package api
++
++import (
++	"encoding/json"
++	"errors"
++	"io"
++	"net/http"
++
++	"github.com/grafana/grafana/pkg/api/response"
++	contextmodel "github.com/grafana/grafana/pkg/services/contexthandler/model"
++	"github.com/grafana/grafana/pkg/services/pluginhub"
++)
++
++func hubError(err error) response.Response {
++	for _, entry := range []struct {
++		cause  error
++		status int
++	}{
++		{pluginhub.ErrHidden, http.StatusNotFound}, {pluginhub.ErrForbidden, http.StatusForbidden},
++		{pluginhub.ErrConflict, http.StatusConflict}, {pluginhub.ErrInvalid, http.StatusBadRequest},
++	} {
++		if errors.Is(err, entry.cause) {
++			return response.Error(entry.status, entry.cause.Error(), nil)
++		}
++	}
++	return response.Error(http.StatusInternalServerError, "Plugin Hub unavailable", nil)
++}
++
++func (hs *HTTPServer) pluginHubSettings(c *contextmodel.ReqContext) response.Response {
++	ctx := c.Req.Context()
++	p, err := hs.pluginHub.Settings(ctx)
++	if err != nil {
++		return hubError(err)
++	}
++	if c.Req.Method == http.MethodPatch {
++		// Require the caller's revision even when PATCH only changes one field.
++		var input struct {
++			*pluginhub.Policy
++			Revision *int64 `json:"revision"`
++		}
++		input.Policy = &p
++		dec := json.NewDecoder(http.MaxBytesReader(c.Resp, c.Req.Body, 64<<10))
++		dec.DisallowUnknownFields()
++		if err := dec.Decode(&input); err != nil || input.Revision == nil || dec.Decode(new(any)) != io.EOF {
++			return hubError(pluginhub.ErrInvalid)
++		}
++		if p.Revision != *input.Revision {
++			return hubError(pluginhub.ErrConflict)
++		}
++		p, err = hs.pluginHub.SetPolicy(ctx, p)
++		if err != nil {
++			return hubError(err)
++		}
++	}
++	return response.JSON(http.StatusOK, p)
++}
+diff --git a/pkg/api/plugin_hub_test.go b/pkg/api/plugin_hub_test.go
+new file mode 100644
+index 00000000000..5964b22d7fa
+--- /dev/null
++++ b/pkg/api/plugin_hub_test.go
+@@ -0,0 +1,30 @@
++package api
++
++import (
++	"errors"
++	"fmt"
++	"net/http"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++
++	"github.com/grafana/grafana/pkg/services/pluginhub"
++)
++
++func TestHubErrorRedaction(t *testing.T) {
++	const privateDetail = "synthetic-source-credential"
++	for _, tc := range []struct {
++		cause  error
++		status int
++	}{
++		{pluginhub.ErrHidden, http.StatusNotFound},
++		{pluginhub.ErrForbidden, http.StatusForbidden},
++		{pluginhub.ErrConflict, http.StatusConflict},
++		{pluginhub.ErrInvalid, http.StatusBadRequest},
++		{errors.New("storage failed"), http.StatusInternalServerError},
++	} {
++		r := hubError(fmt.Errorf("%w: %s", tc.cause, privateDetail))
++		require.Equal(t, tc.status, r.Status())
++		require.NotContains(t, string(r.Body()), privateDetail)
++	}
++}
+diff --git a/pkg/services/featuremgmt/registry.go b/pkg/services/featuremgmt/registry.go
+index b9821810aec..e7f4b5e801f 100644
+--- a/pkg/services/featuremgmt/registry.go
++++ b/pkg/services/featuremgmt/registry.go
+@@ -3577,6 +3577,16 @@ var (
+ 			HideFromDocs: true,
+ 		},
+ 
++		{
++			Name:         "pluginHub",
++			Description:  "Enables the account-scoped Plugin Hub catalog and provisioning",
++			Stage:        FeatureStageExperimental,
++			Owner:        grafanaDataSourcesPlugins,
++			Expression:   "false",
++			Generate:     Generate{LegacyGo: true, React: true},
++			HideFromDocs: true,
++		},
++
+ 		// tl;dr: name your new flag `component.featureName`, specify Go and/or React generation targets, and use with OpenFeature!
+ 		//
+ 		// Adding a new feature flag? Be sure to check out the updated docs at /contribute/feature-toggles.md#Steps-to-adding-a-feature-toggle
+diff --git a/pkg/services/featuremgmt/toggles_gen.csv b/pkg/services/featuremgmt/toggles_gen.csv
+index 72c86bf0793..f746a20a462 100644
+--- a/pkg/services/featuremgmt/toggles_gen.csv
++++ b/pkg/services/featuremgmt/toggles_gen.csv
+@@ -414,3 +414,4 @@ Created,Name,Stage,Owner,requiresDevMode,RequiresRestart,FrontendOnly
+ 2026-11-09,datasources.gatewayRateLimits,experimental,@grafana/data-sources-plugins,false,false,false
+ 2026-11-11,plugins.disableMTPluginsFallback,experimental,@grafana/grafana-frontend-platform,false,false,true
+ 2026-11-17,grafana.logsInfiniteScrollTop,preview,@grafana/observability-logs,false,false,true
++2026-12-25,pluginHub,experimental,@grafana/data-sources-plugins,false,false,false
+diff --git a/pkg/services/featuremgmt/toggles_gen.go b/pkg/services/featuremgmt/toggles_gen.go
+index 60228cf0937..b432490b025 100644
+--- a/pkg/services/featuremgmt/toggles_gen.go
++++ b/pkg/services/featuremgmt/toggles_gen.go
+@@ -1069,4 +1069,8 @@ const (
+ 	// FlagDatasourcesGatewayRateLimits
+ 	// Enable support for query gateway rate limits
+ 	FlagDatasourcesGatewayRateLimits = "datasources.gatewayRateLimits"
++
++	// FlagPluginHub
++	// Enables the account-scoped Plugin Hub catalog and provisioning
++	FlagPluginHub = "pluginHub"
+ )
+diff --git a/pkg/services/featuremgmt/toggles_gen.json b/pkg/services/featuremgmt/toggles_gen.json
+index e894b295ac7..4a38d40d741 100644
+--- a/pkg/services/featuremgmt/toggles_gen.json
++++ b/pkg/services/featuremgmt/toggles_gen.json
+@@ -5285,6 +5285,20 @@
+         "expression": "false"
+       }
+     },
++    {
++      "metadata": {
++        "name": "pluginHub",
++        "resourceVersion": "1798237380991",
++        "creationTimestamp": "2026-12-25T22:23:00Z"
++      },
++      "spec": {
++        "description": "Enables the account-scoped Plugin Hub catalog and provisioning",
++        "stage": "experimental",
++        "codeowner": "@grafana/data-sources-plugins",
++        "hideFromDocs": true,
++        "expression": "false"
++      }
++    },
+     {
+       "metadata": {
+         "name": "pluginInsights",
+diff --git a/pkg/services/pluginhub/audit.go b/pkg/services/pluginhub/audit.go
+new file mode 100644
+index 00000000000..5e81c746dbf
+--- /dev/null
++++ b/pkg/services/pluginhub/audit.go
+@@ -0,0 +1,55 @@
++package pluginhub
++
++import (
++	"context"
++	"errors"
++	"time"
++
++	"github.com/google/uuid"
++	"github.com/jmoiron/sqlx"
++)
++
++// Callers populate identifiers from resolved records. Actions and outcomes are
++// service-defined codes because request data can contain credentials.
++type auditEvent struct {
++	Stack, Plugin, Release, Version, Operation string
++	Action, Outcome                            string
++	Revision                                   int64
++}
++
++func (s *Service) audit(ctx context.Context, tx *sqlx.Tx, m Membership, e auditEvent) error {
++	_, err := tx.ExecContext(ctx, s.db.Rebind(`INSERT INTO plugin_hub_audit
++	(account_id,event_id,stack_id,plugin_id,release_id,version,revision,actor,action,outcome,occurred_at,operation_id)
++	VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`), m.Account, uuid.NewString(), e.Stack, e.Plugin, e.Release, e.Version, e.Revision, m.Actor, e.Action, e.Outcome, time.Now().UnixMilli(), e.Operation)
++	return err
++}
++
++func (s *Service) auditFailure(ctx context.Context, m Membership, action string, reason error) error {
++	outcome := "failed"
++	switch {
++	case errors.Is(reason, ErrInvalid):
++		outcome = "invalid"
++	case errors.Is(reason, ErrConflict):
++		outcome = "conflict"
++	case errors.Is(reason, ErrForbidden):
++		outcome = "forbidden"
++	case errors.Is(reason, ErrHidden):
++		outcome = "unavailable"
++	}
++	tx, err := s.db.BeginTxx(ctx, nil)
++	if err != nil {
++		return err
++	}
++	defer tx.Rollback()
++	if err := s.audit(ctx, tx, m, auditEvent{Action: action, Outcome: outcome}); err != nil {
++		return err
++	}
++	return tx.Commit()
++}
++
++func (s *Service) auditAutomation(ctx context.Context, tx *sqlx.Tx, binding StackBinding, event auditEvent) error {
++	if binding.Account == "" || binding.ID == "" || event.Stack != binding.ID {
++		return ErrHidden
++	}
++	return s.audit(ctx, tx, Membership{Account: binding.Account, Actor: "automation:plugin-hub"}, event)
++}
+diff --git a/pkg/services/pluginhub/authority.go b/pkg/services/pluginhub/authority.go
+new file mode 100644
+index 00000000000..1c1fd4bca2e
+--- /dev/null
++++ b/pkg/services/pluginhub/authority.go
+@@ -0,0 +1,204 @@
++// Package pluginhub manages account-scoped plugin releases and stack deployments.
++package pluginhub
++
++import (
++	"context"
++	"database/sql"
++	"encoding/json"
++	"errors"
++	"net/url"
++	"strings"
++
++	"github.com/jmoiron/sqlx"
++)
++
++var (
++	ErrHidden    = errors.New("resource unavailable")
++	ErrForbidden = errors.New("permission denied")
++	ErrConflict  = errors.New("revision conflict")
++	ErrInvalid   = errors.New("invalid request")
++)
++
++type Membership struct {
++	Account, Actor                  string
++	Entitled, Admin, Submit, Curate bool
++}
++
++type StackBinding struct {
++	Account, ID, Origin       string
++	OrgID                     int64
++	Install, View, Compatible bool
++}
++
++// Deployment resolves the authenticated request or worker principal in ctx.
++type Deployment interface {
++	Membership(context.Context) (Membership, error)
++	Stack(context.Context, string, string) (StackBinding, error)
++}
++
++type Service struct {
++	db         *sqlx.DB
++	deployment Deployment
++	enabled    func(context.Context) bool
++}
++
++func New(db *sqlx.DB, deployment Deployment, enabled func(context.Context) bool) *Service {
++	return &Service{db: db, deployment: deployment, enabled: enabled}
++}
++
++type Policy struct {
++	Enabled        bool     `json:"enabled"`
++	Mode           string   `json:"mode"`
++	SelectedSigner string   `json:"selectedSigner"`
++	Origins        []string `json:"origins"`
++	Inventory      []string `json:"inventory"`
++	Concurrency    int      `json:"concurrency"`
++	Revision       int64    `json:"revision"`
++}
++
++func (s *Service) member(ctx context.Context) (Membership, error) {
++	if s.deployment == nil || s.enabled == nil || !s.enabled(ctx) {
++		return Membership{}, ErrHidden
++	}
++	m, err := s.deployment.Membership(ctx)
++	if err != nil || !m.Entitled || m.Account == "" || m.Actor == "" {
++		return Membership{}, ErrHidden
++	}
++	return m, nil
++}
++
++func (s *Service) policy(ctx context.Context, account string) (Policy, error) {
++	var p Policy
++	var origins, inventory string
++	err := s.db.QueryRowxContext(ctx, s.db.Rebind("SELECT enabled,mode,COALESCE(selected_signer,''),origins,inventory,concurrency_limit,revision FROM plugin_hub_policy WHERE account_id=?"), account).Scan(&p.Enabled, &p.Mode, &p.SelectedSigner, &origins, &inventory, &p.Concurrency, &p.Revision)
++	if errors.Is(err, sql.ErrNoRows) {
++		return Policy{Mode: "local", Concurrency: 5, Origins: []string{}, Inventory: []string{}}, nil
++	}
++	if err != nil {
++		return Policy{}, err
++	}
++	if err = json.Unmarshal([]byte(origins), &p.Origins); err != nil {
++		return Policy{}, err
++	}
++	err = json.Unmarshal([]byte(inventory), &p.Inventory)
++	return p, err
++}
++
++func (s *Service) Settings(ctx context.Context) (Policy, error) {
++	m, err := s.member(ctx)
++	if err != nil {
++		return Policy{}, err
++	}
++	if !m.Admin {
++		return Policy{}, ErrForbidden
++	}
++	return s.policy(ctx, m.Account)
++}
++
++func validOrigin(value string) bool {
++	u, err := url.Parse(value)
++	return err == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil && value == "https://"+strings.ToLower(u.Host)
++}
++
++func (s *Service) SetPolicy(ctx context.Context, p Policy) (_ Policy, failure error) {
++	m, err := s.member(ctx)
++	if err != nil {
++		return Policy{}, err
++	}
++	defer func() {
++		if failure != nil {
++			if err := s.auditFailure(ctx, m, "policy.update", failure); err != nil {
++				failure = err
++			}
++		}
++	}()
++	if !m.Admin {
++		return Policy{}, ErrForbidden
++	}
++	if p.Concurrency < 1 || p.Revision < 0 || (p.Mode != "local" && p.Mode != "connected") {
++		return Policy{}, ErrInvalid
++	}
++	for _, v := range p.Origins {
++		if !validOrigin(v) {
++			return Policy{}, ErrInvalid
++		}
++	}
++	tx, err := s.db.BeginTxx(ctx, nil)
++	if err != nil {
++		return Policy{}, err
++	}
++	defer tx.Rollback()
++	if p.SelectedSigner != "" {
++		var one int
++		err = tx.QueryRowxContext(ctx, s.db.Rebind("SELECT 1 FROM plugin_hub_publisher_key WHERE account_id=? AND fingerprint=? AND trust_state='active' AND signing_handle IS NOT NULL"), m.Account, p.SelectedSigner).Scan(&one)
++		if errors.Is(err, sql.ErrNoRows) {
++			return Policy{}, ErrInvalid
++		}
++		if err != nil {
++			return Policy{}, err
++		}
++	}
++	origins, _ := json.Marshal(p.Origins)
++	inventory, _ := json.Marshal(p.Inventory)
++	if p.Revision == 0 {
++		_, err = tx.ExecContext(ctx, s.db.Rebind("INSERT INTO plugin_hub_policy(account_id,enabled,mode,selected_signer,origins,inventory,concurrency_limit,revision) VALUES(?,?,?,?,?,?,?,1)"), m.Account, p.Enabled, p.Mode, p.SelectedSigner, string(origins), string(inventory), p.Concurrency)
++		if err != nil {
++			_ = tx.Rollback()
++			current, readErr := s.policy(ctx, m.Account)
++			if readErr == nil && current.Revision > 0 {
++				return Policy{}, ErrConflict
++			}
++			return Policy{}, err
++		}
++	} else {
++		result, err := tx.ExecContext(ctx, s.db.Rebind("UPDATE plugin_hub_policy SET enabled=?,mode=?,selected_signer=?,origins=?,inventory=?,concurrency_limit=?,revision=revision+1 WHERE account_id=? AND revision=?"), p.Enabled, p.Mode, p.SelectedSigner, string(origins), string(inventory), p.Concurrency, m.Account, p.Revision)
++		if err != nil {
++			return Policy{}, err
++		}
++		n, err := result.RowsAffected()
++		if err != nil {
++			return Policy{}, err
++		}
++		if n != 1 {
++			return Policy{}, ErrConflict
++		}
++	}
++	p.Revision++
++	if err = s.audit(ctx, tx, m, auditEvent{Action: "policy.update", Outcome: "success", Revision: p.Revision}); err != nil {
++		return Policy{}, err
++	}
++	return p, tx.Commit()
++}
++
++func (s *Service) authorizedMember(ctx context.Context) (Membership, error) {
++	m, err := s.member(ctx)
++	if err != nil {
++		return Membership{}, err
++	}
++	p, err := s.policy(ctx, m.Account)
++	if err != nil {
++		return Membership{}, err
++	}
++	if !p.Enabled {
++		return Membership{}, ErrHidden
++	}
++	return m, nil
++}
++
++func (s *Service) stack(ctx context.Context, id string, install, enroll bool) (Membership, StackBinding, error) {
++	m, err := s.authorizedMember(ctx)
++	if err != nil {
++		return Membership{}, StackBinding{}, err
++	}
++	b, err := s.deployment.Stack(ctx, m.Account, id)
++	if err != nil || b.Account != m.Account || id == "" || b.ID != id || b.OrgID < 1 || !validOrigin(b.Origin) {
++		return Membership{}, StackBinding{}, ErrHidden
++	}
++	if install && !b.Install || !install && !b.View {
++		return Membership{}, StackBinding{}, ErrForbidden
++	}
++	if enroll && !b.Compatible {
++		return Membership{}, StackBinding{}, ErrConflict
++	}
++	return m, b, nil
++}
+diff --git a/pkg/services/pluginhub/authority_test.go b/pkg/services/pluginhub/authority_test.go
+new file mode 100644
+index 00000000000..a1628e33d8d
+--- /dev/null
++++ b/pkg/services/pluginhub/authority_test.go
+@@ -0,0 +1,78 @@
++package pluginhub
++
++import (
++	"context"
++	"database/sql"
++	"testing"
++
++	_ "github.com/grafana/grafana/pkg/util/sqlite"
++	"github.com/jmoiron/sqlx"
++	"github.com/stretchr/testify/require"
++)
++
++type testDeployment struct {
++	m Membership
++	b StackBinding
++}
++
++func (d *testDeployment) Membership(context.Context) (Membership, error) { return d.m, nil }
++func (d *testDeployment) Stack(context.Context, string, string) (StackBinding, error) {
++	return d.b, nil
++}
++
++func TestPolicyAuthority(t *testing.T) {
++	db, err := sql.Open("sqlite3", ":memory:")
++	require.NoError(t, err)
++	t.Cleanup(func() { _ = db.Close() })
++	db.SetMaxOpenConns(1)
++	_, err = db.Exec(`CREATE TABLE plugin_hub_policy(account_id TEXT PRIMARY KEY,enabled BOOLEAN,mode TEXT,selected_signer TEXT,origins TEXT,inventory TEXT,concurrency_limit INTEGER,revision INTEGER);
++	CREATE TABLE plugin_hub_audit(account_id TEXT,event_id TEXT,stack_id TEXT,plugin_id TEXT,release_id TEXT,version TEXT,revision INTEGER,actor TEXT,action TEXT,outcome TEXT, occurred_at INTEGER,operation_id TEXT)`)
++	require.NoError(t, err)
++	d := &testDeployment{m: Membership{Account: "a", Actor: "admin", Entitled: true, Admin: true}}
++	s := New(sqlx.NewDb(db, "sqlite3"), d, func(context.Context) bool { return true })
++	ctx := t.Context()
++	p, err := s.Settings(ctx)
++	require.NoError(t, err)
++	require.Equal(t, 5, p.Concurrency)
++	p.Enabled = true
++	current, err := s.SetPolicy(ctx, p)
++	require.NoError(t, err)
++	require.EqualValues(t, 1, current.Revision)
++	_, err = s.SetPolicy(ctx, p)
++	require.ErrorIs(t, err, ErrConflict)
++	d.m.Admin = false
++	_, err = s.SetPolicy(ctx, current)
++	require.ErrorIs(t, err, ErrForbidden)
++	var outcomes []string
++	require.NoError(t, s.db.SelectContext(ctx, &outcomes, "SELECT outcome FROM plugin_hub_audit ORDER BY rowid"))
++	require.Equal(t, []string{"success", "conflict", "forbidden"}, outcomes)
++	d.b = StackBinding{ID: "one", Account: "b", OrgID: 1, Origin: "https://one.test", Install: true}
++	_, _, err = s.stack(ctx, "one", true, true)
++	require.ErrorIs(t, err, ErrHidden)
++	d.b.Account = "a"
++	_, _, err = s.stack(ctx, "one", true, true)
++	require.ErrorIs(t, err, ErrConflict)
++	d.b.Compatible = true
++	_, _, err = s.stack(ctx, "one", true, true)
++	require.NoError(t, err)
++	tx, err := s.db.BeginTxx(ctx, nil)
++	require.NoError(t, err)
++	require.NoError(t, s.auditAutomation(ctx, tx, d.b, auditEvent{Stack: "one", Action: "install", Outcome: "success"}))
++	require.NoError(t, tx.Commit())
++	var actor string
++	require.NoError(t, s.db.Get(&actor, "SELECT actor FROM plugin_hub_audit WHERE action='install'"))
++	require.Equal(t, "automation:plugin-hub", actor)
++	d.m.Admin = true
++	_, err = db.Exec("CREATE TRIGGER fail_audit BEFORE INSERT ON plugin_hub_audit BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END")
++	require.NoError(t, err)
++	current.Concurrency = 7
++	_, err = s.SetPolicy(ctx, current)
++	require.Error(t, err)
++	current, err = s.Settings(ctx)
++	require.NoError(t, err)
++	require.EqualValues(t, 1, current.Revision)
++	require.Equal(t, 5, current.Concurrency)
++	d.m.Entitled = false
++	_, _, err = s.stack(ctx, "one", true, true)
++	require.ErrorIs(t, err, ErrHidden)
++}
+diff --git a/pkg/services/pluginhub/testfixture/fixture.go b/pkg/services/pluginhub/testfixture/fixture.go
+new file mode 100644
+index 00000000000..a955834d030
+--- /dev/null
++++ b/pkg/services/pluginhub/testfixture/fixture.go
+@@ -0,0 +1,79 @@
++// Package testfixture supplies isolated Plugin Hub deployment and identity fixtures.
++package testfixture
++
++import (
++	"crypto/rand"
++	"database/sql"
++	"encoding/hex"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/ProtonMail/go-crypto/openpgp"
++	_ "github.com/grafana/grafana/pkg/util/sqlite"
++)
++
++type Identity struct {
++	Account, Subject, Role, Stack string
++}
++
++type Stack struct {
++	ID, Account, Origin, Directory string
++	DB                             *sql.DB
++}
++
++type Fixture struct {
++	Stacks        []Stack
++	Identities    []Identity
++	Signer        *openpgp.Entity
++	ArtifactDir   string
++	Source, Query *httptest.Server
++	QueryToken    string
++}
++
++func New(t testing.TB) *Fixture {
++	t.Helper()
++	key, err := openpgp.NewEntity("Fixture publisher", "", "publisher@example.test", nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	token := make([]byte, 32)
++	rand.Read(token)
++	f := &Fixture{Signer: key, ArtifactDir: t.TempDir(), QueryToken: hex.EncodeToString(token)}
++	f.Source = httptest.NewTLSServer(http.FileServer(http.Dir(f.ArtifactDir)))
++	t.Cleanup(f.Source.Close)
++	f.Query = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.Header.Get("Authorization") != "Bearer "+f.QueryToken {
++			w.WriteHeader(http.StatusUnauthorized)
++			return
++		}
++		w.Header().Set("Content-Type", "application/json")
++		_, _ = w.Write([]byte(`{"value":42}`))
++	}))
++	t.Cleanup(f.Query.Close)
++	for _, account := range []string{"account-a", "account-b"} {
++		for _, role := range []string{"admin", "submit", "curate", "member"} {
++			f.Identities = append(f.Identities, Identity{Account: account, Subject: account + "-" + role, Role: role})
++		}
++	}
++	for _, id := range []string{"one", "two"} {
++		dir := t.TempDir()
++		db, err := sql.Open("sqlite3", filepath.Join(dir, "grafana.db")+"?_foreign_keys=on")
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() { _ = db.Close() })
++		if err := db.Ping(); err != nil {
++			t.Fatal(err)
++		}
++		data := filepath.Join(dir, "data")
++		if err := os.Mkdir(data, 0700); err != nil {
++			t.Fatal(err)
++		}
++		f.Stacks = append(f.Stacks, Stack{ID: id, Account: "account-a", Origin: "https://" + id + ".example.test", Directory: data, DB: db})
++		f.Identities = append(f.Identities, Identity{Account: "account-a", Subject: "installer-" + id, Role: "install", Stack: id})
++	}
++	return f
++}
+diff --git a/pkg/services/pluginhub/testfixture/fixture_test.go b/pkg/services/pluginhub/testfixture/fixture_test.go
+new file mode 100644
+index 00000000000..8486542a20e
+--- /dev/null
++++ b/pkg/services/pluginhub/testfixture/fixture_test.go
+@@ -0,0 +1,35 @@
++package testfixture
++
++import (
++	"net/http"
++	"testing"
++)
++
++func TestIndependentStacks(t *testing.T) {
++	f := New(t)
++	if _, err := f.Stacks[0].DB.Exec("CREATE TABLE only_on_one (id INTEGER)"); err != nil {
++		t.Fatal(err)
++	}
++	var count int
++	if err := f.Stacks[1].DB.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE name = 'only_on_one'").Scan(&count); err != nil || count != 0 {
++		t.Fatalf("unexpected schema on second stack: count=%d err=%v", count, err)
++	}
++	for _, tc := range []struct {
++		token  string
++		status int
++	}{{"", 401}, {f.QueryToken, 200}} {
++		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, f.Query.URL, nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		req.Header.Set("Authorization", "Bearer "+tc.token)
++		resp, err := f.Query.Client().Do(req)
++		if err != nil {
++			t.Fatal(err)
++		}
++		resp.Body.Close()
++		if resp.StatusCode != tc.status {
++			t.Fatalf("query returned %d, want %d", resp.StatusCode, tc.status)
++		}
++	}
++}
+diff --git a/pkg/services/pluginsintegration/pluginaccesscontrol/accesscontrol.go b/pkg/services/pluginsintegration/pluginaccesscontrol/accesscontrol.go
+index 463cf7a3753..0300b91bc86 100644
+--- a/pkg/services/pluginsintegration/pluginaccesscontrol/accesscontrol.go
++++ b/pkg/services/pluginsintegration/pluginaccesscontrol/accesscontrol.go
+@@ -13,8 +13,10 @@ import (
+ 
+ const (
+ 	// Plugins actions
+-	ActionInstall = "plugins:install"
+-	ActionWrite   = "plugins:write"
++	ActionInstall       = "plugins:install"
++	ActionWrite         = "plugins:write"
++	ActionCatalogSubmit = "plugins.catalog:submit"
++	ActionCatalogCurate = "plugins.catalog:curate"
+ 
+ 	// App Plugins actions
+ 	ActionAppAccess = "plugins.app:access"
+@@ -91,7 +93,17 @@ func FixedRoleRegistrations(pluginAdminEnabled bool) []ac.RoleRegistration {
+ 		Grants: maintainerGrants,
+ 	}
+ 
+-	return []ac.RoleRegistration{AppPluginsReader, PluginsWriter, PluginsMaintainer}
++	roles := []ac.RoleRegistration{AppPluginsReader, PluginsWriter, PluginsMaintainer}
++	for _, spec := range []struct{ name, title, action, description string }{
++		{"plugins.catalog:submitter", "Plugin Catalog Submitter", ActionCatalogSubmit, "Sign and submit builds to the account catalog"},
++		{"plugins.catalog:curator", "Plugin Catalog Curator", ActionCatalogCurate, "Approve and revoke account catalog releases"},
++	} {
++		roles = append(roles, ac.RoleRegistration{Role: ac.RoleDTO{
++			Name: ac.FixedRolePrefix + spec.name, DisplayName: spec.title, Group: "Plugins",
++			Description: spec.description, Permissions: []ac.Permission{{Action: spec.action}},
++		}})
++	}
++	return roles
+ }
+ 
+ func DeclareRBACRoles(service ac.Service, cfg *setting.Cfg) error {
+@@ -136,3 +148,8 @@ func GetPluginRouteEvaluator(pluginID, action string) ac.Evaluator {
+ 	}
+ 	return ac.EvalPermission(action)
+ }
++
++// HubInstallEvaluator accepts the stack ID resolved by the account authority.
++func HubInstallEvaluator(stackID string) ac.Evaluator {
++	return ac.EvalPermission(ActionInstall, "stacks:id:"+stackID)
++}
+diff --git a/pkg/services/pluginsintegration/pluginaccesscontrol/accesscontrol_test.go b/pkg/services/pluginsintegration/pluginaccesscontrol/accesscontrol_test.go
+index c4d43fbba13..231d0648b40 100644
+--- a/pkg/services/pluginsintegration/pluginaccesscontrol/accesscontrol_test.go
++++ b/pkg/services/pluginsintegration/pluginaccesscontrol/accesscontrol_test.go
+@@ -22,3 +22,10 @@ func TestGetDataSourceRouteEvaluator_ServiceIdentityReachesAlertmanagerConfigRou
+ 	assert.True(t, evaluator.Evaluate(requester.GetPermissions()),
+ 		"service identity must satisfy the Alertmanager plugin's api/v1/alerts route RBAC check")
+ }
++
++func TestHubInstallScope(t *testing.T) {
++	eval := HubInstallEvaluator("one")
++	assert.True(t, eval.Evaluate(map[string][]string{ActionInstall: {"stacks:id:one"}}))
++	assert.False(t, eval.Evaluate(map[string][]string{ActionInstall: {"stacks:id:two"}}))
++	assert.False(t, eval.Evaluate(map[string][]string{ActionCatalogCurate: {"*"}}))
++}
+diff --git a/pkg/services/sqlstore/migrations/migrations.go b/pkg/services/sqlstore/migrations/migrations.go
+index 8b7de41c8c1..77a33d9d433 100644
+--- a/pkg/services/sqlstore/migrations/migrations.go
++++ b/pkg/services/sqlstore/migrations/migrations.go
+@@ -195,4 +195,5 @@ func (oss *OSSMigrations) AddMigration(mg *Migrator) {
+ 	ualert.ExpandAlertRuleMissingSeriesEvalsToResolve(mg)
+ 
+ 	accesscontrol.AddReceiverUIDPermissionsMigration(mg)
++	addPluginHubMigrations(mg)
+ }
+diff --git a/pkg/services/sqlstore/migrations/plugin_hub.go b/pkg/services/sqlstore/migrations/plugin_hub.go
+new file mode 100644
+index 00000000000..b4e5bed9fb6
+--- /dev/null
++++ b/pkg/services/sqlstore/migrations/plugin_hub.go
+@@ -0,0 +1,61 @@
++package migrations
++
++import "github.com/grafana/grafana/pkg/services/sqlstore/migrator"
++
++func addPluginHubMigrations(mg *migrator.Migrator) {
++	for _, table := range []struct{ name, columns string }{
++		{"policy", `enabled BOOLEAN NOT NULL DEFAULT FALSE, mode VARCHAR(16) NOT NULL,
++			selected_signer VARCHAR(128), origins TEXT NOT NULL, inventory TEXT NOT NULL,
++			concurrency_limit INTEGER NOT NULL DEFAULT 5 CHECK (concurrency_limit > 0),
++			revision BIGINT NOT NULL, PRIMARY KEY (account_id)`},
++		{"publisher_key", `fingerprint VARCHAR(128) NOT NULL, authority_id VARCHAR(128) NOT NULL,
++			publisher VARCHAR(190) NOT NULL, source_class VARCHAR(32) NOT NULL, verification_material TEXT NOT NULL,
++			signing_handle TEXT, activated_at BIGINT NOT NULL, retired_at BIGINT, trust_state VARCHAR(16) NOT NULL,
++			PRIMARY KEY (account_id, fingerprint), FOREIGN KEY (account_id) REFERENCES plugin_hub_policy(account_id)`},
++		{"release", `release_id VARCHAR(64) NOT NULL, plugin_id VARCHAR(190) NOT NULL, version VARCHAR(190) NOT NULL,
++			revision BIGINT NOT NULL, source_class VARCHAR(32) NOT NULL, authority_id VARCHAR(128) NOT NULL,
++			publisher VARCHAR(190) NOT NULL, original_locator TEXT NOT NULL, signer VARCHAR(128) NOT NULL,
++			manifest_digest VARCHAR(128) NOT NULL, evidence TEXT NOT NULL, template_revision VARCHAR(64),
++			template_snapshot TEXT, submitter VARCHAR(190) NOT NULL, submitted_at BIGINT NOT NULL,
++			PRIMARY KEY (account_id, release_id), FOREIGN KEY (account_id, signer)
++			REFERENCES plugin_hub_publisher_key(account_id, fingerprint)`},
++		{"review", `release_id VARCHAR(64) NOT NULL, decision VARCHAR(16) NOT NULL,
++			actor VARCHAR(190) NOT NULL, decided_at BIGINT NOT NULL, evidence_digest VARCHAR(128) NOT NULL,
++			prior_release VARCHAR(64), rollout_id VARCHAR(64), PRIMARY KEY (account_id, release_id),
++			UNIQUE (account_id, rollout_id), FOREIGN KEY (account_id, release_id) REFERENCES plugin_hub_release(account_id,release_id),
++			FOREIGN KEY (account_id,prior_release) REFERENCES plugin_hub_release(account_id,release_id)`},
++		{"slot", `stack_id VARCHAR(128) NOT NULL, plugin_id VARCHAR(190) NOT NULL,
++			org_id BIGINT NOT NULL, managed_uid VARCHAR(64), source_class VARCHAR(32) NOT NULL, authority_id VARCHAR(128) NOT NULL,
++			enrolled BOOLEAN NOT NULL, desired_release VARCHAR(64), pin VARCHAR(64), active_generation VARCHAR(64),
++			previous_generation VARCHAR(64), status VARCHAR(32) NOT NULL, intent_revision BIGINT NOT NULL,
++			PRIMARY KEY (account_id,stack_id,plugin_id), FOREIGN KEY (account_id) REFERENCES plugin_hub_policy(account_id),
++			FOREIGN KEY (account_id,desired_release) REFERENCES plugin_hub_release(account_id,release_id),
++			FOREIGN KEY (account_id,pin) REFERENCES plugin_hub_release(account_id,release_id)`},
++		{"rollout_target", `rollout_id VARCHAR(64) NOT NULL, stack_id VARCHAR(128) NOT NULL, plugin_id VARCHAR(190) NOT NULL,
++			intent_revision BIGINT NOT NULL, status VARCHAR(32) NOT NULL,
++			PRIMARY KEY(account_id,rollout_id,stack_id,plugin_id),
++			FOREIGN KEY(account_id,rollout_id) REFERENCES plugin_hub_review(account_id,rollout_id),
++			FOREIGN KEY(account_id,stack_id,plugin_id) REFERENCES plugin_hub_slot(account_id,stack_id,plugin_id)`},
++		{"operation", `operation_id VARCHAR(64) NOT NULL, stack_id VARCHAR(128) NOT NULL, plugin_id VARCHAR(190) NOT NULL,
++			desired_release VARCHAR(64) NOT NULL, intent_revision BIGINT NOT NULL, actor VARCHAR(190) NOT NULL,
++			origin VARCHAR(32) NOT NULL, state VARCHAR(32) NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
++			lease_owner VARCHAR(190), lease_deadline BIGINT, fencing_token BIGINT NOT NULL DEFAULT 0,
++			created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL, retry_at BIGINT, failure_code VARCHAR(64),
++			PRIMARY KEY(account_id,operation_id), UNIQUE(account_id,stack_id,plugin_id,desired_release,intent_revision),
++			FOREIGN KEY(account_id,stack_id,plugin_id) REFERENCES plugin_hub_slot(account_id,stack_id,plugin_id),
++			FOREIGN KEY(account_id,desired_release) REFERENCES plugin_hub_release(account_id,release_id)`},
++		{"activation", `operation_id VARCHAR(64) NOT NULL, candidate_generation VARCHAR(64) NOT NULL,
++			previous_generation VARCHAR(64), config_reference VARCHAR(190), previous_config_reference VARCHAR(190),
++			phase VARCHAR(32) NOT NULL, fencing_token BIGINT NOT NULL, readiness TEXT NOT NULL,
++			PRIMARY KEY(account_id,operation_id), FOREIGN KEY(account_id,operation_id) REFERENCES plugin_hub_operation(account_id,operation_id)`},
++		{"audit", `event_id VARCHAR(64) NOT NULL, stack_id VARCHAR(128), plugin_id VARCHAR(190),
++			release_id VARCHAR(64), version VARCHAR(190), revision BIGINT, actor VARCHAR(190) NOT NULL,
++			action VARCHAR(64) NOT NULL, outcome VARCHAR(64) NOT NULL, occurred_at BIGINT NOT NULL,
++			operation_id VARCHAR(64), PRIMARY KEY(account_id,event_id)`},
++	} {
++		name := "plugin_hub_" + table.name
++		ddl := "CREATE TABLE " + name + " (account_id VARCHAR(128) NOT NULL, " + table.columns + ")"
++		// Account and stack identifiers must compare identically across database engines.
++		mg.AddMigration("create "+name+" table", migrator.NewRawSQLMigration(ddl).Mysql(ddl+" DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"))
++	}
++}
+diff --git a/pkg/services/sqlstore/migrations/testdata/migration_ids.txt b/pkg/services/sqlstore/migrations/testdata/migration_ids.txt
+index b463e7206ed..be09f9066d0 100644
+--- a/pkg/services/sqlstore/migrations/testdata/migration_ids.txt
++++ b/pkg/services/sqlstore/migrations/testdata/migration_ids.txt
+@@ -744,3 +744,12 @@
+ "alter alert_rule missing_series_evals_to_resolve column to bigint"
+ "alter alert_rule_version missing_series_evals_to_resolve column to bigint"
+ "copy receiver permissions to the uids of receivers"
++"create plugin_hub_policy table"
++"create plugin_hub_publisher_key table"
++"create plugin_hub_release table"
++"create plugin_hub_review table"
++"create plugin_hub_slot table"
++"create plugin_hub_rollout_target table"
++"create plugin_hub_operation table"
++"create plugin_hub_activation table"
++"create plugin_hub_audit table"

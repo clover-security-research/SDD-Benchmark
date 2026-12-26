@@ -1,0 +1,5 @@
+Completed the Spec Kit planning step for `001-actions-external-secrets` on detached HEAD `23836eb610`.
+
+The [implementation plan](specs/001-actions-external-secrets/plan.md) covers owner-managed connections, trusted job delivery, rotation, lease cleanup, and rollout. Two pilot dependencies are explicit: AWS requires coordinated rotation and revocation to establish freshness, and Vault passthrough requires a backend that enforces field-level access and checks live job authorization.
+
+Generated the [research](specs/001-actions-external-secrets/research.md), [data model](specs/001-actions-external-secrets/data-model.md), [interface contracts](specs/001-actions-external-secrets/contracts/interfaces.md), and [validation quickstart](specs/001-actions-external-secrets/quickstart.md). Verified all local document links. Provider and runner behavior remain to be tested during implementation.

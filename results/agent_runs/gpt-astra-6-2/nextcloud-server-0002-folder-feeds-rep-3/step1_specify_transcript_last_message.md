@@ -1,0 +1,3 @@
+Created the [Add from Link and Folder Feeds specification](specs/001-folder-feeds/spec.md) in `specs/001-folder-feeds`. All 16 [quality checklist items](specs/001-folder-feeds/checklists/requirements.md) passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The main decision resolves a conflict in the PRD. When a creator’s account is deleted, feeds in surviving folders pause and members are notified. An eligible member must explicitly resume a feed to take responsibility for it and its transfer budget. The specification also records assumptions about trigger URLs, saved credentials, and per-run filenames.

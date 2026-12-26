@@ -1,0 +1,5 @@
+Completed the [implementation plan](specs/001-plugin-catalog/plan.md) for `001-plugin-catalog` in the detached checkout. The planning step produced [research findings](specs/001-plugin-catalog/research.md), a [data model](specs/001-plugin-catalog/data-model.md), contracts for the [catalog and queue API](specs/001-plugin-catalog/contracts/catalog.md) and [plugin sources](specs/001-plugin-catalog/contracts/sources.md), and a [validation quickstart](specs/001-plugin-catalog/quickstart.md).
+
+One design decision affects site publishers. Standard Jenkins metadata advertises one release per plugin ID. The plan proposes an optional signed `pluginVersions` map so a site can explicitly offer older patch lines and rollback targets.
+
+The repository constitution contains only template text, and no plan hooks were configured. Runtime validation remains pending until implementation.

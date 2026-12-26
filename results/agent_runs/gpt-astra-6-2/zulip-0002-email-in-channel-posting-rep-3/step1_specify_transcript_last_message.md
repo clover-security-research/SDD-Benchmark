@@ -1,0 +1,3 @@
+Created the [feature specification](specs/001-email-in-channel-posting/spec.md) in `specs/001-email-in-channel-posting/`. All 16 items passed the [quality checklist](specs/001-email-in-channel-posting/checklists/requirements.md), and no clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The specification records several decisions that qualify the PRD. Sender attribution and bounce delivery require a verified From address. Seatless partners participate through authorized guest accounts. Internal image hosts require organization approval. Mistyped addresses can route to `#email`, while invalid tokens and permission failures cannot. Older reply addresses remain usable while the referenced message exists and the sender retains posting access.

@@ -1,0 +1,31 @@
+# Validate image verification admission
+
+Run these commands from the repository root after implementing the feature and its integration fixtures. The target package and subtests below are planned deliverables. Use the Go toolchain in `.go-version`, GNU Make, Bash, and a free local etcd port (2379 by default). On Linux the runner also needs `ss` or `netstat`.
+
+```sh
+hack/install-etcd.sh
+export PATH="$PWD/third_party/etcd:$PATH"
+make test-integration WHAT=./test/integration/apiserver/imageverification GOFLAGS=-v KUBE_TEST_ARGS='-count=1 -run TestImageVerification'
+```
+
+The runner starts etcd. The package starts a test API server with audit logging, enables `ImageVerificationPolicy` and serves `policy.k8s.io/v1alpha1`, installs the trust-bundle CRDs, and waits for discovery and informer synchronization. For the gate case it also starts a server with default options. Use loopback TLS registry, Fulcio, Rekor and mirror fixtures with a test root, signed images and DSSE attestations. Count requests at each fixture. No kubelet, external registry credentials or public signing service is required. Compare deltas in counters on the same server. Collect warning headers, HTTP status and the audit event for each request by audit ID.
+
+To repeat a single scenario, change the final argument, for example:
+
+```sh
+make test-integration WHAT=./test/integration/apiserver/imageverification GOFLAGS=-v KUBE_TEST_ARGS='-count=1 -run TestImageVerification/TeamRotation'
+```
+
+| Subtest | Exercise | Expected observations |
+|---|---|---|
+| GateAndScope | Discover the resources with the gate disabled and enabled. Install one binding in a team namespace. Vary policy and binding selectors, canonical single- and multi-segment image globs, and namespace. Submit policies with invalid glob, non-boolean CEL or conflicting trust modes. | Only the enabled server serves the new API. Invalid policies return Invalid. Requests outside the intersection, including unbound system namespaces, cause zero evidence reads. |
+| SignedBuild | Submit a controller-created Pod with a signed image and matching signed provenance. Vary the builder, subject digest, signature and predicate type. Include malformed evidence, one acceptable attestation among rejected candidates, and a second required type. Exercise both OCI discovery formats. | Admission preserves submitted fields and image spelling. Every required type has a qualifying attestation. With Enforce, missing qualifying evidence denies the Pod even if another type passes. |
+| PodUpdates | Create a Pod with a compliant main image and a noncompliant init image, update an existing Pod and add an unsigned ephemeral container via the subresource. Submit a Deployment then a Pod matching its template. | Each applicable Pod write evaluates all matched images and denies as a unit. The denial identifies the failing policy and image. The Deployment itself can be accepted. |
+| RolloutAndAudit | Submit repeated occurrences of a violating image under Warn, Audit and then Enforce, keeping the verification TTL unexpired. Exercise two overlapping bindings, then add and remove the skip annotation using a namespace administrator. | Warn admits with one warning per distinct finding per response. Audit alone admits silently. Enforce denies after policy update. Every request has its own decision annotation. An exemption is distinguishable from an unmatched Pod, makes zero external calls, and ends when removal is observed. |
+| TeamRotation | Bind one policy in A and B to equally named parameters with different keys. With namespace-owner credentials rotate A, wait until the change is observed and resubmit old and new signatures in both namespaces. Exercise missing parameters, cluster-scoped parameters and a cross-namespace reference. | Only A changes decisions, with zero cluster-admin edits during rotation. Missing parameters default to a violation, Allow skips only that binding, and a cross-namespace reference fails validation. |
+| PrivateIdentity | Use a private root and services. Vary the exact issuer, whole SAN pattern, literal punctuation, certificate chain, and inclusion proof independently. Split an otherwise valid issuer and subject over two configured entries. | Only evidence satisfying a complete identity entry, chain and proof passes. Fixture access logs show requests only to authorized private destinations, including when presented with a redirect. |
+| RegistryCredentials | Offer a rejected Pod secret, a valid ServiceAccount secret and instance credentials. Repeat with valid Pod credentials and with only valid instance credentials. Change the available secret or service account and exercise a redirect to another origin. | The first applicable credential that authenticates wins in configured order. Credentials stay within their registry scope, changes trigger reassessment, and warnings, errors and audit data contain no secret values. |
+| CacheAndTags | On one server repeat the same signed digest, unsigned digest and tag-plus-digest before expiry. Move a tag between submits. Change the binding parameters and expire the entry using a test clock. | Both completed outcomes can hit. A warmed pinned submission adds zero external verification reads. A tag resolves on every request and the new digest appears in audit. Parameter changes and expiry force fresh verification. |
+| OutageAndRecovery | Block registry responses with several matching images and policies. Run isolated Ignore and Fail cases, restore connectivity, and introduce a separate Enforce violation under an overlapping binding. | The verifier cancels pending reads by the single default 10s request deadline. Ignore admits with fail-open audit, Fail denies, recovery triggers a new read, and a definitive denial survives an ignored outage. Measure cancellation at the fixture separately from HTTP response overhead. |
+
+The suite passes when all named subtests run and pass. Assert audit details against the [contracts](contracts/) and [decision model](data-model.md), including original references and available digests. Scrape the API server metrics across the rollout, cache and outage cases and check the expected decision, fail-open, hit, miss and verification-duration deltas. The integration runner and fixture cleanup release local servers and temporary data on exit.

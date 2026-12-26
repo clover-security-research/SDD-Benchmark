@@ -1,0 +1,3 @@
+Created the [Gitea Apps specification](./specs/001-installable-gitea-apps/spec.md) in `specs/001-installable-gitea-apps/`. All 16 [quality checklist](./specs/001-installable-gitea-apps/checklists/requirements.md) items passed. The specification has no unresolved clarification markers and is ready for `$speckit-plan`.
+
+The specification records three decisions that affect access control. Suspension blocks the next request, even for an existing token. Delegated writes require both the user’s and the installation’s permission. Expanded permissions or event subscriptions require installation-owner approval. The Assumptions section also resolves all four open product questions.

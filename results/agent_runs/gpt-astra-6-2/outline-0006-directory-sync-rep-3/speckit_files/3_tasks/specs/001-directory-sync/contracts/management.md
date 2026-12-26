@@ -1,0 +1,18 @@
+# Operator and recipient contracts
+
+Proposed POST actions under /api use Outline's session authentication, validation middleware, team-scoped policies and presenters. Derive team and actor from the session. Require current server authorization even for direct download, copied links and stale browser tabs.
+
+| Action | Inputs and response | Authorization |
+| --- | --- | --- |
+| directorySync.enable / disable | provider preset on enable. Return updated connection status and abilities. Disable immediately fences pending token mutations, revokes both credentials and releases directory edit ownership while preserving current values. Reconnect starts with no credential. | Workspace admin |
+| directorySync.grant / revoke | local userId. Change only the independent directory-management grant. | Workspace admin |
+| directorySync.approvePeer / withdrawPeer | exact peer teamId. Expose only eligible peers to admins. Show pending, reciprocal and inactive states. | Admin of calling team only |
+| directorySync.info / test | Return baseUrl, provider, enabled state, counts, last attributable request time and past-24h error count. Test reports the most recent actual provider request after the test began, with status/time. Poll at subsecond intervals while testing, backed by an immediate sanitized receipt marker. | Admin or delegated manager |
+| directorySync.rotate | Return new bearer value once, predecessor expiry and baseUrl. Mark response no-store. Do not place bearer values in persisted client state, analytics or RPC audit changesets. | Admin or manager of enabled connection |
+| directorySync.roles / updateRoles | Read or replace default role and local pushed-group ID → role mappings. Validate the full set, commit with version check, return revision. | Admin or manager |
+| directorySync.logs / log / export | Cursor, status or class, method, resource, request-wide email/externalId search. Intersect all predicates with team, connection and rolling 30-day cutoff. Stable receivedAt/id order. Detail fields follow DirectoryLog. Export streams a JSON array of **all** matching detail records with the same sanitizer, presenter and snapshot cutoff. | Admin or manager |
+| directorySync.reassign | handover item ID and destination user ID. Lock credential and item, check live deadline, same team, active authorized owner and retained access ceiling. Return outcome without secret. | Workspace admin |
+
+Authentication settings hold the admin toggle. Members holds the delegation control, role/profile authority and provider suspension timestamp. Directory sync has Overview, Setup, Roles and Logs. Offer four named provider guides with their provisioning base URL, bearer auth, Users/Groups assignment steps and a real test request. Provide keyboard-accessible copy, rotate and download controls. Hide the section when ineligible. Ordinary profiles display title. Pushed group edit controls and managed fields point operators to the named provider. Enforce ownership in server commands used by local settings, self edits, imports and SSO.
+
+**Welcome and handover.** The workspace sender emails Get started after creation/reactivation, or “Your Outline sign-in email changed” to the new address. A dedicated /auth route validates the grant, active account and team, revision and expiry, then uses the existing session/cookie issuance and redirects to workspace home. Keep grant material out of logs and referrers. The flow works with email sign-in disabled and supports reuse on different devices for seven days. Admin reminders list affected integrations, absolute deadline and a Reassign link into authenticated settings.

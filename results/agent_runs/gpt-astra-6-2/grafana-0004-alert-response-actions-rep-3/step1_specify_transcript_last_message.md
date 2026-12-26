@@ -1,0 +1,5 @@
+Created [spec.md](./specs/001-alert-response-actions/spec.md) in `specs/001-alert-response-actions/`. All 16 items in the [quality checklist](./specs/001-alert-response-actions/checklists/requirements.md) passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The specification resolves three PRD conflicts explicitly. Manual runs require Editor-equivalent authority in the rule’s folder. Run history and copied curl commands mask secure values. Response links authorize the exact scope and parameters shown to the responder.
+
+It also records decisions on all four open questions. Presets are deferred to GA consideration, Teams keeps link buttons, run on resolve defaults off, and last-run status appears on rule detail only. Only the specification step was performed.

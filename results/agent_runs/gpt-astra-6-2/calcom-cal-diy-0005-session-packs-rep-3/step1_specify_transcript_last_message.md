@@ -1,0 +1,5 @@
+Created the [Session Packs specification](./specs/001-session-packs/spec.md) in `specs/001-session-packs/`. All 16 [quality checklist](./specs/001-session-packs/checklists/requirements.md) items passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The specification resolves two conflicts in the PRD. Clients must establish control of their email before viewing or spending sessions, and only the holder can change membership. A booking must also claim its session before confirmation so two clients cannot spend the last session while bookkeeping finishes.
+
+The four launch decisions are recorded under **Assumptions**. Coupons and per-member caps are deferred, pack labels appear in Cal.diy and its emails, and archived offers disappear from public profiles immediately.

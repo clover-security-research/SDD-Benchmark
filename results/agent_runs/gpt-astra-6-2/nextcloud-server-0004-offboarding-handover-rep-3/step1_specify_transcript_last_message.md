@@ -1,0 +1,5 @@
+Created the [Offboarding and Handover specification](specs/001-offboarding-handover/spec.md) in `specs/001-offboarding-handover/`. All 16 [quality checklist](specs/001-offboarding-handover/checklists/requirements.md) items passed. The specification has no unresolved clarification markers and is ready for `$speckit-plan`.
+
+Two assumptions narrow the draft PRD and merit design review. Unsigned HR Setup events can test field mapping, but an end-to-end pilot requires administrator confirmation for a designated test account. Callback destinations and redirects require connector-specific administrator approval.
+
+The specification also resolves the PRD’s open questions: use instance time and the label **Successor**, defer group checklist templates, and exclude the leaver’s personal email from report delivery.

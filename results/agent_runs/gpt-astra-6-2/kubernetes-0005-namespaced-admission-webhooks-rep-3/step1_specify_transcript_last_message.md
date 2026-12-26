@@ -1,0 +1,3 @@
+Created the [feature specification](./specs/001-namespaced-admission-webhooks/spec.md) in `specs/001-namespaced-admission-webhooks/`. All 16 [quality checklist](./specs/001-namespaced-admission-webhooks/checklists/requirements.md) items passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The spec resolves the PRD’s conflict between outage recovery and platform enforcement: a team can pause a configuration it can patch, while a platform-owned webhook outage still requires its owner to intervene. It also records assumptions about trusted team membership, destination-bound shared credentials, and safe diagnostic output.

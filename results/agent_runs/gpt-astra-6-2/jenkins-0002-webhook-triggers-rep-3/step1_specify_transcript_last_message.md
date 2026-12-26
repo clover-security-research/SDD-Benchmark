@@ -1,0 +1,5 @@
+Created the [Inbound Webhook Triggers specification](./specs/001-inbound-webhook-triggers/spec.md) in `specs/001-inbound-webhook-triggers/`. All 16 [quality checklist](./specs/001-inbound-webhook-triggers/checklists/requirements.md) items passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The specification resolves three PRD conflicts in favor of its authentication and **Build Now** permission goals. Delivery history redacts credentials, redelivery requires build authority on the affected jobs, and dynamic callbacks and redirects are limited to approved destinations. These decisions are recorded in **Assumptions**.
+
+For the PRD’s open scope questions, v1 includes a Generic `curl` example and defers sample delivery, a dedicated Bitbucket Data Center preset, and NDJSON export.

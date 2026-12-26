@@ -1,0 +1,5 @@
+Created the [Report Dashboards feature specification](./specs/001-report-dashboards/spec.md) in `specs/001-report-dashboards/`. All 16 items in the [quality checklist](./specs/001-report-dashboards/checklists/requirements.md) passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+Two assumptions resolve conflicts with the PRD’s admin-only permissions. Managers can discover reports through their other groups, but publishing one requires an admin share with the dashboard’s group. Managers can import missing reports without a new admin request when the destination admin has preapproved the exact definition and group share.
+
+The specification also records decisions on recipient controls, scheduling, and all four open product questions. Only the specification step was performed.

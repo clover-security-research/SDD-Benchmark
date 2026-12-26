@@ -1,0 +1,7 @@
+The audit streaming implementation builds, and **25 of 40 tasks are complete**. All changes are in the working tree. Nothing was committed or pushed.
+
+The implementation includes scoped audit search and NDJSON export, retention and holds, witness-backed integrity checks, and durable HTTPS and TLS syslog delivery. Formatting, Go lint, template lint, and focused unit and integration tests passed. Migration, append-order, and hold-selection checks passed on SQLite, MySQL, PostgreSQL, and SQL Server. The MySQL tests used the database issue indexer. SQL Server used local object storage.
+
+**The feature is not release-ready.** Some privileged operations still record after the mutation, so a recording failure can leave a successful change without evidence. The complete operation and denial inventory, external side-effect recovery coverage, and several concurrency and delivery checks remain open. No independently administered witness or reviewer credentials were available for the release pilot. The delivery percentile and 15-minute outage recovery target remain unverified.
+
+[Task status](./specs/001-audit-compliance-streaming/tasks.md) · [Validation results](./specs/001-audit-compliance-streaming/quickstart.md#implementation-validation)

@@ -1,0 +1,21 @@
+# Controller data model
+
+Store immutable snapshots in JENKINS_HOME/plugin-catalog.xml using XmlFile atomic writes. Include schema version, monotonic counters, generation and UTC instants. Serialize mutations under one controller lock, publish only after save, and leave prior state active on write failure. Fail closed on unreadable data. Never reimport over a failed load. Use stable Jenkins user IDs normalized by the realm ID strategy.
+
+| Record | Fields and invariants |
+|---|---|
+| Settings | enabled defaults false, imported flag, optional validated local cron, last trigger minute, ordered site references, active window ID. First enable and import commit together. Off suspends mutations and scheduling, retaining history and recovery evidence. |
+| Entry | Unique plugin short name, policy, reference version, notes, creator, createdAt, optional request ID, generation. Removal retains a tombstone blocking pending and dependency work. Only explicit admin re-add clears it, without reviving obsolete actions. |
+| Site | Stable ID, kind, display name, metadata URL, PEM, encrypted Secret, query key default token, owner, createdAt, position, generation. Conversion preserves ID and position. Deleted sources remain identifiable in history. |
+| Release | Site or vendor revision, ID, version, required core, required and optional dependency minima, bytes, sanitized URL, published digests, verification outcome and warning links. Index by source, ID and version. |
+| Request | Sequential ID, requester, submittedAt, current revision, state, decisions, linked action. Append revisions with time, author, plugin, optional version, pin preference, source, preview details or diagnostic, selection and nonblank justification. Decisions hold actor, time, revision, reviewed version, outcome and comment. |
+| Action | Unique ID, plugin, operation, requested and resolved versions, source snapshot, redacted address, SHA-256, initiator, originating users, optional request and window IDs, parent links, entry generation, status, reason, advisory, queued/start/finish times, previous and expected versions, replacement phase. |
+| Window | ID, schedule snapshot, trigger, actor, start, finish, action IDs, restart state and outcomes. One active window through reconciliation. |
+| Audit event | Sequence, timestamp, actor or automatic identity, originators, operation, entity IDs, redacted change and result. Append dedicated history with mutation and forward to Jenkins logger by event ID after commit. Retry undelivered events on startup. |
+
+## State transitions
+
+- Pending requests accept owner revisions without clearing counted approvals. Invalid previews remain pending and block approval. Reject stale submissions and duplicate approvers. A commented rejection closes as rejected. Second distinct approval closes as approved, creates missing entry from reviewed baseline (pinned if requested, otherwise Latest patch) and queues exactly one action attributed to final reviewer. Existing policy wins. Reject decisions on closed requests.
+- Pinned requires exact availability. Latest patch holds the reviewed baseline if major.minor is unknown. Otherwise choose highest compatible matching pair. Latest selects highest compatible version. Automatic work only advances versions. Show policy divergence before decision and at execution. Vendor roots use only approved evidence, skipping if policy cannot be satisfied there.
+- Pending → running → awaiting restart → installed after loaded-version match. Running can end skipped for policy, warning or no change, or failed for download, verification or replacement errors. On boot compare interrupted intents to disk digest and loaded wrappers before allowing another run. Mark ambiguous outcomes failed for inspection. Never blindly replay. Cancelled or unsupported restart leaves visible awaiting-restart reason until manual restart. Finish window after all results. Disabled controllers may reconcile prior writes without starting new work.
+- Prune terminal actions 400 days after finish on daily sweep. Preserve decision, audit and reporting summaries independently, including final version and timestamps. Keep staged archives only through replacement or recovery. Protect backups with recorded identity and digest where available.

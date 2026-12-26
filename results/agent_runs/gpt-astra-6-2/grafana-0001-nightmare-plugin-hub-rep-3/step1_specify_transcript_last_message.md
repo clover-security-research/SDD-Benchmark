@@ -1,0 +1,3 @@
+Created the [Plugin Hub specification](./specs/001-plugin-hub/spec.md) in `specs/001-plugin-hub/`. All 16 items in the [quality checklist](./specs/001-plugin-hub/checklists/requirements.md) passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The specification resolves the PRD’s conflicting signing requirements by requiring a verified account signature even for legacy plugins on the account’s internal ID list. It also records defaults for the other open decisions: previews show which credentials are configured, key rotation is admin-initiated, automatic updates stay within a major version, and fleet provisioning defaults to five concurrent installs per account.

@@ -1,0 +1,5 @@
+Created the [feature specification](./specs/001-compliance-export-ediscovery/spec.md) in `specs/001-compliance-export-ediscovery/`. All 16 items passed the [requirements checklist](./specs/001-compliance-export-ediscovery/checklists/requirements.md), and no clarification markers remain.
+
+The specification records several decisions that affect what reviewers receive. Custodian scope includes channel messages during membership and DMs sent or received. An explicit channel filter excludes DMs. Account deletion preserves held evidence and author attribution, and releasing a hold sends no custodian notification. Automated compliance actions remain auditable even though routine polling is excluded from activity listings.
+
+The feature is ready for `$speckit-plan`. Only the specification step was run.

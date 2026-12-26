@@ -1,0 +1,3 @@
+Created the [feature specification](./specs/001-container-checkpoint-restore/spec.md) in `specs/001-container-checkpoint-restore/`. All 16 [quality checklist](./specs/001-container-checkpoint-restore/checklists/requirements.md) items passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+Three decisions resolve conflicts in the PRD: `policy: Never` covers migration and direct node captures, restored settings must satisfy destination security policy, and forensic holds can only be extended. The specification also records the Alpha choices: per-Job migration opt-in, whole-file download retries, no established-TCP repair option, and the `ContainerCheckpoint` name.

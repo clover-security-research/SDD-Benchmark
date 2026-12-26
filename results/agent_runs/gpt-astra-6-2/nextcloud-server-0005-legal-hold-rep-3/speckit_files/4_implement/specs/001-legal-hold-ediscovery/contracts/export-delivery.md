@@ -1,0 +1,24 @@
+<!-- SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+
+# Production ZIP and delivery contract
+
+An export request uses exactly one selection mode: resultSetId and optional case tag filter, ticked row IDs from an identified case result set, or newline-separated references. Count nonblank input lines before deduplication. Reject more than 50,000 without enqueueing. Within the bound, deduplicate identical tuples and reconcile input rows to produced entries, duplicates or unavailable/invalid outcomes. Report failures by input position without distinguishing unknown, released or out-of-scope sources. Get current authorized natives at collection time, including the deletion copy for a deleted held file. Publish a partially successful package with per-input outcomes and a visible incomplete status if only some natives are available.
+
+| ZIP member | Contract |
+|---|---|
+| Native | Bytes under a safe relative `<custodian>/<path>`. Encode unsafe components, reject traversal, escape reserved manifest names and disambiguate collisions deterministically, including case-insensitive names. Preserve original names and paths in the CSV. |
+| loadfile.csv | UTF-8 CSV with header `reference,custodian,provider,path,original_name,archive_path,size,sha256,created,modified,tags`. One row per delivered native. Size and lowercase hexadecimal SHA-256 cover the actual bytes written. Dates use UTC ISO 8601 or an empty field if unknown. Tags use a JSON string array within the quoted CSV field. |
+| caselog.csv | UTF-8 CSV with header `actor,time,case,action,subject,outcome`. Include all case history through the durable collection-completed event under a consistent log sequence watermark. |
+
+Quote embedded CSV delimiters, quotes and newlines, and document reversible escaping of formula-leading text fields for spreadsheet readers. Build in private staging and publish only a closed, verified ZIP. Recheck retention and membership before every read. Default expiry is 30 days after completion. Delete partial staging and expired artifacts during cleanup.
+
+## Recipient and transfer
+
+A destination has a case-local ID, name, adapter, HTTPS endpoint, on-premises flag and adapter-specific configuration. WebDAV uses a collection path and username/password, S3-compatible storage uses bucket, prefix, region and access key/secret, and Relativity uses its configured ingestion resource/workspace and API token. Bind credentials to recipient identity and configuration revision. Persist protected credentials separately, exclude them from all responses and history, and distinguish omitted secret (keep) from explicit replacement.
+
+Use a common transport policy for authenticated tests and every transfer step. Test WebDAV collection access, S3 bucket access and Relativity workspace/ingestion capability with each adapter's authenticated operation. Stream the ZIP to a deterministic delivery-specific object path or package ID. Require a platform receipt or confirmed successful upload. For asynchronous ingestion, persist and poll the receipt under the same authority and recipient checks. Confirm an ambiguous upload by receipt or remote object identity before retrying.
+
+Resolve each initial URL and redirect to a normalized HTTPS origin, port and permitted path. For internal destinations require an admin-approved recipient mapping with approved addresses and paths. The case setting expresses intent only. For public recipients retain server IP restrictions. Validate all resolved addresses and pin the connection to an approved address with TLS hostname verification. Resolve relative redirect targets, cap redirects and validate them before connecting. Allow body replay only to a recipient explicitly approved for that delivery. Strip cookies, tokens, authorization and signatures on origin changes and bind any new authentication to the approved recipient. Settings changes invalidate queued transfers for the old revision. If a network stack cannot enforce these checks it must fail closed.
+
+Persist attempt time, state, retry time, safe status and receipt. Expose at most 4096 bytes of sanitized UTF-8 plain text from approved responses, derived from adapter-allowlisted status fields with controls, credentials, signed URLs and echoed input removed. Suppress bodies from all unapproved recipients. Never log raw HTTP options or response bodies. Retry transient transport/server failures with increasing delays capped by 24 hours from first attempt. Permanent policy/authority failures terminate immediately. Check export scope, initiating actor, current destination revision, case status and expiry before opening the stream on every attempt or redirect. Stop after success or deadline and show final status plus attempt history.

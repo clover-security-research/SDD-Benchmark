@@ -1,0 +1,30 @@
+# Job webhook management contract
+
+Paths below are relative to the Jenkins context path. Use Jenkins' item URL (including each folder's `job/` segment) for `{jobUrl}`. UI and API mutations use authenticated POSTs under ordinary Jenkins crumb rules. Standard API-token clients retain Jenkins' ordinary crumb behavior. Every entry point checks the feature switch and enforces permissions server-side.
+
+| Interface | Access and result |
+| --- | --- |
+| `GET {jobUrl}webhooks/` and `api/json` beneath it | Item/Read on the job. List hooks by UUID with name, preset, enabled state, owner, events and receipt URL. The Webhooks action exists even for jobs with no hooks. |
+| `GET {jobUrl}webhooks/{uuid}/deliveries/` and `api/json?depth=1` beneath it | Item/Read. Newest first. Return receipt time, source IP, event, attempt and sender IDs, outcome/reason, replay link, readable build links and permitted callback evidence. Depth and tree selection operate only on the projected data. |
+| Hook detail and audit | Show creator, creation time, owner, latest edit and chronological creation, edit, enable/disable, rotation, ownership and deletion events with actor, time and changed field names. Retain deletion audit at job scope. |
+| Delivery detail | Display ordered headers, query entries, body and effective parameters per visible target with source, received ref and expected glob when filtered. Preserve available duplicate entries and spelling. Escape inert text. Mask credential headers, signatures, tokens, cookies, sensitive parameters and their source values before rendering or export. Withhold unstructured content when safe redaction cannot be established. Redact callback response evidence under the same rules. Omit hidden jobs, links, names and identifying error text. |
+| Create, edit, enable, disable, rotate, delete and Take ownership | Item/Configure on primary job. Reject attempts to authorize targets beyond actor's current Build Now authority. Create assigns authenticated actor as creator/owner. Ordinary edits retain owner. Take ownership is explicit and assigns only the actor after validating the proposed full scope. Apply these checks to additions and any edits that expand effective delegated scope, including parameter and destination changes. |
+| POST {jobUrl}webhooks/{uuid}/deliveries/{attemptId}/redeliver | Item/Read on primary plus invoking user's current build authority on affected targets. Re-evaluate current owner permissions, configuration and enabled state. Reject unauthorized invocation before acceptance and recheck in worker. Use an authenticated retained original, allocate a unique linked replay ID atomically and return 202 with its delivery ID. |
+| Manage Jenkins → System → Webhooks | Overall/Administer to change positive integral worker count (4), history per hook (500) and callback timeout seconds (10). With system property `jenkins.webhooks.enabled=false` hide actions and management UI, disable ingress, and prevent mutation or dispatch through alternate entry points. Preserve existing configuration for re-enablement. |
+
+Management errors follow Jenkins visibility conventions. Conceal inaccessible job/hook identities, use 403 for a known resource with insufficient action permission, 400 for invalid config, and 409 for conflicting updates including the hook limit. Serialize validation and commit per job so concurrent creates cannot exceed 20. Return a generated secret exactly once on explicit create/rotate, with copy action and cache-control no-store. Supplied GitLab tokens are write-only. Omit all secret representations from management DTOs, subsequent views, validation messages and audit records.
+
+## Commands and configuration
+
+| CLI command | Output or behavior |
+| --- | --- |
+| `list-webhooks <job>` | Reader-visible UUID, name, preset, enabled state and owner. |
+| `create-webhook <job> --preset <preset> --name <name>` | Create with the caller as owner and print UUID, URL and one-time secret to stdout. |
+| `delete-webhook <job> <hook-id>` | Delete after job-scoped authorization. |
+| `redeliver-webhook <job> <delivery-id>` | Print new attempt ID. If ambiguous, require `<hook-id>/<delivery-id>` as the final argument. Never select the first match silently. |
+
+Expose a data-bound, symbol-named job property with Jenkins descriptors for repeatable hooks and mappings. Preserve UUID, encrypted secret, ownership and declared scope through authorized same-job config.xml/update-job round trips and optional Job DSL/JCasC provisioning. Stage hook diffs before Jenkins applies live changes. Existing UUIDs preserve server-managed metadata, imported edits use the same actor/target checks, and new hooks use the effective submitting principal. Reject forged ownership, cross-job UUID reuse or attempts to expand scope with an unchanged secret by an unauthorized editor. Explicit copy creates a new UUID and secret and assigns the copying actor after validation. For trusted provisioning require a resolvable initiating/owning user for new hooks. Apply the same service to provisioning at job creation as at update. Preserve Jenkins config.xml permissions and extended-read secret redaction. Never embed plaintext generated secrets in exported configuration. Verify plugins in optional integration profiles without adding core runtime dependencies.
+
+## Remote trigger migration
+
+Offer **Convert to webhook** to configurers on jobs with a legacy remote token. On POST verify configuration and build scope, then create a Generic hook with the converter as owner and protect the existing token as its secret. Leave the legacy build endpoint and token active through at least the 2028 LTS. Update help alongside `hudson/model/BuildAuthorizationToken/config.jelly` and remote-trigger documentation with the signed Generic curl example, options for gradually migrating senders, and Generic support for compatible Bitbucket Data Center senders. Expose the hook's name, delivery ID and source IP through a localized build cause; verify the started-by line with Pipeline Graph View maintainers.

@@ -1,0 +1,4202 @@
+diff --git a/conf/defaults.ini b/conf/defaults.ini
+index cb85735ff06..bc4540e25d0 100644
+--- a/conf/defaults.ini
++++ b/conf/defaults.ini
+@@ -2856,3 +2856,11 @@ index_path =
+ # Warning: disabling can cause data drift and is only safe with no concurrent writers (single instance, no HA, no rolling upgrades).
+ # Default: true.
+ migration_locking = true
++
++[workload_identity]
++enabled = false
++max_lifetime = 12h
++jwks_ttl = 15m
++history_size = 500
++exchanges_per_minute = 600
++private_hosts =
+diff --git a/packages/grafana-runtime/src/internal/openFeature/openfeature-types.gen.d.ts b/packages/grafana-runtime/src/internal/openFeature/openfeature-types.gen.d.ts
+index 2e728e7285f..524744398e1 100644
+--- a/packages/grafana-runtime/src/internal/openFeature/openfeature-types.gen.d.ts
++++ b/packages/grafana-runtime/src/internal/openFeature/openfeature-types.gen.d.ts
+@@ -10,6 +10,7 @@ import "@openfeature/core";
+ 
+ declare module "@openfeature/core" {
+   export type BooleanFlagKey =
++    | "workloadIdentity"
+     | "panelTitleSearch"
+     | "publicDashboardsEmailSharing"
+     | "canvasPanelNesting"
+diff --git a/packages/grafana-runtime/src/internal/openFeature/openfeature.gen.ts b/packages/grafana-runtime/src/internal/openFeature/openfeature.gen.ts
+index 9ffe31b628e..e6b894391b1 100644
+--- a/packages/grafana-runtime/src/internal/openFeature/openfeature.gen.ts
++++ b/packages/grafana-runtime/src/internal/openFeature/openfeature.gen.ts
+@@ -422,6 +422,8 @@ export const FlagKeys = {
+   UseKubernetesShortURLsAPI: "useKubernetesShortURLsAPI",
+   /** Allows authenticated API calls in actions */
+   VizActionsAuth: "vizActionsAuth",
++  /** Exchange workload identities for service account credentials */
++  WorkloadIdentity: "workloadIdentity",
+ } as const;
+ 
+ /**
+@@ -2668,3 +2670,14 @@ export const useFlagVizActionsAuth = (options?: ReactFlagEvaluationOptions): boo
+   return useFlag("vizActionsAuth", false, options).value;
+ };
+ 
++/**
++ * Exchange workload identities for service account credentials
++ *
++ * **Details:**
++ * - flag key: `workloadIdentity`
++ * - default value: `false`
++ */
++export const useFlagWorkloadIdentity = (options?: ReactFlagEvaluationOptions): boolean => {
++  return useFlag("workloadIdentity", false, options).value;
++};
++
+diff --git a/pkg/api/api.go b/pkg/api/api.go
+index 6f09cf0830e..dcbef6123f6 100644
+--- a/pkg/api/api.go
++++ b/pkg/api/api.go
+@@ -79,6 +79,9 @@ func (hs *HTTPServer) registerRoutes() {
+ 	userUIDResolver := middlewareUserUIDResolver(hs.userService, ":id")
+ 
+ 	r := hs.RouteRegister
++	if hs.Workload != nil && hs.Workload.Enabled {
++		r.Post("/api/workload-identity/token", requestmeta.SetOwner(requestmeta.TeamAuth), routing.Wrap(hs.workloadExchange))
++	}
+ 
+ 	// not logged in views
+ 	r.Get("/logout", hs.Logout)
+diff --git a/pkg/api/http_server.go b/pkg/api/http_server.go
+index 762acf3b8c7..100a392f9bb 100644
+--- a/pkg/api/http_server.go
++++ b/pkg/api/http_server.go
+@@ -115,6 +115,7 @@ import (
+ 	"github.com/grafana/grafana/pkg/services/updatemanager"
+ 	"github.com/grafana/grafana/pkg/services/user"
+ 	"github.com/grafana/grafana/pkg/services/validations"
++	"github.com/grafana/grafana/pkg/services/workloadidentity"
+ 	"github.com/grafana/grafana/pkg/setting"
+ 	unifiedmigrations "github.com/grafana/grafana/pkg/storage/unified/migrations/contract"
+ 	"github.com/grafana/grafana/pkg/util"
+@@ -122,6 +123,7 @@ import (
+ )
+ 
+ type HTTPServer struct {
++	Workload         *workloadidentity.Service
+ 	log              log.Logger
+ 	web              *web.Mux
+ 	context          context.Context
+@@ -283,6 +285,7 @@ func ProvideHTTPServer(opts ServerOptions, cfg *setting.Cfg, routeRegister routi
+ 	annotationRepo annotations.Repository, tagService tag.Service, oauthTokenService oauthtoken.OAuthTokenService,
+ 	statsService stats.Service, authnService authn.Service, pluginsCDNService *pluginscdn.Service, promGatherer prometheus.Gatherer,
+ 	starApi *starApi.API, promRegister prometheus.Registerer, anonService anonymous.Service,
++	workload *workloadidentity.Service,
+ 	clientConfigProvider grafanaapiserver.DirectRestConfigProvider, clientGenerator resource.ClientGenerator,
+ 	userVerifier user.Verifier, pluginPreinstall pluginchecker.Preinstall, publicDashboardsService publicdashboards.Service,
+ ) (*HTTPServer, error) {
+@@ -302,6 +305,7 @@ func ProvideHTTPServer(opts ServerOptions, cfg *setting.Cfg, routeRegister routi
+ 		HooksService:                 hooksService,
+ 		CacheService:                 cacheService,
+ 		SQLStore:                     sqlStore,
++		Workload:                     workload,
+ 		DataSourceRequestValidator:   dataSourceRequestValidator,
+ 		pluginInstaller:              pluginInstaller,
+ 		pluginClient:                 pluginClient,
+diff --git a/pkg/api/workload_identity.go b/pkg/api/workload_identity.go
+new file mode 100644
+index 00000000000..d36f57bdc16
+--- /dev/null
++++ b/pkg/api/workload_identity.go
+@@ -0,0 +1,72 @@
++package api
++
++import (
++	"mime"
++	"net/http"
++	"strconv"
++	"strings"
++	"time"
++
++	"golang.org/x/time/rate"
++
++	"github.com/grafana/grafana/pkg/api/response"
++	contextmodel "github.com/grafana/grafana/pkg/services/contexthandler/model"
++	wi "github.com/grafana/grafana/pkg/services/workloadidentity"
++)
++
++var ingress = rate.NewLimiter(1000, 2000)
++
++func workloadForm(r *http.Request) (string, string, int64, string) {
++	const bad = "invalid_request"
++	typ, _, e := mime.ParseMediaType(r.Header.Get("Content-Type"))
++	if e != nil || typ != "application/x-www-form-urlencoded" || r.ParseForm() != nil {
++		return "", "", 0, bad
++	}
++	f := r.PostForm
++	for _, v := range f {
++		if len(v) != 1 || strings.TrimSpace(v[0]) == "" {
++			return "", "", 0, bad
++		}
++	}
++	if !f.Has("grant_type") {
++		return "", "", 0, bad
++	}
++	if f.Get("grant_type") != "urn:ietf:params:oauth:grant-type:token-exchange" {
++		return "", "", 0, "unsupported_grant_type"
++	}
++	if !f.Has("subject_token") || f.Get("subject_token_type") != "urn:ietf:params:oauth:token-type:id_token" || f.Has("requested_token_type") && f.Get("requested_token_type") != wi.AccessType {
++		return "", "", 0, bad
++	}
++	var seconds uint64
++	if f.Has("duration_seconds") {
++		seconds, e = strconv.ParseUint(f.Get("duration_seconds"), 10, 63)
++		if e != nil || seconds == 0 {
++			return "", "", 0, bad
++		}
++	}
++	return f.Get("subject_token"), f.Get("service_account_uid"), int64(seconds), ""
++}
++
++func (hs *HTTPServer) workloadExchange(c *contextmodel.ReqContext) response.Response {
++	start := time.Now()
++	ctx := c.Req.Context()
++	c.Resp.Header().Set("Cache-Control", "no-store")
++	reject := func(code, reason string) response.Response {
++		return response.JSON(400, map[string]string{"error": code, "error_description": reason})
++	}
++	if !ingress.Allow() {
++		hs.Workload.Record(ctx, "unknown", "throttle", time.Since(start).Seconds())
++		return reject("invalid_grant", "ingress limit exceeded")
++	}
++	c.Req.Body = http.MaxBytesReader(c.Resp, c.Req.Body, 128<<10)
++	raw, uid, d, code := workloadForm(c.Req)
++	if code != "" {
++		hs.Workload.Record(ctx, "unknown", "malformed", time.Since(start).Seconds())
++		return reject(code, "invalid token exchange form")
++	}
++	g, e := hs.Workload.Exchange(ctx, raw, uid, d)
++	if e != nil {
++		return reject("invalid_grant", e.Error())
++	}
++	return response.JSON(200, g)
++}
+diff --git a/pkg/api/workload_identity_test.go b/pkg/api/workload_identity_test.go
+new file mode 100644
+index 00000000000..35d07888a3a
+--- /dev/null
++++ b/pkg/api/workload_identity_test.go
+@@ -0,0 +1,19 @@
++package api
++
++import (
++	"net/http/httptest"
++	"strings"
++	"testing"
++)
++
++func TestWorkloadForms(t *testing.T) {
++	base := "grant_type=urn:ietf:params:oauth:grant-type:token-exchange&subject_token_type=urn:ietf:params:oauth:token-type:id_token&subject_token=sample"
++	for _, suffix := range []string{"", "&duration_seconds=15", "&duration_seconds=0", "&subject_token=x", "&duration_seconds=-1", "&requested_token_type=bad"} {
++		r := httptest.NewRequest("POST", "/", strings.NewReader(base+suffix))
++		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
++		_, _, _, code := workloadForm(r)
++		if (code == "") != (suffix == "" || suffix == "&duration_seconds=15") {
++			t.Error(suffix)
++		}
++	}
++}
+diff --git a/pkg/server/bootstrap/wire/sets.go b/pkg/server/bootstrap/wire/sets.go
+index 7d847c98c37..71ebb37a567 100644
+--- a/pkg/server/bootstrap/wire/sets.go
++++ b/pkg/server/bootstrap/wire/sets.go
+@@ -188,6 +188,7 @@ import (
+ 	"github.com/grafana/grafana/pkg/services/updatemanager"
+ 	"github.com/grafana/grafana/pkg/services/user"
+ 	"github.com/grafana/grafana/pkg/services/user/userimpl"
++	"github.com/grafana/grafana/pkg/services/workloadidentity"
+ 	legacydualwrite "github.com/grafana/grafana/pkg/storage/legacysql/dualwrite"
+ 	"github.com/grafana/grafana/pkg/storage/legacysql/legacywatch"
+ 	secretdatabase "github.com/grafana/grafana/pkg/storage/secret/database"
+@@ -430,6 +431,7 @@ var Basic = wire.NewSet(
+ 	authnimpl.ProvideAuthnService,
+ 	authnimpl.ProvideAuthnServiceAuthenticateOnly,
+ 	authnimpl.ProvideRegistration,
++	workloadidentity.Provide,
+ 	supportbundlesimpl.ProvideService,
+ 	extsvcaccounts.ProvideExtSvcAccountsService,
+ 	wire.Bind(new(serviceaccounts.ExtSvcAccountsService), new(*extsvcaccounts.ExtSvcAccountsService)),
+diff --git a/pkg/server/bootstrap/wire/wire_gen.go b/pkg/server/bootstrap/wire/wire_gen.go
+index 1e5d8dedb77..3b218464518 100644
+--- a/pkg/server/bootstrap/wire/wire_gen.go
++++ b/pkg/server/bootstrap/wire/wire_gen.go
+@@ -247,6 +247,7 @@ import (
+ 	"github.com/grafana/grafana/pkg/services/updatemanager"
+ 	"github.com/grafana/grafana/pkg/services/user/userimpl"
+ 	"github.com/grafana/grafana/pkg/services/validations"
++	"github.com/grafana/grafana/pkg/services/workloadidentity"
+ 	"github.com/grafana/grafana/pkg/setting"
+ 	"github.com/grafana/grafana/pkg/storage/legacysql"
+ 	"github.com/grafana/grafana/pkg/storage/legacysql/dualwrite"
+@@ -762,7 +763,15 @@ func Initialize(ctx context.Context, cfg *setting.Cfg, opts server.Options, apiO
+ 	ossSearchUserFilter := filters.ProvideOSSSearchUserFilter()
+ 	ossService := searchusers.ProvideUsersService(cfg, ossSearchUserFilter, userimplService)
+ 	queryServiceImpl := query.ProvideService(cfg, cacheServiceImpl, exprService, ossDataSourceRequestValidator, middlewareHandler, plugincontextProvider, qsDatasourceClientBuilder)
+-	serviceAccountsProxy, err := proxy.ProvideServiceAccountsProxy(cfg, accessControl, acimplService, featureToggles, serviceAccountPermissionsService, serviceAccountsService, routeRegisterImpl)
++	signingkeysimplService, err := signingkeysimpl.ProvideEmbeddedSigningKeysService(sqlStore, secretsService, remoteCache, routeRegisterImpl)
++	if err != nil {
++		return nil, err
++	}
++	workloadidentityService, err := workloadidentity.Provide(ctx, cfg, featureToggles, sqlStore, secretsService, signingkeysimplService, registerer)
++	if err != nil {
++		return nil, err
++	}
++	serviceAccountsProxy, err := proxy.ProvideServiceAccountsProxy(cfg, accessControl, acimplService, featureToggles, serviceAccountPermissionsService, serviceAccountsService, routeRegisterImpl, workloadidentityService)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -803,17 +812,13 @@ func Initialize(ctx context.Context, cfg *setting.Cfg, opts server.Options, apiO
+ 	apiAPI := api2.ProvideApi(cfg, featureToggles, starService, k8sClients)
+ 	anonUserLimitValidatorImpl := validator2.ProvideAnonUserLimitValidator()
+ 	anonDeviceService := anonimpl.ProvideAnonymousDeviceService(usageStats, authnService, sqlStore, cfg, orgService, serverLockService, accessControl, routeRegisterImpl, anonUserLimitValidatorImpl)
+-	signingkeysimplService, err := signingkeysimpl.ProvideEmbeddedSigningKeysService(sqlStore, secretsService, remoteCache, routeRegisterImpl)
+-	if err != nil {
+-		return nil, err
+-	}
+ 	localSigner, err := idimpl.ProvideLocalSigner(signingkeysimplService)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 	idimplService := idimpl.ProvideService(cfg, localSigner, remoteCache, authnService, registerer, tracer)
+ 	verifier := userimpl.ProvideVerifier(cfg, userimplService, tempuserService, notificationService, idimplService)
+-	httpServer, err := api.ProvideHTTPServer(apiOpts, cfg, routeRegisterImpl, inProcBus, renderingService, ossLicensingService, hooksService, cacheService, sqlStore, ossDataSourceRequestValidator, pluginstoreService, service14, pluginstoreService, middlewareHandler, pluginerrsStore, pluginInstaller, ossImpl, cacheServiceImpl, userAuthTokenService, cleanUpService, queryHistoryService, correlationsService, remoteCache, provisioningServiceImpl, accessControl, dataSourceProxyService, searchService, grafanaLive, gateway, plugincontextProvider, contexthandlerContextHandler, logger, featureToggles, alertNG, libraryPanelService, libraryElementService, quotaService, socialService, tracingService, serviceService, grafanaService, pluginsService, ossService, service13, queryServiceImpl, filestoreService, serviceAccountsProxy, pluginassetsService, authinfoimplService, notificationService, dashboardService, dashboardProvisioningService, folderimplService, ossProvider, serviceImpl, migrationStatusReader, service12, avatarCacheServer, prefService, k8sHandler, migrationProxy, folderPermissionsService, dashboardPermissionsService, dashverService, starService, csrfCSRF, apikeyService, kvStore, usageStats, secretsMigrator, secretsService, secretMigrationProviderImpl, secretsKVStore, v8, userimplService, tempuserService, loginattemptimplService, orgService, deletionService, teamimplService, acimplService, navtreeService, repositoryImpl, tagimplService, oauthtokenService, statsService, authnService, pluginscdnService, gatherer, apiAPI, registerer, anonDeviceService, eventualRestConfigProvider, clientGenerator, verifier, preinstallImpl, v6)
++	httpServer, err := api.ProvideHTTPServer(apiOpts, cfg, routeRegisterImpl, inProcBus, renderingService, ossLicensingService, hooksService, cacheService, sqlStore, ossDataSourceRequestValidator, pluginstoreService, service14, pluginstoreService, middlewareHandler, pluginerrsStore, pluginInstaller, ossImpl, cacheServiceImpl, userAuthTokenService, cleanUpService, queryHistoryService, correlationsService, remoteCache, provisioningServiceImpl, accessControl, dataSourceProxyService, searchService, grafanaLive, gateway, plugincontextProvider, contexthandlerContextHandler, logger, featureToggles, alertNG, libraryPanelService, libraryElementService, quotaService, socialService, tracingService, serviceService, grafanaService, pluginsService, ossService, service13, queryServiceImpl, filestoreService, serviceAccountsProxy, pluginassetsService, authinfoimplService, notificationService, dashboardService, dashboardProvisioningService, folderimplService, ossProvider, serviceImpl, migrationStatusReader, service12, avatarCacheServer, prefService, k8sHandler, migrationProxy, folderPermissionsService, dashboardPermissionsService, dashverService, starService, csrfCSRF, apikeyService, kvStore, usageStats, secretsMigrator, secretsService, secretMigrationProviderImpl, secretsKVStore, v8, userimplService, tempuserService, loginattemptimplService, orgService, deletionService, teamimplService, acimplService, navtreeService, repositoryImpl, tagimplService, oauthtokenService, statsService, authnService, pluginscdnService, gatherer, apiAPI, registerer, anonDeviceService, workloadidentityService, eventualRestConfigProvider, clientGenerator, verifier, preinstallImpl, v6)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -1048,7 +1053,7 @@ func Initialize(ctx context.Context, cfg *setting.Cfg, opts server.Options, apiO
+ 		return nil, err
+ 	}
+ 	ossUserProtectionImpl := authinfoimpl.ProvideOSSUserProtectionService()
+-	registration, err := authnimpl.ProvideRegistration(ctx, configProvider, authnService, orgService, userAuthTokenService, acimplService, permissionRegistry, apikeyService, userimplService, authService, ossUserProtectionImpl, loginattemptimplService, quotaService, authinfoimplService, renderingService, featureToggles, oauthtokenService, socialService, remoteCache, ldapImpl, ossImpl, tracingService, tempuserService, notificationService, pluginauthConfig)
++	registration, err := authnimpl.ProvideRegistration(ctx, configProvider, authnService, orgService, userAuthTokenService, acimplService, permissionRegistry, apikeyService, userimplService, authService, ossUserProtectionImpl, loginattemptimplService, quotaService, authinfoimplService, renderingService, featureToggles, oauthtokenService, socialService, remoteCache, ldapImpl, ossImpl, tracingService, tempuserService, notificationService, pluginauthConfig, workloadidentityService)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -1563,7 +1568,15 @@ func InitializeForTest(ctx context.Context, t sqlutil.ITestDB, testingT interfac
+ 	ossSearchUserFilter := filters.ProvideOSSSearchUserFilter()
+ 	ossService := searchusers.ProvideUsersService(cfg, ossSearchUserFilter, userimplService)
+ 	queryServiceImpl := query.ProvideService(cfg, cacheServiceImpl, exprService, ossDataSourceRequestValidator, middlewareHandler, plugincontextProvider, qsDatasourceClientBuilder)
+-	serviceAccountsProxy, err := proxy.ProvideServiceAccountsProxy(cfg, accessControl, acimplService, featureToggles, serviceAccountPermissionsService, serviceAccountsService, routeRegisterImpl)
++	signingkeysimplService, err := signingkeysimpl.ProvideEmbeddedSigningKeysService(sqlStore, secretsService, remoteCache, routeRegisterImpl)
++	if err != nil {
++		return nil, err
++	}
++	workloadidentityService, err := workloadidentity.Provide(ctx, cfg, featureToggles, sqlStore, secretsService, signingkeysimplService, registerer)
++	if err != nil {
++		return nil, err
++	}
++	serviceAccountsProxy, err := proxy.ProvideServiceAccountsProxy(cfg, accessControl, acimplService, featureToggles, serviceAccountPermissionsService, serviceAccountsService, routeRegisterImpl, workloadidentityService)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -1604,17 +1617,13 @@ func InitializeForTest(ctx context.Context, t sqlutil.ITestDB, testingT interfac
+ 	apiAPI := api2.ProvideApi(cfg, featureToggles, starService, k8sClients)
+ 	anonUserLimitValidatorImpl := validator2.ProvideAnonUserLimitValidator()
+ 	anonDeviceService := anonimpl.ProvideAnonymousDeviceService(usageStats, authnService, sqlStore, cfg, orgService, serverLockService, accessControl, routeRegisterImpl, anonUserLimitValidatorImpl)
+-	signingkeysimplService, err := signingkeysimpl.ProvideEmbeddedSigningKeysService(sqlStore, secretsService, remoteCache, routeRegisterImpl)
+-	if err != nil {
+-		return nil, err
+-	}
+ 	localSigner, err := idimpl.ProvideLocalSigner(signingkeysimplService)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 	idimplService := idimpl.ProvideService(cfg, localSigner, remoteCache, authnService, registerer, tracer)
+ 	verifier := userimpl.ProvideVerifier(cfg, userimplService, tempuserService, notificationServiceMock, idimplService)
+-	httpServer, err := api.ProvideHTTPServer(apiOpts, cfg, routeRegisterImpl, inProcBus, renderingService, ossLicensingService, hooksService, cacheService, sqlStore, ossDataSourceRequestValidator, pluginstoreService, service14, pluginstoreService, middlewareHandler, pluginerrsStore, pluginInstaller, ossImpl, cacheServiceImpl, userAuthTokenService, cleanUpService, queryHistoryService, correlationsService, remoteCache, provisioningServiceImpl, accessControl, dataSourceProxyService, searchService, grafanaLive, gateway, plugincontextProvider, contexthandlerContextHandler, logger, featureToggles, alertNG, libraryPanelService, libraryElementService, quotaService, socialService, tracingService, serviceService, grafanaService, pluginsService, ossService, service13, queryServiceImpl, filestoreService, serviceAccountsProxy, pluginassetsService, authinfoimplService, notificationServiceMock, dashboardService, dashboardProvisioningService, folderimplService, ossProvider, serviceImpl, migrationStatusReader, service12, avatarCacheServer, prefService, k8sHandler, migrationProxy, folderPermissionsService, dashboardPermissionsService, dashverService, starService, csrfCSRF, apikeyService, kvStore, usageStats, secretsMigrator, secretsService, secretMigrationProviderImpl, secretsKVStore, v8, userimplService, tempuserService, loginattemptimplService, orgService, deletionService, teamimplService, acimplService, navtreeService, repositoryImpl, tagimplService, oauthtokentestService, statsService, authnService, pluginscdnService, gatherer, apiAPI, registerer, anonDeviceService, eventualRestConfigProvider, clientGenerator, verifier, preinstallImpl, v6)
++	httpServer, err := api.ProvideHTTPServer(apiOpts, cfg, routeRegisterImpl, inProcBus, renderingService, ossLicensingService, hooksService, cacheService, sqlStore, ossDataSourceRequestValidator, pluginstoreService, service14, pluginstoreService, middlewareHandler, pluginerrsStore, pluginInstaller, ossImpl, cacheServiceImpl, userAuthTokenService, cleanUpService, queryHistoryService, correlationsService, remoteCache, provisioningServiceImpl, accessControl, dataSourceProxyService, searchService, grafanaLive, gateway, plugincontextProvider, contexthandlerContextHandler, logger, featureToggles, alertNG, libraryPanelService, libraryElementService, quotaService, socialService, tracingService, serviceService, grafanaService, pluginsService, ossService, service13, queryServiceImpl, filestoreService, serviceAccountsProxy, pluginassetsService, authinfoimplService, notificationServiceMock, dashboardService, dashboardProvisioningService, folderimplService, ossProvider, serviceImpl, migrationStatusReader, service12, avatarCacheServer, prefService, k8sHandler, migrationProxy, folderPermissionsService, dashboardPermissionsService, dashverService, starService, csrfCSRF, apikeyService, kvStore, usageStats, secretsMigrator, secretsService, secretMigrationProviderImpl, secretsKVStore, v8, userimplService, tempuserService, loginattemptimplService, orgService, deletionService, teamimplService, acimplService, navtreeService, repositoryImpl, tagimplService, oauthtokentestService, statsService, authnService, pluginscdnService, gatherer, apiAPI, registerer, anonDeviceService, workloadidentityService, eventualRestConfigProvider, clientGenerator, verifier, preinstallImpl, v6)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -1849,7 +1858,7 @@ func InitializeForTest(ctx context.Context, t sqlutil.ITestDB, testingT interfac
+ 		return nil, err
+ 	}
+ 	ossUserProtectionImpl := authinfoimpl.ProvideOSSUserProtectionService()
+-	registration, err := authnimpl.ProvideRegistration(ctx, configProvider, authnService, orgService, userAuthTokenService, acimplService, permissionRegistry, apikeyService, userimplService, authService, ossUserProtectionImpl, loginattemptimplService, quotaService, authinfoimplService, renderingService, featureToggles, oauthtokentestService, socialService, remoteCache, ldapImpl, ossImpl, tracingService, tempuserService, notificationServiceMock, pluginauthConfig)
++	registration, err := authnimpl.ProvideRegistration(ctx, configProvider, authnService, orgService, userAuthTokenService, acimplService, permissionRegistry, apikeyService, userimplService, authService, ossUserProtectionImpl, loginattemptimplService, quotaService, authinfoimplService, renderingService, featureToggles, oauthtokentestService, socialService, remoteCache, ldapImpl, ossImpl, tracingService, tempuserService, notificationServiceMock, pluginauthConfig, workloadidentityService)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/pkg/server/wire_core.go b/pkg/server/wire_core.go
+index b4da331b9b0..4e109a81c81 100644
+--- a/pkg/server/wire_core.go
++++ b/pkg/server/wire_core.go
+@@ -187,6 +187,7 @@ import (
+ 	"github.com/grafana/grafana/pkg/services/updatemanager"
+ 	"github.com/grafana/grafana/pkg/services/user"
+ 	"github.com/grafana/grafana/pkg/services/user/userimpl"
++	"github.com/grafana/grafana/pkg/services/workloadidentity"
+ 	legacydualwrite "github.com/grafana/grafana/pkg/storage/legacysql/dualwrite"
+ 	"github.com/grafana/grafana/pkg/storage/legacysql/legacywatch"
+ 	secretdatabase "github.com/grafana/grafana/pkg/storage/secret/database"
+@@ -429,6 +430,7 @@ var wireBasicSet = wire.NewSet(
+ 	authnimpl.ProvideAuthnService,
+ 	authnimpl.ProvideAuthnServiceAuthenticateOnly,
+ 	authnimpl.ProvideRegistration,
++	workloadidentity.Provide,
+ 	supportbundlesimpl.ProvideService,
+ 	extsvcaccounts.ProvideExtSvcAccountsService,
+ 	wire.Bind(new(serviceaccounts.ExtSvcAccountsService), new(*extsvcaccounts.ExtSvcAccountsService)),
+diff --git a/pkg/services/accesscontrol/acimpl/service.go b/pkg/services/accesscontrol/acimpl/service.go
+index e4d0b11a5ef..a16e4905ac5 100644
+--- a/pkg/services/accesscontrol/acimpl/service.go
++++ b/pkg/services/accesscontrol/acimpl/service.go
+@@ -191,6 +191,10 @@ func (s *Service) GetUsageStats(_ context.Context) map[string]any {
+ 
+ // GetUserPermissions returns user permissions based on built-in roles
+ func (s *Service) GetUserPermissions(ctx context.Context, user identity.Requester, options accesscontrol.Options) ([]accesscontrol.Permission, error) {
++	if user.IsAuthenticatedBy("workloadidentity") {
++		// Delegated loaders may reconstruct the stored role instead of using the issued role.
++		return s.getLocalUserPermissions(ctx, user, options)
++	}
+ 	ctx, span := tracer.Start(ctx, "accesscontrol.acimpl.GetUserPermissions")
+ 	defer span.End()
+ 
+diff --git a/pkg/services/authn/authnimpl/registration.go b/pkg/services/authn/authnimpl/registration.go
+index 7b1462b5c16..d201b563c58 100644
+--- a/pkg/services/authn/authnimpl/registration.go
++++ b/pkg/services/authn/authnimpl/registration.go
+@@ -29,6 +29,7 @@ import (
+ 	"github.com/grafana/grafana/pkg/services/rendering"
+ 	tempuser "github.com/grafana/grafana/pkg/services/temp_user"
+ 	"github.com/grafana/grafana/pkg/services/user"
++	"github.com/grafana/grafana/pkg/services/workloadidentity"
+ 	"github.com/grafana/grafana/pkg/setting"
+ )
+ 
+@@ -47,6 +48,7 @@ func ProvideRegistration(
+ 	ldapService service.LDAP, settingsProvider setting.Provider,
+ 	tracer tracing.Tracer, tempUserService tempuser.Service, notificationService notifications.Service,
+ 	pluginAuth *pluginauth.Config,
++	workload *workloadidentity.Service,
+ ) (Registration, error) {
+ 	logger := log.New("authn.registration")
+ 
+@@ -56,6 +58,7 @@ func ProvideRegistration(
+ 	}
+ 
+ 	authnSvc.RegisterClient(clients.ProvideRender(renderService))
++	authnSvc.RegisterClient(&clients.WorkloadIdentity{Service: workload})
+ 	authnSvc.RegisterClient(clients.ProvideAPIKey(apikeyService, tracer))
+ 
+ 	if cfg.LoginCookieName != "" {
+diff --git a/pkg/services/authn/authnimpl/service.go b/pkg/services/authn/authnimpl/service.go
+index 9ff9eb6215d..52d664996cf 100644
+--- a/pkg/services/authn/authnimpl/service.go
++++ b/pkg/services/authn/authnimpl/service.go
+@@ -116,7 +116,11 @@ func (s *Service) Authenticate(ctx context.Context, r *authn.Request) (*authn.Id
+ 	ctx = identity.WithOrgID(ctx, orgID)
+ 
+ 	var authErr error
++	workload := clients.IsWorkload(r)
+ 	for _, item := range s.clientQueue.items {
++		if workload && item.v.Name() != "workloadidentity" {
++			continue
++		}
+ 		if item.v.Test(ctx, r) {
+ 			identity, err := s.authenticate(ctx, item.v, r)
+ 			if err != nil {
+diff --git a/pkg/services/authn/clients/api_key.go b/pkg/services/authn/clients/api_key.go
+index c01c24284ed..c9a0083b185 100644
+--- a/pkg/services/authn/clients/api_key.go
++++ b/pkg/services/authn/clients/api_key.go
+@@ -149,6 +149,9 @@ func (s *APIKey) getFromTokenLegacy(ctx context.Context, token string) (*apikey.
+ }
+ 
+ func (s *APIKey) Test(ctx context.Context, r *authn.Request) bool {
++	if IsWorkload(r) {
++		return false
++	}
+ 	token := getTokenFromRequest(r)
+ 	// Plugins send their local access policy token to the local token exchange,
+ 	// which authenticates it; it is never an API key.
+diff --git a/pkg/services/authn/clients/workload_identity.go b/pkg/services/authn/clients/workload_identity.go
+new file mode 100644
+index 00000000000..dd252218bff
+--- /dev/null
++++ b/pkg/services/authn/clients/workload_identity.go
+@@ -0,0 +1,49 @@
++package clients
++
++import (
++	"context"
++	"errors"
++	"strconv"
++	"strings"
++
++	claims "github.com/grafana/authlib/types"
++
++	"github.com/grafana/grafana/pkg/services/authn"
++	"github.com/grafana/grafana/pkg/services/org"
++	wi "github.com/grafana/grafana/pkg/services/workloadidentity"
++)
++
++type WorkloadIdentity struct{ Service *wi.Service }
++
++var ErrWorkloadOrg = errors.New("workload organization mismatch")
++var ErrWorkloadInvalid = errors.New("invalid workload credential")
++
++func IsWorkload(r *authn.Request) bool                                  { return strings.HasPrefix(getTokenFromRequest(r), wi.Prefix) }
++func (*WorkloadIdentity) Name() string                                  { return "workloadidentity" }
++func (*WorkloadIdentity) Priority() uint                                { return 0 }
++func (*WorkloadIdentity) IsEnabled(context.Context) bool                { return true }
++func (*WorkloadIdentity) Test(_ context.Context, r *authn.Request) bool { return IsWorkload(r) }
++func (w *WorkloadIdentity) Authenticate(_ context.Context, r *authn.Request) (*authn.Identity, error) {
++	if !IsWorkload(r) || len(r.HTTPRequest.Header.Values("Authorization")) != 1 {
++		return nil, ErrWorkloadInvalid
++	}
++	v, e := w.Service.Authenticate(getTokenFromRequest(r))
++	if e != nil {
++		return nil, ErrWorkloadInvalid
++	}
++	if r.OrgID != 0 && r.OrgID != v.OrgID {
++		return nil, ErrWorkloadOrg
++	}
++	q := r.HTTPRequest.URL.Query()
++	for _, values := range [][]string{r.HTTPRequest.Header.Values("X-Grafana-Org-Id"), q["orgId"], q["targetOrgId"]} {
++		if len(values) > 1 || len(values) == 1 && values[0] != strconv.FormatInt(v.OrgID, 10) {
++			return nil, ErrWorkloadOrg
++		}
++	}
++	r.OrgID = v.OrgID
++	for key, value := range v.Workload {
++		v.Workload[key] = wi.SafeAttribution(value)
++	}
++	v.Workload["policyUid"] = v.Policy
++	return &authn.Identity{ID: strconv.FormatInt(v.AccountID, 10), UID: v.AccountUID, Name: v.Name, Login: v.Name, Type: claims.TypeServiceAccount, OrgID: v.OrgID, OrgRoles: map[int64]org.RoleType{v.OrgID: org.RoleType(v.Role)}, AuthenticatedBy: w.Name(), AuthID: v.ID, Workload: v.Workload, ClientParams: authn.ClientParams{SyncPermissions: true}}, nil
++}
+diff --git a/pkg/services/authn/clients/workload_identity_test.go b/pkg/services/authn/clients/workload_identity_test.go
+new file mode 100644
+index 00000000000..4c405e1fa0d
+--- /dev/null
++++ b/pkg/services/authn/clients/workload_identity_test.go
+@@ -0,0 +1,26 @@
++package clients
++
++import (
++	"net/http/httptest"
++	"testing"
++
++	"github.com/grafana/grafana/pkg/services/authn"
++)
++
++func TestWorkloadRouting(t *testing.T) {
++	r := &authn.Request{HTTPRequest: httptest.NewRequest("GET", "/", nil)}
++	for _, basic := range []bool{true, false} {
++		if basic {
++			r.HTTPRequest.SetBasicAuth("api_key", "glwi_bad")
++		} else {
++			r.HTTPRequest.Header.Set("Authorization", "Bearer glwi_bad")
++		}
++		if !IsWorkload(r) || (&APIKey{}).Test(t.Context(), r) {
++			t.Fatal("wrong routing")
++		}
++	}
++	r.HTTPRequest.Header.Set("Authorization", "Bearer glsa_normal")
++	if IsWorkload(r) || !(&APIKey{}).Test(t.Context(), r) {
++		t.Fatal("traditional token")
++	}
++}
+diff --git a/pkg/services/authn/identity.go b/pkg/services/authn/identity.go
+index 0c70fa5ef27..62ec9cdf2ed 100644
+--- a/pkg/services/authn/identity.go
++++ b/pkg/services/authn/identity.go
+@@ -22,6 +22,7 @@ const GlobalOrgID = int64(0)
+ var _ identity.Requester = (*Identity)(nil)
+ 
+ type Identity struct {
++	Workload map[string]string `json:"-"`
+ 	// ID is the unique identifier for the entity in the Grafana database.
+ 	ID string
+ 	// UID is a unique identifier stored for the entity in Grafana database. Not all entities support uid so it can be empty.
+@@ -189,6 +190,9 @@ func (i *Identity) GetAuthenticatedBy() string {
+ }
+ 
+ func (i *Identity) GetCacheKey() string {
++	if i.AuthenticatedBy == "workloadidentity" {
++		return fmt.Sprintf("%d-workload-%s-%s", i.OrgID, i.ID, i.GetOrgRole())
++	}
+ 	id := i.ID
+ 	if !i.HasUniqueId() {
+ 		// Hack use the org role as id for identities that do not have a unique id
+diff --git a/pkg/services/contexthandler/contexthandler.go b/pkg/services/contexthandler/contexthandler.go
+index 626b7e833ae..031204bce19 100644
+--- a/pkg/services/contexthandler/contexthandler.go
++++ b/pkg/services/contexthandler/contexthandler.go
+@@ -92,6 +92,16 @@ func (h *ContextHandler) Middleware(next http.Handler) http.Handler {
+ 
+ 		span := trace.SpanFromContext(ctx)
+ 		ctx = h.setRequestContext(ctx)
++		if c := FromContext(ctx); c != nil {
++			if errors.Is(c.LookupTokenErr, authnClients.ErrWorkloadOrg) {
++				http.Error(w, "Forbidden", http.StatusForbidden)
++				return
++			}
++			if errors.Is(c.LookupTokenErr, authnClients.ErrWorkloadInvalid) {
++				http.Error(w, "Unauthorized", http.StatusUnauthorized)
++				return
++			}
++		}
+ 
+ 		// Preserve the original span so the setRequestContext span doesn't get propagated as a parent of the rest of the request
+ 		ctx = trace.ContextWithSpan(ctx, span)
+@@ -152,6 +162,12 @@ func (h *ContextHandler) setRequestContext(ctx context.Context) context.Context
+ 	h.excludeSensitiveHeadersFromRequest(reqContext.Req)
+ 
+ 	reqContext.Logger = reqContext.Logger.New("userId", userId, "orgId", reqContext.OrgID, "uname", reqContext.Login)
++	if id != nil && id.Workload != nil {
++		reqContext.Logger = reqContext.Logger.New("issuanceID", id.AuthID)
++		for key, value := range id.Workload {
++			reqContext.Logger = reqContext.Logger.New("workload_"+key, value)
++		}
++	}
+ 	if id != nil && id.ServiceAccountTokenID != 0 {
+ 		reqContext.Logger = reqContext.Logger.New("saTokenId", id.ServiceAccountTokenID, "saTokenName", id.ServiceAccountTokenName)
+ 	}
+diff --git a/pkg/services/featuremgmt/registry.go b/pkg/services/featuremgmt/registry.go
+index b9821810aec..39d044418e0 100644
+--- a/pkg/services/featuremgmt/registry.go
++++ b/pkg/services/featuremgmt/registry.go
+@@ -17,6 +17,14 @@ import (
+ var (
+ 	// Register each toggle here
+ 	standardFeatureFlags = []FeatureFlag{
++		{
++			Name:        "workloadIdentity",
++			Description: "Exchange workload identities for service account credentials",
++			Stage:       FeatureStageExperimental,
++			Owner:       identityAccessTeam,
++			Expression:  "false",
++			Generate:    Generate{LegacyGo: true, React: true},
++		},
+ 		{
+ 			Name:        "panelTitleSearch",
+ 			Description: "Search for dashboards using panel title",
+diff --git a/pkg/services/featuremgmt/toggles_gen.csv b/pkg/services/featuremgmt/toggles_gen.csv
+index 72c86bf0793..2d66542bd62 100644
+--- a/pkg/services/featuremgmt/toggles_gen.csv
++++ b/pkg/services/featuremgmt/toggles_gen.csv
+@@ -1,4 +1,5 @@
+ Created,Name,Stage,Owner,requiresDevMode,RequiresRestart,FrontendOnly
++2026-12-25,workloadIdentity,experimental,@grafana/identity-access-team,false,false,false
+ 2022-02-15,panelTitleSearch,preview,@grafana/grafana-search-and-storage,false,false,false
+ 2023-01-03,publicDashboardsEmailSharing,preview,@grafana/grafana-operator-experience-squad,false,false,false
+ 2023-06-19,lokiExperimentalStreaming,experimental,@grafana/data-sources-plugins,false,false,false
+diff --git a/pkg/services/featuremgmt/toggles_gen.go b/pkg/services/featuremgmt/toggles_gen.go
+index 60228cf0937..9baadb3914a 100644
+--- a/pkg/services/featuremgmt/toggles_gen.go
++++ b/pkg/services/featuremgmt/toggles_gen.go
+@@ -7,6 +7,10 @@
+ package featuremgmt
+ 
+ const (
++	// FlagWorkloadIdentity
++	// Exchange workload identities for service account credentials
++	FlagWorkloadIdentity = "workloadIdentity"
++
+ 	// FlagPanelTitleSearch
+ 	// Search for dashboards using panel title
+ 	FlagPanelTitleSearch = "panelTitleSearch"
+diff --git a/pkg/services/featuremgmt/toggles_gen.json b/pkg/services/featuremgmt/toggles_gen.json
+index e894b295ac7..2ef02a6d4f5 100644
+--- a/pkg/services/featuremgmt/toggles_gen.json
++++ b/pkg/services/featuremgmt/toggles_gen.json
+@@ -6910,6 +6910,19 @@
+         "expression": "false"
+       }
+     },
++    {
++      "metadata": {
++        "name": "workloadIdentity",
++        "resourceVersion": "1798238373345",
++        "creationTimestamp": "2026-12-25T22:39:33Z"
++      },
++      "spec": {
++        "description": "Exchange workload identities for service account credentials",
++        "stage": "experimental",
++        "codeowner": "@grafana/identity-access-team",
++        "expression": "false"
++      }
++    },
+     {
+       "metadata": {
+         "name": "zanzana",
+diff --git a/pkg/services/org/orgimpl/store.go b/pkg/services/org/orgimpl/store.go
+index 13ee2e8a667..ad5e2b37107 100644
+--- a/pkg/services/org/orgimpl/store.go
++++ b/pkg/services/org/orgimpl/store.go
+@@ -360,6 +360,9 @@ func (ss *sqlStore) Delete(ctx context.Context, cmd *org.DeleteOrgCommand) error
+ 			{table: "star", column: "org_id"},
+ 			{table: "dashboard_tag", column: "org_id"},
+ 			{table: "api_key", column: "org_id"},
++			{table: "wi_policy", column: "org_id"},
++			{table: "wi_attempt", column: "org_id"},
++			{table: "wi_org", column: "org_id"},
+ 			{table: "data_source", column: "org_id"},
+ 			{table: "org_user", column: "org_id"},
+ 			{table: "org", column: "id"},
+diff --git a/pkg/services/serviceaccounts/api/api.go b/pkg/services/serviceaccounts/api/api.go
+index 352d41e9b04..442b4de95ed 100644
+--- a/pkg/services/serviceaccounts/api/api.go
++++ b/pkg/services/serviceaccounts/api/api.go
+@@ -15,12 +15,14 @@ import (
+ 	"github.com/grafana/grafana/pkg/services/featuremgmt"
+ 	"github.com/grafana/grafana/pkg/services/org"
+ 	"github.com/grafana/grafana/pkg/services/serviceaccounts"
++	"github.com/grafana/grafana/pkg/services/workloadidentity"
+ 	"github.com/grafana/grafana/pkg/setting"
+ 	"github.com/grafana/grafana/pkg/util"
+ 	"github.com/grafana/grafana/pkg/web"
+ )
+ 
+ type ServiceAccountsAPI struct {
++	Workload             *workloadidentity.Service
+ 	cfg                  *setting.Cfg
+ 	service              serviceaccounts.Service
+ 	accesscontrol        accesscontrol.AccessControl
+@@ -58,6 +60,9 @@ func (api *ServiceAccountsAPI) RegisterAPIEndpoints() {
+ 	auth := accesscontrol.Middleware(api.accesscontrol)
+ 	saUIDResolver := serviceaccounts.MiddlewareServiceAccountUIDResolver(api.service, ":serviceAccountId")
+ 	api.RouterRegister.Group("/api/serviceaccounts", func(serviceAccountsRoute routing.RouteRegister) {
++		if api.Workload != nil && api.Workload.Enabled {
++			api.registerWorkload(serviceAccountsRoute, saUIDResolver)
++		}
+ 		serviceAccountsRoute.Get("/search", auth(accesscontrol.EvalPermission(serviceaccounts.ActionRead)), routing.Wrap(api.SearchOrgServiceAccountsWithPaging))
+ 		serviceAccountsRoute.Post("/", auth(accesscontrol.EvalPermission(serviceaccounts.ActionCreate)), routing.Wrap(api.CreateServiceAccount))
+ 		serviceAccountsRoute.Get("/:serviceAccountId", saUIDResolver, auth(accesscontrol.EvalPermission(serviceaccounts.ActionRead, serviceaccounts.ScopeID)), routing.Wrap(api.RetrieveServiceAccount))
+diff --git a/pkg/services/serviceaccounts/api/exchanges_test.go b/pkg/services/serviceaccounts/api/exchanges_test.go
+new file mode 100644
+index 00000000000..f22b1bfe4f9
+--- /dev/null
++++ b/pkg/services/serviceaccounts/api/exchanges_test.go
+@@ -0,0 +1,73 @@
++package api
++
++import (
++	"encoding/json"
++	"github.com/grafana/grafana/pkg/api/routing"
++	"github.com/grafana/grafana/pkg/infra/db"
++	"github.com/grafana/grafana/pkg/infra/remotecache"
++	"github.com/grafana/grafana/pkg/services/featuremgmt"
++	"github.com/grafana/grafana/pkg/services/org"
++	"github.com/grafana/grafana/pkg/services/secrets/fakes"
++	"github.com/grafana/grafana/pkg/services/serviceaccounts"
++	satests "github.com/grafana/grafana/pkg/services/serviceaccounts/tests"
++	"github.com/grafana/grafana/pkg/services/signingkeys/signingkeysimpl"
++	"github.com/grafana/grafana/pkg/services/user"
++	wi "github.com/grafana/grafana/pkg/services/workloadidentity"
++	"github.com/grafana/grafana/pkg/setting"
++	"github.com/grafana/grafana/pkg/util/testutil"
++	"github.com/grafana/grafana/pkg/web/webtest"
++	"github.com/prometheus/client_golang/prometheus"
++	"github.com/stretchr/testify/require"
++	"strings"
++	"testing"
++	"time"
++)
++
++func TestIntegrationWorkloadRoutes(t *testing.T) {
++	testutil.SkipIntegrationTestInShortMode(t)
++	d := db.NewTestStore(t)
++	sec := fakes.NewFakeSecretsService()
++	keys, e := signingkeysimpl.ProvideEmbeddedSigningKeysService(d, sec, remotecache.NewFakeCacheStorage(), routing.NewRouteRegister())
++	require.NoError(t, e)
++	cfg := setting.NewCfg()
++	cfg.AppURL = "https://grafana.test/"
++	cfg.WorkloadIdentity = setting.WorkloadIdentitySettings{Enabled: true, MaxLifetime: 12 * time.Hour, HistorySize: 10}
++	s, e := wi.Provide(t.Context(), cfg, featuremgmt.WithFeatures(featuremgmt.FlagWorkloadIdentity), d, sec, keys, prometheus.NewRegistry())
++	require.NoError(t, e)
++	server := setupTests(t, func(a *ServiceAccountsAPI) {
++		a.Workload = s
++		a.service = &satests.FakeServiceAccountService{ExpectedServiceAccountProfile: &serviceaccounts.ServiceAccountProfileDTO{Id: 5, OrgId: 1, Role: "Viewer"}}
++	})
++	usr := &user.SignedInUser{OrgID: 1, UserID: 2, OrgRole: org.RoleAdmin, Permissions: map[int64]map[string][]string{1: {serviceaccounts.ActionRead: {"serviceaccounts:id:5"}}}}
++	request := func(method, path, body string, status int) wi.Policy {
++		req := server.NewRequest(method, "/api/serviceaccounts/"+path, strings.NewReader(body))
++		webtest.RequestWithSignedInUser(req, usr)
++		res, e := server.SendJSON(req)
++		require.NoError(t, e)
++		defer res.Body.Close()
++		require.Equal(t, status, res.StatusCode, path)
++		require.Equal(t, "no-store", res.Header.Get("Cache-Control"))
++		var p wi.Policy
++		if status == 201 {
++			require.NoError(t, json.NewDecoder(res.Body).Decode(&p))
++		}
++		return p
++	}
++	const base = "5/workload-identity/"
++	const draft = `{"name":"build","issuer":"https://issuer.test","preset":"oidc","enabled":true}`
++	request("PUT", "workload-identity/settings", `{"enabled":false}`, 200)
++	p := request("POST", base+"policies", draft, 201)
++	require.Equal(t, int64(3600), p.MaxLifetimeSeconds)
++	require.NotEmpty(t, p.UID)
++	request("GET", base+"policies", "", 200)
++	request("GET", base+"exchanges", "", 200)
++	request("GET", base+"exchanges/missing", "", 404)
++	request("POST", base+"check-policy", `{"policy":`+draft+`,"attemptUID":"a","subjectToken":"b"}`, 400)
++	request("POST", base+"check-policy", `{"policy":`+draft+`,"subjectToken":"invalid"}`, 200)
++	request("PUT", base+"policies/"+p.UID, draft, 409)
++	usr.OrgRole = org.RoleViewer
++	request("POST", base+"check-issuer", draft, 403)
++	request("DELETE", base+"policies/"+p.UID, "", 403)
++	usr.OrgRole = org.RoleAdmin
++	request("DELETE", base+"policies/"+p.UID, "", 204)
++}
+diff --git a/pkg/services/serviceaccounts/api/workload_identity.go b/pkg/services/serviceaccounts/api/workload_identity.go
+new file mode 100644
+index 00000000000..ca2bcb10829
+--- /dev/null
++++ b/pkg/services/serviceaccounts/api/workload_identity.go
+@@ -0,0 +1,192 @@
++package api
++
++import (
++	"encoding/json"
++	"errors"
++	"io"
++	"net/http"
++	"slices"
++	"strconv"
++	"time"
++
++	"github.com/grafana/grafana/pkg/api/response"
++	"github.com/grafana/grafana/pkg/api/routing"
++	"github.com/grafana/grafana/pkg/services/accesscontrol"
++	contextmodel "github.com/grafana/grafana/pkg/services/contexthandler/model"
++	"github.com/grafana/grafana/pkg/services/org"
++	sa "github.com/grafana/grafana/pkg/services/serviceaccounts"
++	wi "github.com/grafana/grafana/pkg/services/workloadidentity"
++	"github.com/grafana/grafana/pkg/web"
++)
++
++func (api *ServiceAccountsAPI) registerWorkload(r routing.RouteRegister, resolver web.Handler) {
++	const settings = "/workload-identity/settings"
++	r.Get(settings, routing.Wrap(api.workloadSettings))
++	r.Put(settings, routing.Wrap(api.workloadSettings))
++	read := accesscontrol.Middleware(api.accesscontrol)(accesscontrol.EvalPermission(sa.ActionRead, sa.ScopeID))
++	const base = "/:serviceAccountId/workload-identity/"
++	for _, route := range []struct{ method, path string }{{"GET", "capabilities"}, {"GET", "policies"}, {"POST", "policies"}, {"PUT", "policies/:uid"}, {"DELETE", "policies/:uid"}, {"POST", "check-issuer"}, {"POST", "check-policy"}, {"GET", "exchanges"}, {"GET", "exchanges/:uid"}} {
++		h := routing.Wrap(func(c *contextmodel.ReqContext) response.Response { return api.workloadAccount(c, route.path) })
++		switch route.method {
++		case "GET":
++			r.Get(base+route.path, resolver, read, h)
++		case "POST":
++			r.Post(base+route.path, resolver, read, h)
++		case "PUT":
++			r.Put(base+route.path, resolver, read, h)
++		case "DELETE":
++			r.Delete(base+route.path, resolver, read, h)
++		}
++	}
++}
++
++func decodeWorkload(c *contextmodel.ReqContext, v any) bool {
++	d := json.NewDecoder(http.MaxBytesReader(c.Resp, c.Req.Body, 2<<20))
++	return d.Decode(v) == nil && d.Decode(new(any)) == io.EOF
++}
++
++func workloadResult(status int, v any, e error) response.Response {
++	if errors.Is(e, wi.ErrMissing) {
++		return response.Error(404, "Not found", nil)
++	}
++	if errors.Is(e, wi.ErrConflict) {
++		return response.Error(409, "Capacity or revision conflict", nil)
++	}
++	if e != nil {
++		return response.Error(500, "Workload identity operation failed", nil)
++	}
++	return response.JSON(status, v)
++}
++
++func (api *ServiceAccountsAPI) workloadSettings(c *contextmodel.ReqContext) response.Response {
++	c.Resp.Header().Set("Cache-Control", "no-store")
++	if !c.IsSignedIn || c.GetOrgRole() != org.RoleAdmin {
++		return response.Error(403, "Organization Admin required", nil)
++	}
++	ctx := c.Req.Context()
++	o := c.GetOrgID()
++	if c.Req.Method == "GET" {
++		v, e := api.Workload.Preference(ctx, o)
++		return workloadResult(200, v, e)
++	}
++	var input struct {
++		Enabled  *bool  `json:"enabled"`
++		Revision *int64 `json:"revision"`
++	}
++	if !decodeWorkload(c, &input) || input.Enabled == nil {
++		return response.Error(400, "Expected enabled", nil)
++	}
++	if input.Revision == nil {
++		current, err := api.Workload.Preference(ctx, o)
++		if err != nil {
++			return workloadResult(500, nil, err)
++		}
++		input.Revision = &current.Revision
++	}
++	v, e := api.Workload.SetPreference(ctx, o, wi.Preference{Enabled: *input.Enabled, Revision: *input.Revision})
++	return workloadResult(200, v, e)
++}
++
++func (api *ServiceAccountsAPI) manager(c *contextmodel.ReqContext, id string) bool {
++	if c.GetOrgRole() == org.RoleAdmin {
++		return true
++	}
++	grants, e := api.permissionService.GetPermissions(c.Req.Context(), c.SignedInUser, id)
++	if e != nil {
++		return false
++	}
++	for _, g := range grants {
++		if (g.UserID > 0 && g.UserID == c.UserID || g.TeamID > 0 && slices.Contains(c.GetTeams(), g.TeamID)) && api.permissionService.MapActions(g) == "Admin" {
++			return true
++		}
++	}
++	return false
++}
++
++func (api *ServiceAccountsAPI) workloadAccount(c *contextmodel.ReqContext, path string) response.Response {
++	c.Resp.Header().Set("Cache-Control", "no-store")
++	ctx := c.Req.Context()
++	params := web.Params(c.Req)
++	id := params[":serviceAccountId"]
++	uid := params[":uid"]
++	a, e := strconv.ParseInt(id, 10, 64)
++	o := c.GetOrgID()
++	if e != nil || !c.IsSignedIn {
++		return workloadResult(404, nil, wi.ErrMissing)
++	}
++	account, e := api.service.RetrieveServiceAccount(ctx, &sa.GetServiceAccountQuery{OrgID: o, ID: a})
++	if e != nil || account == nil || account.OrgId != o || account.Id != a || account.IsExternal {
++		return workloadResult(404, nil, wi.ErrMissing)
++	}
++	s := api.Workload
++	if c.Req.Method == "GET" {
++		switch path {
++		case "capabilities":
++			return response.JSON(200, map[string]any{"canManage": api.manager(c, id), "audience": s.Root, "maxLifetimeSeconds": int64(s.Limits.MaxLifetime / time.Second)})
++		case "policies":
++			v, e := s.List(ctx, o, a)
++			return workloadResult(200, v, e)
++		case "exchanges":
++			v, e := s.History(ctx, o, a)
++			return workloadResult(200, v, e)
++		case "exchanges/:uid":
++			v, e := s.Detail(ctx, o, a, uid)
++			return workloadResult(200, v, e)
++		}
++	}
++	if !api.manager(c, id) {
++		return response.Error(403, "Account Admin required", nil)
++	}
++	if c.Req.Method == "DELETE" {
++		if err := s.Delete(ctx, o, a, uid); err != nil {
++			return workloadResult(0, nil, err)
++		}
++		c.Resp.WriteHeader(http.StatusNoContent)
++		return nil
++	}
++	bad := response.Error(400, "Invalid request", nil)
++	if path == "check-policy" {
++		var input wi.Check
++		if !decodeWorkload(c, &input) {
++			return bad
++		}
++		if (input.Token == "") == (input.Attempt == "") {
++			return bad
++		}
++		if e := s.Validate(&input.Policy); e != nil {
++			return response.Error(400, e.Error(), nil)
++		}
++		v, e := s.CheckPolicy(ctx, o, a, account.Role, input)
++		return workloadResult(200, v, e)
++	}
++	var input struct {
++		wi.Policy
++		Lifetime *int64 `json:"maxLifetimeSeconds"`
++	}
++	if !decodeWorkload(c, &input) {
++		return bad
++	}
++	p := input.Policy
++	if path == "check-issuer" {
++		v, e := s.CheckIssuer(ctx, p)
++		if e != nil {
++			return response.JSON(400, map[string]string{"message": e.Error()})
++		}
++		return response.JSON(200, v)
++	}
++	if input.Lifetime != nil {
++		if *input.Lifetime < 1 {
++			return bad
++		}
++		p.MaxLifetimeSeconds = *input.Lifetime
++	}
++	if e := s.Validate(&p); e != nil {
++		return response.Error(400, e.Error(), nil)
++	}
++	status := 200
++	if c.Req.Method == "POST" {
++		status = 201
++	}
++	v, e := s.Save(ctx, o, a, c.UserID, uid, p)
++	return workloadResult(status, v, e)
++}
+diff --git a/pkg/services/serviceaccounts/api/workload_identity_test.go b/pkg/services/serviceaccounts/api/workload_identity_test.go
+new file mode 100644
+index 00000000000..16129e7385a
+--- /dev/null
++++ b/pkg/services/serviceaccounts/api/workload_identity_test.go
+@@ -0,0 +1,51 @@
++package api
++
++import (
++	"net/http/httptest"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++
++	"github.com/grafana/grafana/pkg/services/accesscontrol"
++	"github.com/grafana/grafana/pkg/services/accesscontrol/actest"
++	contextmodel "github.com/grafana/grafana/pkg/services/contexthandler/model"
++	"github.com/grafana/grafana/pkg/services/org"
++	"github.com/grafana/grafana/pkg/services/user"
++	wi "github.com/grafana/grafana/pkg/services/workloadidentity"
++	"github.com/grafana/grafana/pkg/web"
++	"github.com/grafana/grafana/pkg/web/webtest"
++)
++
++func TestWorkloadManager(t *testing.T) {
++	c := &contextmodel.ReqContext{Context: &web.Context{Req: httptest.NewRequest("GET", "/", nil)}, SignedInUser: &user.SignedInUser{UserID: 2, TeamIDs: []int64{12}, OrgID: 3, OrgRole: org.RoleEditor}}
++	grants := &actest.FakePermissionsService{ExpectedMappedAction: "Admin"}
++	api := ServiceAccountsAPI{permissionService: grants}
++	for _, test := range []struct {
++		u, team int64
++		allowed bool
++	}{{2, 0, true}, {0, 12, true}, {0, 13, false}, {3, 0, false}} {
++		grants.ExpectedPermissions = []accesscontrol.ResourcePermission{{UserID: test.u, TeamID: test.team}}
++		require.Equal(t, test.allowed, api.manager(c, "5"))
++	}
++	grants.ExpectedMappedAction = "Edit"
++	grants.ExpectedPermissions = []accesscontrol.ResourcePermission{{UserID: 2}}
++	require.False(t, api.manager(c, "5"))
++	c.OrgRole = org.RoleAdmin
++	require.True(t, api.manager(c, "5"))
++}
++
++func TestWorkloadSettingsGate(t *testing.T) {
++	for _, enabled := range []bool{false, true} {
++		server := setupTests(t, func(a *ServiceAccountsAPI) { a.Workload = &wi.Service{Enabled: enabled} })
++		req := server.NewGetRequest("/api/serviceaccounts/workload-identity/settings")
++		webtest.RequestWithSignedInUser(req, &user.SignedInUser{UserID: 2, OrgID: 1, OrgRole: org.RoleViewer})
++		res, e := server.Send(req)
++		require.NoError(t, e)
++		res.Body.Close()
++		if enabled {
++			require.Equal(t, 403, res.StatusCode)
++		} else {
++			require.Equal(t, 404, res.StatusCode)
++		}
++	}
++}
+diff --git a/pkg/services/serviceaccounts/database/store.go b/pkg/services/serviceaccounts/database/store.go
+index d8f7d6db508..1bf25647619 100644
+--- a/pkg/services/serviceaccounts/database/store.go
++++ b/pkg/services/serviceaccounts/database/store.go
+@@ -142,6 +142,8 @@ func (s *ServiceAccountsStoreImpl) UpdateServiceAccount(
+ func ServiceAccountDeletions(dialect migrator.Dialect) []string {
+ 	deletes := []string{ //nolint:prealloc
+ 		"DELETE FROM api_key WHERE service_account_id = ?",
++		"DELETE FROM wi_policy WHERE account_id = ?",
++		"DELETE FROM wi_attempt WHERE account_id = ?",
+ 	}
+ 	deletes = append(deletes, serviceAccountDeletions(dialect)...)
+ 	return deletes
+diff --git a/pkg/services/serviceaccounts/proxy/service.go b/pkg/services/serviceaccounts/proxy/service.go
+index 62c70d1d5ba..016a2d2eee4 100644
+--- a/pkg/services/serviceaccounts/proxy/service.go
++++ b/pkg/services/serviceaccounts/proxy/service.go
+@@ -13,6 +13,7 @@ import (
+ 	"github.com/grafana/grafana/pkg/services/serviceaccounts/api"
+ 	"github.com/grafana/grafana/pkg/services/serviceaccounts/extsvcaccounts"
+ 	"github.com/grafana/grafana/pkg/services/serviceaccounts/manager"
++	"github.com/grafana/grafana/pkg/services/workloadidentity"
+ 	"github.com/grafana/grafana/pkg/setting"
+ )
+ 
+@@ -34,6 +35,7 @@ func ProvideServiceAccountsProxy(
+ 	permissionService accesscontrol.ServiceAccountPermissionsService,
+ 	proxiedService *manager.ServiceAccountsService,
+ 	routeRegister routing.RouteRegister,
++	workload *workloadidentity.Service,
+ ) (*ServiceAccountsProxy, error) {
+ 	s := &ServiceAccountsProxy{
+ 		log:            log.New("serviceaccounts.proxy"),
+@@ -43,6 +45,7 @@ func ProvideServiceAccountsProxy(
+ 	}
+ 
+ 	serviceaccountsAPI := api.NewServiceAccountsAPI(cfg, s, ac, accesscontrolService, routeRegister, permissionService, features)
++	serviceaccountsAPI.Workload = workload
+ 	serviceaccountsAPI.RegisterAPIEndpoints()
+ 
+ 	return s, nil
+diff --git a/pkg/services/signingkeys/signingkeysimpl/service.go b/pkg/services/signingkeys/signingkeysimpl/service.go
+index 7d1bd8c289b..55109907fc5 100644
+--- a/pkg/services/signingkeys/signingkeysimpl/service.go
++++ b/pkg/services/signingkeys/signingkeysimpl/service.go
+@@ -170,6 +170,25 @@ func (s *Service) getPrivateKey(ctx context.Context, keyID string) (crypto.Signe
+ }
+ 
+ func (s *Service) addPrivateKey(ctx context.Context, keyID string, alg jose.SignatureAlgorithm, force bool) (crypto.Signer, error) {
++	return s.addKeyUntil(ctx, keyID, alg, force, time.Now().Add(33*24*time.Hour))
++}
++
++// WorkloadKey prepares a monthly key before its activation boundary so peers
++// can verify the first credential issued after rollover without a SQL lookup.
++func (s *Service) WorkloadKey(ctx context.Context, month time.Time, lifetime time.Duration) (string, crypto.Signer, error) {
++	id := "workload-" + month.UTC().Format("2006-01") + "-es256"
++	key, err := s.getPrivateKey(ctx, id)
++	if errors.Is(err, signingkeys.ErrSigningKeyNotFound) {
++		key, err = s.addKeyUntil(ctx, id, jose.ES256, false, month.AddDate(0, 1, 0).Add(lifetime+time.Hour))
++		if err != nil {
++			// Another replica may have inserted the key between the lookup and insert.
++			key, err = s.getPrivateKey(ctx, id)
++		}
++	}
++	return id, key, err
++}
++
++func (s *Service) addKeyUntil(ctx context.Context, keyID string, alg jose.SignatureAlgorithm, force bool, expiry time.Time) (crypto.Signer, error) {
+ 	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+ 	if err != nil {
+ 		s.log.Error("Error generating private key", "err", err)
+@@ -182,10 +201,7 @@ func (s *Service) addPrivateKey(ctx context.Context, keyID string, alg jose.Sign
+ 		return nil, err
+ 	}
+ 
+-	// Set expiration to a bit over a month to account for things like
+-	// 31-day months or longer-lived tokens.
+ 	now := time.Now()
+-	expiry := now.Add(33 * 24 * time.Hour)
+ 	key, err := s.store.Add(ctx, &signingkeys.SigningKey{
+ 		KeyID:      keyID,
+ 		PrivateKey: string(encoded),
+diff --git a/pkg/services/sqlstore/migrations/migrations.go b/pkg/services/sqlstore/migrations/migrations.go
+index 8b7de41c8c1..dd1d949faa6 100644
+--- a/pkg/services/sqlstore/migrations/migrations.go
++++ b/pkg/services/sqlstore/migrations/migrations.go
+@@ -195,4 +195,6 @@ func (oss *OSSMigrations) AddMigration(mg *Migrator) {
+ 	ualert.ExpandAlertRuleMissingSeriesEvalsToResolve(mg)
+ 
+ 	accesscontrol.AddReceiverUIDPermissionsMigration(mg)
++
++	addWorkloadIdentity(mg)
+ }
+diff --git a/pkg/services/sqlstore/migrations/workload_identity.go b/pkg/services/sqlstore/migrations/workload_identity.go
+new file mode 100644
+index 00000000000..1ec0933a07d
+--- /dev/null
++++ b/pkg/services/sqlstore/migrations/workload_identity.go
+@@ -0,0 +1,22 @@
++package migrations
++
++import . "github.com/grafana/grafana/pkg/services/sqlstore/migrator"
++
++func addWorkloadIdentity(m *Migrator) {
++	id := func() *Column { return &Column{Name: "uid", Type: DB_NVarchar, Length: 64, IsPrimaryKey: true} }
++	number := func(n string) *Column { return &Column{Name: n, Type: DB_BigInt} }
++	payload := func(n string) *Column { return &Column{Name: n, Type: DB_LongText} }
++	index := func(cols ...string) *Index { return &Index{Cols: cols, Type: IndexType} }
++	for _, t := range []Table{
++		{Name: "wi_org", Columns: []*Column{{Name: "org_id", Type: DB_BigInt, IsPrimaryKey: true}, number("enabled"), number("revision")}},
++		{Name: "wi_policy", Columns: []*Column{id(), number("org_id"), number("account_id"), number("slot"), number("enabled"), number("revision"), {Name: "digest", Type: DB_NVarchar, Length: 64}, payload("payload")}, Indices: []*Index{{Cols: []string{"account_id", "slot"}, Type: UniqueIndex}, index("digest", "enabled")}},
++		{Name: "wi_attempt", Columns: []*Column{id(), number("org_id"), number("account_id"), number("created"), payload("payload"), payload("secret")}, Indices: []*Index{index("org_id", "account_id", "created", "uid")}},
++		{Name: "wi_allowance", Columns: []*Column{id(), number("revision"), number("updated"), payload("payload")}, Indices: []*Index{index("updated")}},
++		{Name: "wi_discovery", Columns: []*Column{id(), number("revision"), number("lease_until"), number("refresh_started"), number("fetched"), payload("payload")}, Indices: []*Index{index("lease_until")}},
++	} {
++		m.AddMigration("create "+t.Name, NewAddTableMigration(t))
++		for _, i := range t.Indices {
++			m.AddMigration("index "+t.Name+" "+i.Cols[0], NewAddIndexMigration(t, i))
++		}
++	}
++}
+diff --git a/pkg/services/user/identity.go b/pkg/services/user/identity.go
+index 4be7d516075..d6491a287c6 100644
+--- a/pkg/services/user/identity.go
++++ b/pkg/services/user/identity.go
+@@ -216,6 +216,9 @@ func (u *SignedInUser) HasUniqueId() bool {
+ // GetCacheKey returns a unique key for the entity.
+ // Add an extra prefix to avoid collisions with other caches
+ func (u *SignedInUser) GetCacheKey() string {
++	if u.AuthenticatedBy == "workloadidentity" {
++		return fmt.Sprintf("%d-workload-%d-%s", u.OrgID, u.UserID, u.GetOrgRole())
++	}
+ 	typ, id := u.getTypeAndID()
+ 	if !u.HasUniqueId() {
+ 		// Hack use the org role as id for identities that do not have a unique id
+diff --git a/pkg/services/workloadidentity/allowance.go b/pkg/services/workloadidentity/allowance.go
+new file mode 100644
+index 00000000000..8b24de8021b
+--- /dev/null
++++ b/pkg/services/workloadidentity/allowance.go
+@@ -0,0 +1,58 @@
++package workloadidentity
++
++import (
++	"context"
++	"database/sql"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"time"
++)
++
++var errLimit = errors.New("exchange limit exceeded")
++
++func recent(a []int64, now time.Time) []int64 {
++	for len(a) > 0 && a[0] <= now.Add(-time.Minute).UnixNano() {
++		a = a[1:]
++	}
++	return a
++}
++
++func (s *Service) charge(ctx context.Context, iss, sub string) error {
++	id := digest(fmt.Sprintf("%d:%s%d:%s", len(iss), iss, len(sub), sub))
++	for range 64 {
++		var rev int64
++		var data string
++		var a []int64
++		e := s.db.QueryRowContext(ctx, s.db.Rebind("SELECT revision,payload FROM wi_allowance WHERE uid=?"), id).Scan(&rev, &data)
++		if e == nil {
++			if e = json.Unmarshal([]byte(data), &a); e != nil {
++				return e
++			}
++		} else if !errors.Is(e, sql.ErrNoRows) {
++			return e
++		}
++		now := s.now()
++		a = recent(a, now)
++		if len(a) >= s.Limits.ExchangesPerMinute {
++			return errLimit
++		}
++		b, _ := json.Marshal(append(a, now.UnixNano()))
++		if rev == 0 {
++			_, e = s.exec(ctx, "INSERT INTO wi_allowance(uid,revision,updated,payload) VALUES(?,1,?,?)", id, now.UnixNano(), string(b))
++			if e == nil || !s.duplicate(e) {
++				return e
++			}
++			continue
++		}
++		res, e := s.exec(ctx, "UPDATE wi_allowance SET payload=?,updated=?,revision=revision+1 WHERE uid=? AND revision=?", string(b), now.UnixNano(), id, rev)
++		if e != nil {
++			return e
++		}
++		n, _ := res.RowsAffected()
++		if n == 1 {
++			return nil
++		}
++	}
++	return ErrConflict
++}
+diff --git a/pkg/services/workloadidentity/audit.go b/pkg/services/workloadidentity/audit.go
+new file mode 100644
+index 00000000000..50ddfdcdf70
+--- /dev/null
++++ b/pkg/services/workloadidentity/audit.go
+@@ -0,0 +1,22 @@
++package workloadidentity
++
++import (
++	"context"
++
++	"github.com/grafana/grafana/pkg/infra/log"
++)
++
++var logger = log.New("workloadidentity")
++
++func (s *Service) audit(ctx context.Context, action string, o, a int64, policy, issuance string) {
++	logger.FromContext(ctx).Info("Workload identity event", "action", action, "orgID", o, "accountID", a, "policyUID", policy, "issuanceID", issuance)
++	if s.Audit != nil {
++		s.Audit(ctx, action, o, a, policy, issuance)
++	}
++}
++
++func (s *Service) Record(ctx context.Context, kind, outcome string, seconds float64) {
++	s.metrics.attempts.WithLabelValues(kind, outcome).Inc()
++	s.metrics.duration.Observe(seconds)
++	logger.FromContext(ctx).Info("Exchange attempt", "kind", kind, "outcome", outcome)
++}
+diff --git a/pkg/services/workloadidentity/check.go b/pkg/services/workloadidentity/check.go
+new file mode 100644
+index 00000000000..8b441d1da82
+--- /dev/null
++++ b/pkg/services/workloadidentity/check.go
+@@ -0,0 +1,44 @@
++package workloadidentity
++
++import (
++	"context"
++	"errors"
++)
++
++type Check struct {
++	Policy  Policy `json:"policy"`
++	Token   string `json:"subjectToken"`
++	Attempt string `json:"attemptUID"`
++}
++
++func (s *Service) CheckPolicy(ctx context.Context, o, a int64, fallback string, v Check) (Result, error) {
++	if (v.Token == "") == (v.Attempt == "") {
++		return Result{}, errors.New("provide one identity source")
++	}
++	if e := s.Validate(&v.Policy); e != nil {
++		return Result{}, e
++	}
++	if v.Attempt != "" {
++		d, e := s.Detail(ctx, o, a, v.Attempt)
++		if e != nil {
++			return Result{}, e
++		}
++		v.Token = d.Token
++	}
++	t, issuer, e := parse(v.Token)
++	if e != nil || issuer != v.Policy.Issuer {
++		return Result{Reason: invalid.Error()}, nil
++	}
++	c, e := s.verify(ctx, v.Policy, t)
++	if e != nil {
++		return Result{Reason: invalid.Error()}, nil
++	}
++	r := evaluate(v.Policy, c)
++	r.Role, e = role(v.Policy.RoleExpression, c, fallback)
++	if e != nil {
++		r.Reason = e.Error()
++	} else if !r.Match {
++		r.Reason = "conditions or audience did not match"
++	}
++	return r, nil
++}
+diff --git a/pkg/services/workloadidentity/cleanup.go b/pkg/services/workloadidentity/cleanup.go
+new file mode 100644
+index 00000000000..6df580eee81
+--- /dev/null
++++ b/pkg/services/workloadidentity/cleanup.go
+@@ -0,0 +1,34 @@
++package workloadidentity
++
++import (
++	"context"
++	"time"
++)
++
++func (s *Service) cleanup(ctx context.Context) {
++	_, _ = s.exec(ctx, "DELETE FROM wi_allowance WHERE updated<=?", s.now().Add(-time.Minute).UnixNano())
++	for _, table := range []string{"wi_attempt", "wi_policy"} {
++		_, _ = s.exec(ctx, "DELETE FROM "+table+" WHERE NOT EXISTS(SELECT 1 FROM "+s.users+" u JOIN org o ON o.id=u.org_id WHERE u.id="+table+".account_id AND u.org_id="+table+".org_id)")
++	}
++	_, _ = s.exec(ctx, "DELETE FROM wi_org WHERE NOT EXISTS(SELECT 1 FROM org WHERE org.id=wi_org.org_id)")
++	var scopes []struct {
++		Org     int64 `db:"org_id"`
++		Account int64 `db:"account_id"`
++	}
++	if s.db.SelectContext(ctx, &scopes, s.db.Rebind("SELECT org_id,account_id FROM wi_attempt GROUP BY org_id,account_id HAVING COUNT(*)>?"), s.Limits.HistorySize) != nil {
++		return
++	}
++	for _, scope := range scopes {
++		for {
++			var ids []string
++			if s.db.SelectContext(ctx, &ids, s.db.Rebind("SELECT uid FROM wi_attempt WHERE org_id=? AND account_id=? ORDER BY created DESC,uid DESC LIMIT 100 OFFSET ?"), scope.Org, scope.Account, s.Limits.HistorySize) != nil || len(ids) == 0 {
++				break
++			}
++			for _, id := range ids {
++				if _, e := s.exec(ctx, "DELETE FROM wi_attempt WHERE uid=?", id); e != nil {
++					return
++				}
++			}
++		}
++	}
++}
+diff --git a/pkg/services/workloadidentity/cleanup_test.go b/pkg/services/workloadidentity/cleanup_test.go
+new file mode 100644
+index 00000000000..189016ac706
+--- /dev/null
++++ b/pkg/services/workloadidentity/cleanup_test.go
+@@ -0,0 +1,27 @@
++package workloadidentity
++
++import (
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestIntegrationWorkloadSharedWindow(t *testing.T) {
++	s := testService(t)
++	ctx := t.Context()
++	now := time.Now()
++	s.now = func() time.Time { return now }
++	peer := &Service{db: s.db, duplicate: s.duplicate, now: s.now, Limits: s.Limits}
++	for i := range 600 {
++		require.NoError(t, []*Service{s, peer}[i%2].charge(ctx, "https://issuer.test", "builder"))
++	}
++	require.ErrorContains(t, peer.charge(ctx, "https://issuer.test", "builder"), "limit")
++	require.NoError(t, s.charge(ctx, "https://issuer.test", "another"))
++	now = now.Add(time.Minute)
++	s.cleanup(ctx)
++	var count int
++	require.NoError(t, s.db.Get(&count, "SELECT COUNT(*) FROM wi_allowance"))
++	require.Zero(t, count)
++	require.NoError(t, peer.charge(ctx, "https://issuer.test", "builder"))
++}
+diff --git a/pkg/services/workloadidentity/diagnostics.go b/pkg/services/workloadidentity/diagnostics.go
+new file mode 100644
+index 00000000000..d14533752fc
+--- /dev/null
++++ b/pkg/services/workloadidentity/diagnostics.go
+@@ -0,0 +1,46 @@
++package workloadidentity
++
++import (
++	"encoding/json"
++	"fmt"
++	"regexp"
++	"strings"
++)
++
++var sensitive = regexp.MustCompile(`(?i)(bearer\s+\S+|gl[a-z]+_[\w.-]+|[\w-]{8,}\.[\w-]+\.[\w-]+)`)
++
++func SafeAttribution(value string) string {
++	if sensitive.MatchString(value) {
++		return "[redacted]"
++	}
++	return strings.Map(func(r rune) rune {
++		if r < 32 || r == 127 {
++			return -1
++		}
++		return r
++	}, value)
++}
++
++func display(v any) string {
++	if v == nil {
++		return "<missing>"
++	}
++	b, _ := json.Marshal(v)
++	return sensitive.ReplaceAllString(string(b), "[redacted]")
++}
++
++func reason(p candidate, r Result) string {
++	var b strings.Builder
++	fmt.Fprintf(&b, "policy %s account %s organization %d %s", display(p.Name), display(p.Account), p.OrgID, display(p.Org))
++	for _, x := range append([]Comparison{r.Audience}, r.Conditions...) {
++		if !x.Pass {
++			actual, expected := display(x.Actual), display(x.Expected)
++			if strings.Contains(strings.ToLower(x.Claim), "token") || strings.Contains(strings.ToLower(x.Claim), "secret") || strings.Contains(strings.ToLower(x.Claim), "password") {
++				actual = "[redacted]"
++				expected = "[redacted]"
++			}
++			fmt.Fprintf(&b, " %s expected %s actual %s", display(x.Claim), expected, actual)
++		}
++	}
++	return b.String()
++}
+diff --git a/pkg/services/workloadidentity/diagnostics_test.go b/pkg/services/workloadidentity/diagnostics_test.go
+new file mode 100644
+index 00000000000..e4e580afc4f
+--- /dev/null
++++ b/pkg/services/workloadidentity/diagnostics_test.go
+@@ -0,0 +1,18 @@
++package workloadidentity
++
++import (
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestWorkloadMismatch(t *testing.T) {
++	p := candidate{Policy: Policy{Name: "pipeline\nname", Audience: "grafana", Conditions: []Condition{{"repository", "equals", "team/repo"}, {"token", "equals", "secret"}}}, Org: "team", Account: "ci"}
++	msg := reason(p, evaluate(p.Policy, map[string]any{"aud": "wrong", "token": "sensitive"}))
++	for _, field := range []string{"aud", "repository", "<missing>", "wrong", "[redacted]", "team/repo", "ci"} {
++		require.Contains(t, msg, field)
++	}
++	require.NotContains(t, msg, "\n")
++	require.NotContains(t, msg, "sensitive")
++	require.NotContains(t, msg, "secret")
++}
+diff --git a/pkg/services/workloadidentity/discovery.go b/pkg/services/workloadidentity/discovery.go
+new file mode 100644
+index 00000000000..b4d4aa380d2
+--- /dev/null
++++ b/pkg/services/workloadidentity/discovery.go
+@@ -0,0 +1,190 @@
++package workloadidentity
++
++import (
++	"context"
++	"crypto/tls"
++	"database/sql"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"slices"
++	"strings"
++	"time"
++
++	"github.com/go-jose/go-jose/v4"
++)
++
++type Discovery struct {
++	Issuer   string             `json:"issuer"`
++	Metadata json.RawMessage    `json:"metadata,omitempty"`
++	Keys     jose.JSONWebKeySet `json:"jwks"`
++}
++
++func (s *Service) dial(ctx context.Context, network, addr string) (net.Conn, error) {
++	host, port, e := net.SplitHostPort(addr)
++	if e != nil {
++		return nil, e
++	}
++	ips, e := net.DefaultResolver.LookupIPAddr(ctx, host)
++	if e != nil {
++		return nil, e
++	}
++	for _, a := range ips {
++		if !a.IP.IsGlobalUnicast() || a.IP.IsPrivate() {
++			if !slices.Contains(s.Limits.PrivateHosts, host) {
++				continue
++			}
++		}
++		return (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort(a.IP.String(), port))
++	}
++	return nil, errors.New("destination blocked")
++}
++
++func (s *Service) fetch(ctx context.Context, raw string) ([]byte, error) {
++	if !https(raw) {
++		return nil, errors.New("HTTPS required")
++	}
++	client := http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: s.roots, MinVersion: tls.VersionTLS12}, DialContext: s.dial, DisableKeepAlives: true}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
++	req, e := http.NewRequestWithContext(ctx, "GET", raw, nil)
++	if e != nil {
++		return nil, e
++	}
++	res, e := client.Do(req)
++	if e != nil {
++		return nil, e
++	}
++	defer res.Body.Close()
++	const limit = 1 << 20
++	b, e := io.ReadAll(io.LimitReader(res.Body, limit+1))
++	if e != nil {
++		return nil, e
++	}
++	if res.StatusCode != 200 {
++		suffix := ""
++		if len(b) > 4096 {
++			b = b[:4096]
++			suffix = " [truncated]"
++		}
++		return nil, fmt.Errorf("HTTP %d: %s%s", res.StatusCode, b, suffix)
++	}
++	if len(b) > limit {
++		return nil, errors.New("issuer response truncated")
++	}
++	return b, nil
++}
++
++func (s *Service) load(ctx context.Context, p Policy) (Discovery, error) {
++	d := Discovery{Issuer: p.Issuer}
++	b := p.JWKS
++	if len(b) == 0 {
++		m, e := s.fetch(ctx, strings.TrimSuffix(p.Issuer, "/")+"/.well-known/openid-configuration")
++		if e != nil {
++			return d, e
++		}
++		var v struct {
++			Issuer string `json:"issuer"`
++			URL    string `json:"jwks_uri"`
++		}
++		if json.Unmarshal(m, &v) != nil || v.Issuer != p.Issuer {
++			return d, errors.New("invalid issuer metadata")
++		}
++		d.Metadata = m
++		b, e = s.fetch(ctx, v.URL)
++		if e != nil {
++			return d, e
++		}
++	}
++	var set jose.JSONWebKeySet
++	if json.Unmarshal(b, &set) != nil {
++		return d, errors.New("invalid JWKS")
++	}
++	for _, k := range set.Keys {
++		if usable(k) {
++			d.Keys.Keys = append(d.Keys.Keys, k)
++		}
++	}
++	if len(d.Keys.Keys) == 0 {
++		return d, errors.New("no usable public keys")
++	}
++	return d, nil
++}
++
++func (s *Service) CheckIssuer(ctx context.Context, p Policy) (Discovery, error) {
++	if e := validIssuer(p); e != nil {
++		return Discovery{}, e
++	}
++	return s.load(ctx, p)
++}
++
++func (s *Service) discover(ctx context.Context, p Policy, force bool) (Discovery, error) {
++	if len(p.JWKS) > 0 {
++		return s.load(ctx, p)
++	}
++	id := digest(p.Issuer)
++	v, e, _ := s.flight.Do(id, func() (any, error) {
++		for range 100 {
++			var rev, lease, last, fetched int64
++			var payload string
++			var doc Discovery
++			now := s.now().UnixMilli()
++			err := s.db.QueryRowContext(ctx, s.db.Rebind("SELECT revision,lease_until,refresh_started,fetched,payload FROM wi_discovery WHERE uid=?"), id).Scan(&rev, &lease, &last, &fetched, &payload)
++			if errors.Is(err, sql.ErrNoRows) {
++				_, insertErr := s.exec(ctx, "INSERT INTO wi_discovery(uid,revision,lease_until,refresh_started,fetched,payload) VALUES(?,1,0,0,0,'')", id)
++				if insertErr != nil && !s.duplicate(insertErr) {
++					return nil, insertErr
++				}
++				continue
++			}
++			if err != nil {
++				return nil, err
++			}
++			fresh := fetched > 0 && now-fetched < s.Limits.JWKSTTL.Milliseconds() && json.Unmarshal([]byte(payload), &doc) == nil && doc.Issuer == p.Issuer
++			if fresh && (!force || now-last < 30000) {
++				return doc, nil
++			}
++			if lease > now {
++				select {
++				case <-ctx.Done():
++					return nil, ctx.Err()
++				case <-time.After(120 * time.Millisecond):
++				}
++				continue
++			}
++			if force && now-last < 30000 {
++				return nil, invalid
++			}
++			if force {
++				last = now
++			}
++			res, err := s.exec(ctx, "UPDATE wi_discovery SET revision=revision+1,lease_until=?,refresh_started=? WHERE uid=? AND revision=?", now+11000, last, id, rev)
++			if err != nil {
++				return nil, err
++			}
++			if n, _ := res.RowsAffected(); n != 1 {
++				continue
++			}
++			doc, err = s.load(ctx, p)
++			if err != nil {
++				s.metrics.fetch.WithLabelValues(p.Preset).Inc()
++				_, _ = s.exec(ctx, "UPDATE wi_discovery SET lease_until=0 WHERE uid=? AND revision=?", id, rev+1)
++				return nil, err
++			}
++			data, _ := json.Marshal(doc)
++			res, err = s.exec(ctx, "UPDATE wi_discovery SET lease_until=0,fetched=?,payload=? WHERE uid=? AND revision=?", s.now().UnixMilli(), string(data), id, rev+1)
++			if err != nil {
++				return nil, err
++			}
++			if n, _ := res.RowsAffected(); n == 1 {
++				return doc, nil
++			}
++		}
++		return nil, invalid
++	})
++	if e != nil {
++		return Discovery{}, e
++	}
++	return v.(Discovery), nil
++}
+diff --git a/pkg/services/workloadidentity/discovery_test.go b/pkg/services/workloadidentity/discovery_test.go
+new file mode 100644
+index 00000000000..523d79b4178
+--- /dev/null
++++ b/pkg/services/workloadidentity/discovery_test.go
+@@ -0,0 +1,107 @@
++package workloadidentity
++
++import (
++	"crypto/x509"
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestIntegrationWorkloadDiscovery(t *testing.T) {
++	s := testService(t)
++	ctx := t.Context()
++	signer, keys := keypair(t, "known")
++	var requests atomic.Int32
++	jwks := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests.Add(1); _ = json.NewEncoder(w).Encode(keys) }))
++	defer jwks.Close()
++	issuer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		switch r.URL.Path {
++		case "/redirect":
++			http.Redirect(w, r, jwks.URL, 302)
++		case "/error":
++			http.Error(w, strings.Repeat("x", 5000), 503)
++		default:
++			fmt.Fprintf(w, `{"issuer":"https://%s","jwks_uri":"%s"}`, r.Host, jwks.URL)
++		}
++	}))
++	defer issuer.Close()
++	s.roots = x509.NewCertPool()
++	s.roots.AddCert(issuer.Certificate())
++	s.roots.AddCert(jwks.Certificate())
++	p := Policy{Issuer: issuer.URL, Preset: "oidc"}
++	_, e := s.CheckIssuer(ctx, p)
++	require.ErrorContains(t, e, "blocked")
++	s.Limits.PrivateHosts = []string{"127.0.0.1"}
++	_, e = s.fetch(ctx, issuer.URL+"/redirect")
++	require.ErrorContains(t, e, "302")
++	_, e = s.fetch(ctx, issuer.URL+"/error")
++	require.ErrorContains(t, e, "truncated")
++	now := time.Now()
++	s.now = func() time.Time { return now }
++	for _, force := range []bool{false, false, true, true} {
++		_, e = s.discover(ctx, p, force)
++		require.NoError(t, e)
++	}
++	require.EqualValues(t, 2, requests.Load())
++	now = now.Add(30 * time.Second)
++	_, e = s.discover(ctx, p, true)
++	require.NoError(t, e)
++	require.EqualValues(t, 3, requests.Load())
++	seed(t, s, ctx)
++	s.signer, s.public = keypair(t, "workload-test")
++	for _, preset := range []string{"github", "gitlab", "gitlab-self-managed", "kubernetes", "oidc"} {
++		p.Name = preset
++		p.Enabled = true
++		p.Preset = preset
++		p.Conditions = []Condition{{Claim: "sub", Operator: "glob", Value: "system:serviceaccount:ci:*"}}
++		saved, err := s.Save(ctx, 19, 35, 1, "", p)
++		require.NoError(t, err)
++		raw := signed(t, signer, map[string]any{"iss": p.Issuer, "sub": "system:serviceaccount:ci:build", "exp": now.Unix() + 60, "aud": s.Root})
++		grant, err := s.Exchange(ctx, raw, "bot", 60)
++		require.NoError(t, err)
++		cred, err := s.Authenticate(grant.Token)
++		require.NoError(t, err)
++		require.Equal(t, saved.UID, cred.Policy)
++		require.NoError(t, s.Delete(ctx, 19, 35, saved.UID))
++	}
++	require.EqualValues(t, 3, requests.Load())
++	jwks.Close()
++	now = now.Add(30 * time.Second)
++	_, e = s.discover(ctx, p, true)
++	require.Error(t, e)
++	_, e = s.discover(ctx, p, true)
++	require.NoError(t, e)
++	now = now.Add(16 * time.Minute)
++	_, e = s.discover(ctx, p, false)
++	require.Error(t, e)
++}
++
++func TestWorkloadTimeAndTrust(t *testing.T) {
++	signer, set := keypair(t, "one")
++	_, other := keypair(t, "one")
++	now := time.Now()
++	s := Service{now: func() time.Time { return now }}
++	p := Policy{Issuer: "https://offline.test", Preset: "kubernetes"}
++	p.JWKS, _ = json.Marshal(set)
++	for _, test := range []struct {
++		exp, nbf int64
++		ok       bool
++	}{{-59, 60, true}, {-60, 0, false}, {60, 61, false}} {
++		raw := signed(t, signer, map[string]any{"iss": p.Issuer, "sub": "x", "exp": now.Unix() + test.exp, "nbf": now.Unix() + test.nbf})
++		token, _, e := parse(raw)
++		require.NoError(t, e)
++		_, e = s.verify(t.Context(), p, token)
++		require.Equal(t, test.ok, e == nil)
++		wrong := p
++		wrong.JWKS, _ = json.Marshal(other)
++		_, e = s.verify(t.Context(), wrong, token)
++		require.Error(t, e)
++	}
++}
+diff --git a/pkg/services/workloadidentity/evaluate.go b/pkg/services/workloadidentity/evaluate.go
+new file mode 100644
+index 00000000000..cea69020167
+--- /dev/null
++++ b/pkg/services/workloadidentity/evaluate.go
+@@ -0,0 +1,90 @@
++package workloadidentity
++
++import (
++	"errors"
++	"regexp"
++	"slices"
++	"strings"
++
++	jp "github.com/jmespath-community/go-jmespath"
++)
++
++type Comparison struct {
++	Claim    string `json:"claim"`
++	Expected any    `json:"expected"`
++	Actual   any    `json:"actual"`
++	Pass     bool   `json:"pass"`
++}
++
++type Result struct {
++	Verified   bool         `json:"verified"`
++	Match      bool         `json:"match"`
++	Audience   Comparison   `json:"audience"`
++	Conditions []Comparison `json:"conditions"`
++	Role       string       `json:"role,omitempty"`
++	Reason     string       `json:"reason,omitempty"`
++}
++
++func evaluate(p Policy, c map[string]any) Result {
++	aud := c["aud"]
++	ok := aud == p.Audience
++	if a, array := aud.([]any); array {
++		ok = slices.Contains(a, any(p.Audience))
++	}
++	r := Result{Verified: true, Audience: Comparison{"aud", p.Audience, aud, ok}, Match: ok, Conditions: []Comparison{}}
++	for _, test := range p.Conditions {
++		v, isString := c[test.Claim].(string)
++		pass := false
++		if isString {
++			switch test.Operator {
++			case "equals":
++				pass = v == test.Value
++			case "in":
++				pass = slices.Contains(test.Value.([]any), any(v))
++			case "glob":
++				pattern := strings.NewReplacer(`\*`, ".*", `\?`, ".").Replace(regexp.QuoteMeta(test.Value.(string)))
++				pass, _ = regexp.MatchString("(?s)^"+pattern+"$", v)
++			}
++		}
++		r.Conditions = append(r.Conditions, Comparison{test.Claim, test.Value, c[test.Claim], pass})
++		r.Match = r.Match && pass
++	}
++	return r
++}
++
++func role(expr string, c map[string]any, fallback string) (string, error) {
++	if expr == "" {
++		return fallback, nil
++	}
++	v, e := jp.Search(expr, c)
++	if e == nil {
++		switch v {
++		case nil, "":
++			return fallback, nil
++		case "Viewer", "Editor", "Admin":
++			return v.(string), nil
++		}
++	}
++	return "", errors.New("invalid role mapping")
++}
++
++func winner(a []candidate) (candidate, error) {
++	if len(a) == 0 {
++		return candidate{}, errors.New("no matching policy")
++	}
++	best := a[0]
++	tie := false
++	for _, v := range a[1:] {
++		diff := len(v.Conditions) - len(best.Conditions)
++		if diff > 0 || diff == 0 && v.UpdatedAt.After(best.UpdatedAt) {
++			best = v
++			tie = false
++		} else if diff == 0 && v.UpdatedAt.Equal(best.UpdatedAt) {
++			tie = true
++		}
++	}
++	if tie {
++		return candidate{}, errors.New("ambiguous matching policies")
++	}
++	return best, nil
++}
+diff --git a/pkg/services/workloadidentity/exchange.go b/pkg/services/workloadidentity/exchange.go
+new file mode 100644
+index 00000000000..e8f5e074813
+--- /dev/null
++++ b/pkg/services/workloadidentity/exchange.go
+@@ -0,0 +1,130 @@
++package workloadidentity
++
++import (
++	"context"
++	"errors"
++	"strings"
++	"time"
++)
++
++var unavailable = errors.New("exchange unavailable")
++
++func (s *Service) Exchange(ctx context.Context, raw, selector string, duration int64) (Grant, error) {
++	start := time.Now()
++	kind, outcome := "unknown", "verification"
++	defer func() { s.Record(ctx, kind, outcome, time.Since(start).Seconds()) }()
++	t, issuer, e := parse(raw)
++	if e != nil {
++		return Grant{}, invalid
++	}
++	charged := false
++	limited := false
++	for range 3 {
++		all, e := s.candidates(ctx, s.db, issuer, selector)
++		if e != nil {
++			return Grant{}, unavailable
++		}
++		if len(all) == 0 {
++			outcome = "no_match"
++			return Grant{}, errors.New("no eligible policy")
++		}
++		var verified, matches []candidate
++		var claims map[string]any
++		groups := map[string]bool{}
++		for _, p := range all {
++			if kind == "unknown" {
++				kind = p.Preset
++			} else if kind != p.Preset {
++				kind = "mixed"
++			}
++			key := string(p.JWKS)
++			if _, seen := groups[key]; !seen {
++				c, err := s.verify(ctx, p.Policy, t)
++				groups[key] = err == nil
++				if err == nil {
++					claims = c
++				}
++			}
++			if groups[key] {
++				verified = append(verified, p)
++			}
++		}
++		if len(verified) == 0 {
++			return Grant{}, invalid
++		}
++		if !charged {
++			err := s.charge(ctx, issuer, claims["sub"].(string))
++			if err != nil && !errors.Is(err, errLimit) {
++				outcome = "error"
++				return Grant{}, unavailable
++			}
++			limited = err != nil
++			charged = true
++		}
++		details := map[int64][]string{}
++		var failures []string
++		var rejection error
++		var cred Credential
++		var grant Grant
++		if limited {
++			outcome = "limit"
++			rejection = errLimit
++			for _, p := range verified {
++				details[p.AccountID] = append(details[p.AccountID], display(p.Name)+" exchange limit exceeded")
++			}
++		} else {
++			for _, p := range verified {
++				r := evaluate(p.Policy, claims)
++				why := reason(p, r)
++				details[p.AccountID] = append(details[p.AccountID], why)
++				if r.Match {
++					matches = append(matches, p)
++				} else {
++					failures = append(failures, why)
++				}
++			}
++			p, err := winner(matches)
++			if err != nil {
++				outcome = "no_match"
++				if len(matches) > 0 {
++					outcome = "ambiguous"
++				}
++				rejection = errors.New(strings.Join(append([]string{err.Error()}, failures...), " ; "))
++			} else {
++				mapped, err := role(p.RoleExpression, claims, p.Role)
++				if err != nil {
++					outcome = "mapping"
++					rejection = errors.New(strings.Join(append([]string{err.Error()}, failures...), " ; "))
++				} else {
++					seconds := min(p.MaxLifetimeSeconds, int64(s.Limits.MaxLifetime/time.Second))
++					if duration > 0 {
++						seconds = min(seconds, duration)
++					}
++					var token string
++					cred, token, err = s.issue(p, claims, mapped, seconds)
++					if err != nil {
++						return Grant{}, unavailable
++					}
++					grant = Grant{token, "Bearer", AccessType, seconds, p.AccountUID, mapped}
++					outcome = "success"
++				}
++			}
++		}
++		e = s.commit(ctx, all, selector, verified, details, claims, raw, outcome, cred)
++		if errors.Is(e, ErrConflict) {
++			continue
++		}
++		if e != nil {
++			outcome = "error"
++			return Grant{}, unavailable
++		}
++		if rejection != nil {
++			return Grant{}, rejection
++		}
++		s.metrics.issued.WithLabelValues(cred.Role).Inc()
++		s.audit(ctx, "issue", cred.OrgID, cred.AccountID, cred.Policy, cred.ID)
++		return grant, nil
++	}
++	outcome = "error"
++	return Grant{}, unavailable
++}
+diff --git a/pkg/services/workloadidentity/exchange_test.go b/pkg/services/workloadidentity/exchange_test.go
+new file mode 100644
+index 00000000000..f696e7c8d5d
+--- /dev/null
++++ b/pkg/services/workloadidentity/exchange_test.go
+@@ -0,0 +1,37 @@
++package workloadidentity
++
++import (
++	"testing"
++	"testing/synctest"
++	"time"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestEvaluation(t *testing.T) {
++	p := Policy{Audience: "grafana", Conditions: []Condition{{"sub", "glob", "repo:*:?"}, {"ref", "in", []any{"main", "dev"}}}}
++	c := map[string]any{"aud": []any{"other", "grafana"}, "sub": "repo:a/b:x", "ref": "main"}
++	require.True(t, evaluate(p, c).Match)
++	delete(c, "ref")
++	r := evaluate(p, c)
++	require.False(t, r.Match)
++	require.Len(t, r.Conditions, 2)
++	_, err := role("ref == 'main' && 'Admin' || 'Viewer'", c, "Editor")
++	require.NoError(t, err)
++	_, err = role("'Owner'", c, "Viewer")
++	require.Error(t, err)
++	_, err = winner([]candidate{{Policy: p}, {Policy: p}})
++	require.Error(t, err)
++}
++
++func TestWindow(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		var stamps []int64
++		for range 600 {
++			stamps = append(stamps, time.Now().UnixNano())
++		}
++		require.Len(t, recent(stamps, time.Now()), 600)
++		time.Sleep(time.Minute)
++		require.Empty(t, recent(stamps, time.Now()))
++	})
++}
+diff --git a/pkg/services/workloadidentity/export_test.go b/pkg/services/workloadidentity/export_test.go
+new file mode 100644
+index 00000000000..89e125cca3e
+--- /dev/null
++++ b/pkg/services/workloadidentity/export_test.go
+@@ -0,0 +1,36 @@
++package workloadidentity
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++
++	"github.com/grafana/grafana/pkg/services/signingkeys"
++	"github.com/grafana/grafana/pkg/setting"
++)
++
++func NewTestReplica(keys signingkeys.Service, clock func() time.Time) *Service {
++	return &Service{Enabled: true, keys: keys, Root: "https://grafana.test/", now: clock, Limits: setting.WorkloadIdentitySettings{MaxLifetime: 12 * time.Hour}}
++}
++
++func (s *Service) RotateForTest(ctx context.Context) error { return s.rotate(ctx) }
++func (s *Service) IssueForTest(role string) (Credential, string, error) {
++	return s.issue(candidate{Policy: Policy{OrgID: 1, AccountID: 2, UID: "policy"}, AccountUID: "uid", Account: "build"}, map[string]any{"iss": "https://ci.test", "sub": "job"}, role, 3600)
++}
++
++func (s *Service) DisconnectForTest() { s.keys = nil; s.db = nil }
++func BenchmarkWorkloadAuthenticate(b *testing.B) {
++	s := Service{Enabled: true, Root: "https://grafana.test/", now: time.Now}
++	s.signer, s.public = keypair(b, "workload-test")
++	_, token, e := s.issue(candidate{Policy: Policy{OrgID: 1, AccountID: 2, UID: "policy"}, AccountUID: "uid", Account: "build"}, map[string]any{"iss": "https://ci.test", "sub": "job"}, "Viewer", 3600)
++	require.NoError(b, e)
++	b.RunParallel(func(pb *testing.PB) {
++		for pb.Next() {
++			if _, e := s.Authenticate(token); e != nil {
++				b.Error(e)
++			}
++		}
++	})
++}
+diff --git a/pkg/services/workloadidentity/history.go b/pkg/services/workloadidentity/history.go
+new file mode 100644
+index 00000000000..11ed0598e87
+--- /dev/null
++++ b/pkg/services/workloadidentity/history.go
+@@ -0,0 +1,122 @@
++package workloadidentity
++
++import (
++	"context"
++	"database/sql"
++	"encoding/base64"
++	"encoding/json"
++	"errors"
++	"reflect"
++	"time"
++
++	"github.com/google/uuid"
++
++	"github.com/grafana/grafana/pkg/services/secrets"
++)
++
++type Attempt struct {
++	UID       string    `json:"uid"`
++	RequestID string    `json:"requestId"`
++	Time      time.Time `json:"time"`
++	Policy    string    `json:"policyUid,omitempty"`
++	Name      string    `json:"policyName,omitempty"`
++	Outcome   string    `json:"outcome"`
++	Issuance  string    `json:"issuanceId,omitempty"`
++	Role      string    `json:"role,omitempty"`
++	Expiry    int64     `json:"expiry,omitempty"`
++}
++
++type Detail struct {
++	Attempt
++	Reasons []string       `json:"reasons"`
++	Claims  map[string]any `json:"claims"`
++	Token   string         `json:"subjectToken"`
++}
++
++func (s *Service) History(ctx context.Context, o, a int64) ([]Attempt, error) {
++	var data []string
++	e := s.db.SelectContext(ctx, &data, s.db.Rebind("SELECT payload FROM wi_attempt WHERE org_id=? AND account_id=? ORDER BY created DESC,uid DESC LIMIT ?"), o, a, s.Limits.HistorySize)
++	out := []Attempt{}
++	for _, b := range data {
++		var v Attempt
++		if err := json.Unmarshal([]byte(b), &v); err != nil {
++			return nil, err
++		}
++		out = append(out, v)
++	}
++	return out, e
++}
++
++func (s *Service) Detail(ctx context.Context, o, a int64, id string) (Detail, error) {
++	var encoded string
++	var v Detail
++	e := s.db.GetContext(ctx, &encoded, s.db.Rebind("SELECT secret FROM wi_attempt WHERE org_id=? AND account_id=? AND uid=?"), o, a, id)
++	if errors.Is(e, sql.ErrNoRows) {
++		return v, ErrMissing
++	}
++	if e != nil {
++		return v, e
++	}
++	b, e := base64.StdEncoding.DecodeString(encoded)
++	if e != nil {
++		return v, e
++	}
++	b, e = s.secrets.Decrypt(ctx, b)
++	if e != nil {
++		return v, e
++	}
++	e = json.Unmarshal(b, &v)
++	return v, e
++}
++
++func (s *Service) commit(ctx context.Context, all []candidate, selector string, verified []candidate, details map[int64][]string, claims map[string]any, raw, outcome string, cred Credential) error {
++	type row struct {
++		a, o                int64
++		id, summary, secret string
++	}
++	rows := map[int64]row{}
++	request := uuid.NewString()
++	now := s.now().UTC()
++	for _, p := range verified {
++		if cred.ID != "" && cred.Policy != p.UID {
++			continue
++		}
++		if _, ok := rows[p.AccountID]; ok {
++			continue
++		}
++		v := Attempt{uuid.NewString(), request, now, p.UID, p.Name, outcome, cred.ID, cred.Role, cred.Expiry}
++		if cred.ID == "" && len(details[p.AccountID]) > 1 {
++			v.Policy = ""
++			v.Name = ""
++		}
++		summary, _ := json.Marshal(v)
++		b, e := json.Marshal(Detail{v, details[p.AccountID], claims, raw})
++		if e != nil {
++			return e
++		}
++		encrypted, e := s.secrets.Encrypt(ctx, b, secrets.WithoutScope())
++		if e != nil {
++			return e
++		}
++		rows[p.AccountID] = row{p.AccountID, p.OrgID, v.UID, string(summary), base64.StdEncoding.EncodeToString(encrypted)}
++	}
++	tx, e := s.db.BeginTxx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
++	if e != nil {
++		return e
++	}
++	defer tx.Rollback()
++	current, e := s.candidates(ctx, tx, all[0].Issuer, selector)
++	if e != nil {
++		return e
++	}
++	if !reflect.DeepEqual(current, all) {
++		return ErrConflict
++	}
++	for _, v := range rows {
++		_, e = tx.ExecContext(ctx, s.db.Rebind("INSERT INTO wi_attempt(uid,org_id,account_id,created,payload,secret) VALUES(?,?,?,?,?,?)"), v.id, v.o, v.a, now.UnixNano(), v.summary, v.secret)
++		if e != nil {
++			return e
++		}
++	}
++	return tx.Commit()
++}
+diff --git a/pkg/services/workloadidentity/history_test.go b/pkg/services/workloadidentity/history_test.go
+new file mode 100644
+index 00000000000..d072d256b73
+--- /dev/null
++++ b/pkg/services/workloadidentity/history_test.go
+@@ -0,0 +1,63 @@
++package workloadidentity
++
++import (
++	"context"
++	"encoding/json"
++	"testing"
++	"time"
++
++	"github.com/prometheus/client_golang/prometheus/testutil"
++	"github.com/stretchr/testify/require"
++)
++
++func TestIntegrationWorkloadAttribution(t *testing.T) {
++	s := testService(t)
++	seed(t, s, t.Context())
++	ctx := t.Context()
++	signer, set := keypair(t, "first")
++	_, other := keypair(t, "other")
++	s.signer, s.public = keypair(t, "workload-test")
++	p := Policy{Name: "trusted", Enabled: true, Preset: "kubernetes", Issuer: "https://issuer.test", Conditions: []Condition{{Claim: "repository", Operator: "equals", Value: "team/project"}}}
++	p.JWKS, _ = json.Marshal(set)
++	saved, e := s.Save(ctx, 19, 35, 1, "", p)
++	require.NoError(t, e)
++	p.Name = "unverified"
++	p.JWKS, _ = json.Marshal(other)
++	_, e = s.Save(ctx, 19, 35, 1, "", p)
++	require.NoError(t, e)
++	c := map[string]any{"iss": p.Issuer, "sub": "job", "exp": time.Now().Unix() + 3600, "aud": "wrong"}
++	raw := signed(t, signer, c)
++	_, e = s.Exchange(ctx, raw, "", 0)
++	require.ErrorContains(t, e, "repository")
++	require.ErrorContains(t, e, "aud")
++	require.NotContains(t, e.Error(), "unverified")
++	require.NotContains(t, e.Error(), raw)
++	h, e := s.History(ctx, 19, 35)
++	require.NoError(t, e)
++	require.Len(t, h, 1)
++	require.Equal(t, saved.UID, h[0].Policy)
++	require.Equal(t, float64(1), testutil.ToFloat64(s.metrics.attempts.WithLabelValues("kubernetes", "no_match")))
++	c["aud"] = s.Root
++	c["repository"] = "team/project"
++	var issued string
++	s.Audit = func(_ context.Context, action string, o, a int64, policy, id string) {
++		if action == "issue" {
++			issued = id
++		}
++	}
++	g, e := s.Exchange(ctx, signed(t, signer, c), "", 0)
++	require.NoError(t, e)
++	v, e := s.Authenticate(g.Token)
++	require.NoError(t, e)
++	require.Equal(t, v.ID, issued)
++	require.Equal(t, float64(1), testutil.ToFloat64(s.metrics.issued.WithLabelValues("Viewer")))
++	saved.Enabled = false
++	_, e = s.Save(ctx, 19, 35, 1, saved.UID, saved)
++	require.NoError(t, e)
++	_, e = s.Exchange(ctx, signed(t, signer, c), "", 0)
++	require.ErrorIs(t, e, invalid)
++	h, e = s.History(ctx, 19, 35)
++	require.NoError(t, e)
++	require.Len(t, h, 2)
++	require.Equal(t, issued, h[0].Issuance)
++}
+diff --git a/pkg/services/workloadidentity/metrics.go b/pkg/services/workloadidentity/metrics.go
+new file mode 100644
+index 00000000000..8a273b635b3
+--- /dev/null
++++ b/pkg/services/workloadidentity/metrics.go
+@@ -0,0 +1,24 @@
++package workloadidentity
++
++import (
++	"github.com/prometheus/client_golang/prometheus"
++	"github.com/prometheus/client_golang/prometheus/promauto"
++)
++
++type metrics struct {
++	attempts, fetch, issued *prometheus.CounterVec
++	duration                prometheus.Histogram
++}
++
++func newMetrics(r prometheus.Registerer) metrics {
++	f := promauto.With(r)
++	counter := func(name, help string, labels ...string) *prometheus.CounterVec {
++		return f.NewCounterVec(prometheus.CounterOpts{Namespace: "grafana", Subsystem: "workload_identity", Name: name, Help: help}, labels)
++	}
++	return metrics{
++		attempts: counter("exchanges_total", "Exchange attempts by issuer kind and outcome.", "kind", "outcome"),
++		fetch:    counter("fetch_errors_total", "Issuer fetch errors.", "kind"),
++		issued:   counter("issued_total", "Credentials issued by role.", "role"),
++		duration: f.NewHistogram(prometheus.HistogramOpts{Namespace: "grafana", Subsystem: "workload_identity", Name: "exchange_duration_seconds", Help: "Time spent handling exchanges."}),
++	}
++}
+diff --git a/pkg/services/workloadidentity/model.go b/pkg/services/workloadidentity/model.go
+new file mode 100644
+index 00000000000..52795c95e86
+--- /dev/null
++++ b/pkg/services/workloadidentity/model.go
+@@ -0,0 +1,57 @@
++package workloadidentity
++
++import (
++	"encoding/json"
++	"errors"
++	"time"
++)
++
++var ErrConflict = errors.New("capacity or revision conflict")
++var ErrMissing = errors.New("resource unavailable")
++
++type Preference struct {
++	Enabled  bool  `json:"enabled"`
++	Revision int64 `json:"revision"`
++}
++
++type Condition struct {
++	Claim    string `json:"claim"`
++	Operator string `json:"operator"`
++	Value    any    `json:"value"`
++}
++
++type Policy struct {
++	UID                string          `json:"uid"`
++	OrgID              int64           `json:"orgId"`
++	AccountID          int64           `json:"accountId"`
++	Slot               int             `json:"slot"`
++	Name               string          `json:"name"`
++	Enabled            bool            `json:"enabled"`
++	Preset             string          `json:"preset"`
++	Issuer             string          `json:"issuer"`
++	Audience           string          `json:"audience"`
++	JWKS               json.RawMessage `json:"jwks,omitempty"`
++	Conditions         []Condition     `json:"conditions"`
++	RoleExpression     string          `json:"roleExpression"`
++	MaxLifetimeSeconds int64           `json:"maxLifetimeSeconds"`
++	CreatorID          int64           `json:"creatorId"`
++	CreatedAt          time.Time       `json:"createdAt"`
++	UpdatedAt          time.Time       `json:"updatedAt"`
++	Revision           int64           `json:"revision"`
++}
++
++type candidate struct {
++	Policy
++	Account, Org, Role, AccountUID string
++}
++
++type Grant struct {
++	Token    string `json:"access_token"`
++	Type     string `json:"token_type"`
++	Issued   string `json:"issued_token_type"`
++	Duration int64  `json:"expires_in"`
++	Account  string `json:"service_account_uid"`
++	Role     string `json:"role"`
++}
++
++const AccessType = "urn:ietf:params:oauth:token-type:access_token"
+diff --git a/pkg/services/workloadidentity/policies.go b/pkg/services/workloadidentity/policies.go
+new file mode 100644
+index 00000000000..e74cea1b608
+--- /dev/null
++++ b/pkg/services/workloadidentity/policies.go
+@@ -0,0 +1,196 @@
++package workloadidentity
++
++import (
++	"context"
++	"crypto/sha256"
++	"database/sql"
++	"encoding/json"
++	"errors"
++	"fmt"
++
++	"github.com/google/uuid"
++	"github.com/jmoiron/sqlx"
++)
++
++func digest(v string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(v))) }
++func bit(v bool) int {
++	if v {
++		return 1
++	}
++	return 0
++}
++
++func (s *Service) exec(ctx context.Context, q string, args ...any) (sql.Result, error) {
++	return s.db.ExecContext(ctx, s.db.Rebind(q), args...)
++}
++
++func (s *Service) Preference(ctx context.Context, o int64) (Preference, error) {
++	p := Preference{Enabled: true}
++	e := s.db.QueryRowContext(ctx, s.db.Rebind("SELECT enabled,revision FROM wi_org WHERE org_id=?"), o).Scan(&p.Enabled, &p.Revision)
++	if errors.Is(e, sql.ErrNoRows) {
++		e = nil
++	}
++	return p, e
++}
++
++func (s *Service) SetPreference(ctx context.Context, o int64, p Preference) (Preference, error) {
++	old, e := s.Preference(ctx, o)
++	if e != nil {
++		return old, e
++	}
++	if p.Revision != old.Revision {
++		return old, ErrConflict
++	}
++	p.Revision = old.Revision + 1
++	if old.Revision == 0 {
++		_, e = s.exec(ctx, "INSERT INTO wi_org(org_id,enabled,revision) VALUES(?,?,1)", o, bit(p.Enabled))
++		if e != nil {
++			if current, err := s.Preference(ctx, o); err == nil && current.Revision != 0 {
++				return current, ErrConflict
++			}
++		}
++	} else {
++		var res sql.Result
++		res, e = s.exec(ctx, "UPDATE wi_org SET enabled=?,revision=revision+1 WHERE org_id=? AND revision=?", bit(p.Enabled), o, old.Revision)
++		if e == nil {
++			n, _ := res.RowsAffected()
++			if n != 1 {
++				return old, ErrConflict
++			}
++		}
++	}
++	return p, e
++}
++
++func (s *Service) List(ctx context.Context, o, a int64) ([]Policy, error) {
++	var data []string
++	e := s.db.SelectContext(ctx, &data, s.db.Rebind("SELECT payload FROM wi_policy WHERE org_id=? AND account_id=? ORDER BY slot"), o, a)
++	out := []Policy{}
++	for _, v := range data {
++		var p Policy
++		if err := json.Unmarshal([]byte(v), &p); err != nil {
++			return nil, err
++		}
++		out = append(out, p)
++	}
++	return out, e
++}
++
++func (s *Service) Save(ctx context.Context, o, a, user int64, id string, p Policy) (Policy, error) {
++	if e := s.Validate(&p); e != nil {
++		return p, e
++	}
++	p.OrgID = o
++	p.AccountID = a
++	p.UpdatedAt = s.now().UTC()
++	for range 21 {
++		list, e := s.List(ctx, o, a)
++		if e != nil {
++			return p, e
++		}
++		used := [21]bool{}
++		for _, old := range list {
++			used[old.Slot] = true
++			if id != "" && old.UID == id {
++				if p.Revision != old.Revision {
++					return p, ErrConflict
++				}
++				p.Slot = old.Slot
++				p.CreatorID = old.CreatorID
++				p.CreatedAt = old.CreatedAt
++				p.UID = id
++				p.Revision++
++				data, err := json.Marshal(p)
++				if err != nil {
++					return p, err
++				}
++				res, err := s.exec(ctx, "UPDATE wi_policy SET payload=?,revision=?,enabled=?,digest=? WHERE org_id=? AND account_id=? AND uid=? AND revision=?", string(data), p.Revision, bit(p.Enabled), digest(p.Issuer), o, a, id, old.Revision)
++				if err != nil {
++					return p, err
++				}
++				n, _ := res.RowsAffected()
++				if n != 1 {
++					return p, ErrConflict
++				}
++				s.audit(ctx, "update", o, a, id, "")
++				return p, nil
++			}
++		}
++		if id != "" {
++			return p, ErrMissing
++		}
++		p.Slot = 1
++		for p.Slot <= 20 && used[p.Slot] {
++			p.Slot++
++		}
++		if p.Slot > 20 {
++			return p, ErrConflict
++		}
++		p.UID = uuid.NewString()
++		p.CreatorID = user
++		p.CreatedAt = p.UpdatedAt
++		p.Revision = 1
++		data, err := json.Marshal(p)
++		if err != nil {
++			return p, err
++		}
++		_, e = s.exec(ctx, "INSERT INTO wi_policy(uid,org_id,account_id,slot,enabled,digest,revision,payload) VALUES(?,?,?,?,?,?,1,?)", p.UID, o, a, p.Slot, bit(p.Enabled), digest(p.Issuer), string(data))
++		if e == nil {
++			s.audit(ctx, "create", o, a, p.UID, "")
++			return p, nil
++		}
++		if !s.duplicate(e) {
++			return p, e
++		}
++	}
++	return p, ErrConflict
++}
++
++func (s *Service) Delete(ctx context.Context, o, a int64, id string) error {
++	res, e := s.exec(ctx, "DELETE FROM wi_policy WHERE org_id=? AND account_id=? AND uid=?", o, a, id)
++	if e != nil {
++		return e
++	}
++	n, _ := res.RowsAffected()
++	if n == 0 {
++		return ErrMissing
++	}
++	s.audit(ctx, "delete", o, a, id, "")
++	return nil
++}
++
++func (s *Service) candidates(ctx context.Context, q sqlx.QueryerContext, issuer, uid string) ([]candidate, error) {
++	query := `SELECT p.payload, u.uid, u.name, o.name, m.role
++ FROM wi_policy p
++ JOIN ` + s.users + ` u ON u.id = p.account_id AND u.org_id = p.org_id
++ JOIN org o ON o.id = p.org_id
++ JOIN org_user m ON m.org_id = p.org_id AND m.user_id = u.id
++ LEFT JOIN wi_org w ON w.org_id = p.org_id
++ WHERE p.digest = ? AND p.enabled = 1 AND (w.enabled IS NULL OR w.enabled = 1)
++ AND u.is_service_account = ? AND u.is_disabled = ?`
++	args := []any{digest(issuer), true, false}
++	if uid != "" {
++		query += " AND u.uid=? AND (SELECT count(*) FROM " + s.users + " WHERE uid=? AND is_service_account=?)=1"
++		args = append(args, uid, uid, true)
++	}
++	rows, e := q.QueryxContext(ctx, s.db.Rebind(query+" ORDER BY p.uid"), args...)
++	if e != nil {
++		return nil, e
++	}
++	defer rows.Close()
++	var out []candidate
++	for rows.Next() {
++		var c candidate
++		var data string
++		if e = rows.Scan(&data, &c.AccountUID, &c.Account, &c.Org, &c.Role); e != nil {
++			return nil, e
++		}
++		if e = json.Unmarshal([]byte(data), &c.Policy); e != nil {
++			return nil, e
++		}
++		if c.Issuer == issuer && (uid == "" || c.AccountUID == uid) {
++			out = append(out, c)
++		}
++	}
++	return out, rows.Err()
++}
+diff --git a/pkg/services/workloadidentity/service.go b/pkg/services/workloadidentity/service.go
+new file mode 100644
+index 00000000000..f41018c3ca6
+--- /dev/null
++++ b/pkg/services/workloadidentity/service.go
+@@ -0,0 +1,53 @@
++package workloadidentity
++
++import (
++	"context"
++	"crypto/x509"
++	"sync"
++	"time"
++
++	"github.com/go-jose/go-jose/v4"
++	"github.com/jmoiron/sqlx"
++	"github.com/prometheus/client_golang/prometheus"
++	"golang.org/x/sync/singleflight"
++
++	"github.com/grafana/grafana/pkg/infra/db"
++	"github.com/grafana/grafana/pkg/services/featuremgmt"
++	"github.com/grafana/grafana/pkg/services/secrets"
++	"github.com/grafana/grafana/pkg/services/signingkeys"
++	"github.com/grafana/grafana/pkg/setting"
++)
++
++type Service struct {
++	Enabled   bool
++	Root      string
++	Limits    setting.WorkloadIdentitySettings
++	db        *sqlx.DB
++	duplicate func(error) bool
++	users     string
++	secrets   secrets.Service
++	keys      signingkeys.Service
++	now       func() time.Time
++	flight    singleflight.Group
++	roots     *x509.CertPool
++	mu        sync.RWMutex
++	public    jose.JSONWebKeySet
++	signer    jose.Signer
++	Audit     func(context.Context, string, int64, int64, string, string)
++	metrics   metrics
++}
++
++func Provide(ctx context.Context, c *setting.Cfg, f featuremgmt.FeatureToggles, d db.DB, sec secrets.Service, k signingkeys.Service, r prometheus.Registerer) (*Service, error) {
++	s := &Service{Enabled: c.WorkloadIdentity.Enabled && f.IsEnabledGlobally(featuremgmt.FlagWorkloadIdentity), Root: c.AppURL, Limits: c.WorkloadIdentity, now: time.Now, secrets: sec, keys: k}
++	if s.Enabled {
++		s.db = sqlx.NewDb(d.GetEngine().DB().DB, d.GetDialect().DriverName())
++		s.users = d.GetDialect().Quote("user")
++		s.duplicate = d.GetDialect().IsUniqueConstraintViolation
++		s.metrics = newMetrics(r)
++		if err := s.rotate(ctx); err != nil {
++			return nil, err
++		}
++		go s.maintain(ctx)
++	}
++	return s, nil
++}
+diff --git a/pkg/services/workloadidentity/signing.go b/pkg/services/workloadidentity/signing.go
+new file mode 100644
+index 00000000000..a62ef9b2682
+--- /dev/null
++++ b/pkg/services/workloadidentity/signing.go
+@@ -0,0 +1,143 @@
++package workloadidentity
++
++import (
++	"context"
++	"crypto"
++	"encoding/json"
++	"errors"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/go-jose/go-jose/v4"
++	"github.com/google/uuid"
++)
++
++const Prefix = "glwi_"
++const purpose = "grafana-workload+jwt"
++
++type Credential struct {
++	Issuer     string            `json:"iss"`
++	Audience   string            `json:"aud"`
++	ID         string            `json:"jti"`
++	OrgID      int64             `json:"orgId"`
++	AccountID  int64             `json:"accountId"`
++	AccountUID string            `json:"accountUid"`
++	Name       string            `json:"name"`
++	Policy     string            `json:"policyUid"`
++	Role       string            `json:"role"`
++	Issued     int64             `json:"iat"`
++	Expiry     int64             `json:"exp"`
++	Workload   map[string]string `json:"workload"`
++}
++
++func (s *Service) rotate(ctx context.Context) error {
++	provider, ok := s.keys.(interface {
++		WorkloadKey(context.Context, time.Time, time.Duration) (string, crypto.Signer, error)
++	})
++	if !ok {
++		return errors.New("workload identity requires persistent signing keys")
++	}
++	now := s.now().UTC()
++	month := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
++	id, k, e := provider.WorkloadKey(ctx, month, s.Limits.MaxLifetime)
++	if e != nil {
++		return e
++	}
++	nextID, next, e := provider.WorkloadKey(ctx, month.AddDate(0, 1, 0), s.Limits.MaxLifetime)
++	if e != nil {
++		return e
++	}
++	set, e := s.keys.GetJWKS(ctx)
++	if e != nil {
++		return e
++	}
++	if len(set.Key(nextID)) == 0 {
++		set.Keys = append(set.Keys, jose.JSONWebKey{Key: next.Public(), KeyID: nextID})
++	}
++	if len(set.Key(id)) == 0 {
++		set.Keys = append(set.Keys, jose.JSONWebKey{Key: k.Public(), KeyID: id})
++	}
++	signer, e := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: k}, (&jose.SignerOptions{}).WithType(purpose).WithHeader("kid", id))
++	if e != nil {
++		return e
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.public = set
++	s.signer = signer
++	return nil
++}
++
++func (s *Service) issue(p candidate, c map[string]any, role string, duration int64) (Credential, string, error) {
++	now := s.now().Unix()
++	v := Credential{s.Root, "grafana-api", uuid.NewString(), p.OrgID, p.AccountID, p.AccountUID, p.Account, p.UID, role, now, now + duration, map[string]string{}}
++	for _, key := range []string{"iss", "sub", "repository", "ref", "run_id", "project_path", "pipeline_id"} {
++		if x, ok := c[key].(string); ok {
++			v.Workload[key] = x
++		} else if n, ok := c[key].(float64); ok && (key == "pipeline_id" || key == "run_id") {
++			v.Workload[key] = strconv.FormatFloat(n, 'f', -1, 64)
++		}
++	}
++	b, e := json.Marshal(v)
++	if e != nil {
++		return v, "", e
++	}
++	s.mu.RLock()
++	defer s.mu.RUnlock()
++	t, e := s.signer.Sign(b)
++	if e != nil {
++		return v, "", e
++	}
++	raw, e := t.CompactSerialize()
++	return v, Prefix + raw, e
++}
++
++func (s *Service) Authenticate(raw string) (Credential, error) {
++	var v Credential
++	if !s.Enabled || !strings.HasPrefix(raw, Prefix) {
++		return v, invalid
++	}
++	t, e := jose.ParseSignedCompact(strings.TrimPrefix(raw, Prefix), []jose.SignatureAlgorithm{jose.ES256})
++	if e != nil {
++		return v, invalid
++	}
++	h := t.Signatures[0].Protected
++	if h.ExtraHeaders["typ"] != purpose || !strings.HasPrefix(h.KeyID, "workload-") {
++		return v, invalid
++	}
++	s.mu.RLock()
++	keys := s.public.Key(h.KeyID)
++	s.mu.RUnlock()
++	if len(keys) != 1 {
++		return v, invalid
++	}
++	b, e := t.Verify(keys[0].Key)
++	now := s.now().Unix()
++	if e != nil || json.Unmarshal(b, &v) != nil || v.Issuer != s.Root || v.Audience != "grafana-api" || v.ID == "" || v.OrgID <= 0 || v.AccountID <= 0 || v.AccountUID == "" || v.Name == "" || v.Policy == "" || v.Issued <= 0 || v.Issued > now || v.Expiry <= now || v.Workload["iss"] == "" || v.Workload["sub"] == "" {
++		return Credential{}, invalid
++	}
++	switch v.Role {
++	case "Viewer", "Editor", "Admin", "None":
++		return v, nil
++	}
++	return Credential{}, invalid
++}
++
++func (s *Service) maintain(ctx context.Context) {
++	ticker := time.NewTicker(time.Minute)
++	defer ticker.Stop()
++	for {
++		select {
++		case <-ctx.Done():
++			return
++		case now := <-ticker.C:
++			if err := s.rotate(ctx); err != nil {
++				logger.Error("Workload signing key refresh failed")
++			}
++			if now.Minute()%10 == 0 {
++				s.cleanup(ctx)
++			}
++		}
++	}
++}
+diff --git a/pkg/services/workloadidentity/signing_test.go b/pkg/services/workloadidentity/signing_test.go
+new file mode 100644
+index 00000000000..870907fbceb
+--- /dev/null
++++ b/pkg/services/workloadidentity/signing_test.go
+@@ -0,0 +1,118 @@
++package workloadidentity_test
++
++import (
++	"net/http/httptest"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	claims "github.com/grafana/authlib/types"
++	"github.com/stretchr/testify/require"
++	"golang.org/x/time/rate"
++
++	"github.com/grafana/grafana/pkg/api/routing"
++	"github.com/grafana/grafana/pkg/components/satokengen"
++	"github.com/grafana/grafana/pkg/infra/db"
++	"github.com/grafana/grafana/pkg/infra/remotecache"
++	"github.com/grafana/grafana/pkg/infra/tracing"
++	"github.com/grafana/grafana/pkg/services/apikey"
++	"github.com/grafana/grafana/pkg/services/apikey/apikeytest"
++	"github.com/grafana/grafana/pkg/services/authn"
++	"github.com/grafana/grafana/pkg/services/authn/clients"
++	"github.com/grafana/grafana/pkg/services/secrets/fakes"
++	"github.com/grafana/grafana/pkg/services/signingkeys/signingkeysimpl"
++	wi "github.com/grafana/grafana/pkg/services/workloadidentity"
++	"github.com/grafana/grafana/pkg/util/testutil"
++)
++
++func TestIntegrationWorkloadReplicaRotation(t *testing.T) {
++	testutil.SkipIntegrationTestInShortMode(t)
++	d := db.NewTestStore(t)
++	ctx := t.Context()
++	current := time.Now().UTC()
++	boundary := time.Date(current.Year(), current.Month()+1, 1, 0, 0, 0, 0, time.UTC)
++	now := boundary.Add(-time.Minute)
++	node := func() *wi.Service {
++		keys, err := signingkeysimpl.ProvideEmbeddedSigningKeysService(d, fakes.NewFakeSecretsService(), remotecache.NewFakeCacheStorage(), routing.NewRouteRegister())
++		require.NoError(t, err)
++		s := wi.NewTestReplica(keys, func() time.Time { return now })
++		require.NoError(t, s.RotateForTest(ctx))
++		return s
++	}
++	a, b := node(), node()
++	issue := func(role string) string {
++		_, token, e := a.IssueForTest(role)
++		require.NoError(t, e)
++		return token
++	}
++	old := issue("Viewer")
++	now = boundary
++	require.NoError(t, a.RotateForTest(ctx))
++	fresh := issue("Admin")
++	for _, replica := range []*wi.Service{b, node()} {
++		replica.DisconnectForTest()
++		client := clients.WorkloadIdentity{Service: replica}
++		req := httptest.NewRequest("GET", "/api/search", nil)
++		req.SetBasicAuth("api_key", fresh)
++		ident, err := client.Authenticate(ctx, &authn.Request{HTTPRequest: req})
++		require.NoError(t, err)
++		require.False(t, ident.ClientParams.FetchSyncedUser)
++		req.Header.Set("Authorization", "Bearer "+old)
++		viewer, err := client.Authenticate(ctx, &authn.Request{HTTPRequest: req})
++		require.NoError(t, err)
++		require.NotEqual(t, viewer.GetCacheKey(), ident.GetCacheKey())
++		for _, org := range []string{"2", "-1", "bad", "1,1"} {
++			req.Header.Set("X-Grafana-Org-Id", org)
++			_, err = client.Authenticate(ctx, &authn.Request{HTTPRequest: req})
++			require.ErrorIs(t, err, clients.ErrWorkloadOrg)
++		}
++		req.Header.Set("X-Grafana-Org-Id", "1")
++		req.Header.Add("X-Grafana-Org-Id", "1")
++		_, err = client.Authenticate(ctx, &authn.Request{HTTPRequest: req})
++		require.ErrorIs(t, err, clients.ErrWorkloadOrg)
++		for token, role := range map[string]string{old: "Viewer", fresh: "Admin"} {
++			v, e := replica.Authenticate(token)
++			require.NoError(t, e)
++			require.Equal(t, role, v.Role)
++		}
++	}
++}
++
++func BenchmarkAuthorizedRequests(b *testing.B) {
++	d := db.NewTestStore(b)
++	keys, e := signingkeysimpl.ProvideEmbeddedSigningKeysService(d, fakes.NewFakeSecretsService(), remotecache.NewFakeCacheStorage(), routing.NewRouteRegister())
++	require.NoError(b, e)
++	s := wi.NewTestReplica(keys, time.Now)
++	require.NoError(b, s.RotateForTest(b.Context()))
++	_, token, e := s.IssueForTest("Viewer")
++	require.NoError(b, e)
++	s.DisconnectForTest()
++	traditional, e := satokengen.New("benchmark")
++	require.NoError(b, e)
++	legacy := clients.ProvideAPIKey(&apikeytest.Service{ExpectedAPIKey: &apikey.APIKey{ID: 1, OrgID: 1, Key: traditional.HashedKey, ServiceAccountId: new(int64(2))}}, tracing.InitializeTracerForTest())
++	for _, tc := range []struct {
++		name, token string
++		client      authn.Client
++	}{{"traditional", traditional.ClientSecret, legacy}, {"workload", token, &clients.WorkloadIdentity{Service: s}}} {
++		b.Run(tc.name, func(b *testing.B) {
++			var failures atomic.Int64
++			limiter := rate.NewLimiter(2000, 1)
++			b.RunParallel(func(pb *testing.PB) {
++				for pb.Next() {
++					if err := limiter.Wait(b.Context()); err != nil {
++						b.Error(err)
++						return
++					}
++					r := httptest.NewRequest("GET", "/api/search", nil)
++					r.Header.Set("Authorization", "Bearer "+tc.token)
++					ident, e := tc.client.Authenticate(b.Context(), &authn.Request{HTTPRequest: r})
++					if e != nil || ident.OrgID != 1 || ident.ID != "2" || !ident.IsIdentityType(claims.TypeServiceAccount) {
++						failures.Add(1)
++					}
++				}
++			})
++			b.ReportMetric(float64(failures.Load()), "failures")
++			require.Zero(b, failures.Load())
++		})
++	}
++}
+diff --git a/pkg/services/workloadidentity/store_test.go b/pkg/services/workloadidentity/store_test.go
+new file mode 100644
+index 00000000000..96f12a283e2
+--- /dev/null
++++ b/pkg/services/workloadidentity/store_test.go
+@@ -0,0 +1,129 @@
++package workloadidentity
++
++import (
++	"context"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"encoding/json"
++	"testing"
++	"time"
++
++	"github.com/go-jose/go-jose/v4"
++	"github.com/jmoiron/sqlx"
++	"github.com/prometheus/client_golang/prometheus"
++	"github.com/stretchr/testify/require"
++
++	"github.com/grafana/grafana/pkg/infra/db"
++	"github.com/grafana/grafana/pkg/services/secrets/fakes"
++	"github.com/grafana/grafana/pkg/setting"
++	"github.com/grafana/grafana/pkg/util/testutil"
++)
++
++func testService(t *testing.T) *Service {
++	testutil.SkipIntegrationTestInShortMode(t)
++	d := db.NewTestStore(t)
++	return &Service{Enabled: true, Root: "https://grafana.test/", now: time.Now, db: sqlx.NewDb(d.GetEngine().DB().DB, d.GetDialect().DriverName()), users: d.GetDialect().Quote("user"), duplicate: d.GetDialect().IsUniqueConstraintViolation, secrets: fakes.NewFakeSecretsService(), metrics: newMetrics(prometheus.NewRegistry()), Limits: setting.WorkloadIdentitySettings{HistorySize: 2, ExchangesPerMinute: 600, MaxLifetime: 12 * time.Hour, JWKSTTL: 15 * time.Minute}}
++}
++
++func TestIntegrationWorkloadSlots(t *testing.T) {
++	s := testService(t)
++	ctx := t.Context()
++	p := Policy{Name: "build", Issuer: "https://issuer.test", Preset: "oidc", Enabled: true}
++	var first Policy
++	for i := range 19 {
++		saved, e := s.Save(ctx, 1, 5, 2, "", p)
++		require.NoError(t, e)
++		if i == 0 {
++			first = saved
++		}
++	}
++	done := make(chan error, 2)
++	for range 2 {
++		go func() { _, e := s.Save(ctx, 1, 5, 2, "", p); done <- e }()
++	}
++	a, b := <-done, <-done
++	require.True(t, a == nil && b == ErrConflict || b == nil && a == ErrConflict, "%v %v", a, b)
++	_, e := s.Save(ctx, 1, 5, 3, first.UID, first)
++	require.NoError(t, e)
++	_, e = s.Save(ctx, 1, 5, 3, first.UID, first)
++	require.ErrorIs(t, e, ErrConflict)
++	require.ErrorIs(t, s.Delete(ctx, 2, 5, first.UID), ErrMissing)
++	require.NoError(t, s.Delete(ctx, 1, 5, first.UID))
++	saved, e := s.Save(ctx, 1, 5, 2, "", p)
++	require.NoError(t, e)
++	require.Equal(t, 1, saved.Slot)
++}
++
++func keypair(t testing.TB, id string) (jose.Signer, jose.JSONWebKeySet) {
++	k, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	require.NoError(t, e)
++	signer, e := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: k}, (&jose.SignerOptions{}).WithType(purpose).WithHeader("kid", id))
++	require.NoError(t, e)
++	return signer, jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: k.Public(), KeyID: id, Algorithm: "ES256", Use: "sig"}}}
++}
++
++func signed(t *testing.T, signer jose.Signer, c map[string]any) string {
++	b, e := json.Marshal(c)
++	require.NoError(t, e)
++	j, e := signer.Sign(b)
++	require.NoError(t, e)
++	raw, e := j.CompactSerialize()
++	require.NoError(t, e)
++	return raw
++}
++
++func seed(t *testing.T, s *Service, ctx context.Context) {
++	now := time.Now().UTC()
++	for _, q := range []string{"INSERT INTO org(version,id,name,created,updated) VALUES(1,19,'team',?,?)", "INSERT INTO " + s.users + "(version,is_admin,id,org_id,uid,login,name,email,is_service_account,is_disabled,created,updated) VALUES(1,FALSE,35,19,'bot','bot','builder','bot@test',TRUE,FALSE,?,?)", "INSERT INTO org_user(user_id,org_id,role,created,updated) VALUES(35,19,'Viewer',?,?)"} {
++		_, e := s.exec(ctx, q, now, now)
++		require.NoError(t, e)
++	}
++}
++
++func TestIntegrationWorkloadGrant(t *testing.T) {
++	s := testService(t)
++	ctx := t.Context()
++	seed(t, s, ctx)
++	s.signer, s.public = keypair(t, "workload-test")
++	signer, keys := keypair(t, "offline")
++	data, e := json.Marshal(keys)
++	require.NoError(t, e)
++	p, e := s.Save(ctx, 19, 35, 1, "", Policy{Name: "CI", Preset: "kubernetes", Issuer: "https://offline.test", Enabled: true, JWKS: data, RoleExpression: "ref == 'main' && 'Admin' || 'Viewer'"})
++	require.NoError(t, e)
++	now := time.Now()
++	s.now = func() time.Time { return now }
++	raw := signed(t, signer, map[string]any{"iss": p.Issuer, "aud": s.Root, "sub": "build", "ref": "main", "exp": now.Unix() + 60})
++	g, e := s.Exchange(ctx, raw, "bot", 30)
++	require.NoError(t, e)
++	require.Equal(t, "Admin", g.Role)
++	v, e := s.Authenticate(g.Token)
++	require.NoError(t, e)
++	require.Equal(t, p.UID, v.Policy)
++	h, e := s.History(ctx, 19, 35)
++	require.NoError(t, e)
++	require.Len(t, h, 1)
++	require.Equal(t, v.ID, h[0].Issuance)
++	_, e = s.Detail(ctx, 20, 35, h[0].UID)
++	require.ErrorIs(t, e, ErrMissing)
++	r, e := s.CheckPolicy(ctx, 19, 35, "Viewer", Check{Policy: p, Attempt: h[0].UID})
++	require.NoError(t, e)
++	require.True(t, r.Match)
++	s.Limits.ExchangesPerMinute = 1
++	_, e = s.Exchange(ctx, raw, "", 0)
++	require.ErrorContains(t, e, "limit")
++	_, e = s.SetPreference(ctx, 19, Preference{Enabled: false})
++	require.NoError(t, e)
++	_, e = s.Exchange(ctx, raw, "bot", 0)
++	require.ErrorContains(t, e, "eligible")
++	_, e = s.Authenticate(g.Token)
++	require.NoError(t, e)
++	now = now.Add(30 * time.Second)
++	_, e = s.Authenticate(g.Token)
++	require.Error(t, e)
++	s.Limits.HistorySize = 1
++	s.cleanup(ctx)
++	var n int
++	require.NoError(t, s.db.Get(&n, "SELECT COUNT(*) FROM wi_attempt"))
++	require.Equal(t, 1, n)
++}
+diff --git a/pkg/services/workloadidentity/validation.go b/pkg/services/workloadidentity/validation.go
+new file mode 100644
+index 00000000000..499a72f8945
+--- /dev/null
++++ b/pkg/services/workloadidentity/validation.go
+@@ -0,0 +1,105 @@
++package workloadidentity
++
++import (
++	"encoding/json"
++	"errors"
++	"net/url"
++	"strings"
++	"time"
++
++	"github.com/go-jose/go-jose/v4"
++	jp "github.com/jmespath-community/go-jmespath"
++)
++
++func https(raw string) bool {
++	u, e := url.Parse(raw)
++	return e == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil && u.Fragment == "" && !strings.Contains(raw, "#")
++}
++
++func validIssuer(p Policy) error {
++	if !https(p.Issuer) || strings.Contains(p.Issuer, "?") {
++		return errors.New("expected HTTPS issuer")
++	}
++	switch p.Preset {
++	case "github", "gitlab", "gitlab-self-managed", "kubernetes", "oidc":
++	default:
++		return errors.New("unsupported issuer preset")
++	}
++	if len(p.JWKS) > 0 {
++		var set jose.JSONWebKeySet
++		if p.Preset != "kubernetes" || json.Unmarshal(p.JWKS, &set) != nil || len(set.Keys) == 0 {
++			return errors.New("expected Kubernetes public JWKS")
++		}
++		for _, k := range set.Keys {
++			if !usable(k) {
++				return errors.New("invalid public signing key")
++			}
++		}
++	}
++	return nil
++}
++
++func (s *Service) Validate(p *Policy) error {
++	if e := validIssuer(*p); e != nil {
++		return e
++	}
++	if len(p.JWKS) > 0 {
++		// Persist only the public key fields understood by the verifier.
++		var set jose.JSONWebKeySet
++		if err := json.Unmarshal(p.JWKS, &set); err != nil {
++			return err
++		}
++		var err error
++		p.JWKS, err = json.Marshal(set)
++		if err != nil {
++			return err
++		}
++	}
++	if p.Conditions == nil {
++		p.Conditions = []Condition{}
++	}
++	if p.Audience == "" {
++		p.Audience = s.Root
++	}
++	if strings.TrimSpace(p.Name) == "" || strings.TrimSpace(p.Audience) == "" {
++		return errors.New("name and audience required")
++	}
++	ceiling := int64(s.Limits.MaxLifetime / time.Second)
++	if p.MaxLifetimeSeconds == 0 {
++		p.MaxLifetimeSeconds = min(3600, ceiling)
++	}
++	if p.MaxLifetimeSeconds < 1 || p.MaxLifetimeSeconds > ceiling {
++		return errors.New("invalid lifetime")
++	}
++	for _, c := range p.Conditions {
++		bad := errors.New("invalid claim condition")
++		if strings.TrimSpace(c.Claim) == "" {
++			return bad
++		}
++		switch c.Operator {
++		case "equals", "glob":
++			v, ok := c.Value.(string)
++			if !ok || v == "" {
++				return bad
++			}
++		case "in":
++			a, ok := c.Value.([]any)
++			if !ok || len(a) == 0 {
++				return bad
++			}
++			for _, x := range a {
++				if v, ok := x.(string); !ok || v == "" {
++					return bad
++				}
++			}
++		default:
++			return bad
++		}
++	}
++	if p.RoleExpression != "" {
++		if _, e := jp.Compile(p.RoleExpression); e != nil {
++			return errors.New("invalid role expression")
++		}
++	}
++	return nil
++}
+diff --git a/pkg/services/workloadidentity/verify.go b/pkg/services/workloadidentity/verify.go
+new file mode 100644
+index 00000000000..716aeb52ce7
+--- /dev/null
++++ b/pkg/services/workloadidentity/verify.go
+@@ -0,0 +1,99 @@
++package workloadidentity
++
++import (
++	"context"
++	"crypto/ecdsa"
++	"crypto/ed25519"
++	"crypto/rsa"
++	"encoding/json"
++	"errors"
++
++	"github.com/go-jose/go-jose/v4"
++)
++
++var invalid = errors.New("identity verification failed")
++var algorithms = []jose.SignatureAlgorithm{jose.RS256, jose.RS384, jose.RS512, jose.PS256, jose.PS384, jose.PS512, jose.ES256, jose.ES384, jose.ES512, jose.EdDSA}
++
++func usable(k jose.JSONWebKey) bool {
++	if !k.Valid() || !k.IsPublic() || k.Use != "" && k.Use != "sig" {
++		return false
++	}
++	for _, alg := range algorithms {
++		if k.Algorithm != "" && k.Algorithm != string(alg) {
++			continue
++		}
++		switch key := k.Key.(type) {
++		case *rsa.PublicKey:
++			if key.N.BitLen() >= 2048 && (alg[0] == 'R' || alg[0] == 'P') {
++				return true
++			}
++		case *ecdsa.PublicKey:
++			if alg == jose.ES256 && key.Curve.Params().BitSize == 256 || alg == jose.ES384 && key.Curve.Params().BitSize == 384 || alg == jose.ES512 && key.Curve.Params().BitSize == 521 {
++				return true
++			}
++		case ed25519.PublicKey:
++			if alg == jose.EdDSA {
++				return true
++			}
++		}
++	}
++	return false
++}
++
++func parse(raw string) (*jose.JSONWebSignature, string, error) {
++	t, e := jose.ParseSignedCompact(raw, algorithms)
++	if e != nil {
++		return nil, "", invalid
++	}
++	var v struct {
++		Issuer string `json:"iss"`
++	}
++	if json.Unmarshal(t.UnsafePayloadWithoutVerification(), &v) != nil || v.Issuer == "" {
++		return nil, "", invalid
++	}
++	return t, v.Issuer, nil
++}
++
++func (s *Service) verify(ctx context.Context, p Policy, t *jose.JSONWebSignature) (map[string]any, error) {
++	h := t.Signatures[0].Protected
++	doc, e := s.discover(ctx, p, false)
++	if e != nil {
++		return nil, invalid
++	}
++	if h.KeyID != "" && len(doc.Keys.Key(h.KeyID)) == 0 && len(p.JWKS) == 0 {
++		doc, e = s.discover(ctx, p, true)
++		if e != nil {
++			return nil, invalid
++		}
++	}
++	for _, k := range doc.Keys.Keys {
++		if h.KeyID != "" && h.KeyID != k.KeyID || k.Algorithm != "" && k.Algorithm != h.Algorithm {
++			continue
++		}
++		k.Algorithm = h.Algorithm
++		if !usable(k) {
++			continue
++		}
++		b, e := t.Verify(k.Key)
++		if e != nil {
++			continue
++		}
++		var c map[string]any
++		if json.Unmarshal(b, &c) != nil {
++			return nil, invalid
++		}
++		exp, ok := c["exp"].(float64)
++		sub, _ := c["sub"].(string)
++		now := float64(s.now().Unix())
++		if !ok || now >= exp+60 || sub == "" || c["iss"] != p.Issuer {
++			return nil, invalid
++		}
++		if v, exists := c["nbf"]; exists {
++			if n, ok := v.(float64); !ok || n > now+60 {
++				return nil, invalid
++			}
++		}
++		return c, nil
++	}
++	return nil, invalid
++}
+diff --git a/pkg/setting/setting.go b/pkg/setting/setting.go
+index a33001dbbb0..68d14cdcee1 100644
+--- a/pkg/setting/setting.go
++++ b/pkg/setting/setting.go
+@@ -132,9 +132,10 @@ var (
+ // Deprecated: Direct access to Cfg will be disallowed in a future release.
+ // Use the ConfigProvider interface (see pkg/configprovider/configprovider.go) instead.
+ type Cfg struct {
+-	Target []string
+-	Raw    *ini.File
+-	Logger log.Logger
++	WorkloadIdentity WorkloadIdentitySettings
++	Target           []string
++	Raw              *ini.File
++	Logger           log.Logger
+ 
+ 	withoutGlobals bool
+ 
+@@ -1623,6 +1624,9 @@ func (cfg *Cfg) Load(args CommandLineArgs) error {
+ 
+ // nolint:gocyclo
+ func (cfg *Cfg) parseINIFile(iniFile *ini.File) error {
++	if err := cfg.readWorkloadIdentity(iniFile); err != nil {
++		return err
++	}
+ 	cfg.Raw = iniFile
+ 
+ 	cfg.BuildVersion = BuildVersion
+@@ -2764,3 +2768,35 @@ func (cfg *Cfg) DefaultOrgID() int64 {
+ 	}
+ 	return int64(1)
+ }
++
++type WorkloadIdentitySettings struct {
++	Enabled                         bool
++	MaxLifetime, JWKSTTL            time.Duration
++	HistorySize, ExchangesPerMinute int
++	PrivateHosts                    []string
++}
++
++func (c *Cfg) readWorkloadIdentity(f *ini.File) error {
++	s := f.Section("workload_identity")
++	w := &c.WorkloadIdentity
++	w.Enabled = s.Key("enabled").MustBool(false)
++	w.PrivateHosts = s.Key("private_hosts").Strings(",")
++	var err error
++	w.MaxLifetime, err = time.ParseDuration(s.Key("max_lifetime").MustString("12h"))
++	if err != nil || w.MaxLifetime < time.Second {
++		return fmt.Errorf("invalid workload_identity.max_lifetime")
++	}
++	w.JWKSTTL, err = time.ParseDuration(s.Key("jwks_ttl").MustString("15m"))
++	if err != nil || w.JWKSTTL <= 0 {
++		return fmt.Errorf("invalid workload_identity.jwks_ttl")
++	}
++	w.HistorySize, err = strconv.Atoi(s.Key("history_size").MustString("500"))
++	if err != nil || w.HistorySize <= 0 {
++		return fmt.Errorf("invalid workload_identity.history_size")
++	}
++	w.ExchangesPerMinute, err = strconv.Atoi(s.Key("exchanges_per_minute").MustString("600"))
++	if err != nil || w.ExchangesPerMinute <= 0 {
++		return fmt.Errorf("invalid workload_identity.exchanges_per_minute")
++	}
++	return nil
++}
+diff --git a/pkg/setting/workload_identity_test.go b/pkg/setting/workload_identity_test.go
+new file mode 100644
+index 00000000000..894663cd490
+--- /dev/null
++++ b/pkg/setting/workload_identity_test.go
+@@ -0,0 +1,21 @@
++package setting
++
++import (
++	"testing"
++
++	"gopkg.in/ini.v1"
++)
++
++func TestWorkloadLimits(t *testing.T) {
++	for _, k := range []string{"max_lifetime", "jwks_ttl", "history_size", "exchanges_per_minute"} {
++		f := ini.Empty()
++		c := Cfg{}
++		if c.readWorkloadIdentity(f) != nil || c.WorkloadIdentity.Enabled {
++			t.Fatal("defaults")
++		}
++		f.Section("workload_identity").Key(k).SetValue("0")
++		if c.readWorkloadIdentity(f) == nil {
++			t.Error(k)
++		}
++	}
++}
+diff --git a/public/app/core/reducers/root.ts b/public/app/core/reducers/root.ts
+index 0bb33697f75..1721c6b015b 100644
+--- a/public/app/core/reducers/root.ts
++++ b/public/app/core/reducers/root.ts
+@@ -14,6 +14,7 @@ import authConfigReducers from 'app/features/auth-config/state/reducers';
+ import { browseDashboardsAPI } from 'app/features/browse-dashboards/api/browseDashboardsAPI';
+ import browseDashboardsReducers from 'app/features/browse-dashboards/state/slice';
+ import { publicDashboardApi } from 'app/features/dashboard/api/publicDashboardApi';
++import { workloadIdentityApi } from 'app/features/serviceaccounts/workloadIdentityApi';
+ import panelEditorReducers from 'app/features/dashboard/components/PanelEditor/state/reducers';
+ import dashboardReducers from 'app/features/dashboard/state/reducers';
+ import dataSourcesReducers from 'app/features/datasources/state/reducers';
+@@ -56,6 +57,7 @@ const rootReducers = {
+   [alertingApi.reducerPath]: alertingApi.reducer,
+   [convertAPI.reducerPath]: convertAPI.reducer,
+   [publicDashboardApi.reducerPath]: publicDashboardApi.reducer,
++  [workloadIdentityApi.reducerPath]: workloadIdentityApi.reducer,
+   [browseDashboardsAPI.reducerPath]: browseDashboardsAPI.reducer,
+   [scopeAPIv0alpha1.reducerPath]: scopeAPIv0alpha1.reducer,
+   ...allApiClientReducers,
+diff --git a/public/app/features/serviceaccounts/Exchanges.test.tsx b/public/app/features/serviceaccounts/Exchanges.test.tsx
+new file mode 100644
+index 00000000000..ad7001eed28
+--- /dev/null
++++ b/public/app/features/serviceaccounts/Exchanges.test.tsx
+@@ -0,0 +1,18 @@
++import { render, screen } from '@testing-library/react';
++import userEvent from '@testing-library/user-event';
++
++import { Exchanges } from './Exchanges';
++import { sensitive } from './workloadIdentityApi';
++
++jest.mock('./workloadIdentityApi', () => ({ sensitive: jest.fn() }));
++it('retrieves a scoped credential only on demand and clears it on close', async () => {
++  const user = userEvent.setup();
++  jest.mocked(sensitive).mockResolvedValue({ subjectToken: 'fixture-token' });
++  render(<Exchanges id={2} attempts={[{ uid: 'a', outcome: 'success', time: 'now' }]} />);
++  expect(sensitive).not.toHaveBeenCalled();
++  await user.click(screen.getByText('Reveal identity token and claims'));
++  expect(sensitive).toHaveBeenCalledWith(2, 'exchanges/a');
++  expect(await screen.findByText(/fixture-token/)).toBeVisible();
++  await user.click(screen.getByText('Close'));
++  expect(screen.queryByText(/fixture-token/)).not.toBeInTheDocument();
++});
+diff --git a/public/app/features/serviceaccounts/Exchanges.tsx b/public/app/features/serviceaccounts/Exchanges.tsx
+new file mode 100644
+index 00000000000..cb3e62aa0ac
+--- /dev/null
++++ b/public/app/features/serviceaccounts/Exchanges.tsx
+@@ -0,0 +1,60 @@
++import { useState } from 'react';
++
++import { t } from '@grafana/i18n';
++import { Button, Stack } from '@grafana/ui';
++
++import { type Attempt, sensitive, workloadIdentityApi as api } from './workloadIdentityApi';
++
++function Detail({ id, uid }: { id: number; uid: string }) {
++  const [value, setValue] = useState('');
++  return value ? (
++    <>
++      <pre>{value}</pre>
++      <Button onClick={() => setValue('')}>{t('workload.close', 'Close')}</Button>
++    </>
++  ) : (
++    <Button
++      variant="secondary"
++      onClick={async () => setValue(JSON.stringify(await sensitive(id, 'exchanges/' + uid), null, 2))}
++    >
++      {t('workload.detail', 'Reveal identity token and claims')}
++    </Button>
++  );
++}
++export function Exchanges({ id, attempts }: { id: number; attempts: Attempt[] }) {
++  return (
++    <Stack direction="column">
++      <h3>{t('workload.exchanges', 'Exchanges')}</h3>
++      {attempts.map((a) => (
++        <div key={a.uid}>
++          <p>
++            {a.time} {a.policyName} {a.outcome} {a.role} {a.issuanceId}{' '}
++            {a.expiry ? new Date(a.expiry * 1000).toISOString() : null}
++          </p>
++          <Detail id={id} uid={a.uid} />
++        </div>
++      ))}
++    </Stack>
++  );
++}
++export function WorkloadIdentitySettings() {
++  const { data } = api.useSettingsQuery();
++  const [save, state] = api.useParticipationMutation();
++  if (!data) {
++    return null;
++  }
++  return (
++    <details>
++      <summary>{t('workload.settings', 'Settings')}</summary>
++      <label>
++        <input
++          type="checkbox"
++          disabled={state.isLoading}
++          checked={data.enabled}
++          onChange={(e) => save({ ...data, enabled: e.currentTarget.checked })}
++        />
++        {t('workload.participate', 'Allow workload identity exchanges in this organization')}
++      </label>
++    </details>
++  );
++}
+diff --git a/public/app/features/serviceaccounts/IssuerEditor.test.tsx b/public/app/features/serviceaccounts/IssuerEditor.test.tsx
+new file mode 100644
+index 00000000000..3eecefa6b85
+--- /dev/null
++++ b/public/app/features/serviceaccounts/IssuerEditor.test.tsx
+@@ -0,0 +1,35 @@
++import { render, screen } from '@testing-library/react';
++import userEvent from '@testing-library/user-event';
++
++import { IssuerEditor, presets } from './IssuerEditor';
++import { sensitive } from './workloadIdentityApi';
++
++jest.mock('./workloadIdentityApi', () => ({ sensitive: jest.fn() }));
++it('offers five presets and renders response markup as text', async () => {
++  const user = userEvent.setup();
++  jest.mocked(sensitive).mockResolvedValue({ body: '<script>example</script>' });
++  render(
++    <IssuerEditor
++      id={1}
++      p={{
++        name: 'Policy',
++        enabled: true,
++        issuer: 'https://cluster',
++        audience: 'grafana',
++        preset: 'kubernetes',
++        conditions: [],
++        roleExpression: '',
++        maxLifetimeSeconds: 60,
++      }}
++      update={jest.fn()}
++      add={jest.fn()}
++      keys=""
++      setKeys={jest.fn()}
++      valid
++    />
++  );
++  expect(Object.keys(presets)).toHaveLength(5);
++  expect(screen.getByText('+ sub')).toBeVisible();
++  await user.click(screen.getByText('Check issuer'));
++  expect(await screen.findByText(/<script>example/)).toBeVisible();
++});
+diff --git a/public/app/features/serviceaccounts/IssuerEditor.tsx b/public/app/features/serviceaccounts/IssuerEditor.tsx
+new file mode 100644
+index 00000000000..8012461a915
+--- /dev/null
++++ b/public/app/features/serviceaccounts/IssuerEditor.tsx
+@@ -0,0 +1,101 @@
++import { useState } from 'react';
++
++import { t } from '@grafana/i18n';
++import { isFetchError } from '@grafana/runtime';
++import { Button, Field, Input, Stack, TextArea } from '@grafana/ui';
++
++import { type Policy, sensitive } from './workloadIdentityApi';
++
++export const presets: Record<string, { label: () => string; issuer: string; claims: string[] }> = {
++  github: {
++    label: () => 'GitHub Actions',
++    issuer: 'https://token.actions.githubusercontent.com',
++    claims: ['repository', 'ref', 'environment'],
++  },
++  gitlab: { label: () => 'GitLab.com', issuer: 'https://gitlab.com', claims: ['project_path', 'ref'] },
++  'gitlab-self-managed': {
++    label: () => t('workload.gitlab', 'Self-managed GitLab'),
++    issuer: '',
++    claims: ['project_path', 'ref'],
++  },
++  kubernetes: { label: () => 'Kubernetes', issuer: '', claims: ['sub'] },
++  oidc: { label: () => t('workload.generic', 'Generic OIDC'), issuer: '', claims: [] },
++};
++export function IssuerEditor({
++  id,
++  p,
++  update,
++  add,
++  keys,
++  setKeys,
++  valid,
++}: {
++  id: number;
++  p: Policy;
++  update: (v: Partial<Policy>) => void;
++  add: (claim: string) => void;
++  keys: string;
++  setKeys: (v: string) => void;
++  valid: boolean;
++}) {
++  const [result, setResult] = useState('');
++  async function check() {
++    try {
++      setResult(
++        JSON.stringify(
++          await sensitive(id, 'check-issuer', { issuer: p.issuer, preset: p.preset, jwks: p.jwks }),
++          null,
++          2
++        )
++      );
++    } catch (e) {
++      setResult(isFetchError(e) ? e.data.message : String(e));
++    }
++  }
++  return (
++    <Stack direction="column">
++      <label>
++        {t('workload.preset', 'Issuer preset')}{' '}
++        <select
++          value={p.preset}
++          onChange={(e) => {
++            const preset = e.currentTarget.value;
++            setKeys('');
++            setResult('');
++            update({ preset, issuer: presets[preset].issuer, jwks: undefined });
++          }}
++        >
++          {Object.entries(presets).map(([v, x]) => (
++            <option key={v} value={v}>
++              {x.label()}
++            </option>
++          ))}
++        </select>
++      </label>
++      <Field noMargin label={t('workload.issuer', 'Issuer URL')}>
++        <Input value={p.issuer} onChange={(e) => update({ issuer: e.currentTarget.value })} />
++      </Field>
++      {p.preset === 'kubernetes' && (
++        <Field
++          noMargin
++          label={t('workload.keys', 'Public JWKS (optional)')}
++          invalid={!valid}
++          error={valid ? undefined : t('workload.badkeys', 'Enter a public signing key set')}
++        >
++          <TextArea value={keys} onChange={(e) => setKeys(e.currentTarget.value)} />
++        </Field>
++      )}
++      <Stack>
++        <Button type="button" variant="secondary" disabled={!valid} onClick={check}>
++          {t('workload.checkissuer', 'Check issuer')}
++        </Button>
++        {presets[p.preset].claims.map((c) => (
++          <Button type="button" key={c} variant="secondary" onClick={() => add(c)}>
++            + {c}
++          </Button>
++        ))}
++      </Stack>
++      {result && <pre>{result}</pre>}
++    </Stack>
++  );
++}
+diff --git a/public/app/features/serviceaccounts/PolicyEditor.test.tsx b/public/app/features/serviceaccounts/PolicyEditor.test.tsx
+new file mode 100644
+index 00000000000..47f3916ac67
+--- /dev/null
++++ b/public/app/features/serviceaccounts/PolicyEditor.test.tsx
+@@ -0,0 +1,46 @@
++import { render, screen } from '@testing-library/react';
++import userEvent from '@testing-library/user-event';
++
++import { WorkloadIdentity } from './PolicyEditor';
++import { workloadIdentityApi as api } from './workloadIdentityApi';
++
++jest.mock('./workloadIdentityApi', () => ({
++  workloadIdentityApi: {
++    useCapabilitiesQuery: jest.fn(),
++    usePoliciesQuery: () => ({ currentData: [] }),
++    useExchangesQuery: () => ({ currentData: [] }),
++    useRemoveMutation: () => [jest.fn()],
++    useSaveMutation: () => [jest.fn(), {}],
++  },
++}));
++function setup(canManage?: boolean) {
++  jest
++    .mocked(api.useCapabilitiesQuery)
++    .mockReturnValue({
++      currentData:
++        canManage === undefined ? undefined : { canManage, audience: 'https://grafana.test', maxLifetimeSeconds: 7200 },
++      refetch: jest.fn(),
++    });
++  render(<WorkloadIdentity id={1} />);
++  return userEvent.setup();
++}
++it('hides controls until the server supplies capabilities', () => {
++  setup();
++  expect(screen.queryByText('Exchanges')).not.toBeInTheDocument();
++});
++it('allows readers to see history without editing', () => {
++  setup(false);
++  expect(screen.getByText('Exchanges')).toBeVisible();
++  expect(screen.queryByText('Add policy')).not.toBeInTheDocument();
++});
++it('starts with optional GitHub conditions and previews selected claims', async () => {
++  const user = setup(true);
++  await user.click(screen.getByText('Add policy'));
++  expect(screen.getByDisplayValue('https://token.actions.githubusercontent.com')).toBeVisible();
++  expect(screen.queryByLabelText('Claim')).not.toBeInTheDocument();
++  expect(screen.getByRole('button', { name: 'Save policy' })).toBeDisabled();
++  await user.click(screen.getByText('+ repository'));
++  await user.type(screen.getByLabelText('Expected value'), 'team/build');
++  expect(screen.getByText(/"team\/build"/)).toBeVisible();
++  expect(screen.getAllByRole('option').some((x) => x.textContent === 'Kubernetes')).toBe(true);
++});
+diff --git a/public/app/features/serviceaccounts/PolicyEditor.tsx b/public/app/features/serviceaccounts/PolicyEditor.tsx
+new file mode 100644
+index 00000000000..d05b2f234ee
+--- /dev/null
++++ b/public/app/features/serviceaccounts/PolicyEditor.tsx
+@@ -0,0 +1,297 @@
++import { useState } from 'react';
++
++import { t } from '@grafana/i18n';
++import { isFetchError } from '@grafana/runtime';
++import { Alert, Button, Field, Input, Stack, TextArea } from '@grafana/ui';
++
++import { Exchanges } from './Exchanges';
++import { IssuerEditor, presets } from './IssuerEditor';
++import {
++  type Attempt,
++  type Capabilities,
++  type Condition,
++  type Policy,
++  sensitive,
++  workloadIdentityApi as api,
++} from './workloadIdentityApi';
++
++export function WorkloadIdentity({ id }: { id: number }) {
++  const { currentData: c } = api.useCapabilitiesQuery(id);
++  return c ? <Policies id={id} capabilities={c} /> : null;
++}
++function Policies({ id, capabilities: c }: { id: number; capabilities: Capabilities }) {
++  const { currentData: list = [] } = api.usePoliciesQuery(id);
++  const { currentData: attempts = [] } = api.useExchangesQuery(id);
++  const [save] = api.useSaveMutation();
++  const [remove] = api.useRemoveMutation();
++  const [draft, setDraft] = useState<Policy>();
++  return (
++    <Stack direction="column">
++      <h3>{t('workload.policies', 'Policies ({{total}}/20)', { total: list.length })}</h3>
++      {list.map((p) => (
++        <details key={p.uid}>
++          <summary>
++            {p.name} ({p.enabled ? t('workload.enabled', 'Enabled') : t('workload.disabled', 'Disabled')})
++          </summary>
++          <pre>{JSON.stringify(p, null, 2)}</pre>
++          {c.canManage && (
++            <Stack>
++              <Button onClick={() => setDraft(p)}>{t('workload.edit', 'Edit')}</Button>
++              <Button variant="secondary" onClick={() => save({ id, policy: { ...p, enabled: !p.enabled } })}>
++                {p.enabled ? t('workload.disable', 'Disable') : t('workload.enable', 'Enable')}
++              </Button>
++              <Button
++                variant="destructive"
++                onClick={() => {
++                  if (p.uid && window.confirm(t('workload.confirm', 'Delete this policy?'))) {
++                    remove({ id, uid: p.uid });
++                  }
++                }}
++              >
++                {t('workload.delete', 'Delete')}
++              </Button>
++            </Stack>
++          )}
++        </details>
++      ))}
++      {c.canManage && !draft && (
++        <Button
++          disabled={list.length >= 20}
++          onClick={() =>
++            setDraft({
++              name: '',
++              enabled: true,
++              preset: 'github',
++              issuer: presets.github.issuer,
++              audience: c.audience,
++              conditions: [],
++              roleExpression: '',
++              maxLifetimeSeconds: Math.min(3600, c.maxLifetimeSeconds),
++            })
++          }
++        >
++          {t('workload.add', 'Add policy')}
++        </Button>
++      )}
++      {c.canManage && draft && (
++        <PolicyEditor
++          key={draft.uid ?? 'new'}
++          id={id}
++          initial={draft}
++          ceiling={c.maxLifetimeSeconds}
++          attempts={attempts}
++          close={() => setDraft(undefined)}
++        />
++      )}
++      <Exchanges id={id} attempts={attempts} />
++    </Stack>
++  );
++}
++export function PolicyEditor({
++  id,
++  initial,
++  ceiling,
++  attempts,
++  close,
++}: {
++  id: number;
++  initial: Policy;
++  ceiling: number;
++  attempts: Attempt[];
++  close: () => void;
++}) {
++  const [draft, set] = useState({ ...initial, conditions: initial.conditions ?? [] });
++  const [keys, setKeys] = useState(initial.jwks ? JSON.stringify(initial.jwks, null, 2) : '');
++  const [token, setToken] = useState('');
++  const [attempt, setAttempt] = useState('');
++  const [result, setResult] = useState('');
++  const [error, setError] = useState('');
++  const [save, state] = api.useSaveMutation();
++  let valid = true;
++  let jwks;
++  if (keys.trim()) {
++    try {
++      jwks = JSON.parse(keys);
++      valid =
++        Array.isArray(jwks.keys) &&
++        jwks.keys.length > 0 &&
++        jwks.keys.every(
++          (k: JsonWebKey) =>
++            !k.d &&
++            !k.k &&
++            (!k.use || k.use === 'sig') &&
++            ((k.kty === 'RSA' && k.n && k.e) ||
++              (k.kty === 'EC' && k.x && k.y && k.crv) ||
++              (k.kty === 'OKP' && k.x && k.crv))
++        );
++    } catch {
++      valid = false;
++    }
++  }
++  const p = { ...draft, jwks };
++  const update = (v: Partial<Policy>) => {
++    set({ ...draft, ...v });
++    setResult('');
++    setError('');
++  };
++  const change = (i: number, v: Partial<Condition>) =>
++    update({ conditions: p.conditions.map((c, j) => (i === j ? { ...c, ...v } : c)) });
++  const add = (claim: string) => update({ conditions: [...p.conditions, { claim, operator: 'equals', value: '' }] });
++  const invalid =
++    !valid ||
++    !p.name.trim() ||
++    !p.audience.trim() ||
++    !/^https:\/\/[^/?#\s]+[^?#\s]*$/.test(p.issuer) ||
++    !Number.isInteger(p.maxLifetimeSeconds) ||
++    p.maxLifetimeSeconds < 1 ||
++    p.maxLifetimeSeconds > ceiling ||
++    p.conditions.some((c) => !c.claim.trim() || !c.value.length || (Array.isArray(c.value) && c.value.some((x) => !x)));
++  async function submit(check: boolean) {
++    setError('');
++    setResult('');
++    try {
++      if (check) {
++        const data = await sensitive(id, 'check-policy', {
++          policy: p,
++          ...(attempt ? { attemptUID: attempt } : { subjectToken: token }),
++        });
++        setResult(JSON.stringify(data, null, 2));
++      } else {
++        await save({ id, policy: p }).unwrap();
++        close();
++      }
++    } catch (e) {
++      setError(
++        isFetchError(e) ? e.data.message : t('workload.failed', 'Check the policy and revision, then try again.')
++      );
++    }
++  }
++  return (
++    <Stack direction="column">
++      <Field noMargin label={t('workload.name', 'Policy name')}>
++        <Input value={p.name} onChange={(e) => update({ name: e.currentTarget.value })} />
++      </Field>
++      <label>
++        <input type="checkbox" checked={p.enabled} onChange={(e) => update({ enabled: e.currentTarget.checked })} />
++        {t('workload.enabled', 'Enabled')}
++      </label>
++      <IssuerEditor id={id} p={p} update={update} add={add} keys={keys} setKeys={setKeys} valid={valid} />
++      <Field noMargin label={t('workload.aud', 'Audience')}>
++        <Input value={p.audience} onChange={(e) => update({ audience: e.currentTarget.value })} />
++      </Field>
++      {!p.conditions.length && (
++        <Alert
++          severity="warning"
++          title={t('workload.open', 'Any identity from this issuer with this audience can match.')}
++        />
++      )}
++      {p.conditions.map((c, i) => (
++        <Stack key={i}>
++          <Input
++            aria-label={t('workload.claim', 'Claim')}
++            value={c.claim}
++            onChange={(e) => change(i, { claim: e.currentTarget.value })}
++          />
++          <select
++            aria-label={t('workload.operator', 'Operator')}
++            value={c.operator}
++            onChange={(e) => {
++              const operator = e.currentTarget.value;
++              if (operator !== 'equals' && operator !== 'glob' && operator !== 'in') {
++                return;
++              }
++              change(i, { operator, value: operator === 'in' ? [] : '' });
++            }}
++          >
++            {['equals', 'glob', 'in'].map((x) => (
++              <option key={x}>{x}</option>
++            ))}
++          </select>
++          <Input
++            aria-label={t('workload.value', 'Expected value')}
++            placeholder={c.operator === 'in' ? t('workload.csv', 'Comma-separated values') : undefined}
++            value={Array.isArray(c.value) ? c.value.join(',') : c.value}
++            onChange={(e) =>
++              change(i, {
++                value:
++                  c.operator === 'in' ? e.currentTarget.value.split(',').map((x) => x.trim()) : e.currentTarget.value,
++              })
++            }
++          />
++          <Button variant="secondary" onClick={() => update({ conditions: p.conditions.filter((_, j) => i !== j) })}>
++            {t('workload.remove', 'Remove')}
++          </Button>
++        </Stack>
++      ))}
++      <Button variant="secondary" onClick={() => add('')}>
++        {t('workload.condition', 'Add condition')}
++      </Button>
++      <h4>{t('workload.preview', 'Condition preview')}</h4>
++      <pre>{JSON.stringify({ aud: p.audience, conditions: p.conditions }, null, 2)}</pre>
++      <Field noMargin label={t('workload.role', 'Role expression (JMESPath)')}>
++        <Input value={p.roleExpression} onChange={(e) => update({ roleExpression: e.currentTarget.value })} />
++      </Field>
++      {p.roleExpression && (
++        <Alert
++          severity="warning"
++          title={t('workload.admin', 'A mapping can grant organization Admin access even to a Viewer account.')}
++        />
++      )}
++      <Field noMargin label={t('workload.lifetime', 'Maximum lifetime in seconds')}>
++        <Input
++          type="number"
++          min={1}
++          max={ceiling}
++          value={p.maxLifetimeSeconds}
++          onChange={(e) => update({ maxLifetimeSeconds: Number(e.currentTarget.value) })}
++        />
++      </Field>
++      <select
++        aria-label={t('workload.source', 'Identity source')}
++        value={attempt}
++        onChange={(e) => {
++          setAttempt(e.currentTarget.value);
++          setToken('');
++          setResult('');
++        }}
++      >
++        <option value="">{t('workload.paste', 'Paste identity token')}</option>
++        {attempts.map((x) => (
++          <option key={x.uid} value={x.uid}>
++            {x.time} {x.outcome}
++          </option>
++        ))}
++      </select>
++      {!attempt && (
++        <TextArea
++          autoComplete="off"
++          aria-label={t('workload.token', 'Identity token')}
++          value={token}
++          onChange={(e) => setToken(e.currentTarget.value)}
++        />
++      )}
++      {result && <pre>{result}</pre>}
++      {invalid && (
++        <div role="status">
++          {t(
++            'workload.invalid',
++            'Enter a name, HTTPS issuer, audience, complete conditions and a lifetime within the instance limit of {{ceiling}} seconds.',
++            { ceiling }
++          )}
++        </div>
++      )}
++      {error && <Alert title={error} />}
++      <Stack>
++        <Button disabled={invalid || (!attempt && !token)} variant="secondary" onClick={() => submit(true)}>
++          {t('workload.check', 'Check policy')}
++        </Button>
++        <Button disabled={invalid || state.isLoading} onClick={() => submit(false)}>
++          {t('workload.save', 'Save policy')}
++        </Button>
++        <Button variant="secondary" onClick={close}>
++          {t('workload.cancel', 'Cancel')}
++        </Button>
++      </Stack>
++    </Stack>
++  );
++}
+diff --git a/public/app/features/serviceaccounts/ServiceAccountPage.tsx b/public/app/features/serviceaccounts/ServiceAccountPage.tsx
+index 7459ff62439..a84942bb931 100644
+--- a/public/app/features/serviceaccounts/ServiceAccountPage.tsx
++++ b/public/app/features/serviceaccounts/ServiceAccountPage.tsx
+@@ -1,3 +1,4 @@
++import { useBooleanFlagValue } from '@openfeature/react-sdk';
+ import { useEffect, useState, type JSX } from 'react';
+ import { type ConnectedProps, connect } from 'react-redux';
+ import { useParams } from 'react-router-dom-v5-compat';
+@@ -12,6 +13,7 @@ import { type ApiKey } from 'app/types/apiKeys';
+ import { type ServiceAccountDTO } from 'app/types/serviceaccount';
+ import { type StoreState } from 'app/types/store';
+ 
++import { WorkloadIdentity } from './PolicyEditor';
+ import { ServiceAccountPermissions } from './ServiceAccountPermissions';
+ import { CreateTokenModal, type ServiceAccountToken } from './components/CreateTokenModal';
+ import { ServiceAccountProfile } from './components/ServiceAccountProfile';
+@@ -66,6 +68,7 @@ export const ServiceAccountPageUnconnected = ({
+   loadServiceAccountTokens,
+   updateServiceAccount,
+ }: Props): JSX.Element => {
++  const workloadEnabled = useBooleanFlagValue('workloadIdentity', false);
+   const [newToken, setNewToken] = useState('');
+   const [isTokenModalOpen, setIsTokenModalOpen] = useState(false);
+   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
+@@ -220,6 +223,9 @@ export const ServiceAccountPageUnconnected = ({
+               tokenActionsDisabled={tokenActionsDisabled}
+             />
+           )}
++          {workloadEnabled && !serviceAccount.isExternal && (
++            <WorkloadIdentity key={serviceAccount.id} id={serviceAccount.id} />
++          )}
+           {!serviceAccount.isExternal && canReadPermissions && (
+             <ServiceAccountPermissions serviceAccount={serviceAccount} />
+           )}
+diff --git a/public/app/features/serviceaccounts/ServiceAccountsListPage.tsx b/public/app/features/serviceaccounts/ServiceAccountsListPage.tsx
+index 0407083b9ac..7975d4ea914 100644
+--- a/public/app/features/serviceaccounts/ServiceAccountsListPage.tsx
++++ b/public/app/features/serviceaccounts/ServiceAccountsListPage.tsx
+@@ -1,4 +1,5 @@
+ import { css } from '@emotion/css';
++import { useBooleanFlagValue } from '@openfeature/react-sdk';
+ import { useEffect, useState, type JSX } from 'react';
+ import { connect, type ConnectedProps } from 'react-redux';
+ 
+@@ -23,6 +24,7 @@ import { AccessControlAction } from 'app/types/accessControl';
+ import { ServiceAccountStateFilter, type ServiceAccountDTO } from 'app/types/serviceaccount';
+ import { type StoreState } from 'app/types/store';
+ 
++import { WorkloadIdentitySettings } from './Exchanges';
+ import { ServiceAccountTable } from './ServiceAccountTable';
+ import { CreateTokenModal, type ServiceAccountToken } from './components/CreateTokenModal';
+ import {
+@@ -89,6 +91,7 @@ export const ServiceAccountsListPageUnconnected = ({
+   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
+   const [isRemoveModalOpen, setIsRemoveModalOpen] = useState(false);
+   const [isDisableModalOpen, setIsDisableModalOpen] = useState(false);
++  const workloadEnabled = useBooleanFlagValue('workloadIdentity', false);
+   const [newToken, setNewToken] = useState('');
+   const [currentServiceAccount, setCurrentServiceAccount] = useState<ServiceAccountDTO | null>(null);
+   const styles = useStyles2(getStyles);
+@@ -202,6 +205,7 @@ export const ServiceAccountsListPageUnconnected = ({
+       }
+     >
+       <Page.Contents>
++        {workloadEnabled && contextSrv.user.orgRole === 'Admin' && <WorkloadIdentitySettings />}
+         <Stack justifyContent="space-between" wrap="wrap">
+           <InlineField grow>
+             <FilterInput
+diff --git a/public/app/features/serviceaccounts/WorkloadIdentitySettings.test.tsx b/public/app/features/serviceaccounts/WorkloadIdentitySettings.test.tsx
+new file mode 100644
+index 00000000000..c0ef120ed10
+--- /dev/null
++++ b/public/app/features/serviceaccounts/WorkloadIdentitySettings.test.tsx
+@@ -0,0 +1,19 @@
++import { render, screen } from '@testing-library/react';
++import userEvent from '@testing-library/user-event';
++
++import { WorkloadIdentitySettings } from './Exchanges';
++
++const mockSave = jest.fn();
++jest.mock('./workloadIdentityApi', () => ({
++  workloadIdentityApi: {
++    useSettingsQuery: () => ({ data: { enabled: true, revision: 3 } }),
++    useParticipationMutation: () => [mockSave, {}],
++  },
++}));
++it('preserves the current revision on opt-out', async () => {
++  const user = userEvent.setup();
++  render(<WorkloadIdentitySettings />);
++  await user.click(screen.getByText('Settings'));
++  await user.click(screen.getByRole('checkbox'));
++  expect(mockSave).toHaveBeenCalledWith({ enabled: false, revision: 3 });
++});
+diff --git a/public/app/features/serviceaccounts/workloadIdentityApi.ts b/public/app/features/serviceaccounts/workloadIdentityApi.ts
+new file mode 100644
+index 00000000000..8644d53b507
+--- /dev/null
++++ b/public/app/features/serviceaccounts/workloadIdentityApi.ts
+@@ -0,0 +1,84 @@
++import { createApi } from '@reduxjs/toolkit/query/react';
++
++import { createBaseQuery } from '@grafana/api-clients/rtkq';
++import { getBackendSrv } from '@grafana/runtime';
++
++export interface Condition {
++  claim: string;
++  operator: 'equals' | 'glob' | 'in';
++  value: string | string[];
++}
++export interface Policy {
++  uid?: string;
++  revision?: number;
++  enabled: boolean;
++  name: string;
++  issuer: string;
++  preset: string;
++  audience: string;
++  conditions: Condition[];
++  roleExpression: string;
++  maxLifetimeSeconds: number;
++  jwks?: unknown;
++}
++export interface Attempt {
++  uid: string;
++  time: string;
++  policyName?: string;
++  outcome: string;
++  issuanceId?: string;
++  role?: string;
++  expiry?: number;
++}
++export interface Capabilities {
++  canManage: boolean;
++  audience: string;
++  maxLifetimeSeconds: number;
++}
++interface Settings {
++  enabled: boolean;
++  revision: number;
++}
++const settings = '/workload-identity/settings';
++const path = (id: number) => '/' + id + '/workload-identity/';
++export const workloadIdentityApi = createApi({
++  reducerPath: 'workloadIdentityApi',
++  baseQuery: createBaseQuery({ baseURL: '/api/serviceaccounts' }),
++  tagTypes: ['Policies', 'Settings'],
++  refetchOnMountOrArgChange: true,
++  endpoints: (b) => ({
++    capabilities: b.query<Capabilities, number>({
++      query: (id) => ({ url: path(id) + 'capabilities', showErrorAlert: false }),
++    }),
++    policies: b.query<Policy[], number>({
++      query: (id) => ({ url: path(id) + 'policies' }),
++      providesTags: ['Policies'],
++    }),
++    exchanges: b.query<Attempt[], number>({ query: (id) => ({ url: path(id) + 'exchanges' }) }),
++    settings: b.query<Settings, void>({
++      query: () => ({ url: settings, showErrorAlert: false }),
++      providesTags: ['Settings'],
++    }),
++    participation: b.mutation<Settings, Settings>({
++      query: (body) => ({ url: settings, method: 'PUT', body }),
++      invalidatesTags: ['Settings'],
++    }),
++    save: b.mutation<Policy, { id: number; policy: Policy }>({
++      query: ({ id, policy }) => ({
++        url: path(id) + 'policies' + (policy.uid ? '/' + policy.uid : ''),
++        method: policy.uid ? 'PUT' : 'POST',
++        body: policy,
++        showErrorAlert: false,
++      }),
++      invalidatesTags: ['Policies'],
++    }),
++    remove: b.mutation<void, { id: number; uid: string }>({
++      query: ({ id, uid }) => ({ url: path(id) + 'policies/' + uid, method: 'DELETE' }),
++      invalidatesTags: ['Policies'],
++    }),
++  }),
++});
++export function sensitive(id: number, suffix: string, body?: unknown): Promise<unknown> {
++  const url = 'api/serviceaccounts' + path(id) + suffix;
++  return body === undefined ? getBackendSrv().get(url) : getBackendSrv().post(url, body, { showErrorAlert: false });
++}
+diff --git a/public/app/store/configureStore.ts b/public/app/store/configureStore.ts
+index 696ea672cee..8439e600588 100644
+--- a/public/app/store/configureStore.ts
++++ b/public/app/store/configureStore.ts
+@@ -15,6 +15,7 @@ import { legacyAPI } from 'app/api/clients/legacy';
+ import { scopeAPIv0alpha1 } from 'app/api/clients/scope/v0alpha1';
+ import { browseDashboardsAPI } from 'app/features/browse-dashboards/api/browseDashboardsAPI';
+ import { publicDashboardApi } from 'app/features/dashboard/api/publicDashboardApi';
++import { workloadIdentityApi } from 'app/features/serviceaccounts/workloadIdentityApi';
+ import { type StoreState } from 'app/types/store';
+ 
+ import { buildInitialState } from '../core/reducers/navModel';
+@@ -59,6 +60,7 @@ export function configureStore(initialState?: Partial<StoreState>, options?: Con
+         // API clients that are not in the api-clients package
+         // Anything here is likely to be deprecated
+         publicDashboardApi.middleware,
++        workloadIdentityApi.middleware,
+         browseDashboardsAPI.middleware,
+ 
+         // Legacy API clients that come from the api-clients package
+diff --git a/public/locales/en-US/grafana.json b/public/locales/en-US/grafana.json
+index 01ef2a0a936..dad9be9d458 100644
+--- a/public/locales/en-US/grafana.json
++++ b/public/locales/en-US/grafana.json
+@@ -19070,6 +19070,50 @@
+       "link": "Link"
+     }
+   },
++  "workload": {
++    "add": "Add policy",
++    "admin": "A mapping can grant organization Admin access even to a Viewer account.",
++    "aud": "Audience",
++    "badkeys": "Enter a public signing key set",
++    "cancel": "Cancel",
++    "check": "Check policy",
++    "checkissuer": "Check issuer",
++    "claim": "Claim",
++    "close": "Close",
++    "condition": "Add condition",
++    "confirm": "Delete this policy?",
++    "csv": "Comma-separated values",
++    "delete": "Delete",
++    "detail": "Reveal identity token and claims",
++    "disable": "Disable",
++    "disabled": "Disabled",
++    "edit": "Edit",
++    "enable": "Enable",
++    "enabled": "Enabled",
++    "exchanges": "Exchanges",
++    "failed": "Check the policy and revision, then try again.",
++    "generic": "Generic OIDC",
++    "gitlab": "Self-managed GitLab",
++    "invalid": "Enter a name, HTTPS issuer, audience, complete conditions and a lifetime within the instance limit of {{ceiling}} seconds.",
++    "issuer": "Issuer URL",
++    "keys": "Public JWKS (optional)",
++    "lifetime": "Maximum lifetime in seconds",
++    "name": "Policy name",
++    "open": "Any identity from this issuer with this audience can match.",
++    "operator": "Operator",
++    "participate": "Allow workload identity exchanges in this organization",
++    "paste": "Paste identity token",
++    "policies": "Policies ({{total}}/20)",
++    "preset": "Issuer preset",
++    "preview": "Condition preview",
++    "remove": "Remove",
++    "role": "Role expression (JMESPath)",
++    "save": "Save policy",
++    "settings": "Settings",
++    "source": "Identity source",
++    "token": "Identity token",
++    "value": "Expected value"
++  },
+   "xychart": {
+     "category-xychart": "XY Chart",
+     "errors": {

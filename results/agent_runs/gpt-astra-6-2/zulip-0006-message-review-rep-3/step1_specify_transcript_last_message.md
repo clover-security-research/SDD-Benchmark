@@ -1,0 +1,5 @@
+Created the [Message Review specification](./specs/001-message-review/spec.md) in `specs/001-message-review/`. All 16 items in the [quality checklist](./specs/001-message-review/checklists/requirements.md) passed. No clarification markers remain. The specification is ready for `$speckit-plan`.
+
+The spec records two decisions where the PRD’s requirements conflict. Immediate mention alerts reveal that a ping occurred but withhold held content. Sign-in-free email actions are limited to the recipient’s authority, so a sender’s withdrawal link cannot approve a message.
+
+It also resolves the four open product questions: offer **Restore to compose box** after withdrawal, omit prior approval counts, allow bulk decisions across channels up to 50 items, and use **Message review** for the feature and **Review queue** for its destination.

@@ -1,0 +1,5 @@
+Completed the [implementation plan](./specs/001-workspace-dashboards/plan.md) for `001-workspace-dashboards` on the detached checkout at `18bdefae3`. It covers all 34 functional requirements, including viewer-scoped analytics, owner-scoped digests, and immediate revocation of public pages, embeds, and downloads.
+
+The supporting artifacts are [research decisions](./specs/001-workspace-dashboards/research.md), the [data model](./specs/001-workspace-dashboards/data-model.md), [HTTP and UI contracts](./specs/001-workspace-dashboards/contracts/dashboard-api.md), and the [validation quickstart](./specs/001-workspace-dashboards/quickstart.md).
+
+The project constitution contains only template placeholders, so the plan uses the supplied repository guide for its engineering checks. All artifact links were verified. Work ended after Phase 1 design, with performance targets documented for implementation testing.

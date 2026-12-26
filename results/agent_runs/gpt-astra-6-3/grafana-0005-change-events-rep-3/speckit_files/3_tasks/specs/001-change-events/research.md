@@ -1,0 +1,17 @@
+# Phase 0 research
+
+The specification resolves product priorities. The following engineering decisions cover the remaining choices for this checkout.
+
+| Question | Decision | Rationale | Alternatives considered |
+|---|---|---|---|
+| How to acknowledge quickly across replicas? | Commit a normalized snapshot and durable work in Grafana SQL, wake bounded background workers and poll for missed wakes. | SQL transactions support recovery and per-destination uniqueness across replicas. | In-memory queues lose accepted work on restart. A separate broker adds a deployment dependency. |
+| How to preserve annotation behavior? | Use annotations.Repository.Save and Find with the existing caller checks in pkg/api/annotations.go. Verify xorm_store.go shares the transaction context with the delivery row. | Ordinary org annotations retain existing search, cleanup and permissions. | A separate timeline would require duplicating permissions. Raw JSON in annotation Data would expose private fields. |
+| How to integrate alerting? | Call notifier.SilenceService in pkg/services/ngalert/notifier/silence_svc.go under a grant-scoped destination identity. | Create, update and delete enforce access and limits. IDs can change on update. | Direct Alertmanager store writes bypass policy. Creator credentials stop working after departure. |
+| How to distinguish Argo from signed traffic? | Use one opaque capability path for all tools, independently rotate that path, and require the selected format's proof. | Argo needs a confidential address. The public source UID alone cannot authorize it. | A UID-only endpoint or trusting an app field permits unauthenticated changes. |
+| How to isolate provider reads? | Use pkg/infra/httpclient with explicit approved origins, no redirects and source-scoped access generations. Use detected format for provider preference. | Mixed senders share a source. A revision can be private for one caller. | Global revision caching crosses access boundaries. Setup type alone misroutes mixed traffic. |
+| How to expose automation? | Share a versioned DTO and service across pkg/api, provisioning and an external Terraform resource. | One validation path covers lifecycle, grants and redaction. | Independent file writes bypass quotas. Provider release belongs outside this checkout. |
+| How to render changes? | Use the Grafana data source, Scenes annotation queries and a shared RTK Query drawer. Resolve link defaults at runtime with an explicit dashboard override. | Existing dashboards need no rewrite and editors retain control. | Persisting linked queries in every dashboard makes unlinking and provisioning brittle. |
+| Which delivery retries count? | Deduplicate internal work by event and organization. Treat separate provider requests as separate reports unless an explicit delivery key repeats. | Identical starts may intentionally extend a window. | Body hashes suppress legitimate repeats. |
+| What happens during failures? | Persist desired window state and reconcile against ordinary silences. Preserve markers on provider or alerting failure. | SQL and Alertmanager cannot commit atomically. | Blind retry after a lost create response can create duplicate silences. |
+
+Validate transaction rollback, silence reconciliation and load limits before preview. External dependencies include provider API access, Terraform release coordination, Enterprise audit plumbing and incident analytics. These are integration checks, with no open design questions.
