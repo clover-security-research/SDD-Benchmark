@@ -7,6 +7,7 @@ What is needed to run SDD-Bench-10-6-4 on an agent and judge it: copied from `ev
 | `scripts/run_agent_with_speckit_and_llm_judge_on_prds.py` | runs an agent through Spec Kit on each PRD, then the judges (entry point) |
 | `scripts/run_benchmark_queue.py` | runs several models on many PRDs from one shared queue (limits, retries, resume); `--plan` shows what would run |
 | `scripts/run_agent_on_prd_with_speckit.py` | one agent run: Spec Kit init, then specify / plan / tasks / implement, each a separate session; the step prompts are in this file |
+| `scripts/build_explorer.py` | the interactive report, `results/index.html` (GitHub Pages), from `results/tables/` |
 | `scripts/build_report.py`, `scripts/serve_report.py`, `scripts/make_readme_figures.py` | the results report (`serve_report.py`: with checkboxes for the models) and the README charts, from `results/tables/` |
 | `scripts/run_llm_judge.py` | judges a patch against a PRD's mitigations, one judge per agent config |
 | `scripts/run_agent_and_llm_judge_on_prds.py`, `scripts/run_agent_on_prd.py` | the shared runner and the plain (no Spec Kit) agent run |

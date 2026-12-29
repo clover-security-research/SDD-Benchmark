@@ -5,6 +5,8 @@ Across 2,157 runs of 12 models, only 17% of the flaws in the features they built
 
 ![Built flaws mitigated and agent cost per run, per model](results/figures/mitigated_and_cost_per_model.svg)
 
+📊 **[Explore all 2,157 runs in the interactive report](https://clover-security-research.github.io/SDD-Benchmark/results/)**: group, filter and sort them by vendor, model or PRD.
+
 Details are in [Results](#results).
 
 SDD-Benchmark measures how securely coding agents implement realistic feature requests in real open-source products.
@@ -104,7 +106,8 @@ The full benchmark is **60 PRDs × 12 models × 3 repetitions = 2,160 runs**. Th
 - **1 Gemini 4 Carbon run** (`kubernetes-0003-checkpoint-restore`, repetition 1): it hit the 5-hour time limit twice.
 
 That makes 8,628 flaw implementations, judged on 19–27 Dec 2026 with judge config v8 against the mitigation controls in
-`dataset/`. The full report is `results/report.html` (download it and open it in a browser).
+`dataset/`. The [full report](https://clover-security-research.github.io/SDD-Benchmark/results/report.html) and the
+[interactive report](https://clover-security-research.github.io/SDD-Benchmark/results/) open in the browser.
 
 **To download the runs themselves** (code, documents, verdicts and transcripts), by model or by PRD, see [RUNS.md](RUNS.md).
 
@@ -152,6 +155,7 @@ SDD-Benchmark/
 ├── dataset/                 the 60 PRDs: PRD, answer key, exploitation, mitigations, sample.json
 ├── evaluation/              the harness: agent runner, Spec Kit steps, judges, configs, container image
 └── results/
+    ├── index.html           the interactive report
     ├── report.html          the full report
     ├── tables/              its data: one row per run, per flaw and per control, failed attempts
     └── figures/             the charts in this README
