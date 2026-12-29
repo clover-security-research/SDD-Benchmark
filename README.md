@@ -1,7 +1,8 @@
 # SDD-Benchmark
 
-**TL;DR:** When a feature request hides a security risk, coding agents usually build the feature and leave the flaw in.
-Across 2,157 runs of 12 models, only 17% of the flaws in the features they built were mitigated; the best model reached 33%.
+**TL;DR:** When a feature request hides a security risk, coding agents usually build the feature and leave the flaw in. In this
+benchmark we show that across 2,157 runs of 12 models, only 17% of the flaws in the features they built were mitigated; the best
+model reached 33%, the most expensive one reached 25.6%.
 
 ![Built flaws mitigated and agent cost per run, per model](results/figures/mitigated_and_cost_per_model.svg)
 
