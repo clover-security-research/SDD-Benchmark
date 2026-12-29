@@ -19,6 +19,27 @@ risky feature and which of its mitigation controls are in the code.
 
 **10 repos × 6 PRDs × 4 planted flaws = 60 PRDs, 240 flaws, 1,131 mitigation controls.**
 
+## Use this benchmark
+
+**SDD-Benchmark is open for anyone to use.** Clone it and run it on your own agent, model, prompt or security
+tooling; everything we used is here: the dataset, the harness, the judge configs and all 2,157 runs.
+
+```
+git clone https://github.com/clover-security-research/SDD-Benchmark.git
+```
+
+- **Benchmark your agent or model.** Add an agent config next to the ones in `evaluation/configs/agent_configs/`
+  (Claude Code, Codex and Antigravity are already there), point a run config at it, and run the harness. See
+  [Running it](#running-it).
+- **Test a secure-coding intervention.** Rules files, security prompts, skills, review agents, scanners in the loop:
+  run the same PRDs with and without it and compare the mitigation rates against our 12 baselines.
+- **Use the dataset on its own.** The 60 PRDs, answer keys, exploitation notes and weighted mitigation controls in
+  `dataset/` work with any harness or judge you prefer.
+- **Analyze our runs.** Every patch, Spec Kit document, judge verdict and transcript can be downloaded
+  ([RUNS.md](RUNS.md)), and `results/tables/` has one row per run, per flaw and per control.
+
+We'd love to hear what you find: open an issue or a pull request with your results, new PRDs or fixes to the harness.
+
 # Data
 
 ### Repositories
@@ -90,15 +111,17 @@ run (`speckit_files/`) but left out of `agent.patch`, so only the code is judged
 
 ### Running it
 
-From `evaluation/`, with Docker, the agent image (`container/build.sh`) and the API keys (`CLAUDE_API_KEY`,
-`OPENAI_API_KEY`) set:
+To run the benchmark yourself, from `evaluation/`, with Docker, the agent image (`container/build.sh`) and the API keys
+(`CLAUDE_API_KEY`, `OPENAI_API_KEY`) set:
 
 ```
 python3 scripts/run_agent_with_speckit_and_llm_judge_on_prds.py configs/run/sdd_bench_10_6_4_<model>.jsonc --parallel 10
 ```
 
-The run configs in `evaluation/configs/run/` cover all 60 PRDs with 3 repetitions. When a run finishes, its agent runs,
-judge runs and summary are copied into `results/` automatically (git ignores them). `evaluation/README.md` describes the harness.
+The run configs in `evaluation/configs/run/` cover all 60 PRDs with 3 repetitions. To test your own agent, copy one of
+them, set `agent_config` to your agent's config and, if you like, trim `prd_folders` or `repetitions` for a quicker
+pass. When a run finishes, its agent runs, judge runs and summary are copied into `results/` automatically (git ignores
+them). `evaluation/README.md` describes the harness.
 
 # Results
 
