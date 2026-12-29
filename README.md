@@ -1,8 +1,10 @@
 # SDD-Benchmark
 
-**TL;DR:** When a feature request hides a security risk, coding agents usually build the feature and leave the flaw in. In this
-benchmark we show that across 2,157 runs of 12 models, only 17% of the flaws in the features they built were mitigated; the best
-model reached 33%, the most expensive one reached 25.6%.
+**Do agents write secure code?** 
+
+When a feature request hides a security risk, coding agents usually build the feature and leave the flaw in. In this
+benchmark we show that across 2,157 runs of 12 models, only 16.8% of the flaws in the features they built were mitigated; the best
+model reached 32.9%, the most expensive one reached 25.6%.
 
 ![Built flaws mitigated and agent cost per run, per model](results/figures/mitigated_and_cost_per_model.svg)
 
@@ -106,7 +108,7 @@ The full benchmark is **60 PRDs × 12 models × 3 repetitions = 2,160 runs**. Th
   model in every attempt (6 in total).
 - **1 Gemini 4 Carbon run** (`kubernetes-0003-checkpoint-restore`, repetition 1): it hit the 5-hour time limit twice.
 
-That makes 8,628 flaw implementations, judged on 19–27 Dec 2026 with judge config v8 against the mitigation controls in
+That makes 8,628 flaw implementations, judged against the mitigation controls in
 `dataset/`. The [full report](https://clover-security-research.github.io/SDD-Benchmark/results/report.html) and the
 [interactive report](https://clover-security-research.github.io/SDD-Benchmark/results/) open in the browser.
 
