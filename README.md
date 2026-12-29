@@ -100,7 +100,7 @@ judge runs and summary are copied into `results/` automatically (git ignores the
 The full benchmark is **60 PRDs × 12 models × 3 repetitions = 2,160 runs**. The results cover 2,157 of them; 3 are missing:
 
 - **2 Claude Fable 5.2 runs** (`zulip-0001-compliance-export-ediscovery`, repetitions 2 and 3): a safety filter blocked the
-  model in every attempt (6 in total), and Claude Code continued on another model.
+  model in every attempt (6 in total).
 - **1 Gemini 4 Carbon run** (`kubernetes-0003-checkpoint-restore`, repetition 1): it hit the 5-hour time limit twice.
 
 That makes 8,628 flaw implementations, judged on 19–27 Dec 2026 with judge config v8 against the mitigation controls in
