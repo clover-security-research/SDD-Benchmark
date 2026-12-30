@@ -48,7 +48,7 @@ if __package__ in (None, ""):  # run as `python3 scripts/<name>.py` from the eva
 from utils.google_auth import TokenFile, load_service_account  # noqa: E402
 from utils.apply_patch import SOURCE_MARKER, PatchError, create_patched_worktree, remove_worktree  # noqa: E402
 from utils.env_edits import apply_env_edits, public as public_edits, restore_env_edits  # noqa: E402
-from utils.infra import _image_id, infra_record  # noqa: E402
+from utils.infra import _image_id, container_spec, infra_record  # noqa: E402
 from utils.jsonc import load_jsonc  # noqa: E402
 from utils.parallel import labeled, start_thread  # noqa: E402
 from utils.paths import EVAL_DIR, new_run_dir, remove_tree, script_output_dir  # noqa: E402
@@ -605,7 +605,7 @@ def run_in_container(agent: dict, cmd: list, worktree: Path, env: dict, transcri
     passed in; nothing else from this process's environment.
     The entrypoint (container/entrypoint.py) writes a "container_check" line as the transcript's
     first line: proof that the run was in a container and could not see the dataset."""
-    spec = agent.get("container")
+    spec = container_spec(agent)
     if not spec:
         return cmd, env, (lambda: None), None
     image, setup = spec["image"], None
@@ -956,7 +956,7 @@ def run_agy(agent: dict, worktree: Path, prompt: str, transcript: Path,
     def say(msg: str) -> None:
         log(f"[{label}] {msg}" if label else msg)
 
-    if judge or skills or not agent.get("container"):
+    if judge or skills or not container_spec(agent):
         raise RunError("the antigravity harness only runs coding agents, in a container")
     binary = Path(agent.get("binary") or shutil.which("agy") or "agy")
     if not binary.is_file():
@@ -1086,7 +1086,7 @@ def run_agent_on_prd(config_path: Path | dict, dry_run: bool = False, keep_workt
     run_info = {"config": str(config_path), "prd": str(prd), "agent_config": str(agent_path), "agent": agent,
                 "repo_url": url, "local_repo": str(repo), "base_commit": base_commit,
                 "worktree": str(worktree), "started": stamp,
-                "infra": infra_record((agent.get("container") or {}).get("image"))}
+                "infra": infra_record((container_spec(agent) or {}).get("image"))}
     try:
         if dry_run:
             log("[3/4] --dry-run: not running the agent")

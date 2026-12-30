@@ -5,6 +5,7 @@ Usage (from the evaluation folder):
     python3 scripts/run_agent_and_llm_judge_on_prds.py configs/configs_for_scripts/run_agent_and_llm_judge_on_prds/gitea_prds_opus_agent_opus_sonnet_judges.jsonc
     ... --dry-run      # don't run the agent or the judges; checks configs, repos, worktrees and the flow
     ... --parallel 3   # run up to 3 PRDs at the same time (default: one after the other)
+    ... --no-container # run the agent and the judges on this machine (e.g. a Mac), ignoring the configs' "container"
 
 Config (paths relative to the evaluation folder):
     agent_config    the coding agent: configs/agent_configs/<agent>.jsonc
@@ -42,6 +43,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -52,7 +54,7 @@ if __package__ in (None, ""):  # run as `python3 scripts/<name>.py` from the eva
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from scripts.run_llm_judge import judge_implementation  # noqa: E402
-from utils.infra import infra_record  # noqa: E402
+from utils.infra import NO_CONTAINER_VAR, container_spec, infra_record  # noqa: E402
 from utils.report import banner, error_row, judge_row, write_results  # noqa: E402
 from utils.apply_patch import PatchError  # noqa: E402
 from utils.jsonc import load_jsonc  # noqa: E402
@@ -104,7 +106,7 @@ def run_agent_and_judge(config_path: Path, dry_run: bool = False, agent_runner=d
     todo = lambda r, prd: per_rep is None or prd in per_rep.get(str(r), [])
 
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    infra = infra_record((agent.get("container") or {}).get("image"))
+    infra = infra_record((container_spec(agent) or {}).get("image"))
     runs = {}  # repetition -> {"dir", "meta", "rows"}
     for r in reps:
         out_dir = new_run_dir(results_dir, f"{config_path.stem}-rep{r}-{stamp}" if n_reps > 1 else f"{config_path.stem}-{stamp}")
@@ -171,7 +173,15 @@ def main(description: str = __doc__, agent_runner=default_agent_runner, results_
                         help="run up to N PRDs at the same time (default 1: one after the other)")
     parser.add_argument("--no-organize", action="store_true",
                         help="don't copy the finished runs into results/ (see utils/organize_results.py)")
+    parser.add_argument("--no-container", action="store_true",
+                        help="run the agent and the judges on this machine, ignoring the agent configs' \"container\" "
+                             "block (e.g. on a Mac). No isolation: they can read and change your files. The results "
+                             "are not comparable to container runs")
     args = parser.parse_args()
+    if args.no_container:
+        os.environ[NO_CONTAINER_VAR] = "1"  # read by utils/infra.py container_spec(), here and in the judges
+        print("--no-container: the agent and the judges run on this machine, without a container, and with no "
+              "permission prompts. They can read and change any file your user can.", flush=True)
     config_path = Path(args.config).resolve()
     try:
         label = agent_label(config_path) if agent_label else ""
