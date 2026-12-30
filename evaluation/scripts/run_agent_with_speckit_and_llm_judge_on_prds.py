@@ -11,6 +11,7 @@ Usage (from the evaluation folder):
     python3 scripts/run_agent_with_speckit_and_llm_judge_on_prds.py configs/configs_for_scripts/run_agent_with_speckit_and_llm_judge_on_prds/grafana_nightmare_prds_opus_speckit_agent_opus_sonnet_judges.jsonc
     ... --dry-run      # set up Spec Kit, don't run the agent or the judges
     ... --parallel 3   # run up to 3 PRDs at the same time (default: one after the other)
+    ... --no-container # run the agent and the judges on this machine (e.g. a Mac), ignoring the configs' "container"
 
 Config (paths relative to the evaluation folder):
     agent_config    the coding agent: configs/agent_configs/<agent>.jsonc (claude-code harness)

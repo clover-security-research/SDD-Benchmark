@@ -63,7 +63,7 @@ from scripts.run_agent_on_prd import (AGENT_WORKTREES_DIR, RunError, ensure_repo
                                       HARNESSES, log, read_sample, verify_patch)
 from utils.apply_patch import PatchError, create_patched_worktree, remove_worktree  # noqa: E402
 from utils.env_edits import apply_env_edits, public as public_edits, restore_env_edits  # noqa: E402
-from utils.infra import infra_record  # noqa: E402
+from utils.infra import container_spec, infra_record  # noqa: E402
 from utils.jsonc import load_jsonc  # noqa: E402
 from utils.parallel import parallel_arg, run_parallel  # noqa: E402
 from utils.paths import EVAL_DIR, new_run_dir, script_output_dir  # noqa: E402
@@ -325,7 +325,7 @@ def run_agent_on_prd_with_speckit(config: dict, dry_run: bool = False, keep_work
                 "speckit": {"version": version, "init_command": " ".join(init_cmd), "steps": []},
                 "repo_url": url, "local_repo": str(repo), "base_commit": base_commit,
                 "worktree": str(worktree), "started": stamp,
-                "infra": infra_record((agent.get("container") or {}).get("image"))}
+                "infra": infra_record((container_spec(agent) or {}).get("image"))}
     base_specs = set(git(["ls-tree", "-r", "--name-only", base_commit, "--", "specs"], cwd=worktree).stdout.split("\n"))
     init_paths: set = set()
     env_edits: list = []
