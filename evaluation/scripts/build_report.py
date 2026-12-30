@@ -99,7 +99,8 @@ def missing_table(d: dict, models: dict, why: dict) -> str:
 
 
 def funnel_table(flaws: list, names: list) -> str:
-    """The funnel of section 6.1 for each model, with the same percentages: of all the model's flaws, or of all their controls."""
+    """The funnel of section 6.1 for each model, with the same percentages: of all the model's flaws or all their controls,
+    and for the verdicts (Agreed MET/NOT MET, MET) of the controls of its built flaws."""
     rows = []
     for name in [*names, None]:
         fs = [f for f in flaws if name in (None, f["model"])]
@@ -109,10 +110,10 @@ def funnel_table(flaws: list, names: list) -> str:
         same, met = sum(a == b for a, b in pairs), sum(a == b == "MET" for a, b in pairs)
         p = lambda n, of: f'{n:,} <span class="muted">({report.pct(n, of)})</span>'
         rows.append([report.show_model(name) if name else "Total", f"{len(fs):,}", p(len(agreed), len(fs)), p(len(built), len(fs)),
-                     f"{controls:,}", p(of_built, controls), p(same, controls), p(met, controls)])
+                     f"{controls:,}", p(of_built, controls), p(same, of_built), p(met, of_built)])
     return ("<h3>The funnel by model</h3>" + report.table(["Model", "Flaws", "Agreed BUILT/NOT BUILT", "BUILT", "Controls", "Controls of built flaws",
                                                            "Agreed MET/NOT MET", "MET"], rows[:-1], rows[-1])
-            + '<p class="note">In brackets, as in the funnel above: the share of the "Flaws" column for flaws, and of the "Controls" column for controls.</p>')
+            + '<p class="note">In brackets, as in the funnel above: the share of the "Flaws" column for flaws, of the "Controls" column for the controls of built flaws, and of the "Controls of built flaws" column for Agreed MET/NOT MET and MET.</p>')
 
 
 def repetitions_table(d: dict, models: dict) -> str:

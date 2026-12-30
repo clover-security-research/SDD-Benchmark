@@ -497,7 +497,12 @@ def render(d: dict, cfg: dict) -> dict | str:
         f0 = sum(1 for r in runs for (p_, _) in classes if p_ == r["prd"])
         c0 = sum(per_flaw[k] for r in runs for k in classes if k[0] == r["prd"])
         F, C = f0, c0
-        BF, BC = len(f1), nc(f1)   # percentages: of the flaws / controls of the no-error runs
+        BF, BC, BB = len(f1), nc(f1), nc(f3)
+        # percentages, as in the results tables: the built stages of the flaws / controls of the no-error runs, the verdict
+        # stages (Agreed MET/NOT MET, MET) of the controls of the built flaws, the only ones that count toward a score
+        verdict_stages = ("Agreed MET/NOT MET", "MET")
+        base_of = lambda stage, unit: ((BF, "flaws in no-error runs") if unit == "flaws" else
+                                       (BB, "controls of built flaws") if stage in verdict_stages else (BC, "controls in no-error runs"))
         stages = [("All runs", [("flaws", f0, None), ("controls", c0, None)]),
                   ("No error runs", [("flaws", len(f1), f0), ("controls", nc(f1), c0)]),
                   ("Agreed BUILT/NOT BUILT", [("flaws", len(f2), len(f1)), ("controls", nc(f2), nc(f1))]),
@@ -521,11 +526,11 @@ def render(d: dict, cfg: dict) -> dict | str:
                 full = F if kind == "flaws" else C
                 w = max(BL * n / full, 2)
                 unit = "flaws" if kind == "flaws" else "controls"
-                base = BF if kind == "flaws" else BC
-                share = f" · {100 * n / base:.1f}%" if prev else ""   # of the no-error-runs bar of its kind (see the legend)
+                base, base_name = base_of(name, unit)
+                share = f" · {100 * n / base:.1f}%" if prev else ""   # of base_of (see the legend)
                 if not prev and kind == "flaws":      # the top flaws bar: how the number is made
                     share = " = " + cfg["funnel_top"].format(flaws=len(classes), runs=len(runs))
-                tip = f"<b>{n:,} {unit}</b>" + (f" ({100 * n / base:.1f}% of the {base:,} {unit} in no-error runs)" if prev else share) + (f"<br><span class='muted'>{E(tips[name])}</span>" if name in tips and kind != "flaws" or name in tips and len(bars) == 2 and kind == "flaws" else "")
+                tip = f"<b>{n:,} {unit}</b>" + (f" ({100 * n / base:.1f}% of the {base:,} {base_name})" if prev else share) + (f"<br><span class='muted'>{E(tips[name])}</span>" if name in tips and kind != "flaws" or name in tips and len(bars) == 2 and kind == "flaws" else "")
                 label = f"{n:,} {unit}{share}"
                 tw = len(label) * (7.2 if kind == "flaws" else 7.5)       # ~ text width at 14px
                 inside = w >= tw + 22                                     # long bar: the label goes inside it
@@ -555,8 +560,8 @@ def render(d: dict, cfg: dict) -> dict | str:
                 unit = drop_unit[si]
                 count = lambda st: next(n for kind, n, _ in st[1] if (kind == "flaws") == (unit == "flaws"))
                 lost = count(stages[si]) - count(stages[si + 1])
-                total = (F if unit == "flaws" else C) if si == 0 else (BF if unit == "flaws" else BC)
-                of = f"of all {total:,} {unit}" if si == 0 else f"of the {total:,} {unit} in no-error runs"
+                total, total_name = (F if unit == "flaws" else C, unit) if si == 0 else base_of(stages[si + 1][0], unit)
+                of = f"of {'all' if si == 0 else 'the'} {total:,} {total_name}"
                 pct_l = "" if si == 0 else f" ({100 * lost / total:.1f}%)"   # the error-runs drop: count only
                 one = unit[:-1] if lost == 1 else unit
                 gy, k = y + 4, "" if unit == "flaws" else " fa-c"
@@ -573,14 +578,14 @@ def render(d: dict, cfg: dict) -> dict | str:
         right = max(BX + BL, max(e for _, e in label_end)) + 12
         legend = ('<div class="legend fleg"><span><i class="sw fb-flaws"></i>flaws</span>'
                   '<span><i class="sw fb-controls"></i>controls</span>'
-                  f'<span><b>%</b> = share of the {BF:,} flaws or {BC:,} controls of the no-error runs</span>'
+                  f'<span><b>%</b> = share of the {BF:,} flaws or {BC:,} controls of the no-error runs; for Agreed MET/NOT MET and MET, of the {BB:,} controls of built flaws</span>'
                   '<span>hover a bar or an arrow for details</span></div>')
         note = cfg["funnel_note"].format(flaws=len(classes), controls=sum(per_flaw.values()), F=F, C=C,
                                          runs=len(runs), ok=cnt["success"], err=len(runs) - cnt["success"])
         return (f'<h3>6.1 From planted flaws to controls met by both judges</h3>{legend}'
                 f'<svg viewBox="0 0 {right:.0f} {H}" width="100%" style="max-width:{right * 1.15:.0f}px" role="img" aria-label="Funnel from planted flaws '
                 f'to controls met by both judges">{body}</svg><p class="note">{note} A flaw is excluded as not '
-                f'built if either judge tagged its attack surface not built. Percentages: of the flaws or controls of the runs without errors (the "No error runs" bars, 100%).</p>')
+                f'built if either judge tagged its attack surface not built. Percentages: of the flaws or controls of the runs without errors (the "No error runs" bars), and for Agreed MET/NOT MET and MET, of the controls of the built flaws (the "BUILT" controls bar), as in sections 1 and 7.5.</p>')
 
     def cost_section() -> str:
         """Agent and judge cost of the runs and judgings in this report (Claude Code's reported cost; Codex's tokens at
