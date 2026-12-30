@@ -50,27 +50,16 @@ export OPENAI_API_KEY=...
 
 The zulip PRDs need one more image; see [evaluation/README.md](evaluation/README.md).
 
-**3. Write a run config** with the model's agent config from `configs/agent_configs/` and the PRDs from `../dataset/`:
+**3. Choose a run config** in [`configs/run/`](evaluation/configs/run/):
 
-```
-cat > configs/run/my_run.jsonc <<'EOF'
-{
-  "agent_config": "configs/agent_configs/claude_code_opus_5_6_container.jsonc",
-  "judge_config": "configs/judge_configs/opus_5_5_and_gpt_sol_6_2_pr_security_verdict_v8.jsonc",
-  "repetitions": 1,
-  "prd_folders": ["../dataset/gitea-0001-deployment-environments"]
-}
-EOF
-```
-
-For the full benchmark (60 PRDs × 3 repetitions), copy
-[`configs/run/sdd_bench_10_6_4_opus_5_5.jsonc`](evaluation/configs/run/sdd_bench_10_6_4_opus_5_5.jsonc) and change its
-`agent_config`.
+- `sdd_bench_<model>.jsonc`: the full benchmark for one model (60 PRDs × 3 repetitions), e.g. `sdd_bench_opus_5_6.jsonc`.
+- `example_one_prd.jsonc`: one PRD, once, to test your setup first. Set its `agent_config` to the model's file in
+  `configs/agent_configs/`.
 
 **4. Run it.**
 
 ```
-python3 scripts/run_agent_with_speckit_and_llm_judge_on_prds.py configs/run/my_run.jsonc --parallel 6
+python3 scripts/run_agent_with_speckit_and_llm_judge_on_prds.py configs/run/sdd_bench_opus_5_6.jsonc --parallel 6
 ```
 
 Options:

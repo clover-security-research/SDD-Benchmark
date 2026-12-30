@@ -535,7 +535,7 @@ class Queue:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("config", help="e.g. configs/run/sdd_bench_10_6_4_six_models_queue.jsonc")
+    parser.add_argument("config", help="a queue config, configs/run/<queue>.jsonc (see this file's docstring)")
     parser.add_argument("--plan", action="store_true", help="show what would run and start nothing")
     parser.add_argument("--status", action="store_true", help="show the queue's progress and start nothing")
     parser.add_argument("--retry-failed", action="store_true", help="give failed runs new attempts and unpause models")

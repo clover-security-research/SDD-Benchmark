@@ -16,12 +16,12 @@ What is needed to run SDD-Bench-10-6-4 on an agent and judge it: copied from `ev
 | `skills/pr-security-verdict-v7/` | the judge skill |
 | `configs/agent_configs/` | the agents: Claude Code + Opus 5.5, Codex + GPT Sol 6.2 (in containers) |
 | `configs/judge_configs/` | judge config v8: Opus 5.5 + GPT Sol 6.2 (and GPT Sol 6.2 alone) |
-| `configs/run/` | run configs for SDD-Bench-10-6-4, one per model |
+| `configs/run/` | run configs: `sdd_bench_<model>.jsonc`, the full benchmark for each model, and `example_one_prd.jsonc` |
 | `INFRA.md` | the infrastructure versions |
 
 Run, from this folder:
 
-    python3 scripts/run_agent_with_speckit_and_llm_judge_on_prds.py configs/run/sdd_bench_10_6_4_opus_5_5.jsonc --parallel 6
+    python3 scripts/run_agent_with_speckit_and_llm_judge_on_prds.py configs/run/sdd_bench_opus_5_5.jsonc --parallel 6
 
 Requirements: Docker, the agent image (`container/build.sh`), the repos' clones (the scripts clone from the URLs in each
 PRD's `sample.json`), `CLAUDE_API_KEY` / `OPENAI_API_KEY`. Outputs go to `../outputs/`. Docker Hub images are cached in `~/.cache/sdd-benchmark/image_cache` (set `SSD_IMAGE_CACHE_DIR` for
