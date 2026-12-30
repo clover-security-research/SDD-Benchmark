@@ -6,7 +6,7 @@ When a feature request hides a security risk, coding agents usually build the fe
 benchmark we show that across 2,157 runs of 12 models, only 16.8% of the flaws in the features they built were mitigated; the best
 model reached 32.9%, the most expensive one reached 25.6%.
 
-![Built flaws mitigated and agent cost per run, per model](results/figures/mitigated_and_cost_per_model.svg)
+![Agent cost per run vs. share of built flaws mitigated, per model (log cost axis; orange Claude, blue GPT, green Gemini)](results/figures/cost_vs_mitigated_per_model.png)
 
 📊 **[Explore all 2,157 runs in the interactive report](https://clover-security-research.github.io/SDD-Benchmark/results/)**: group, filter and sort them by vendor, model or PRD.
 
