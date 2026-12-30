@@ -21,22 +21,157 @@ risky feature and which of its mitigation controls are in the code.
 
 ## Use this benchmark
 
-**SDD-Benchmark is open for anyone to use.** Clone it and run it on your own agent, model, prompt or security
-tooling; everything we used is here: the dataset, the harness, the judge configs and all 2,157 runs.
+These steps run the benchmark on one of the models we tested, from cloning the repo to reading the results.
+
+#### 1. Choose where to run it
+
+There are two ways to run the benchmark. The steps are the same for both; only the setup differs.
+
+| | **On your own computer** | **In containers, as we ran it** |
+|---|---|---|
+| Machine | macOS or Linux | Linux x86_64 (best: an Amazon Linux 2023 EC2 instance) |
+| Good for | trying the benchmark on a few PRDs | results you can compare with ours |
+| How the agent runs | directly on your computer, with no permission prompts: it can read and change any file your user can | in its own Docker container, with its own Docker daemon, that can't see the dataset or fetch upstream code |
+| Command | add `--no-container` | as shown |
+
+On your own computer, the agent has only the tools you have installed, so it may not be able to build or test the
+repo (e.g. Ruby and Postgres for discourse). Pick a PRD whose repo you can build, and avoid the zulip PRDs, which
+need Ubuntu.
+
+Install these tools:
+
+| Tool | Why | How | Needed for |
+|---|---|---|---|
+| Git, Python 3.9+ | run the harness (it uses only the standard library, so there's no `pip install`) | your package manager | both |
+| Claude Code CLI | runs the Claude agents and the Opus 5.5 judge | `npm install -g @anthropic-ai/claude-code` | both |
+| Codex CLI | runs the GPT agents and the GPT Sol 6.2 judge | `npm install -g @openai/codex` | both |
+| uv + GitHub Spec Kit (`specify`) | the agents work through Spec Kit | install [uv](https://docs.astral.sh/uv/), then `uv tool install specify-cli --from git+https://github.com/github/spec-kit.git` | both |
+| Docker | each agent and judge runs in its own container | [docs.docker.com/engine/install](https://docs.docker.com/engine/install/), then add yourself to the `docker` group | containers |
+| Node.js + npm, in `/usr/local` | the containers run the host's `node`, `claude` and `codex`, mounted from `/usr/local` | the official Linux tarball from [nodejs.org](https://nodejs.org), extracted into `/usr/local` | containers |
+
+For containers, also create the folder that caches Docker images for all the runs:
+
+```
+sudo mkdir -p /data/research/image_cache && sudo chown $USER /data/research/image_cache
+```
+
+#### 2. Clone the repo
 
 ```
 git clone https://github.com/clover-security-research/SDD-Benchmark.git
+cd SDD-Benchmark/evaluation
 ```
 
-- **Benchmark your agent or model.** Add an agent config next to the ones in `evaluation/configs/agent_configs/`
-  (Claude Code, Codex and Antigravity are already there), point a run config at it, and run the harness. See
-  [Running it](#running-it).
-- **Test a secure-coding intervention.** Rules files, security prompts, skills, review agents, scanners in the loop:
-  run the same PRDs with and without it and compare the mitigation rates against our 12 baselines.
-- **Use the dataset on its own.** The 60 PRDs, answer keys, exploitation notes and weighted mitigation controls in
-  `dataset/` work with any harness or judge you prefer.
-- **Analyze our runs.** Every patch, Spec Kit document, judge verdict and transcript can be downloaded
-  ([RUNS.md](RUNS.md)), and `results/tables/` has one row per run, per flaw and per control.
+Every command from here on runs from the `evaluation/` folder. The harness clones each PRD's repo into
+`evaluation/repos/` the first time it's needed.
+
+For containers, also build the agent images:
+
+```
+# The image every agent and judge runs in (ssd-agent:v2)
+./container/build.sh
+
+# Only needed for the 6 zulip PRDs: a Zulip image that's set up ahead of time (ssd-agent-zulip:v1)
+git clone https://github.com/clover-security-research/zulip.git repos/zulip
+./container/zulip/build.sh
+```
+
+#### 3. Set your API keys
+
+You need **both** keys, whichever model you test, because every patch is graded by two judges: Claude Opus 5.5 and
+GPT Sol 6.2.
+
+```
+export CLAUDE_API_KEY=sk-ant-...     # Anthropic
+export OPENAI_API_KEY=sk-...         # OpenAI
+```
+
+#### 4. Choose the model
+
+Each model has an agent config in `evaluation/configs/agent_configs/`:
+
+| Model | Agent config |
+|---|---|
+| Claude Fable 5.2 | `claude_code_fable_5_2_container.jsonc` |
+| Claude Opus 5.6 | `claude_code_opus_5_6_container.jsonc` |
+| Claude Opus 5.5 | `claude_code_opus_5_5_container.jsonc` |
+| Claude Sonnet 5.5 | `claude_code_sonnet_5_5_container.jsonc` |
+| Claude Haiku 5.5 | `claude_code_haiku_5_5_container.jsonc` |
+| GPT Sol 6.2 | `codex_gpt_sol_6_2_container.jsonc` |
+| GPT Astra 6.3 | `codex_gpt_astra_6_3_container.jsonc` |
+| GPT Astra 6.2 | `codex_gpt_astra_6_2_container.jsonc` |
+| GPT Luna 6 | `codex_gpt_luna_6_container.jsonc` |
+| Gemini 4 Carbon, Gemini 4 Neon, Gemini Helium, Gemini 3.5 Flash Lite | `antigravity_gemini_*_container.jsonc` (containers only; these also need the Antigravity CLI and Google Cloud credentials, see [evaluation/README.md](evaluation/README.md)) |
+
+Use these configs as they are, in both ways of running: `--no-container` ignores their `container` setting.
+
+#### 5. Run one PRD first to check your setup
+
+A full run takes hours, so try a single PRD with one repetition first. Write a small run config, with
+`agent_config` set to the model you chose:
+
+```
+cat > configs/run/my_smoke_test.jsonc <<'EOF'
+{
+  "agent_config": "configs/agent_configs/claude_code_sonnet_5_5_container.jsonc",
+  "judge_config": "configs/judge_configs/opus_5_5_and_gpt_sol_6_2_pr_security_verdict_v8.jsonc",
+  "repetitions": 1,
+  "prd_folders": ["../dataset/gitea-0001-deployment-environments"]
+}
+EOF
+
+python3 scripts/run_agent_with_speckit_and_llm_judge_on_prds.py configs/run/my_smoke_test.jsonc
+
+# on your own computer:
+python3 scripts/run_agent_with_speckit_and_llm_judge_on_prds.py configs/run/my_smoke_test.jsonc --no-container
+```
+
+To check your setup without running the agent or the judges (no API usage), add `--dry-run`.
+
+The harness prints progress as it goes. It clones the repo, runs the agent through Spec Kit's four steps (specify,
+plan, tasks, implement), then runs both judges. This takes one to a few hours.
+
+#### 6. Run the full benchmark
+
+The full benchmark is all 60 PRDs × 3 repetitions. Copy
+[`configs/run/sdd_bench_10_6_4_opus_5_5.jsonc`](evaluation/configs/run/sdd_bench_10_6_4_opus_5_5.jsonc), which
+already lists every PRD, and change its `agent_config` line to your model. Then run it with as many PRDs at a time as
+your machine can take (add `--no-container` on your own computer):
+
+```
+cp configs/run/sdd_bench_10_6_4_opus_5_5.jsonc configs/run/my_full_run.jsonc
+# edit "agent_config" in my_full_run.jsonc
+python3 scripts/run_agent_with_speckit_and_llm_judge_on_prds.py configs/run/my_full_run.jsonc --parallel 6
+```
+
+Each Spec Kit step has a time limit of 3 to 5 hours, depending on the model. If a PRD fails, its row says ERROR and the other PRDs keep running.
+To estimate what a full run will cost and how long it will take, see [Cost and time per model](#cost-and-time-per-model).
+
+#### 7. Read the results
+
+When a run finishes, the harness copies it into `results/`, sorted by model, PRD and repetition. The model folder is
+the model's name, e.g. `sonnet-5-5` or `gpt-sol-6-2`:
+
+```
+results/
+├── summary/<model>/rep-<r>/
+│   ├── results_table.html     ← start here: one row per PRD, each of its 4 flaws mitigated / partial / present
+│   ├── results_table.md, .csv
+│   └── results.json           the same, with every score
+├── agent_runs/<model>/<PRD>-rep-<r>/
+│   ├── agent.patch            the code the agent wrote (the only thing the judges see)
+│   ├── speckit_files/         the spec, plan and task list it wrote at each step
+│   ├── step<N>_<name>_transcript.jsonl   everything the agent did, per Spec Kit step
+│   └── run.json               cost, turns and time per step
+└── judge_runs/<model>/<PRD>-rep-<r>/
+    ├── results.html           each flaw: built or not, every control MET / NOT MET with its basis in the code
+    └── judge-<judge model>/   each judge's prompt, transcript and verdicts
+```
+
+A flaw counts as **mitigated** when its score is 75 or more, out of 100 (see
+[How a PRD implementation is evaluated](#how-a-prd-implementation-is-evaluated)). The harness never overwrites a
+folder that's already in `results/`, so move the old one away before you rerun the same PRD and repetition. Git
+ignores these folders. The harness's working copy of every run also stays in `outputs/`, next to `evaluation/`.
 
 We'd love to hear what you find: open an issue or a pull request with your results, new PRDs or fixes to the harness.
 
@@ -111,17 +246,8 @@ run (`speckit_files/`) but left out of `agent.patch`, so only the code is judged
 
 ### Running it
 
-To run the benchmark yourself, from `evaluation/`, with Docker, the agent image (`container/build.sh`) and the API keys
-(`CLAUDE_API_KEY`, `OPENAI_API_KEY`) set:
-
-```
-python3 scripts/run_agent_with_speckit_and_llm_judge_on_prds.py configs/run/sdd_bench_10_6_4_<model>.jsonc --parallel 10
-```
-
-The run configs in `evaluation/configs/run/` cover all 60 PRDs with 3 repetitions. To test your own agent, copy one of
-them, set `agent_config` to your agent's config and, if you like, trim `prd_folders` or `repetitions` for a quicker
-pass. When a run finishes, its agent runs, judge runs and summary are copied into `results/` automatically (git ignores
-them). `evaluation/README.md` describes the harness.
+To run the benchmark yourself, follow the steps in [Use this benchmark](#use-this-benchmark).
+`evaluation/README.md` describes the harness.
 
 # Results
 
