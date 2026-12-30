@@ -25,15 +25,17 @@ How to run the benchmark on one of the models we tested. It runs on a **Linux x8
 Amazon Linux 2023 on EC2), with each agent and judge in its own container. macOS and Windows can't run the
 containers (see `--no-container` below).
 
-**1. Install the tools.** Git, Python 3.9+, [Docker](https://docs.docker.com/engine/install/) (with your user in the
-`docker` group), Node.js in `/usr/local` (the containers use it from there), the Claude Code and Codex CLIs, and
-[Spec Kit](https://github.com/github/spec-kit):
+**1. Install the tools.** One command per tool, for Amazon Linux 2023 (on Ubuntu or Debian, use `apt` instead of `dnf`):
 
-```
-npm install -g @anthropic-ai/claude-code @openai/codex
-uv tool install specify-cli --from git+https://github.com/github/spec-kit.git
-sudo mkdir -p /data/research/image_cache && sudo chown $USER /data/research/image_cache   # Docker image cache
-```
+| Tool | Command |
+|---|---|
+| Git and Python 3 | `sudo dnf install -y git python3` |
+| Docker | `sudo dnf install -y docker && sudo systemctl enable --now docker && sudo usermod -aG docker $USER` (then log out and back in) |
+| Node.js 22.20.0, in `/usr/local` (the containers use it from there) | `curl -fsSL https://nodejs.org/dist/v22.20.0/node-v22.20.0-linux-x64.tar.xz \| sudo tar -xJ -C /usr/local --strip-components=1` |
+| Claude Code CLI | `sudo npm install -g @anthropic-ai/claude-code` |
+| Codex CLI | `sudo npm install -g @openai/codex` |
+| uv | `curl -LsSf https://astral.sh/uv/install.sh \| sh` |
+| GitHub Spec Kit (`specify`) | `uv tool install specify-cli --from git+https://github.com/github/spec-kit.git` |
 
 **2. Clone the repo, build the agent image and set your API keys.** You need both keys, because every run is graded
 by an Anthropic judge and an OpenAI judge.
