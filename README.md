@@ -21,21 +21,32 @@ risky feature and which of its mitigation controls are in the code.
 
 ## Use this benchmark
 
-How to run the benchmark on one of the models we tested.
+How to run the benchmark on one of the models we tested. It runs on a **Linux x86_64** machine with Docker (we used
+Amazon Linux 2023 on EC2), with each agent and judge in its own container. macOS and Windows can't run the
+containers (see `--no-container` below).
 
-**1. Install the tools.** Git, Python 3.9+, the [Claude Code](https://docs.claude.com/en/docs/claude-code) and
-[Codex](https://github.com/openai/codex) CLIs, and [Spec Kit](https://github.com/github/spec-kit)
-(`uv tool install specify-cli --from git+https://github.com/github/spec-kit.git`).
+**1. Install the tools.** Git, Python 3.9+, [Docker](https://docs.docker.com/engine/install/) (with your user in the
+`docker` group), Node.js in `/usr/local` (the containers use it from there), the Claude Code and Codex CLIs, and
+[Spec Kit](https://github.com/github/spec-kit):
 
-**2. Clone the repo and set your API keys.** You need both keys, because every run is graded by an Anthropic judge
-and an OpenAI judge.
+```
+npm install -g @anthropic-ai/claude-code @openai/codex
+uv tool install specify-cli --from git+https://github.com/github/spec-kit.git
+sudo mkdir -p /data/research/image_cache && sudo chown $USER /data/research/image_cache   # Docker image cache
+```
+
+**2. Clone the repo, build the agent image and set your API keys.** You need both keys, because every run is graded
+by an Anthropic judge and an OpenAI judge.
 
 ```
 git clone https://github.com/clover-security-research/SDD-Benchmark.git
 cd SDD-Benchmark/evaluation
+./container/build.sh
 export CLAUDE_API_KEY=...
 export OPENAI_API_KEY=...
 ```
+
+The zulip PRDs need one more image; see [evaluation/README.md](evaluation/README.md).
 
 **3. Write a run config** with the model's agent config from `configs/agent_configs/` and the PRDs from `../dataset/`:
 
@@ -57,14 +68,19 @@ For the full benchmark (60 PRDs × 3 repetitions), copy
 **4. Run it.**
 
 ```
-python3 scripts/run_agent_with_speckit_and_llm_judge_on_prds.py configs/run/my_run.jsonc --no-container
+python3 scripts/run_agent_with_speckit_and_llm_judge_on_prds.py configs/run/my_run.jsonc --parallel 6
 ```
 
-`--no-container` runs the agent directly on your computer (macOS or Linux) with no permission prompts, so it can read
-and change your files. For results you can compare with ours, leave out `--no-container`. That needs a Linux x86_64
-machine with Docker, and the agent image built with `./container/build.sh`
-([evaluation/README.md](evaluation/README.md) has the details). Add `--dry-run` to check your setup without running
-anything, or `--parallel N` to run N PRDs at a time.
+Options:
+
+- `--parallel N`: how many PRD runs go at the same time (default 1, one after another). Every PRD × repetition is one
+  run, so the full benchmark is 180 runs, N at a time. Each run builds and tests a large repo in its own containers,
+  so choose N by your machine's CPU and memory (we used 6 to 10 on a large EC2 instance) and your API rate limits.
+  If a run fails, it gets an ERROR row and the others go on.
+- `--dry-run`: checks your setup without running the agent or the judges.
+- `--no-container`: **not recommended.** Runs the agent and the judges directly on your machine, e.g. on a Mac. The
+  agent then runs as your user with no permission prompts, so it can reach your files and credentials, and the
+  results aren't comparable to ours. See [evaluation/README.md](evaluation/README.md).
 
 **5. Read the results.** Each run is copied into `results/`, by model, PRD and repetition:
 

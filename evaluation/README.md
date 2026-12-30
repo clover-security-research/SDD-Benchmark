@@ -27,6 +27,15 @@ Requirements: Docker, the agent image (`container/build.sh`), the repos' clones 
 PRD's `sample.json`), `CLAUDE_API_KEY` / `OPENAI_API_KEY`. Outputs go to `../outputs/`. The judges grade each PRD's 4 flaws against
 its `<name> MITIGATIONS.md`.
 
+Zulip PRDs: build the Zulip image too (`git clone https://github.com/clover-security-research/zulip.git repos/zulip`, then
+`container/zulip/build.sh`).
+
+Unsupported quick try without containers (e.g. on a Mac): add `--no-container`, and the agent and the judges run
+directly on your machine with the same configs. Only for trying the harness: the agent runs with no permission prompts,
+as your user, with your environment variables and home folder (credentials included), and can reach any of your files,
+`dataset/` too. It has only the tools you installed, the zulip PRDs and the Gemini models don't work, and the results
+are not comparable to container runs.
+
 The Gemini models run in Google's Antigravity CLI. Download a fixed version from
 https://github.com/google-antigravity/antigravity-cli/releases, set its path as `"binary"` in the four
 `configs/agent_configs/antigravity_*` files, and set `GOOGLE_SERVICE_ACCOUNT_FILE` to the key file of a
