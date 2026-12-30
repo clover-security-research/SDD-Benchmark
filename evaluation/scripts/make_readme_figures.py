@@ -173,13 +173,7 @@ def main():
         mine = [r for r in runs if r["model"] == m]
         cost[m] = statistics.mean(float(r["agent_cost_usd"]) for r in mine if r["agent_cost_usd"])
         minutes[m] = statistics.mean(float(r["agent_minutes"]) for r in mine if r["agent_minutes"])
-    # at the top of the README: security next to cost
     per_run = statistics.mean(float(r["agent_cost_usd"]) for r in runs if r["agent_cost_usd"])
-    bar_panels("Flaws mitigated and cost per model", "Mitigated: % of the built flaws with a mean judge score of 75 or more · cost: mean per successful agent run",
-               [ALL, *(show(m) for m in models)],
-               [("Built flaws mitigated", total_of("mitigated", mitig), 40, pct, plain),
-                ("Agent cost per run", {ALL: per_run, **named(cost)}, 100, lambda v: f"${v:.2f}", lambda v: f"${v:.0f}")],
-               OUT / "mitigated_and_cost_per_model.svg", label_w=140, pw=330)
     print(f"All models: ${per_run:.2f}/run")
     spent = {m: sum(float(r["agent_cost_usd"] or 0) for r in runs if r["model"] == m) for m in models}
     bar_panels("Cost and time per model", f"Successful agent runs, without judging · all models together: ${sum(spent.values()):,.0f}", [show(m) for m in models],
