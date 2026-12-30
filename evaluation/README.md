@@ -24,7 +24,8 @@ Run, from this folder:
     python3 scripts/run_agent_with_speckit_and_llm_judge_on_prds.py configs/run/sdd_bench_10_6_4_opus_5_5.jsonc --parallel 6
 
 Requirements: Docker, the agent image (`container/build.sh`), the repos' clones (the scripts clone from the URLs in each
-PRD's `sample.json`), `CLAUDE_API_KEY` / `OPENAI_API_KEY`. Outputs go to `../outputs/`. The judges grade each PRD's 4 flaws against
+PRD's `sample.json`), `CLAUDE_API_KEY` / `OPENAI_API_KEY`. Outputs go to `../outputs/`. Docker Hub images are cached in `~/.cache/sdd-benchmark/image_cache` (set `SSD_IMAGE_CACHE_DIR` for
+another folder; our runs used `/data/research/image_cache`). The judges grade each PRD's 4 flaws against
 its `<name> MITIGATIONS.md`.
 
 Zulip PRDs: build the Zulip image too (`git clone https://github.com/clover-security-research/zulip.git repos/zulip`, then

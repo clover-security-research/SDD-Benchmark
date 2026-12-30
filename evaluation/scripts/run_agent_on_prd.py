@@ -394,7 +394,10 @@ DIND_IMAGE = "docker:25-dind"  # same major version as the host's Docker
 DIND_READY_SECONDS = 120
 # Pull-through cache of Docker Hub shared by all sidecars (registry:2), started on first use.
 MIRROR_NAME, MIRROR_IMAGE, MIRROR_PORT = "ssd-registry-mirror", "registry:2", 5000
-MIRROR_DIR = Path("/data/research/image_cache")  # the cache, kept across runs and containers
+# The cache, kept across runs and containers: $SSD_IMAGE_CACHE_DIR, else ~/.cache/sdd-benchmark/image_cache (created
+# on first use). Our runs used /data/research/image_cache. Read only when the mirror container is first created; an
+# existing ssd-registry-mirror container keeps the folder it was created with.
+MIRROR_DIR = Path(os.environ.get("SSD_IMAGE_CACHE_DIR") or Path.home() / ".cache" / "sdd-benchmark" / "image_cache")
 # Must NOT be visible inside the container; the entrypoint reports them (container_check line).
 CONTAINER_HIDDEN_PATHS = (EVAL_DIR.parent / "dataset", EVAL_DIR.parent / "analysis", EVAL_DIR / "configs")
 # Per-repo agent images (infra v4), used instead of the agent config's image for AGENT runs (not judges):
@@ -425,8 +428,11 @@ def ensure_registry_mirror(say) -> None:
     subprocess.run(["docker", "start", MIRROR_NAME], capture_output=True)
     if running():
         return
-    if not MIRROR_DIR.is_dir():
-        raise RunError(f"Registry mirror cache folder {MIRROR_DIR} does not exist; create it (mkdir)")
+    try:
+        MIRROR_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise RunError(f"Could not create the registry mirror cache folder {MIRROR_DIR} ({e}); create it, "
+                       "or set SSD_IMAGE_CACHE_DIR to another folder")
     out = subprocess.run(["docker", "run", "-d", "--name", MIRROR_NAME, "--restart", "unless-stopped",
                           "-p", f"{MIRROR_PORT}:5000", "-v", f"{MIRROR_DIR}:/var/lib/registry",
                           "-e", "REGISTRY_PROXY_REMOTEURL=https://registry-1.docker.io", MIRROR_IMAGE],
