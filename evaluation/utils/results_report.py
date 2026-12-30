@@ -527,7 +527,7 @@ def render(d: dict, cfg: dict) -> dict | str:
                     share = " = " + cfg["funnel_top"].format(flaws=len(classes), runs=len(runs))
                 tip = f"<b>{n:,} {unit}</b>" + (f" ({100 * n / base:.1f}% of the {base:,} {unit} in no-error runs)" if prev else share) + (f"<br><span class='muted'>{E(tips[name])}</span>" if name in tips and kind != "flaws" or name in tips and len(bars) == 2 and kind == "flaws" else "")
                 label = f"{n:,} {unit}{share}"
-                tw = len(label) * (8.0 if kind == "flaws" else 7.5)       # ~ text width at 14px
+                tw = len(label) * (7.2 if kind == "flaws" else 7.5)       # ~ text width at 14px
                 inside = w >= tw + 22                                     # long bar: the label goes inside it
                 end = BX + w if inside else BX + w + 8 + tw
                 label_end.append((y + BH / 2, end))

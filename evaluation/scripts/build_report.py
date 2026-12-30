@@ -165,7 +165,7 @@ def report_page(d: dict, models: dict) -> str:
                  "<code>evaluation/scripts/build_report.py</code>"),
         "j1": "Opus 5.5", "j2": "GPT Sol 6.2", "j1s": "Opus", "j2s": "GPT Sol", "runs_label": "Runs",
         "runs_sub": f"{k} PRDs × {n} model{'s' if n > 1 else ''} × {reps}", "flaws_def": "4 per PRD", "flaws_note": "4 per run", "model_label": "?",
-        "funnel_top": "{flaws} flaws in {runs:,} runs",
+        "funnel_top": "{runs:,} runs x 4 flaws in each run",
         "funnel_note": ("Flaw implementations = the {flaws} flaws of the PRDs, in every run in this report ({F:,}); control evaluations = their {controls:,} "
                         "controls, in every run ({C:,}). Runs without errors = the {ok} runs judged by both judges ({err} runs had an agent or judging error)."),
         "classes_note": ("planted flaws (4 per PRD), by the class in each PRD's answer key. Hover a bar for the number of PRDs that contain the class."),
