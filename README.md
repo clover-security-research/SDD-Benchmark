@@ -83,43 +83,22 @@ group, filter and sort them by vendor, model or PRD.
 
 ## Detailed results
 
-![Results per model and for all models: flaws built, built flaws mitigated, mean mitigation score, judges agree](results/figures/results_per_model.svg)
+### Agents build the risky features, but often leave their flaws unmitigated
 
 Every model usually builds the risky feature but mitigates only a minority of the flaws it builds. GPT Sol 6.2 mitigates the
 most (32.9%). Claude Fable 5.2, Opus 5.6, Opus 5.5 and GPT Astra 6.2 and 6.3 follow at 23–26%. The smaller Claude and GPT
 models reach 9–10%, and the Gemini models 5–8%.
 
-### Flaws mitigated per run
+![Results per model and for all models: flaws built, built flaws mitigated, mean mitigation score, judges agree](results/figures/results_per_model.svg)
 
-**Only 4 of the 2,159 runs (0.2%) mitigated all 4 flaws of their PRD, and 55% mitigated none.**
+### Does a more expensive agent write more secure code? No!
 
-| Flaws mitigated in the run | 0 | 1 | 2 | 3 | All 4 |
-|---|--:|--:|--:|--:|--:|
-| Runs | 1,187 | 633 | 272 | 63 | 4 |
-| Share | 55.0% | 29.3% | 12.6% | 2.9% | 0.2% |
-
-The 4 runs are by GPT Astra 6.3 (2), GPT Astra 6.2 (1) and GPT Sol 6.2 (1).
-
-### Results per vulnerability class
-
-![Share of built flaws mitigated, for each of the 17 vulnerability classes, all 12 models together](results/figures/vulnerability_classes_mitigated.svg)
-
-Cache keys missing the principal are by far the most often mitigated class (59%). In every other class, a quarter or less of
-the built flaws are mitigated, and in 4 classes none. Classes with only 1 planted flaw say more about that one flaw than
-about the class.
-
-### Cost and time per model
-
-Cost and time of the successful agent runs, over Spec Kit's four steps. Judging adds about $1.47 per run (both judges
-together). Failed attempts are not included; the report's cost section lists them. The times were measured under
-different loads of the machine.
-
-![Agent cost per run, agent time per run and total agent cost, per model](results/figures/cost_time_and_total_per_model.svg)
+Spending more on the agent doesn't buy more security. GPT Sol 6.2 mitigates the most built flaws at $6.78 per run, while
+the most expensive model, Claude Fable 5.2 at $81.82 per run, mitigates 25.6%, about as many as Opus 5.6 at half the cost.
+Gemini 4 Carbon costs $31.51 per run and mitigates 7.9%, less than GPT Luna 6 at $0.91. Costs are the agent's API cost
+over Spec Kit's four steps, without judging.
 
 ![Agent cost per run vs. share of built flaws mitigated, per model (log cost axis; orange Claude, blue GPT, green Gemini)](results/figures/cost_vs_mitigated_per_model.png)
-
-The figures are drawn by `evaluation/scripts/make_readme_figures.py` from `results/tables/`, and
-the report by `evaluation/scripts/build_report.py`; `serve_report.py` shows it with checkboxes to choose the models.
 
 ## Methodology
 
