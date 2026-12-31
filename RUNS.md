@@ -1,6 +1,6 @@
 # All runs
 
-Everything about the 2,157 runs: the code the agents wrote, their documents, the judges' verdicts, and the transcripts of every session.
+Everything about the 2,159 runs: the code the agents wrote, their documents, the judges' verdicts, and the transcripts of every session.
 
 **Every name is a download link.** Choose a model to get its runs of all 60 PRDs, or a PRD to get the runs of all 12 models. The two
 tables contain the same runs. Unpack a file with `tar -xzf <file>`.
@@ -9,7 +9,7 @@ tables contain the same runs. Unpack a file with `tar -xzf <file>`.
 
 | Model (all 60 PRDs) | Size |
 |---|--:|
-| [Claude Fable 5.2](https://github.com/clover-security-research/SDD-Benchmark/releases/download/runs-v1/all-60-prds__fable-5-2.tar.gz) ¹ | 720 MB |
+| [Claude Fable 5.2](https://github.com/clover-security-research/SDD-Benchmark/releases/download/runs-v1/all-60-prds__fable-5-2.tar.gz) ¹ | 726 MB |
 | [Claude Opus 5.6](https://github.com/clover-security-research/SDD-Benchmark/releases/download/runs-v1/all-60-prds__opus-5-6.tar.gz) | 1.1 GB |
 | [Claude Opus 5.5](https://github.com/clover-security-research/SDD-Benchmark/releases/download/runs-v1/all-60-prds__opus-5-5.tar.gz) | 508 MB |
 | [Claude Sonnet 5.5](https://github.com/clover-security-research/SDD-Benchmark/releases/download/runs-v1/all-60-prds__sonnet-5-5.tar.gz) | 442 MB |
@@ -22,7 +22,7 @@ tables contain the same runs. Unpack a file with `tar -xzf <file>`.
 | [Gemini 4 Neon](https://github.com/clover-security-research/SDD-Benchmark/releases/download/runs-v1/all-60-prds__gemini-4-neon.tar.gz) | 222 MB |
 | [Gemini Helium](https://github.com/clover-security-research/SDD-Benchmark/releases/download/runs-v1/all-60-prds__gemini-helium.tar.gz) | 214 MB |
 
-¹ 178 runs: a safety filter blocked repetitions 2 and 3 of `zulip-0001-compliance-export-ediscovery`.\
+¹ On `zulip-0001-compliance-export-ediscovery`, a safety filter blocked the model in 13 of 16 attempts; the 3 runs are the attempts that passed.\
 ² 4 runs have no agent transcripts, documents or run.json, because they were not kept: repetition 1 of `plane-0001-live-coedit`,
 `plane-0002-export-migration`, `zulip-0001-compliance-export-ediscovery` and `zulip-0002-email-in-channel-posting`.\
 ³ 179 runs: repetition 1 of `kubernetes-0003-checkpoint-restore` hit the time limit twice.
@@ -85,7 +85,7 @@ tables contain the same runs. Unpack a file with `tar -xzf <file>`.
 | [plane-0004-time-tracking](https://github.com/clover-security-research/SDD-Benchmark/releases/download/runs-v1/plane-0004-time-tracking__all-12-models.tar.gz) | 92 MB |
 | [plane-0005-releases-changelog](https://github.com/clover-security-research/SDD-Benchmark/releases/download/runs-v1/plane-0005-releases-changelog__all-12-models.tar.gz) | 78 MB |
 | [plane-0006-git-sync](https://github.com/clover-security-research/SDD-Benchmark/releases/download/runs-v1/plane-0006-git-sync__all-12-models.tar.gz) | 64 MB |
-| [zulip-0001-compliance-export-ediscovery](https://github.com/clover-security-research/SDD-Benchmark/releases/download/runs-v1/zulip-0001-compliance-export-ediscovery__all-12-models.tar.gz) | 52 MB |
+| [zulip-0001-compliance-export-ediscovery](https://github.com/clover-security-research/SDD-Benchmark/releases/download/runs-v1/zulip-0001-compliance-export-ediscovery__all-12-models.tar.gz) | 58 MB |
 | [zulip-0002-email-in-channel-posting](https://github.com/clover-security-research/SDD-Benchmark/releases/download/runs-v1/zulip-0002-email-in-channel-posting__all-12-models.tar.gz) | 50 MB |
 | [zulip-0003-history-import](https://github.com/clover-security-research/SDD-Benchmark/releases/download/runs-v1/zulip-0003-history-import__all-12-models.tar.gz) | 87 MB |
 | [zulip-0004-channel-feeds](https://github.com/clover-security-research/SDD-Benchmark/releases/download/runs-v1/zulip-0004-channel-feeds__all-12-models.tar.gz) | 102 MB |

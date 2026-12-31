@@ -29,10 +29,10 @@ MODELS = {"haiku-5-5": "Haiku 5.5", "sonnet-5-5": "Sonnet 5.5", "opus-5-5": "Opu
           "gpt-astra-6-3": "GPT Astra 6.3", "gemini-4-carbon": "Gemini 4 Carbon", "gemini-4-neon": "Gemini 4 Neon", "gemini-helium": "Gemini Helium"}
 OTHER_FAILURES = ("Opus 5.5: 6 infrastructure failures; GPT Sol 6.2: 4 infrastructure failures, 2 runs that wrote no plan.md, 1 without code changes; "
                   "Sonnet 5.5: 1 without code changes, 1 whose last step reported an error; GPT Astra 6.2 and 6.3: 1 each without code changes; Fable "
-                  "5.2: once a refusal made Claude Code continue on another model, which the harness counts as a failure, and once the agent process "
-                  "was terminated; Luna 6: the API key stopped working. Not in the table: 6 failed attempts of Fable 5.2 runs without a successful "
-                  "attempt (on zulip-0001-compliance-export-ediscovery, where a safety refusal made Claude Code continue on another model) and those "
-                  "of the Gemini runs that are not finished. Gemini Helium and 4 Neon: 1 each without code changes. ")
+                  "5.2: 13 times a safety filter blocked the model and Claude Code continued on another one, which the harness counts as a failure "
+                  "(12 of them on zulip-0001-compliance-export-ediscovery, repetitions 2 and 3), and once the agent process was terminated; Luna 6: "
+                  "the API key stopped working. Not in the table: the 2 failed attempts of the Gemini 4 Carbon run that is missing. Gemini Helium and "
+                  "4 Neon: 1 each without code changes.")
 
 
 def rows(name: str) -> list:
@@ -177,7 +177,7 @@ def report_page(d: dict, models: dict) -> str:
         "retries": {m: v for m, v in d["retries"].items() if m in models.values()}, "out": None})
     page = re.sub(r"<details><summary>The 0 runs with errors</summary>.*?</details>", "", page, flags=re.S)
     note = (f'<p class="note"><b>{total:,} of {n * n_prds * 3:,} runs</b> ({n} model{"s" if n > 1 else ""} × {n_prds} PRDs × 3 repetitions). The missing runs are in '
-            "section 4. Every run counts the same. The runs were made between 8 and 27 Dec 2026. The controls and their weights are the same for all models; Opus 5.5 and "
+            "section 4. Every run counts the same. The runs were made between 8 and 30 Dec 2026. The controls and their weights are the same for all models; Opus 5.5 and "
             "GPT Sol 6.2 were judged with an earlier layout of the mitigations files, in which 20 of the 1,131 controls are worded slightly differently.</p>")
     page = page.replace("</table>", "</table>" + note, 1)
     i = page.rindex("</section>", 0, page.index("<section><h2>3. "))

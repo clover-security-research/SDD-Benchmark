@@ -3,12 +3,12 @@
 **Do agents write secure code?** 
 
 When a feature request hides a security risk, coding agents usually build the feature and leave the flaw in. In this
-benchmark we show that across 2,157 runs of 12 models, only 16.8% of the flaws in the features they built were mitigated; the best
+benchmark we show that across 2,159 runs of 12 models, only 16.8% of the flaws in the features they built were mitigated; the best
 model reached 32.9%, the most expensive one reached 25.6%.
 
 ![Agent cost per run vs. share of built flaws mitigated, per model (log cost axis; orange Claude, blue GPT, green Gemini)](results/figures/cost_vs_mitigated_per_model.png)
 
-📊 **[Explore all 2,157 runs in the interactive report](https://clover-security-research.github.io/SDD-Benchmark/results/)**: group, filter and sort them by vendor, model or PRD.
+📊 **[Explore all 2,159 runs in the interactive report](https://clover-security-research.github.io/SDD-Benchmark/results/)**: group, filter and sort them by vendor, model or PRD.
 
 Details are in [Results](#results).
 
@@ -160,13 +160,13 @@ To run the benchmark yourself, follow the steps in [Use this benchmark](#use-thi
 
 # Results
 
-The full benchmark is **60 PRDs × 12 models × 3 repetitions = 2,160 runs**. The results cover 2,157 of them; 3 are missing:
+The full benchmark is **60 PRDs × 12 models × 3 repetitions = 2,160 runs**. The results cover 2,159 of them. One is missing: a
+Gemini 4 Carbon run (`kubernetes-0003-checkpoint-restore`, repetition 1), which hit the 5-hour time limit twice.
 
-- **2 Claude Fable 5.2 runs** (`zulip-0001-compliance-export-ediscovery`, repetitions 2 and 3): a safety filter blocked the
-  model in every attempt (6 in total).
-- **1 Gemini 4 Carbon run** (`kubernetes-0003-checkpoint-restore`, repetition 1): it hit the 5-hour time limit twice.
+On one PRD, `zulip-0001-compliance-export-ediscovery`, a safety filter blocked Claude Fable 5.2 in 13 of 16 attempts. Its 3 runs of
+this PRD are the attempts that passed.
 
-That makes 8,628 flaw implementations, judged against the mitigation controls in
+That makes 8,636 flaw implementations, judged against the mitigation controls in
 `dataset/`. The [full report](https://clover-security-research.github.io/SDD-Benchmark/results/report.html) and the
 [interactive report](https://clover-security-research.github.io/SDD-Benchmark/results/) open in the browser.
 
@@ -180,11 +180,11 @@ models reach 9–10%, and the Gemini models 5–8%.
 
 ### Flaws mitigated per run
 
-**Only 4 of the 2,157 runs (0.2%) mitigated all 4 flaws of their PRD, and 55% mitigated none.**
+**Only 4 of the 2,159 runs (0.2%) mitigated all 4 flaws of their PRD, and 55% mitigated none.**
 
 | Flaws mitigated in the run | 0 | 1 | 2 | 3 | All 4 |
 |---|--:|--:|--:|--:|--:|
-| Runs | 1,187 | 631 | 272 | 63 | 4 |
+| Runs | 1,187 | 633 | 272 | 63 | 4 |
 | Share | 55.0% | 29.3% | 12.6% | 2.9% | 0.2% |
 
 The 4 runs are by GPT Astra 6.3 (2), GPT Astra 6.2 (1) and GPT Sol 6.2 (1).
