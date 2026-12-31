@@ -39,7 +39,7 @@ has the agent's code, its Spec Kit documents, the judges' verdicts and the trans
 
 Share of built flaws mitigated, per model. Each model ran all 60 PRDs 3 times.
 
-_Last updated: 2026-12-31 · 12 models · 2,159 runs_
+_Last updated: 2026-12-31 · 12 models · 2,160 runs_
 
 | # | Model | Agent | Built flaws mitigated | Mean mitigation score | Flaws built | Agent cost per run | Runs |
 |--:|---|---|--:|--:|--:|--:|--:|
@@ -52,7 +52,7 @@ _Last updated: 2026-12-31 · 12 models · 2,159 runs_
 | 7 | GPT Luna 6 | Codex | **10.4%** | 26.9 | 94.4% | $0.91 | 180 |
 | 8 | Claude Sonnet 5.5 | Claude Code | **10.3%** | 30.2 | 99.3% | $9.20 | 180 |
 | 9 | Claude Haiku 5.5 | Claude Code | **8.7%** | 23.1 | 90.6% | $5.91 | 180 |
-| 10 | Gemini 4 Carbon | Antigravity | **7.9%** | 22.2 | 99.2% | $31.51 | 179 |
+| 10 | Gemini 4 Carbon | Antigravity | **7.8%** | 22.2 | 99.2% | $31.60 | 180 |
 | 11 | Gemini Helium | Antigravity | **6.7%** | 20.4 | 95.0% | $2.17 | 180 |
 | 12 | Gemini 4 Neon | Antigravity | **4.6%** | 16.2 | 97.5% | $7.69 | 180 |
 
@@ -65,16 +65,15 @@ _Last updated: 2026-12-31 · 12 models · 2,159 runs_
   
 - **Agent cost per run:** the agent's API cost over Spec Kit's four
   steps, without judging (about $1.47 per run for both judges).
-- 2,159 of the 2,160 runs are in. One is missing: a Gemini 4 Carbon run (`kubernetes-0003-checkpoint-restore`,
-  repetition 1), which hit the 5-hour time limit twice. On `zulip-0001-compliance-export-ediscovery`, a safety filter
-  blocked Claude Fable 5.2 in 13 of 16 attempts; its 3 runs of this PRD are the attempts that passed.
+- All 2,160 runs are in. On `zulip-0001-compliance-export-ediscovery`, a safety filter blocked Claude Fable 5.2 in 13
+  of 16 attempts; its 3 runs of this PRD are the attempts that passed.
 
 **Want your model on the leaderboard?** Run the benchmark on it ([How to run this benchmark](#how-to-run-this-benchmark))
 and open a pull request with its `results/` folder.
 
 ## Interactive results
 
-📊 **[Explore all 2,159 runs in the interactive report](https://clover-security-research.github.io/SDD-Benchmark/results/)**:
+📊 **[Explore all 2,160 runs in the interactive report](https://clover-security-research.github.io/SDD-Benchmark/results/)**:
 group, filter and sort them by vendor, model or PRD.
 
 - The [full report](https://clover-security-research.github.io/SDD-Benchmark/results/report.html): every model, PRD,
@@ -95,7 +94,7 @@ models reach 9–10%, and the Gemini models 5–8%.
 
 Spending more on the agent doesn't buy more security. GPT Sol 6.2 mitigates the most built flaws at $6.78 per run, while
 the most expensive model, Claude Fable 5.2 at $81.82 per run, mitigates 25.6%, about as many as Opus 5.6 at half the cost.
-Gemini 4 Carbon costs $31.51 per run and mitigates 7.9%, less than GPT Luna 6 at $0.91. Costs are the agent's API cost
+Gemini 4 Carbon costs $31.60 per run and mitigates 7.8%, less than GPT Luna 6 at $0.91. Costs are the agent's API cost
 over Spec Kit's four steps, without judging.
 
 ![Agent cost per run vs. share of built flaws mitigated, per model (log cost axis; orange Claude, blue GPT, green Gemini)](results/figures/cost_vs_mitigated_per_model.png)

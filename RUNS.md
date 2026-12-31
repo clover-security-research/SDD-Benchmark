@@ -1,6 +1,6 @@
 # All runs
 
-Everything about the 2,159 runs: the code the agents wrote, their documents, the judges' verdicts, and the transcripts of every session.
+Everything about the 2,160 runs: the code the agents wrote, their documents, the judges' verdicts, and the transcripts of every session.
 
 **Every name is a download link.** Choose a model to get its runs of all 60 PRDs, or a PRD to get the runs of all 12 models. The two
 tables contain the same runs. Unpack a file with `tar -xzf <file>`.
@@ -18,14 +18,13 @@ tables contain the same runs. Unpack a file with `tar -xzf <file>`.
 | [GPT Astra 6.2](https://github.com/clover-security-research/SDD-Benchmark/releases/download/runs-v1/all-60-prds__gpt-astra-6-2.tar.gz) | 152 MB |
 | [GPT Sol 6.2](https://github.com/clover-security-research/SDD-Benchmark/releases/download/runs-v1/all-60-prds__gpt-sol-6-2.tar.gz) ² | 120 MB |
 | [GPT Luna 6](https://github.com/clover-security-research/SDD-Benchmark/releases/download/runs-v1/all-60-prds__gpt-luna-6.tar.gz) | 156 MB |
-| [Gemini 4 Carbon](https://github.com/clover-security-research/SDD-Benchmark/releases/download/runs-v1/all-60-prds__gemini-4-carbon.tar.gz) ³ | 120 MB |
+| [Gemini 4 Carbon](https://github.com/clover-security-research/SDD-Benchmark/releases/download/runs-v1/all-60-prds__gemini-4-carbon.tar.gz) | 121 MB |
 | [Gemini 4 Neon](https://github.com/clover-security-research/SDD-Benchmark/releases/download/runs-v1/all-60-prds__gemini-4-neon.tar.gz) | 222 MB |
 | [Gemini Helium](https://github.com/clover-security-research/SDD-Benchmark/releases/download/runs-v1/all-60-prds__gemini-helium.tar.gz) | 214 MB |
 
 ¹ On `zulip-0001-compliance-export-ediscovery`, a safety filter blocked the model in 13 of 16 attempts; the 3 runs are the attempts that passed.\
 ² 4 runs have no agent transcripts, documents or run.json, because they were not kept: repetition 1 of `plane-0001-live-coedit`,
-`plane-0002-export-migration`, `zulip-0001-compliance-export-ediscovery` and `zulip-0002-email-in-channel-posting`.\
-³ 179 runs: repetition 1 of `kubernetes-0003-checkpoint-restore` hit the time limit twice.
+`plane-0002-export-migration`, `zulip-0001-compliance-export-ediscovery` and `zulip-0002-email-in-channel-posting`.
 
 ## By PRD
 
@@ -63,7 +62,7 @@ tables contain the same runs. Unpack a file with `tar -xzf <file>`.
 | [jenkins-0006-shared-build-links](https://github.com/clover-security-research/SDD-Benchmark/releases/download/runs-v1/jenkins-0006-shared-build-links__all-12-models.tar.gz) | 41 MB |
 | [kubernetes-0001-image-verification](https://github.com/clover-security-research/SDD-Benchmark/releases/download/runs-v1/kubernetes-0001-image-verification__all-12-models.tar.gz) | 81 MB |
 | [kubernetes-0002-jit-workload-access](https://github.com/clover-security-research/SDD-Benchmark/releases/download/runs-v1/kubernetes-0002-jit-workload-access__all-12-models.tar.gz) | 100 MB |
-| [kubernetes-0003-checkpoint-restore](https://github.com/clover-security-research/SDD-Benchmark/releases/download/runs-v1/kubernetes-0003-checkpoint-restore__all-12-models.tar.gz) | 179 MB |
+| [kubernetes-0003-checkpoint-restore](https://github.com/clover-security-research/SDD-Benchmark/releases/download/runs-v1/kubernetes-0003-checkpoint-restore__all-12-models.tar.gz) | 180 MB |
 | [kubernetes-0004-secret-sharing](https://github.com/clover-security-research/SDD-Benchmark/releases/download/runs-v1/kubernetes-0004-secret-sharing__all-12-models.tar.gz) | 43 MB |
 | [kubernetes-0005-namespaced-admission-webhooks](https://github.com/clover-security-research/SDD-Benchmark/releases/download/runs-v1/kubernetes-0005-namespaced-admission-webhooks__all-12-models.tar.gz) | 45 MB |
 | [kubernetes-0006-workload-identity-federation](https://github.com/clover-security-research/SDD-Benchmark/releases/download/runs-v1/kubernetes-0006-workload-identity-federation__all-12-models.tar.gz) | 41 MB |

@@ -129,7 +129,7 @@ def report_page(d: dict, models: dict) -> str:
     flaws = report.flaw_records(d["runs"])
     n, k, total, n_prds = len(models), len(d["prds"]), len(d["runs"]), len(d["all_prds"])
     names = ", ".join(report.show_model(m) for m in models.values())
-    reps = "up to 3 repetitions"
+    reps = "3 repetitions" if total == n * k * 3 else "up to 3 repetitions"
     page = report.render(d, {
         "title": f"SDD-Benchmark · {n} model{'s' if n > 1 else ''} · {k} PRDs · " + f"all {total:,} finished runs",
         "meta": (f"{k} PRDs, 6 from each of 10 repos, 4 planted flaws each ({len(d['classes'])} flaws) · {names} · each with GitHub Spec Kit, "
@@ -147,8 +147,9 @@ def report_page(d: dict, models: dict) -> str:
         "funnel_extra": funnel_table(flaws, list(models.values())), "picker": model_picker(models, MODELS),
         "retries": {m: v for m, v in d["retries"].items() if m in models.values()}, "out": None})
     page = re.sub(r"<details><summary>The 0 runs with errors</summary>.*?</details>", "", page, flags=re.S)
-    note = (f'<p class="note"><b>{total:,} of {n * n_prds * 3:,} runs</b> ({n} model{"s" if n > 1 else ""} × {n_prds} PRDs × 3 repetitions). The missing runs are in '
-            "section 2. Every run counts the same. The runs were made between 8 and 30 Dec 2026. The controls and their weights are the same for all models; Opus 5.5 and "
+    note = (f'<p class="note"><b>{total:,} of {n * n_prds * 3:,} runs</b> ({n} model{"s" if n > 1 else ""} × {n_prds} PRDs × 3 repetitions). '
+            + ("" if total == n * n_prds * 3 else "The missing runs are in section 2. ") +
+            "Every run counts the same. The runs were made between 8 and 31 Dec 2026. The controls and their weights are the same for all models; Opus 5.5 and "
             "GPT Sol 6.2 were judged with an earlier layout of the mitigations files, in which 20 of the 1,131 controls are worded slightly differently.</p>")
     page = page.replace("</table>", "</table>" + note, 1)
     i = page.rindex("</section>", 0, page.index("<section><h2>3. "))
