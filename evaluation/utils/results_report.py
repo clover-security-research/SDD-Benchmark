@@ -582,10 +582,10 @@ def render(d: dict, cfg: dict) -> dict | str:
                   '<span>hover a bar or an arrow for details</span></div>')
         note = cfg["funnel_note"].format(flaws=len(classes), controls=sum(per_flaw.values()), F=F, C=C,
                                          runs=len(runs), ok=cnt["success"], err=len(runs) - cnt["success"])
-        return (f'<h3>6.1 From planted flaws to controls met by both judges</h3>{legend}'
+        return (f'<h3>5.1 From planted flaws to controls met by both judges</h3>{legend}'
                 f'<svg viewBox="0 0 {right:.0f} {H}" width="100%" style="max-width:{right * 1.15:.0f}px" role="img" aria-label="Funnel from planted flaws '
                 f'to controls met by both judges">{body}</svg><p class="note">{note} A flaw is excluded as not '
-                f'built if either judge tagged its attack surface not built. Percentages: of the flaws or controls of the runs without errors (the "No error runs" bars), and for Agreed MET/NOT MET and MET, of the controls of the built flaws (the "BUILT" controls bar), as in sections 1 and 7.5.</p>')
+                f'built if either judge tagged its attack surface not built. Percentages: of the flaws or controls of the runs without errors (the "No error runs" bars), and for Agreed MET/NOT MET and MET, of the controls of the built flaws (the "BUILT" controls bar), as in sections 1 and 6.5.</p>')
 
     def cost_section() -> str:
         """Agent and judge cost of the runs and judgings in this report (Claude Code's reported cost; Codex's tokens at
@@ -647,7 +647,7 @@ def render(d: dict, cfg: dict) -> dict | str:
                           + ' The vendor is that of the tested model; the judges are always Claude and GPT. Every try is listed in <code>retries.csv</code>.</p>')
         by_repo = table(["Repo"] + head[1:], group_rows(lambda r: rname(r["repo"]), [rname(x) for x in repos]), total)
         missing = len(runs) - len(priced)
-        return (tiles + f"<h3>8.1 By model</h3>{by_model}{retry_note}<h3>8.2 By repo{', final runs only' if retries else ''}</h3>{by_repo}"
+        return (tiles + f"<h3>7.1 By model</h3>{by_model}{retry_note}<h3>7.2 By repo{', final runs only' if retries else ''}</h3>{by_repo}"
                 f'<p class="note">Cost of the agent runs and judgings whose results are in this report (for a re-judged '
                 f'or rerun run, the re-judge or rerun; replaced attempts are not counted). Claude Code runs: the cost the '
                 f'harness reports; Codex runs: tokens at list price.'
@@ -708,8 +708,8 @@ def render(d: dict, cfg: dict) -> dict | str:
                 f'<p class="note"><b>Built</b> = flaws both judges call built (partly built counts as built), of the flaws in the runs '
                 f'judged by both judges. <b>Secure</b> = built flaws whose average of the two judges\' scores is ≥ {MITIGATED_AT:.0f}. '
                 f'<b>Mean mitigation score</b> = the mean of that average over the built flaws. <b>Agreed controls</b> = control verdicts (MET / NOT MET) the two judges gave alike, over the controls of the built '
-                f'flaws (section 7.5). <b>Cost / run</b> = agent cost per run '
-                f'(section 8); for all models, the mean of the models\' per-run costs. The Built, Secure, Mean and Agreed bars run on a 0–100 '
+                f'flaws (section 6.5). <b>Cost / run</b> = agent cost per run '
+                f'(section 7); for all models, the mean of the models\' per-run costs. The Built, Secure, Mean and Agreed bars run on a 0–100 '
                 f'scale, the cost bars from $0 to the highest cost in this table. Hover a bar for the counts.</p>')
 
     diff_rows, diff_total = per_prd(diff_row)
@@ -721,12 +721,12 @@ def render(d: dict, cfg: dict) -> dict | str:
     s4 = (f'<p class="note">{len(built)} flaws built according to both judges. Score = the judge\'s weighted share of the flaw\'s '
           f'mitigation clauses that are met, 0–100. Mitigated = score ≥ {MITIGATED_AT:.0f}. '
           f'One row per PRD (its built flaws over all runs); a PRD with no built flaw shows –.</p>{scale}'
-          f'<h3>7.1 Judge 1 ({j1})</h3>{score_table(lambda f: f["s1"])}'
-          f'<h3>7.2 Judge 2 ({j2})</h3>{score_table(lambda f: f["s2"])}'
+          f'<h3>6.1 Judge 1 ({j1})</h3>{score_table(lambda f: f["s1"])}'
+          f'<h3>6.2 Judge 2 ({j2})</h3>{score_table(lambda f: f["s2"])}'
           f'<h3>Judge 1 vs judge 2, per flaw</h3>{scatter()}'
-          f'<h3>7.3 Average of the two judges</h3>{score_table(lambda f: (f["s1"] + f["s2"]) / 2)}'
-          f'<h3>7.4 Difference (judge 1 − judge 2)</h3>{s4_diff}'
-          f'<h3>7.5 Controls verdicts</h3>{controls_table()}')
+          f'<h3>6.3 Average of the two judges</h3>{score_table(lambda f: (f["s1"] + f["s2"]) / 2)}'
+          f'<h3>6.4 Difference (judge 1 − judge 2)</h3>{s4_diff}'
+          f'<h3>6.5 Controls verdicts</h3>{controls_table()}')
 
     page = f"""<!doctype html>
     <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -742,18 +742,16 @@ def render(d: dict, cfg: dict) -> dict | str:
 
     <section><h2>3. PRDs, Flaws, Controls, Runs - per repo</h2>{s0}</section>
 
-    <section><h2>4. Error analysis</h2><div class="tiles">{s1_tiles}</div>{s1_table}{s1_kinds}{cfg.get("errors_extra", "")}</section>
+    <section><h2>4. Vulnerability classes</h2>{s2}</section>
 
-    <section><h2>5. Vulnerability classes</h2>{s2}</section>
-
-    <section><h2>6. Mitigation funnel</h2>{funnel()}{cfg.get("funnel_extra", "")}
-    <h3>6.2 Built verdicts per PRD</h3>
+    <section><h2>5. Mitigation funnel</h2>{funnel()}{cfg.get("funnel_extra", "")}
+    <h3>5.2 Built verdicts per PRD</h3>
     <p class="note">{len(flaws)} flaws: {cfg["flaws_note"]}, over the {cnt['success']} runs judged by both judges. <i>Partly built</i> counts as built.
     Bar length = the PRD's number of judged flaws.</p><div class="legend">{legend}</div>{s3_table}</section>
 
-    <section><h2>7. Mitigation score on flaws built according to both judges</h2>{s4}</section>
+    <section><h2>6. Mitigation score on flaws built according to both judges</h2>{s4}</section>
 
-    <section><h2>8. Cost</h2>{cost_section()}</section>
+    <section><h2>7. Cost</h2>{cost_section()}</section>
     </main><div id="tip"></div>
     {SCRIPT}</body></html>
     """

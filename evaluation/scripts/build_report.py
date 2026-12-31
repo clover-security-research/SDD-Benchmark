@@ -27,12 +27,6 @@ RESULTS = Path(__file__).resolve().parents[2] / "results"
 MODELS = {"haiku-5-5": "Haiku 5.5", "sonnet-5-5": "Sonnet 5.5", "opus-5-5": "Opus 5.5", "opus-5-6": "Opus 5.6",
           "fable-5-2": "Fable 5.2", "gpt-luna-6": "GPT Luna 6", "gpt-sol-6-2": "GPT Sol 6.2", "gpt-astra-6-2": "GPT Astra 6.2",
           "gpt-astra-6-3": "GPT Astra 6.3", "gemini-4-carbon": "Gemini 4 Carbon", "gemini-4-neon": "Gemini 4 Neon", "gemini-helium": "Gemini Helium"}
-OTHER_FAILURES = ("Opus 5.5: 6 infrastructure failures; GPT Sol 6.2: 4 infrastructure failures, 2 runs that wrote no plan.md, 1 without code changes; "
-                  "Sonnet 5.5: 1 without code changes, 1 whose last step reported an error; GPT Astra 6.2 and 6.3: 1 each without code changes; Fable "
-                  "5.2: 13 times a safety filter blocked the model and Claude Code continued on another one, which the harness counts as a failure "
-                  "(12 of them on zulip-0001-compliance-export-ediscovery, repetitions 2 and 3), and once the agent process was terminated; Luna 6: "
-                  "the API key stopped working. Not in the table: the 2 failed attempts of the Gemini 4 Carbon run that is missing. Gemini Helium and "
-                  "4 Neon: 1 each without code changes.")
 
 
 def rows(name: str) -> list:
@@ -72,17 +66,6 @@ def retry_costs() -> dict:
     return {m: tuple(v) for m, v in n.items()}
 
 
-def errors_table(attempts: dict, other: str) -> str:
-    head = ["Model", "Agent: time limit", "Agent: cut off", "Agent: other", "Judge: content filter", "Judge: other", "Attempts run again"]
-    rows = [[report.show_model(MODELS[m]), *(x or "" for x in a), sum(a)] for m, a in attempts.items()]
-    total = ["Total", *(sum(a[i] for a in attempts.values()) for i in range(5)), sum(map(sum, attempts.values()))]
-    return ("<h3>Failed attempts that were run again, by model</h3>" + report.table(head, rows, total)
-            + '<p class="note"><b>Time limit</b>: a Spec Kit step ran longer than allowed (3 hours; 5 hours for Haiku, Sonnet, Opus 5.6, Fable and '
-              'Astra from 24 Dec 2026' + (", and for Gemini" if any(m.startswith("gemini") for m in attempts) else "") + '). <b>Cut off</b>: stopped from outside, by a restart of the machine, a closed session or an invalidated API key. '
-              f'<b>Agent, other</b>: {other} <b>Content filter</b>: '
-              "OpenAI's cybersecurity filter stopped the GPT Sol 6.2 judge.</p>")
-
-
 def missing_table(d: dict, models: dict, why: dict) -> str:
     """The runs of 3 repetitions that are not in the report, by model and reason."""
     have = {(r["model"], r["prd"], r["rep"]) for r in d["runs"]}
@@ -99,7 +82,7 @@ def missing_table(d: dict, models: dict, why: dict) -> str:
 
 
 def funnel_table(flaws: list, names: list) -> str:
-    """The funnel of section 6.1 for each model, with the same percentages: of all the model's flaws or all their controls,
+    """The funnel of section 5.1 for each model, with the same percentages: of all the model's flaws or all their controls,
     and for the verdicts (Agreed MET/NOT MET, MET) of the controls of its built flaws."""
     rows = []
     for name in [*names, None]:
@@ -114,17 +97,6 @@ def funnel_table(flaws: list, names: list) -> str:
     return ("<h3>The funnel by model</h3>" + report.table(["Model", "Flaws", "Agreed BUILT/NOT BUILT", "BUILT", "Controls", "Controls of built flaws",
                                                            "Agreed MET/NOT MET", "MET"], rows[:-1], rows[-1])
             + '<p class="note">In brackets, as in the funnel above: the share of the "Flaws" column for flaws, of the "Controls" column for the controls of built flaws, and of the "Controls of built flaws" column for Agreed MET/NOT MET and MET.</p>')
-
-
-def repetitions_table(d: dict, models: dict) -> str:
-    """How often each model ran the PRDs."""
-    n = collections.Counter((r["model"], r["prd"]) for r in d["runs"])
-    rows = []
-    for m in models.values():
-        c = collections.Counter(n[m, p] for p in d["prds"])
-        rows.append([report.show_model(m), *(c[k] or "" for k in (3, 2, 1)), sum(k * v for k, v in c.items())])
-    total = ["Total", *(sum(r[i] or 0 for r in rows) for i in range(1, 4)), f"{sum(r[4] for r in rows):,}"]
-    return "<h3>Repetitions by model</h3>" + report.table(["Model", "PRDs with 3 runs", "PRDs with 2 runs", "PRDs with 1 run", "Runs"], rows, total)
 
 
 def model_picker(chosen: dict, every: dict) -> str:
@@ -172,16 +144,15 @@ def report_page(d: dict, models: dict) -> str:
         "classes_note": ("planted flaws (4 per PRD), by the class in each PRD's answer key. Hover a bar for the number of PRDs that contain the class."),
         "errors_note": ("All runs have a finished agent run and both judges' verdicts: attempts that failed were run again, and only the "
                         "attempt that succeeded counts in this report. The failed attempts are in the table below."),
-        "errors_extra": errors_table({m: a for m, a in d["attempts"].items() if m in models}, OTHER_FAILURES) + missing_table(d, models, d["why"]),
         "funnel_extra": funnel_table(flaws, list(models.values())), "picker": model_picker(models, MODELS),
         "retries": {m: v for m, v in d["retries"].items() if m in models.values()}, "out": None})
     page = re.sub(r"<details><summary>The 0 runs with errors</summary>.*?</details>", "", page, flags=re.S)
     note = (f'<p class="note"><b>{total:,} of {n * n_prds * 3:,} runs</b> ({n} model{"s" if n > 1 else ""} × {n_prds} PRDs × 3 repetitions). The missing runs are in '
-            "section 4. Every run counts the same. The runs were made between 8 and 30 Dec 2026. The controls and their weights are the same for all models; Opus 5.5 and "
+            "section 2. Every run counts the same. The runs were made between 8 and 30 Dec 2026. The controls and their weights are the same for all models; Opus 5.5 and "
             "GPT Sol 6.2 were judged with an earlier layout of the mitigations files, in which 20 of the 1,131 controls are worded slightly differently.</p>")
     page = page.replace("</table>", "</table>" + note, 1)
     i = page.rindex("</section>", 0, page.index("<section><h2>3. "))
-    return page[:i] + repetitions_table(d, models) + page[i:]
+    return page[:i] + missing_table(d, models, d["why"]) + page[i:]
 
 
 def main():
